@@ -1,0 +1,54 @@
+#include "rider_detail.hpp"
+#include "surrender/hx.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using boarder::RiderDetail;
+
+void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+surrender::Mesh skin() {
+    // Unit radius about (7, 3, 2), despite the unused outlier and HX scale.
+    surrender::Mesh mesh{};
+    mesh.positions = {{8,3,2}, {7,4,2}, {100,0,0}, {6,3,2}, {7,2,2}};
+    mesh.triangles = {{0,1,3}, {0,3,4}};
+    mesh.transform = {4,0,0,0, 0,4,0,0, 0,0,4,0, 0,0,0,1};
+    return mesh;
+}
+
+void distances() {
+    RiderDetail detail;
+    // Cancel SR's radius padding so projection 6 gives an exact cutoff of 5.
+    detail.add(skin(), 1, 1.00001f);
+    require(detail.select(6, {0,0,0}) == 0, "missing near skin");
+    require(detail.select(6, {-3,4,0}) == 0, "excluded exact switch distance");
+    require(!detail.select(6, {0,0,std::nextafter(5.f, 6.f)}), "inflated sphere or missing plane bias");
+    require(!detail.select(6, {3,4,1}), "used depth instead of observer distance");
+    require(detail.select(7, {3,4,1}) == 0, "ignored projection change");
+    require(!detail.select(.5f, {0,0,0}), "squared a negative cutoff");
+}
+
+void ordering() {
+    const auto mesh = skin();
+    RiderDetail detail;
+    detail.add(mesh, 2, 1.00001f); // 11
+    detail.add(mesh, 1, 1.00001f); // 5
+    detail.add(mesh, 2, 2.00002f); // 5 again
+    detail.add(mesh, .5f, 1.00001f); // 2
+    detail.add(mesh, 1, 0); // unbounded
+    require(detail.select(6, {0,2,0}) == 3, "failed to select smallest covering distance");
+    require(detail.select(6, {0,3,0}) == 1, "equal distances reversed registration order");
+    require(detail.select(6, {0,11,0}) == 0, "lost scaled level or its original index");
+    require(detail.select(6, {0,12,0}) == 4, "zero pixel radius did not reach infinity");
+}
+}
+
+int main() {
+    try { distances(); ordering(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

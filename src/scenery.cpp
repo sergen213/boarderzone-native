@@ -1,0 +1,783 @@
+#include "world.hpp"
+#include "world_config.hpp"
+#include "mesh_materials.hpp"
+#include "mesh_normals.hpp"
+#include "fence_layout.hpp"
+#include "career.hpp"
+#include "ride_surface.hpp"
+#include "shadow_bake.hpp"
+#include "shadow_geometry.hpp"
+#include "surrender/hx.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+namespace boarder {
+namespace {
+using glm::vec3;
+using glm::vec4;
+
+std::string folded(std::string name) {
+    for (char& ch : name) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    return name;
+}
+
+struct Batch {
+    MeshSurface surface;
+    MeshCoefficients coefficients;
+    std::vector<render::Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+
+    // G 10132030/101320b0 uses the converted render indices, including
+    // seam splits, and computes these after terrain fitting.
+    void recalculate_normals() {
+        for (auto& v : vertices) v.normal = {};
+        for (std::size_t i = 0; i < indices.size(); i += 3) {
+            auto& a = vertices[indices[i]];
+            auto& b = vertices[indices[i+1]];
+            auto& c = vertices[indices[i+2]];
+            const auto area = glm::cross(b.position - a.position, c.position - a.position);
+            a.normal += area;
+            b.normal += area;
+            c.normal += area;
+        }
+        for (auto& v : vertices) {
+            const auto length = glm::length(v.normal);
+            if (length > 0) v.normal /= length;
+        }
+    }
+};
+
+struct ModelPart {
+    Batch mesh;
+    std::optional<std::size_t> previous;
+};
+
+struct Model {
+    std::vector<ModelPart> parts;
+    std::vector<vec3> bounds_vertices;
+    // Faces borrow the HX database. Baked space points are the tail of
+    // bounds_vertices; only live casters need to retain the visual LOD0.
+    const surrender::Mesh* caster = nullptr;
+    std::vector<vec3> live_vertices;
+    SceneryBounds first_box;
+    vec3 offset{};
+    std::size_t detail = 0;
+    bool fit = false;
+    std::optional<std::size_t> animation;
+};
+
+struct Prototype {
+    std::vector<Model> models;
+    std::vector<CourseLamp> lamps;
+    std::optional<std::size_t> banner;
+    unsigned missing_animations = 0;
+};
+
+struct Panel {
+    std::vector<Batch> batches;
+    FencePanel dimensions;
+    std::vector<vec3> visual, space;
+    std::span<const surrender::Triangle> space_faces;
+    std::size_t faces;
+};
+
+std::optional<CourseLamp> point_light(const Settings& light) {
+    // G 100475ca–10047abe initializes these fields before applying the class settings.
+    if (!number(light, "light_on", 1) || folded(text(light, "light_type", "point")) != "point") return {};
+    const float intensity = number(light, "light_intensity", 30);
+    const float limit = number(light, "light_attenuation_limit", .04f);
+    if (intensity <= 0 || limit <= 0) return {};
+    // G 1000c291 truncates only when deriving the spatial search radius.
+    const float radius = std::sqrt(std::trunc(intensity) / limit);
+    if (radius == 0) return {};
+    const auto offset = vector3(light, "light_offset", {-1.5f, -4.f, 0.f});
+    const auto color = vector3(light, "light_color", {0.f, 1.f, 0.f});
+    return CourseLamp{{offset, color, radius}, intensity};
+}
+
+LampHalo lamp_halo(const Settings& light) {
+    // G 100472a4–100475ca; the two fade keys really are spelled "dazze".
+    LampHalo halo;
+    halo.glow.scale = {number(light, "dazzle_scale_x", 1), number(light, "dazzle_scale_y", 1)};
+    // G 100d69de registers neither layer if the outer sprite is disabled.
+    if (halo.glow.scale.x <= 0 || halo.glow.scale.y <= 0) return {};
+    halo.glow.area = number(light, "dazzle_area_percent", .15f);
+    halo.glow.power = number(light, "dazzle_pow", .95f);
+    halo.centre.scale = {number(light, "dazzle_centre_scale_x", 1), number(light, "dazzle_centre_scale_y", 1)};
+    halo.centre.area = number(light, "dazzle_centre_area_percent", .15f);
+    halo.centre.power = number(light, "dazzle_centre_pow", .95f);
+    halo.position = vector3(light, "dazzle_offset", vec3(0));
+    const float start = number(light, "dazze_fadeout_start", 50);
+    const float end = number(light, "dazze_fadeout_end", 80);
+    if (start < 0 || end < start || halo.glow.area < 0 || halo.glow.area > 1 ||
+        halo.centre.area < 0 || halo.centre.area > 1 || halo.glow.power < 0 || halo.centre.power < 0)
+        throw std::runtime_error("Invalid lamp dazzle settings");
+    // G 1003dab0 stores squared distances, not linear ramp endpoints.
+    halo.fade_start_squared = start * start;
+    halo.fade_end_squared = end * end;
+    return halo;
+}
+
+// Keep only one transformed object or fence group, not a second course
+// mesh. As in G 10133dcb / 1004b0f8, space points go through a local
+// float store before the object's origin is added back for the bake.
+struct BakePass {
+    struct Piece {
+        std::size_t first;
+        std::span<const surrender::Triangle> faces;
+    };
+    std::vector<vec3> points;
+    std::vector<Piece> pieces;
+    std::size_t faces_left = 6'000'000;
+    std::size_t vertices_left = 6'000'000;
+
+    void count_vertices(std::size_t count) {
+        if (count > vertices_left) throw std::runtime_error("Course exceeds shadow geometry limit");
+        vertices_left -= count;
+    }
+
+    void add(std::span<const vec3> vertices, std::span<const surrender::Triangle> faces,
+             SceneryBounds& bounds, const auto& transform) {
+        count_vertices(vertices.size());
+        if (faces.size() > faces_left) throw std::runtime_error("Course exceeds shadow geometry limit");
+        faces_left -= faces.size();
+        if (!faces.empty()) pieces.push_back({points.size(), faces});
+        for (const auto vertex : vertices) {
+            points.push_back(transform(vertex));
+            bounds.include(points.back());
+        }
+    }
+
+    void cast(ShadowBake& map, std::optional<vec3> center) {
+        if (center)
+            for (auto& p : points) p = (p - *center) + *center;
+        for (const auto& piece : pieces) {
+            const auto vertices = std::span(points).subspan(piece.first);
+            for (const auto& face : piece.faces)
+                map.triangle(vertices[face[0]], vertices[face[1]], vertices[face[2]]);
+        }
+        points.clear();
+        pieces.clear();
+    }
+};
+
+class Scenery {
+    const CourseSource& source_;
+    CourseScene& scene_;
+    std::map<std::string, std::vector<const Settings*>> classes_;
+    std::map<std::string, Prototype> prototypes_;
+    std::map<std::string, surrender::Database> databases_;
+    FenceCatalog fence_meshes_;
+    std::uint32_t placement_random_ = 1;
+    std::map<int, Panel> panels_;
+    std::map<int, std::string> banner_textures_;
+    std::size_t fence_vertices_ = 0;
+    Batch fitted_;
+    MeshLighting light_;
+    std::vector<render::Vertex> vertices_;
+    std::vector<std::uint32_t> indices_;
+    std::size_t first_pending_ = 0, uploaded_vertices_ = 0, uploaded_indices_ = 0;
+
+    void index(const Settings& definitions) {
+        std::set<std::string> replaced;
+        for (const auto& entry : definitions) {
+            const auto name = folded(entry.name);
+            if (name == "fence_mesh") {
+                fence_meshes_.add(entry.children);
+            } else if (name == "animated_mesh_texture") {
+                banner_textures_[index_number(entry.children, "idx")] = text(entry.children, "filename");
+            } else {
+                auto& blocks = classes_[name];
+                // A weather definition supersedes the shared definition, but
+                // repeated blocks in one file are separate parts of the model.
+                if (replaced.insert(name).second) blocks.clear();
+                blocks.push_back(&entry.children);
+            }
+        }
+    }
+    static int index_number(const Settings& settings, std::string_view key) {
+        const float value = number(settings, key);
+        if (value < 0 || value > 65535 || std::trunc(value) != value)
+            throw std::runtime_error("Invalid scenery index: " + std::string(key));
+        return static_cast<int>(value);
+    }
+    Settings read(std::string_view path) const { return read_settings(source_.game.require(path)); }
+
+    const surrender::Database& database(const std::string& path) {
+        const auto key = resource_key(path);
+        auto it = databases_.find(key);
+        if (it == databases_.end())
+            it = databases_.emplace(key, surrender::load_hx(source_.game.require(key))).first;
+        return it->second;
+    }
+
+    static const surrender::Mesh& named_mesh(const surrender::Database& db, const std::string& name) {
+        const auto found = std::ranges::find_if(db.meshes, [&](const auto& m) { return folded(m.name) == name; });
+        if (found == db.meshes.end()) throw std::runtime_error("No HX object named " + name);
+        return *found;
+    }
+
+    std::vector<Batch> geometry(const surrender::Database& db, const surrender::Mesh& mesh,
+                                const Settings& materials, bool two_sided, std::span<const vec3> positions,
+                                bool baked, MeshCoefficients coefficients, bool* live_caster = nullptr) {
+        const auto& name = mesh.name;
+        if (mesh.triangles.empty() || mesh.texture_coordinates.size() != mesh.triangles.size() ||
+            mesh.material_ids.size() != mesh.triangles.size())
+            throw std::runtime_error("Incomplete render mesh: " + name);
+
+        const MeshMaterials bindings(db, mesh, materials, 256);
+        for (const auto& [id, slot] : bindings.material_by_id)
+            if (!bindings.entries[slot])
+                scene_.warnings.insert(name + ": HX material " + std::to_string(id) +
+                                       " uses the untextured SurRender default");
+
+        std::vector<Batch> batches(bindings.entries.size());
+        const auto corners = mesh_render_indices(mesh);
+        // Live Trimeshes use srMeshModel's shade indices even across UV seams.
+        const auto normals = baked ? std::vector<vec3>{} : mesh_normals(mesh, positions);
+        struct LocalIndex { std::size_t batch = std::size_t(-1); std::uint32_t vertex; };
+        std::vector<LocalIndex> local(corners.size());
+        for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
+            const auto slot = bindings.material_by_id.at(mesh.material_ids[i]);
+            auto& batch = batches[slot];
+            const auto& face = mesh.triangles[i];
+            const auto& uv = mesh.texture_coordinates[i];
+            for (unsigned j = 0; j < 3; ++j) {
+                const auto corner = i * 3 + j;
+                auto& entry = local[corners[corner]];
+                if (entry.batch != slot) {
+                    entry = {slot, std::uint32_t(batch.vertices.size())};
+                    auto& vertex = batch.vertices.emplace_back();
+                    vertex.position = positions[face[j]];
+                    vertex.uv0 = {uv[j * 2], -uv[j * 2 + 1]};
+                    if (!baked) vertex.normal = normals[corner];
+                }
+                batch.indices.push_back(entry.vertex);
+            }
+        }
+        for (std::size_t i = 0; i < batches.size(); ++i) {
+            auto& batch = batches[i];
+            if (batch.vertices.empty()) continue;
+            try {
+                batch.surface = mesh_surface(source_.textures, bindings.entries[i], two_sided);
+                batch.coefficients = coefficients;
+                if (baked) batch.recalculate_normals();
+            } catch (const std::runtime_error& error) {
+                scene_.warnings.insert(name + ": " + error.what());
+                batch.vertices.clear();
+            }
+        }
+        if (live_caster) {
+            // G 1004b2bc rejects the entire model for an additive shader
+            // on either pass (HMG 10013590 / 1001378f). sr 100444cf..1004458c
+            // uses the first face for the model shader even with per-face
+            // overrides. Ordinary transparency and alpha tests still cast.
+            const auto& surface = batches[bindings.material_by_id.at(mesh.material_ids.front())].surface;
+            *live_caster = surface.base.blend != render::BlendMode::Sum && !surface.reflection.texture;
+        }
+        std::erase_if(batches, [](const Batch& batch) { return batch.vertices.empty(); });
+        return batches;
+    }
+
+    void append_positions(std::vector<vec3>& positions, const surrender::Mesh& mesh, vec3 scale) const {
+        positions.reserve(positions.size() + mesh.positions.size());
+        for (const auto& p : mesh.positions) positions.push_back(source_.model_axes.position(mesh, p, scale));
+    }
+
+    Model load_mesh(const Settings& spec, bool second, bool billboard) {
+        const auto config = read(text(spec, second ? "trimesh_file_2" : "trimesh_file"));
+        const auto materials = read(text(spec, second ? "material_file_2" : "material_file"));
+        const auto& db = database(text(config, "hx_file"));
+        const auto scale = vector3(config, "scale", vec3(.01f));
+        const bool two_sided = billboard || number(spec, second ? "two_sided_2" : "two_sided", 0) != 0;
+        const auto policy = model_policy(spec, billboard, second);
+        Model model;
+        model.offset = policy.offset;
+        model.fit = policy.fit;
+        SceneryDetail detail;
+        detail.baked = policy.bake;
+        detail.billboard = billboard;
+        detail.minimum_pixels = number(config, "minimum_visible_size_in_pixels", 0);
+        // HMG 1000dae0, 10012010: up to eight authored slots, in index order.
+        for (int level = 0; level < 8; ++level) {
+            const auto suffix = std::to_string(level);
+            const auto name = folded(text(config, "hx_mesh_name_lod" + suffix, ""));
+            if (level && (name.empty() || name == "not_defined")) continue;
+            try {
+                const auto& mesh = named_mesh(db, name);
+                const auto pixels = level ? number(config, "lod_" + suffix + "_size_in_pixels", 0) :
+                                            std::numeric_limits<float>::max();
+                const auto start = model.bounds_vertices.size();
+                append_positions(model.bounds_vertices, mesh, scale);
+                const auto vertices = std::span(model.bounds_vertices).subspan(start);
+                bool live_caster = false;
+                auto batches = geometry(db, mesh, materials, two_sided, vertices, policy.bake,
+                                        mesh_coefficients(config, level),
+                                        source_.shadow_bake && !level && !policy.bake ? &live_caster : nullptr);
+                if (batches.empty()) throw std::runtime_error("No drawable materials for " + name);
+                SceneryBounds bounds;
+                for (const auto vertex : vertices) bounds.include(vertex);
+                if (!level) model.first_box = bounds;
+                for (auto& batch : batches) model.parts.push_back({std::move(batch), {}});
+                detail.levels.push_back({model.parts.size(), pixels, scenery_radius(vertices, bounds.center())});
+                if (live_caster) {
+                    model.caster = &mesh;
+                    model.live_vertices.swap(model.bounds_vertices);
+                }
+            } catch (const std::runtime_error& error) {
+                if (!level) throw;
+                scene_.warnings.insert(name + ": " + error.what());
+            }
+        }
+        // G 10133650 includes all baked visuals AND space vertices. HMG
+        // 10011500 registers only the space mesh for a live Trimesh.
+        if (!detail.baked) model.bounds_vertices.clear();
+        const auto space = folded(text(config, "hx_mesh_name_space_model", ""));
+        if (!space.empty() && space != "not_defined") {
+            try {
+                const auto& mesh = named_mesh(db, space);
+                append_positions(model.bounds_vertices, mesh, scale);
+                if (source_.shadow_bake && detail.baked && !mesh.triangles.empty()) model.caster = &mesh;
+            } catch (const std::runtime_error& error) {
+                scene_.warnings.insert(error.what());
+            }
+        }
+        if (!second) model.animation = scene_.motion.load_textures(source_.textures, spec);
+        model.detail = scene_.details.size();
+        scene_.details.push_back(std::move(detail));
+        return model;
+    }
+
+    // One GPU allocation per page, not per lit placement. Dynamic banners
+    // already own their handles. Draw ranges stay valid across page boundaries.
+    void flush() {
+        if (indices_.empty()) return;
+        render::MeshDesc desc;
+        desc.vertices = vertices_;
+        desc.indices = indices_;
+        desc.debugName = "Course scenery";
+        const auto handle = source_.renderer.createMesh(desc);
+        if (!handle) throw std::runtime_error("Cannot upload scenery mesh");
+        scene_.occlusion.mesh(handle, vertices_, indices_, true);
+        for (; first_pending_ < scene_.objects.size(); ++first_pending_) {
+            auto& draw = scene_.objects[first_pending_].draw;
+            if (!draw.mesh) draw.mesh = handle;
+        }
+        vertices_.clear();
+        indices_.clear();
+    }
+
+    void upload(Batch& batch, const glm::mat4& model, const glm::mat3& orientation, float scale,
+                bool moving, float melt, ModelPart* rigid = nullptr) {
+        SceneryBounds bounds;
+        for (const auto& v : batch.vertices) bounds.include(v.position);
+        ScenePart part;
+        part.center = bounds.center();
+        part.radius = glm::length(bounds.high - part.center) * scale;
+        auto& draw = part.draw;
+        draw.model = model;
+        draw.material = batch.surface.base;
+        part.reflection = batch.surface.reflection;
+        bool reuse = rigid && rigid->previous;
+        if (draw.material.lit && draw.material.baseTexture) {
+            const auto center = moving ? vec3(model[3]) : vec3(model * vec4(part.center, 1));
+            const auto path = moving ? MeshLighting::Path::Moving : MeshLighting::Path::Static;
+            scene_.light_model(light_, path, batch.coefficients, center, part.radius);
+            const bool world_position = light_.positional() || melt > 0;
+            for (auto& v : batch.vertices) {
+                const vec3 p = world_position ? vec3(model * vec4(v.position, 1)) : vec3(0);
+                auto rgb = light_.sample(p, orientation * v.normal);
+                if (melt > 0) {
+                    // G 10048ce7: blend the light (not the texture) back
+                    // into the spline at the terrain contact.
+                    const float distance = std::abs(p.y - float(ride_surface_height(source_.grid, p.x, p.z)));
+                    if (distance < melt) {
+                        const auto ground = ground_light(p, ride_surface_normal(source_.grid, p.x, p.z),
+                            scene_, scene_.lighting.ambient, source_.ground_shadows);
+                        rgb = glm::mix(ground, rgb, distance / melt);
+                    }
+                }
+                const auto color = vertex_color(rgb);
+                reuse &= v.color == color;
+                v.color = color;
+            }
+            draw.material.lit = false;
+        }
+        if (reuse) {
+            const auto& last = scene_.objects[*rigid->previous].draw;
+            draw.mesh = last.mesh;
+            draw.firstIndex = last.firstIndex;
+            draw.indexCount = last.indexCount;
+        } else {
+            // Bound both CPU expansion and GPU storage on user-authored courses.
+            if (batch.vertices.size() > 6'000'000 - uploaded_vertices_ ||
+                batch.indices.size() > 18'000'000 - uploaded_indices_)
+                throw std::runtime_error("Course exceeds scenery geometry limit");
+            uploaded_vertices_ += batch.vertices.size();
+            uploaded_indices_ += batch.indices.size();
+            draw.firstIndex = indices_.size();
+            draw.indexCount = batch.indices.size();
+            const auto start = std::uint32_t(vertices_.size());
+            for (const auto index : batch.indices) indices_.push_back(start + index);
+            vertices_.insert(vertices_.end(), batch.vertices.begin(), batch.vertices.end());
+        }
+        if (rigid) rigid->previous = scene_.objects.size();
+        scene_.objects.push_back(part);
+        if (vertices_.size() >= 65536 || indices_.size() >= 262144) flush();
+    }
+
+    void cast_shadows(const Batch& batch, const glm::mat4* model = nullptr) {
+        if (batch.surface.base.blend != render::BlendMode::Opaque) return;
+        auto* out = scene_.shadow_batch(batch.indices.size());
+        if (!out) return;
+        const auto world = [&](std::size_t i) {
+            const auto& p = batch.vertices[batch.indices[i]].position;
+            return model ? vec3(*model * vec4(p, 1)) : p;
+        };
+        for (std::size_t i = 0; i < batch.indices.size(); i += 3)
+            append_shadow_triangle(*out, world(i), world(i + 1), world(i + 2));
+    }
+
+    Prototype load_object(const std::string& name) {
+        Prototype object;
+        for (const auto suffix : {"_class", "_mesh", "_2d_mesh", "_animated_mesh", "_light"}) {
+            const auto key = name + suffix;
+            const auto group = classes_.find(key);
+            if (group == classes_.end()) continue;
+            for (const auto* spec : group->second) {
+                try {
+                    if (key.ends_with("_light")) {
+                        if (const auto lamp = point_light(*spec)) {
+                            auto& placed = object.lamps.emplace_back(*lamp);
+                            placed.halo = lamp_halo(*spec);
+                        }
+                    } else if (key.ends_with("_animated_mesh")) {
+                        auto& clips = scene_.motion.banner_clips;
+                        clips.emplace_back(source_.game, *spec);
+                        object.banner = clips.size() - 1;
+                    } else {
+                        // Even a missing image must not move a later fence
+                        // relative to the independently built collision mesh.
+                        if (has_texture_animation(*spec)) ++object.missing_animations;
+                        for (bool second : {false, true}) {
+                            if (!find_setting(*spec, second ? "trimesh_file_2" : "trimesh_file")) continue;
+                            object.models.push_back(load_mesh(*spec, second, key.ends_with("_2d_mesh")));
+                            if (object.models.back().animation) --object.missing_animations;
+                        }
+                    }
+                } catch (const std::runtime_error& error) {
+                    scene_.warnings.insert(key + ": " + error.what());
+                }
+            }
+        }
+        if (!classes_.contains(name + "_class") && object.models.empty() && object.lamps.empty() && !object.banner)
+            scene_.warnings.insert("No scenery class for " + name);
+        return object;
+    }
+
+    struct Placement {
+        Prototype* object;
+        const Settings& settings;
+        vec3 position{};
+        glm::mat3 orientation{1};
+        float scale = 1;
+        std::size_t first_lamp = 0;
+    };
+
+    void collect(std::vector<Placement>& placements, const std::string& name, const Settings& placement) {
+        if (name == "fence") {
+            placements.push_back({nullptr, placement});
+            return;
+        }
+        auto [it, inserted] = prototypes_.try_emplace(name);
+        if (inserted) it->second = load_object(name);
+        auto& object = it->second;
+        if (object.models.empty() && object.lamps.empty() && !object.banner && !object.missing_animations) return;
+        auto p = vector3(placement, "loc");
+        p.y = float(ride_surface_height(source_.grid, p.x, p.z));
+        p += vector3(placement, "offset", vec3(0));
+        const auto orientation = placement_basis(placement);
+        const float scale = number(placement, "uniform_scale", 1);
+        if (scale <= 0) throw std::runtime_error("Invalid uniform scale for " + name);
+        // G 100d68d0: each enabled light has its own scaled local offset.
+        // G 1000e057 rotates it into the parent frame; range and intensity stay fixed.
+        const auto first_lamp = scene_.lamps.size();
+        for (const auto& local : object.lamps) {
+            auto& lamp = scene_.lamps.emplace_back(local);
+            lamp.light.position = p + orientation * (local.light.position * scale);
+            // G 100d6aea–100d6b45 uses a second parent-relative transform for the bulb.
+            lamp.halo.position = p + orientation * (local.halo.position * scale);
+        }
+        if (!object.models.empty() || object.banner || object.missing_animations)
+            placements.push_back({&object, placement, p, orientation, scale, first_lamp});
+    }
+
+    void place(const Placement& item) {
+        auto& object = *item.object;
+        const auto& placement = item.settings;
+        auto p = item.position;
+        const auto& orientation = item.orientation;
+        const float scale = item.scale;
+        auto model = glm::mat4(orientation);
+        for (int i = 0; i < 3; ++i) model[i] *= scale;
+        model[3] = vec4(p, 1);
+        auto& motion = scene_.motion;
+        if (object.banner) {
+            const int id = index_number(placement, "animated_mesh_texture_id");
+            const auto texture = banner_textures_.find(id);
+            if (texture == banner_textures_.end()) throw std::runtime_error("No banner texture " + std::to_string(id));
+            // G 10009bf8 binds Envi2 even when the morph list names Envi.
+            const auto base = source_.textures.texture(texture->second);
+            const auto reflection = source_.textures.texture("testdata/envi2.tga");
+            auto& clip = motion.banner_clips[*object.banner];
+            auto part = clip.place(source_.renderer, scene_, model, base, reflection);
+            scene_.instances.push_back({scene_.objects.size(), 1,
+                                        SceneryCells({part.center - part.radius, part.center + part.radius})});
+            auto& banner = motion.banners.emplace_back();
+            banner.object = scene_.objects.size();
+            banner.clip = *object.banner;
+            scene_.objects.push_back(std::move(part));
+        }
+        const auto height = number(placement, "melt_height", 0);
+        for (auto& mesh : object.models) {
+            const auto& detail = scene_.details[mesh.detail];
+            const bool fit = mesh.fit && height != 0;
+            const auto first = scene_.objects.size();
+            const ModelPlacement transform(source_.grid, orientation, p, mesh.offset, scale, fit ? height : 0);
+            const auto anchor = transform.origin;
+            auto placement = model;
+            placement[3] = vec4(anchor, 1);
+            SceneryBounds box;
+            if (mesh.bounds_vertices.empty()) box.include(anchor);
+            for (const auto vertex : mesh.bounds_vertices)
+                box.include(fit ? transform.world(vertex) : vec3(placement * vec4(vertex, 1)));
+            if (!detail.baked && !mesh.bounds_vertices.empty()) {
+                box.low -= .2f;
+                box.high += .2f;
+            }
+            const auto center = detail.baked ? box.center() : anchor + mesh.first_box.center() * scale;
+            const float radius = detail.baked ? 0 : glm::length(mesh.first_box.high - mesh.first_box.center()) * scale;
+            const auto base_parts = detail.levels.front().end;
+            // Keep the ray scene on the original high-detail shape only.
+            const bool shadows = scene_.shadow_triangles && !detail.billboard;
+            for (std::size_t i = 0; i < mesh.parts.size(); ++i) {
+                auto& local = mesh.parts[i];
+                if (fit) {
+                    fitted_.surface = local.mesh.surface;
+                    fitted_.coefficients = local.mesh.coefficients;
+                    fitted_.indices = local.mesh.indices;
+                    fitted_.vertices.resize(local.mesh.vertices.size());
+                    for (std::size_t j = 0; j < fitted_.vertices.size(); ++j) {
+                        const auto& original = local.mesh.vertices[j];
+                        fitted_.vertices[j].position = transform.world(original.position);
+                        fitted_.vertices[j].uv0 = original.uv0;
+                    }
+                    fitted_.recalculate_normals();
+                    upload(fitted_, glm::mat4(1), glm::mat3(1), 1, !detail.baked, height);
+                    if (shadows && i < base_parts) cast_shadows(fitted_);
+                } else {
+                    upload(local.mesh, placement, orientation, scale, !detail.baked, 0, &local);
+                    if (shadows && i < base_parts) cast_shadows(local.mesh, &placement);
+                    auto& part = scene_.objects.back();
+                    // Facing planes keep a scaled local center until camera submission.
+                    part.center = detail.billboard ? part.center * scale : vec3(placement * vec4(part.center, 1));
+                }
+            }
+            scene_.instances.push_back({first, mesh.parts.size(), SceneryCells(box), mesh.detail, center, radius, scale});
+            if (!object.lamps.empty()) scene_.lamp_carriers.push_back({box, item.first_lamp, object.lamps.size()});
+            if (mesh.animation) {
+                // G 1004cb41 targets the first material on LOD0.
+                const auto phase = motion.texture_clips[*mesh.animation].sequence.start(placement_random_);
+                motion.textures.push_back({first, *mesh.animation, phase, phase});
+            }
+        }
+        for (unsigned i = 0; i < object.missing_animations; ++i) career_random(placement_random_);
+    }
+
+    const Panel& panel(int id) {
+        if (const auto loaded = panels_.find(id); loaded != panels_.end()) return loaded->second;
+        const auto& spec = fence_meshes_.model(id);
+        Panel result{};
+        const auto config = read(text(spec, "trimesh_file"));
+        const auto& db = database(text(config, "hx_file"));
+        const auto name = folded(text(config, "hx_mesh_name_lod0"));
+        const auto& mesh = named_mesh(db, name);
+        const auto scale = vector3(config, "scale", vec3(.01f));
+        append_positions(result.visual, mesh, scale);
+        result.dimensions = fence_panel(spec, result.visual);
+        result.faces = mesh.triangles.size();
+        const auto space = folded(text(config, "hx_mesh_name_space_model", ""));
+        if (!space.empty() && space != "not_defined") {
+            const auto& collision = named_mesh(db, space);
+            append_positions(result.space, collision, scale);
+            result.space_faces = collision.triangles;
+        }
+        // Transparent spacers still count towards the group and its bounds.
+        if (id != 99)
+            result.batches = geometry(db, mesh, read(text(spec, "material_file")), number(spec, "two_sided", 0) != 0,
+                                      result.visual, true, mesh_coefficients(config, 0));
+        return panels_.emplace(id, std::move(result)).first->second;
+    }
+
+    void fence(const Settings& placement, FenceCatalog& catalog, std::uint32_t& random, BakePass* bake = nullptr) {
+        if (number(placement, "safety_spline", 0) != 0) return;
+        FenceLayout layout(placement, source_.grid);
+        // G 1001aac8..1001ae05: the first panel using a material defines
+        // its order in this group. Reuse its storage across group boundaries.
+        std::map<std::pair<int, std::size_t>, Batch> chunks;
+        std::vector<Batch*> order;
+        FenceGroupBounds group;
+        const auto flush = [&] {
+            if (bake) {
+                bake->cast(*source_.shadow_bake, group.bounds.center());
+                group = {};
+                return;
+            }
+            const auto first = scene_.objects.size();
+            for (auto* chunk : order) {
+                chunk->recalculate_normals();
+                upload(*chunk, glm::mat4(1), glm::mat3(1), 1, false, 0);
+                if (scene_.shadow_triangles) cast_shadows(*chunk);
+                chunk->vertices.clear();
+                chunk->indices.clear();
+            }
+            order.clear();
+            if (scene_.objects.size() != first)
+                scene_.instances.push_back({first, scene_.objects.size() - first, SceneryCells(group.bounds)});
+            group = {};
+        };
+        while (layout.more()) {
+            const auto id = catalog.resolve(layout.index());
+            if (!id || *id != layout.index())
+                scene_.warnings.insert("Missing Fence_Mesh index " + std::to_string(layout.index()));
+            if (!id) break;
+            const auto& piece = panel(*id);
+            if (!layout.place(piece.dimensions, random)) break;
+            if (group.full()) flush();
+            SceneryBounds visual, space;
+            if (bake) bake->count_vertices(piece.visual.size());
+            for (auto p : piece.visual) visual.include(layout.transform(p));
+            if (bake) {
+                // G 1001d967 builds a polygon model per group. Space
+                // vertices first make a round trip through panel space.
+                const auto start = bake->points.size();
+                bake->add(piece.space, piece.space_faces, space, [&](vec3 p) { return layout.transform(p); });
+                const auto center = group.append(visual, space, piece.faces);
+                for (auto& p : std::span(bake->points).subspan(start)) p = (p - center) + center;
+                continue;
+            }
+            for (auto p : piece.space) space.include(layout.transform(p));
+            group.append(visual, space, piece.faces);
+            for (std::size_t i = 0; i < piece.batches.size(); ++i) {
+                const auto& batch = piece.batches[i];
+                // Tiny widths can amplify even a small input into unbounded GPU geometry.
+                if (batch.indices.size() > 4'000'000 - fence_vertices_)
+                    throw std::runtime_error("Course exceeds fence geometry limit");
+                fence_vertices_ += batch.indices.size();
+                auto& chunk = chunks[{*id, i}];
+                if (chunk.vertices.empty()) {
+                    order.push_back(&chunk);
+                    chunk.surface = batch.surface;
+                    chunk.coefficients = batch.coefficients;
+                }
+                const auto start = std::uint32_t(chunk.vertices.size());
+                for (const auto index : batch.indices) chunk.indices.push_back(start + index);
+                for (const auto& vertex : batch.vertices) {
+                    auto& out = chunk.vertices.emplace_back();
+                    out.position = layout.transform(vertex.position);
+                    out.uv0 = vertex.uv0;
+                }
+            }
+        }
+        if (group.visual_faces) flush();
+    }
+
+    void bake_objects(std::span<const Placement> placements) {
+        // Reproduce placement order without advancing the renderer's
+        // animation stream or changing its missing-panel fallback.
+        auto random = placement_random_;
+        auto catalog = fence_meshes_;
+        BakePass bake;
+        for (const auto& item : placements) {
+            if (!item.object) {
+                fence(item.settings, catalog, random, &bake);
+                continue;
+            }
+            const auto height = number(item.settings, "melt_height", 0);
+            for (const auto& mesh : item.object->models) {
+                if (mesh.animation) scene_.motion.texture_clips[*mesh.animation].sequence.start(random);
+                if (!mesh.caster) continue;
+                const ModelPlacement transform(source_.grid, item.orientation, item.position,
+                                               mesh.offset, item.scale, mesh.fit ? height : 0);
+                const auto world = [&](vec3 p) { return transform.world(p); };
+                SceneryBounds bounds;
+                if (scene_.details[mesh.detail].baked) {
+                    // G 1004b0ce: polygon models use space faces only.
+                    const auto all = std::span(mesh.bounds_vertices);
+                    const auto count = mesh.caster->positions.size();
+                    const auto visual = all.first(all.size() - count);
+                    bake.count_vertices(visual.size());
+                    for (const auto p : visual) bounds.include(world(p));
+                    bake.add(all.last(count), mesh.caster->triangles, bounds, world);
+                    bake.cast(*source_.shadow_bake, bounds.center());
+                } else {
+                    // G 1004b290: Basic_Mesh uses Get_Sr_Model(0), not
+                    // the space model or a camera-facing billboard pose.
+                    bake.add(mesh.live_vertices, mesh.caster->triangles, bounds, world);
+                    bake.cast(*source_.shadow_bake, std::nullopt);
+                }
+            }
+            for (unsigned i = 0; i < item.object->missing_animations; ++i) career_random(random);
+        }
+    }
+
+public:
+    Scenery(const CourseSource& source, CourseScene& scene) : source_(source), scene_(scene) {}
+
+    void build() {
+        const auto shared = read("data/general/object_classes.txt");
+        const auto weather = read("data/general/" + source_.weather + "/object_classes.txt");
+        index(shared);
+        index(weather);
+        const auto objects = read(source_.directory + "object_data.txt");
+        std::vector<Placement> placements;
+        for (const auto& entry : objects) {
+            const auto name = folded(entry.name);
+            // Editor crosses/cameras and race triggers are not render models.
+            if (name == "camera" || name == "player_start_location" || name == "fixplane_point" ||
+                name == "start_point" || name == "finish_point" || name.starts_with("check_point_")) continue;
+            try {
+                collect(placements, name, entry.children);
+            } catch (const std::runtime_error& error) {
+                scene_.warnings.insert(entry.name + ": " + error.what());
+            }
+        }
+        // Lighting needs the complete lamp registry, even for models placed
+        // before the first streetlight in Object_Data.
+        if (!scene_.active_lamps().empty()) {
+            std::vector<LampGrid::Lamp> lights;
+            lights.reserve(scene_.lamps.size());
+            for (const auto& lamp : scene_.lamps)
+                lights.push_back({lamp.light.position.x, lamp.light.position.z, lamp.light.range});
+            scene_.lamp_grid = LampGrid(lights);
+        }
+        // Terrain contact lighting in upload() already samples this map.
+        if (source_.shadow_bake) bake_objects(placements);
+        for (const auto& item : placements) {
+            if (item.object) place(item);
+            else fence(item.settings, fence_meshes_, placement_random_);
+        }
+        flush();
+    }
+};
+} // namespace
+
+void build_scenery(const CourseSource& source, CourseScene& scene) {
+    Scenery(source, scene).build();
+}
+} // namespace boarder

@@ -1,0 +1,76 @@
+#pragma once
+#include "original_graphics.hpp"
+
+#include <glm/glm.hpp>
+#include <array>
+#include <limits>
+#include <span>
+#include <vector>
+
+namespace boarder {
+class Installation;
+
+struct SceneryBounds {
+    glm::vec3 low{std::numeric_limits<float>::max()};
+    glm::vec3 high{std::numeric_limits<float>::lowest()};
+    void include(glm::vec3 point) {
+        low = glm::min(low, point);
+        high = glm::max(high, point);
+    }
+    glm::vec3 center() const { return (low + high) * .5f; }
+};
+
+SceneryBounds visibility_cube(glm::vec3 eye, float width);
+
+// Half-open leaf ranges of the original scenery octree.
+struct SceneryCells {
+    glm::vec3 first, past;
+    explicit SceneryCells(SceneryBounds bounds);
+    static SceneryCells visible(glm::vec3 eye, float width);
+    bool intersects(const SceneryCells& other) const;
+};
+
+// The snow mesh clips individual anchors, not the expanded billboards.
+class SnowClipPlanes {
+public:
+    SnowClipPlanes(const glm::mat4& projection, const glm::mat4& view);
+    bool visible(glm::vec3 anchor) const;
+
+private:
+    std::array<glm::vec4, 6> planes_;
+};
+
+struct CourseQuality {
+    float visibility_width = 300;
+    unsigned ground_detail = 2;
+    bool enable_fog = false;
+    bool enable_texturing = true;
+    float snowflake_amount = 1;
+    bool snowflakes_lit = true;
+    bool player_lit = true;
+    bool ai_lit = true, ai_trail = true, ai_particles = true;
+    bool player_shadow = true, ai_shadow = true;
+    bool player_trail = true, player_snow_particles = true, volumetric_shadows = true;
+    TextureChoice textures{TextureResolution::medium, TextureDepth::indexed};
+    GameDetail preset = GameDetail::standard;
+};
+CourseQuality original_course_quality(const Installation& game, const OriginalGraphics& options = {});
+glm::mat3 billboard_basis(const glm::mat4& view);
+float scenery_radius(std::span<const glm::vec3> positions, glm::vec3 center);
+
+struct SceneryDetail {
+    struct Level {
+        std::size_t end; // Cumulative number of material batches, not triangles.
+        float pixels, radius;
+        float distance_squared = 0;
+    };
+    std::vector<Level> levels;
+    float minimum_pixels = 0;
+    bool baked = true, billboard = false;
+    float limit_squared = std::numeric_limits<float>::max();
+
+    void resize(float projection_pixels);
+    // Returns levels.size() for a model below its minimum visible size.
+    std::size_t select(glm::vec3 from_camera, glm::vec3 forward, float projected_radius) const;
+};
+} // namespace boarder

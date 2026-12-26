@@ -1,0 +1,103 @@
+#include "sun_flare.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace boarder;
+
+void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+bool near(float value, float expected) { return std::abs(value - expected) < .0001f; }
+
+render::SceneParams camera(float horizontal = 1) {
+    render::SceneParams result;
+    result.cameraPosition = {20, -7, 30};
+    result.view[3] = glm::vec4(-result.cameraPosition, 1);
+    result.projection[0][0] = horizontal;
+    result.projection[1][1] = 4.f / 3;
+    result.projection[2] = {0, 0, -1.001f, -1};
+    result.projection[3] = {0, 0, -.2f, 0};
+    return result;
+}
+
+void images() {
+    SunFlareOptics optics;
+    optics.read(parse_settings("light", R"(
+        sun_flare_count = 3;
+        sun_flare_direction = {3,0,-4}; sun_flare_sample_area = 10;
+        sun_flare_white_out = 0.75; sun_flare_white_out_size = 2;
+        sun_flare_size_0 = 64; sun_flare_gradient_0 = {0.8,0.4,0.2};
+        sun_flare_size_1 = 64; sun_flare_gradient_1 = {0.4,0.8,1};
+        sun_flare_size_2 = 64; sun_flare_location_2 = 1.5;
+    )"));
+    for (int width : {640, 1280}) {
+        const auto view = camera(640.f / width);
+        const auto sun = optics.project(view, width, 480, 100);
+        require(sun.on_screen == 9 && near(sun.depth, 72), "wrong direction normalization or cube range");
+        const auto primary_ray = sun.samples[0] - view.cameraPosition;
+        // Projecting with a 0.3 clip-space bias changes Z from 72 to
+        // 72 * 0.2 / (0.2 + 0.3). Read the centre of the 2x2 marker's last pixel.
+        require(std::abs(primary_ray.z + 28.8f) < .002f &&
+                near(primary_ray.x / -primary_ray.z, 241.5f / 320) &&
+                near(primary_ray.y / -primary_ray.z, -1.5f / 320), "wrong biased marker depth or read pixel");
+        require(sun.samples[1].x < sun.samples[0].x && sun.samples[5].x > sun.samples[0].x &&
+                sun.samples[5].x < sun.samples[2].x && sun.samples[5].y > sun.samples[0].y,
+                "cardinal and diagonal probes used the same offset");
+        const auto primary = optics.sprite(sun, 0, .25f);
+        const auto glow = optics.sprite(sun, 1, .25f);
+        const auto ghost = optics.sprite(sun, 2, .25f);
+        require(near(primary.model[3].x, 74) && near(ghost.model[3].x, -7) && near(ghost.model[3].z, -42),
+                "ghost did not cross the optical axis at constant depth");
+        require(primary.material.depthTest && !primary.material.depthWrite && !glow.material.depthTest &&
+                primary.material.blend == render::BlendMode::Sum && glow.material.blend == render::BlendMode::Sum,
+                "wrong primary or ghost occlusion and blending");
+        require(primary.material.color == glm::vec4(.8f, .4f, .2f, 1) &&
+                glow.material.color == glm::vec4(.1f, .2f, .25f, 1), "visibility scaled the wrong layer or channel");
+        const float horizontal = width * view.projection[0][0] / sun.depth;
+        const float vertical = 480 * view.projection[1][1] / sun.depth;
+        require(near(primary.model[0].x * horizontal, 64) && near(primary.model[1].y * vertical, 64) &&
+                near(glow.model[0].x * horizontal, 96) && near(ghost.model[0].x * horizontal, 64),
+                "non-square sprite or wrong white-out size");
+    }
+}
+
+void visibility() {
+    SunFlareOptics optics;
+    optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={1,0,-1};"
+                                       "sun_flare_sample_area=10; sun_flare_filter=2;"));
+    const auto edge = optics.project(camera(), 640, 480, 100);
+    require(edge.on_screen == 3, "strict clip-plane edge lost the three inward probes");
+    require(near(optics.exposure(edge.on_screen), 1.f / 6), "initial zero frame or clipped probes not counted");
+    require(near(optics.exposure(9), 2.f / 3) && near(optics.exposure(0), .5f) && optics.exposure(0) == 0,
+            "exposure did not expire on offscreen frames");
+    optics.exposure(9);
+    optics.reset();
+    require(optics.exposure(0) == 0, "old course leaked into a new exposure");
+
+    optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={0,0,-1};"));
+    require(optics.project(camera(), 2, 4, 100).on_screen == 0 &&
+            optics.project(camera(), 3, 4, 100).on_screen == 9, "marker readback crossed the right edge");
+    require(optics.project(camera(), 640, 480, 300).on_screen == 0, "far-plane probes survived");
+    optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={0,0,1};"));
+    require(optics.project(camera(), 640, 480, 100).on_screen == 0, "sun behind camera was visible");
+}
+
+void invalid_settings() {
+    for (const auto* source : {"sun_flare_count=8;", "sun_flare_count=1.5;",
+                               "sun_flare_count=1; sun_flare_filter=0;"}) {
+        SunFlareOptics optics;
+        try { optics.read(parse_settings("light", source)); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::runtime_error("invalid sun flare settings accepted");
+    }
+}
+} // namespace
+
+int main() {
+    try { images(); visibility(); invalid_settings(); }
+    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+}

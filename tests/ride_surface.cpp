@@ -1,0 +1,218 @@
+#include "ride_surface.hpp"
+#include "ride_forces.hpp"
+#include "motion_trace.hpp"
+
+#include <bit>
+#include <cmath>
+#include <fstream>
+#include <glm/geometric.hpp>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <nlohmann/json.hpp>
+
+namespace {
+using namespace boarder;
+
+void check(bool ok, const char* reason) {
+    if (!ok) throw std::logic_error(reason);
+}
+
+void reject(auto&& operation, std::string_view reason) {
+    try { operation(); }
+    catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).contains(reason)) return;
+        throw;
+    }
+    throw std::logic_error("Expected error: " + std::string(reason));
+}
+
+void word(std::ostream& out, std::uint32_t n) {
+    for (unsigned shift = 0; shift < 32; shift += 8) out.put(char(n >> shift));
+}
+
+struct Fixture {
+    fs::path root = fs::temp_directory_path() / ("boarderzone-ride-" + std::to_string(std::random_device{}()));
+    Fixture() {
+        if (!fs::create_directory(root)) throw std::runtime_error("Cannot create ride fixture");
+    }
+    ~Fixture() { std::error_code ec; fs::remove_all(root, ec); }
+
+    void map(unsigned second_id, unsigned second_weight) const {
+        std::ofstream out(root / "Tiles.bin", std::ios::binary);
+        word(out, 2); word(out, 1);
+        word(out, 2); out.put(0); out.put(1);
+        for (int k = 0; k < 256; ++k) out.put(char(k));
+        word(out, 1); out.put(64); out.put(char(second_weight)); out.put(1); out.put(char(second_id));
+    }
+
+    void populate() const {
+        std::ofstream(root / "Course.txt") << R"(
+            binary_map_file = "base.bin"; binary_map_scale = 1; height_map_pixel_size = 2;
+            height_map_delta_file = "delta.bin"; material_map_scale = {4,2,0};
+            material_binary_map = "tiles.bin"; materials_file = "layers.txt";
+        )";
+        std::ofstream(root / "Layers.txt") << R"(
+            Material_Entry { Config_Entry { material_file = "A.txt"; }; };
+            Material_Entry { Config_Entry { material_file = "B.txt"; }; };
+        )";
+        std::ofstream(root / "A.txt") << R"(
+            material_name = "A"; friction_factor = 1; fluid_friction_factor = 2;
+            direction_friction_factor = 3; snow_depth = 0; snow_solidity = 1;
+        )";
+        std::ofstream(root / "B.txt") << R"(
+            material_name = "B"; friction_factor = 4; fluid_friction_factor = 6;
+            direction_friction_factor = 8; player_fall = 1; snow_depth_player = 0.25;
+            snow_depth = 1; snow_solidity = 0.05;
+        )";
+        for (bool delta : {false, true}) {
+            std::ofstream out(root / (delta ? "Delta.bin" : "Base.bin"), std::ios::binary);
+            word(out, 8); word(out, 8);
+            for (int z = 0; z < 8; ++z)
+                for (int x = 0; x < 8; ++x)
+                    word(out, std::bit_cast<std::uint32_t>(delta ? 0.f : float(x * x + 3 * z)));
+        }
+        map(0, 32);
+    }
+};
+
+void trace_roundtrip() {
+    using nlohmann::json;
+    Fixture fixture;
+    fixture.populate();
+    std::ofstream(fixture.root / "Rider.txt") << "mass = 1;";
+    const Installation game(fixture.root);
+    const auto trace = fixture.root / "physics.jsonl";
+    const auto controls = fixture.root / "input.jsonl";
+    const json header{{"version", 1}, {"host", "b1e4fff8a9095b921c8e41ea3976026ca6e2cb4137868b3464a6fbd1b730fc7d"},
+                      {"game", "aa8ad500f5eb12f3b1eeca33a6c103ddfe16cacf7ad4a64bba190312ec278c9e"}};
+    const json opposite{{"turn", 1}, {"raw", {-1, 0}}, {"keys", {0, 0, 0, 0, 0}}, {"steering", .03}};
+    const json ground{{"point", {7.25, 0, 7.5}}, {"tile", 0x0100718e}};
+    const json identity = {1,0,0, 0,1,0, 0,0,1};
+    const json rest = {0,0,0};
+    json step{{"position", rest}, {"momentum", rest}, {"angular_momentum", rest},
+              {"rotation", identity}, {"inverse_inertia", identity}, {"inverse_mass", 1},
+              {"forces", {{0,-9.81,0}, {0,9.81,0}}}, {"dt", .01}, {"fpu", 639},
+              {"velocity", rest}, {"next_position", rest}, {"next_momentum", rest},
+              {"angular_velocity", rest}, {"next_rotation", identity}};
+    auto save = [&] {
+        std::ofstream(trace) << header << '\n' << opposite << '\n' << ground << '\n' << step << '\n';
+    };
+    save();
+    const auto result = verify_motion(game, "course.txt", "rider.txt", trace, controls);
+    check(result.at("status") == "PASS" && play_recorded_input(controls).at("both_horizontal") == 1,
+          "Recorded opposite arrows lost a direction");
+    step["next_position"][1] = 1;
+    save();
+    const auto changed = verify_motion(game, "course.txt", "rider.txt", trace);
+    check(changed.at("status") == "FAIL" && changed.at("integration").at("position").at("first_error_line") == 4,
+          "Wrong integration accepted");
+    reject([&] { verify_motion(game, "course.txt", "rider.txt", trace, controls); }, "new input filename");
+    std::ofstream(controls, std::ios::app) << opposite << '\n';
+    reject([&] { play_recorded_input(controls); }, "length mismatch");
+    step["fpu"] = 0;
+    save();
+    reject([&] { verify_motion(game, "course.txt", "rider.txt", trace); }, "floating-point mode");
+    std::ofstream(trace) << header << '\n' << ground;
+    reject([&] { verify_motion(game, "course.txt", "rider.txt", trace); }, "incomplete");
+}
+
+void material_defaults() {
+    Fixture fixture;
+    fixture.populate();
+    std::ofstream(fixture.root / "Layers.txt") << R"(
+        Material_Entry { Config_Entry { material_file = "old.txt"; material_file = "A.txt"; }; };
+        Material_Entry { Config_Entry { material_file = "B.txt"; }; };
+    )";
+    std::ofstream(fixture.root / "A.txt") << R"(
+        material_name = "old"; friction_factor = 2; snow_depth = 1;
+        material_name = "ice"; friction_factor = 0; snow_depth = 0;
+    )";
+    std::ofstream(fixture.root / "B.txt") << "Friction_Factor = 9;";
+    const Installation game(fixture.root);
+    const RideSurface surface(game, "course.txt");
+    const auto& ice = surface.material(0);
+    check(ice.name == "ice" && ice.factors.friction_factor == 0 && ice.snow_depth == 0 &&
+          ice.factors.fluid_friction_factor == 1 && ice.factors.direction_friction_factor == 1,
+          "Repeated assignments or explicit zeros lost in a partial material");
+    const auto& fallback = surface.material(1);
+    check(fallback.name == "default" && fallback.factors.friction_factor == 1 &&
+          fallback.factors.fluid_friction_factor == 1 && fallback.factors.direction_friction_factor == 1 &&
+          fallback.factors.player_fall == 0 && fallback.snow_depth_player == 0 &&
+          fallback.snow_depth == .4f && fallback.snow_solidity == .1f,
+          "Missing material fields must start fresh and match exact identifiers");
+
+    std::ofstream(fixture.root / "B.txt") << "fluid_friction_factor = nan; fluid_friction_factor = 1;";
+    reject([&] { RideSurface(game, "course.txt"); }, "Invalid numeric value for fluid_friction_factor");
+    std::ofstream(fixture.root / "B.txt") << R"(material_name = "valid"; material_name = invalid;)";
+    reject([&] { RideSurface(game, "course.txt"); }, "Expected a quoted value: material_name");
+}
+
+void synthetic() {
+    Fixture fixture;
+    fixture.populate();
+    const Installation game(fixture.root);
+    const RideSurface surface(game, "course.txt");
+    const auto origin = surface.sample(-4, 0);
+    // Tile selection clamps, but negative spline taps reach the last control.
+    check(origin.column == 0 && origin.row == 0 && origin.packed_word() == 0x000100ff &&
+          std::abs(origin.height - 133) < 2e-5 &&
+          glm::length(origin.normal - glm::normalize(glm::dvec3(0, -1, -10.5))) < 1e-5,
+          "Material clamp and unsigned contact border were not independent");
+    const auto low = surface.sample(7.25, 7.5);
+    check(low.column == 14 && low.row == 8 && low.packed_word() == 0x0100718e,
+          "Nearest-even index or row-major tile addressing is wrong");
+    // The i² + 3j spline adds variance 1/3. Its four float row stores
+    // are 10.223958969116211 + 3k, before the final Z blend and scaling.
+    const double i = 7.25 / 2 - 1;
+    const double length = std::sqrt(4 * i * i + 1 + 9);
+    check(low.height == 30.947919845581055f &&
+          glm::length(low.normal - glm::dvec3(2 * i, -1, 3) / length) < 1e-6,
+          "Incorrect contact spline height or slope");
+    const auto high = surface.sample(7.75, 8.5);
+    check(high.column == 16 && high.row == 8 && high.packed_word() == 0x00012040,
+          "Half-sample tie did not cross the tile seam");
+    const auto f = high.blended;
+    check(std::abs(f.friction_factor - 288. / 255) < 1e-6 && std::abs(f.fluid_friction_factor - 448. / 255) < 1e-6 &&
+          std::abs(f.direction_friction_factor - 608. / 255) < 1e-6 && std::abs(f.player_fall - 64. / 255) < 1e-6,
+          "Independent weight bytes or material coefficients were mixed incorrectly");
+    // A non-unit deck exposes the extra rounding that unit boards hide.
+    // Directional blend = 8 * (64/255f) + 3 * (32/255f); rounding it
+    // before applying 0.4f would give -9.53725528717041 instead.
+    const RideForceTuning grip{1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, {10, 20, .5f}};
+    const GroundControls standing{false, false, 1, 0, 0, 0, 0, false, 1};
+    const auto forces = ride_ground_forces(grip, {1, .4f}, f, standing, {1,0,0, 0,1,0, 0,0,1}, {10,0,0}, 10);
+    check(forces.direction == glm::vec3(-9.537256240844727f, 0, 0), "Rounded material grip before the board multiplier");
+    const auto report = inspect_ride_surface(game, "COURSE.TXT", 17, 20);
+    check(report.at("column") == 31 && report.at("row") == 15 && report.at("tile_index") == 255 &&
+          report.at("materials").at(0).at("snow_depth_player") == 0.25 &&
+          report.at("materials").at(1).at("name") == "A", "Wrong upper edge or material in surface report");
+    reject([&] { surface.sample(std::numeric_limits<double>::quiet_NaN(), 0); }, "Non-finite");
+    fixture.map(2, 0);
+    reject([&] { RideSurface(game, "course.txt").sample(9, 0); }, "Unknown ground material ID");
+}
+
+void installed(const fs::path& root) {
+    const Installation game(root);
+    const RideSurface village(game, "data/levels/village/tracks/easy/resource_config.txt");
+    const auto center = village.sample(448, 1536);
+    check(std::abs(center.height - 120.00297) < 0.001 && center.packed_word() == 0x03005da2 &&
+          std::abs(center.blended.friction_factor - 441. / 255) < 1e-6, "Village snow and powder disagree");
+    const auto rock = village.sample(384, 192);
+    check(rock.packed_word() == 0x00017887 && std::abs(rock.blended.player_fall - 135. / 255) < 1e-6,
+          "Village rock sample disagrees");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        synthetic();
+        material_defaults();
+        trace_roundtrip();
+        for (int i = 1; i < argc; ++i) installed(argv[i]);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

@@ -1,0 +1,157 @@
+#include "snow_field.hpp"
+#include "career.hpp"
+#include "ride_surface.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+namespace boarder {
+unsigned snowfall_count(float authored, float detail, int percent) {
+    constexpr unsigned limit = 16384; // Native particle budget, also enforced by Studio.
+    if (!(authored >= 0 && authored <= limit) || std::trunc(authored) != authored)
+        throw std::runtime_error("Invalid flake count");
+    // G 10041029: multiply before truncation. Promoting the stored float
+    // matters: 0.7f * 10 rounds to 7 in binary32, but _ftol returns 6.
+    const double count = percent ? double(authored) * percent / 100 : double(authored) * detail;
+    return unsigned(std::min(count, double(limit)));
+}
+
+glm::vec3 flake_illumination(glm::vec3 offset, glm::vec3 color, float intensity, float radius) {
+    // G 1000c770: no surface normal, even at the source itself.
+    const float squared = glm::dot(offset, offset);
+    if (squared > radius * radius) return glm::vec3(0);
+    return glm::clamp(color * (intensity / std::max(squared, .001f)), 0.f, 1.f);
+}
+
+SnowField::SnowField(const HeightField& terrain, glm::vec3 size, float speed, unsigned count)
+    : terrain_(terrain), size_(size), speed_(speed), particles_(count) {
+    if (glm::any(glm::lessThanEqual(size_, glm::vec3(0)))) throw std::runtime_error("Invalid snowfall box");
+}
+
+glm::vec3 SnowField::random_fractions() {
+    // G 1004195c: Z, Y, X. A private MSVCRT stream keeps the presentation
+    // independent of gameplay draws; the Windows entry seed is unknown.
+    glm::vec3 fraction;
+    for (int axis = 2; axis >= 0; --axis) fraction[axis] = career_random(random_state_) / 32768.f;
+    return fraction;
+}
+
+glm::vec3 SnowField::target(glm::vec3 eye, glm::vec3 forward) const {
+    return eye + forward * size_ * glm::vec3(.5f, .33f, .5f);
+}
+
+float SnowField::surface(glm::vec3 position) const {
+    return float(ride_surface_height(terrain_, position.x, position.z));
+}
+
+void SnowField::fill() {
+    for (auto& flake : particles_) {
+        const auto offset = random_fractions() * size_;
+        flake.position = glm::vec3(glm::dvec3(offset) + glm::dvec3(center_) - glm::dvec3(size_ * .5f));
+        flake.ground = surface(flake.position);
+    }
+}
+
+void SnowField::paint(glm::vec3 eye, glm::vec3 forward, double tick) {
+    const bool initial = last_tick_ < 0 || tick < last_tick_;
+    if (initial) {
+        // A newly opened live view has no previous paint, including when
+        // it starts at a later tick. G 100416f2, 10041920 fill at the origin.
+        center_ = glm::vec3(0);
+        random_state_ = 1;
+        accumulated_ = 1;
+        last_tick_ = tick;
+    }
+    // G 10140569, 10041ac1: accepted cycles since Paint, not wall time.
+    const double fall = (tick - last_tick_) * speed_;
+    last_tick_ = tick;
+    const double total = accumulated_ + (std::abs(fall) <= 1 ? std::abs(fall) : 0);
+    bool maintain = total > 1;
+    accumulated_ = maintain ? 0.f : float(total);
+    const auto next = target(eye, forward);
+    const auto delta = glm::abs(next - center_);
+    // HTL 100054a0 returns a squared norm, not a length.
+    const bool moved = glm::dot(delta, delta) > 16;
+    const bool redraw = moved && (delta.x > size_.x || delta.z > size_.z ||
+                                  delta.y > size_.y || delta.y > size_.y - float(fall));
+    if (initial) {
+        // Skip terrain sampling for the origin fill when the first camera
+        // will immediately replace it, but consume the exact same draws.
+        if (redraw) {
+            for (std::size_t i = 0; i < particles_.size() * 3; ++i) career_random(random_state_);
+        } else fill();
+    }
+    if (moved) {
+        center_ = next;
+        maintain = true;
+        if (redraw) fill();
+    }
+    if (fall != 0)
+        for (auto& flake : particles_) flake.position.y += float(fall);
+    if (maintain) recycle();
+}
+
+void SnowField::recycle() {
+    const auto low = center_ - size_ * .5f;
+    const auto high = center_ + size_ * .5f;
+    // G 100420b0: random replacements run backwards within each 256-flake
+    // batch. Wrapped flakes skip the ground test until the next pass.
+    std::array<unsigned, 256> replace;
+    for (unsigned first = 0; first < particles_.size(); first += 256) {
+        unsigned pending = 0;
+        const auto end = std::min(first + 256, unsigned(particles_.size()));
+        for (unsigned i = first; i < end; ++i) {
+            auto& flake = particles_[i];
+            auto& p = flake.position;
+            if (p.y < low.y) {
+                replace[pending++] = i;
+                continue;
+            }
+            bool wrapped = false;
+            for (int axis : {0, 2}) {
+                if (p[axis] < low[axis]) p[axis] += size_[axis];
+                else if (p[axis] >= high[axis]) p[axis] -= size_[axis];
+                else continue;
+                wrapped = true;
+            }
+            if (wrapped) flake.ground = surface(p);
+            else if (p.y >= flake.ground) p.y = low.y;
+        }
+        while (pending) {
+            auto& flake = particles_[replace[--pending]];
+            const auto fraction = random_fractions();
+            auto& p = flake.position;
+            p.x = float(low.x + double(fraction.x) * size_.x);
+            p.z = float(low.z + double(fraction.z) * size_.z);
+            flake.ground = surface(p);
+            p.y = float(low.y + double(fraction.y) * (double(std::min(high.y, flake.ground)) - low.y));
+        }
+    }
+}
+
+void SnowField::seek(glm::vec3 eye, glm::vec3 forward, double tick, float wind) {
+    // Native DAT/video and crosswind mode: a sample must be reproducible
+    // without visiting the previous camera locations or consuming live RNG.
+    const bool first = starts_.empty();
+    if (first) {
+        random_state_ = 1;
+        starts_.reserve(particles_.size());
+        for (std::size_t i = 0; i < particles_.size(); ++i)
+            starts_.push_back(random_fractions() * size_ - size_ * .5f);
+    }
+    center_ = target(eye, forward);
+    const auto low = center_ - size_ * .5f;
+    const glm::vec3 drift(float(std::fmod(tick * .01 * wind, size_.x)), float(std::fmod(tick * speed_, size_.y)), 0);
+    for (std::size_t i = 0; i < particles_.size(); ++i) {
+        auto& flake = particles_[i];
+        auto p = starts_[i] + drift;
+        p -= size_ * glm::floor((p - low) / size_);
+        if (first || p.x != flake.position.x || p.z != flake.position.z) flake.ground = surface(p);
+        if (p.y >= flake.ground && flake.ground > low.y)
+            p.y = low.y + std::fmod(p.y - flake.ground, flake.ground - low.y);
+        flake.position = p;
+    }
+}
+} // namespace boarder

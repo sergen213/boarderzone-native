@@ -1,0 +1,156 @@
+#include "snow_contact.hpp"
+#include "board_contact.hpp"
+#include "surface.hpp"
+#include <algorithm>
+#include <cmath>
+#include <glm/geometric.hpp>
+
+namespace boarder {
+namespace {
+double clearance(const HeightField& grid, const TrackPoint& point) {
+    return surface_height(grid, point.x, point.z) - point.y;
+}
+
+} // namespace
+
+// The v5 origin is on the body. On a pitched landing an end of the
+// board can meet the snow while the center is still out of reach.
+bool near_snow(const HeightField& grid, const TrackPoint& point, glm::vec3 along) {
+    for (const auto offset : board_probe_offsets) {
+        const auto probe = glm::vec3(point.x, point.y, point.z) + along * offset;
+        if (probe.x < 0 || probe.z < 0 || probe.x > grid.columns * grid.spacing || probe.z > grid.rows * grid.spacing) {
+            if (offset == 0) break;
+            continue;
+        }
+        const double height = surface_height(grid, probe.x, probe.z);
+        const double separation = height - probe.y;
+        if (separation >= -.1 && separation <= .9) return true;
+    }
+    return false;
+}
+
+namespace {
+float blend(const std::array<float, 16>& values, MaterialBlend tile) {
+    // Either zero-weight layer can carry an unassigned palette index.
+    const auto weighted = [&](unsigned id, unsigned weight) { return weight ? values.at(id) * weight : 0.f; };
+    return (weighted(tile.first, tile.first_weight) + weighted(tile.second, tile.second_weight)) / 255.f;
+}
+} // namespace
+
+float SnowCover::response(float depth, float player_depth, float solidity) {
+    // Scale from packed snow to loose powder, with no marks on bare pavement.
+    const float loose = std::clamp(1.f - solidity, 0.f, 1.f);
+    const float thickness = std::clamp(std::max(depth, player_depth), 0.f, 1.f);
+    return loose * std::sqrt(thickness);
+}
+
+MaterialBlend SnowCover::tile_at(float x, float z) const {
+    return map->sample(material_index(x, inverse_width, map->columns()),
+                       material_index(z, inverse_depth, map->rows()));
+}
+
+float SnowCover::at(float x, float z) const {
+    return map ? blend(softness, tile_at(x, z)) : softness.front();
+}
+
+namespace {
+struct MaterialFilter {
+    MaterialBlend origin, east, south, southeast;
+    float fx;
+    double fz;
+
+    float fraction(unsigned id) const {
+        // G 100c55f0: match by ID at each corner, preferring the first slot.
+        const auto weight = [id](MaterialBlend tile) -> double {
+            if (tile.first == id) return tile.first_weight;
+            if (tile.second == id) return tile.second_weight;
+            return 0;
+        };
+        const double a = weight(origin), b = weight(south);
+        const double top = a + (weight(east) - a) * fx;
+        const double bottom = b + (weight(southeast) - b) * fx;
+        return float((top + (bottom - top) * fz) * (1.f / 255.f));
+    }
+};
+
+MaterialFilter filter_at(const SnowCover& cover, float x, float z) {
+    // G 100c5410: nearest-even selects the origin, but interpolation uses
+    // fractions relative to truncation, with the X sample pitch on both axes.
+    const auto& map = *cover.map;
+    const unsigned col = material_index(x, cover.inverse_width, map.columns());
+    const unsigned row = material_index(z, cover.inverse_depth, map.rows());
+    const unsigned right = std::min(col + 1, map.columns() - 1);
+    const unsigned below = std::min(row + 1, map.rows() - 1);
+    const double pitch = double(1.f / cover.inverse_width) / map.columns();
+    const double u = x / pitch, v = z / pitch;
+    return {map.sample(col, row), map.sample(right, row), map.sample(col, below), map.sample(right, below),
+            float(u - std::trunc(u)), v - std::trunc(v)};
+}
+
+float trail_property(const SnowCover& cover, const std::array<float, 16>& values, float x, float z) {
+    if (!cover.map) return values.front();
+    const auto filter = filter_at(cover, x, z);
+    const auto amount = [&](unsigned id) {
+        const float fraction = filter.fraction(id);
+        return fraction == 0 ? 0.f : values.at(id) * fraction;
+    };
+    // G 10050d20 / 10050b40: neighbors can supply a zero-weight first ID.
+    // Only the second ID is gated by its origin weight; sum without averaging.
+    const float first = amount(filter.origin.first);
+    return filter.origin.second_weight ? first + amount(filter.origin.second) : first;
+}
+} // namespace
+
+float SnowCover::trail_depth(float x, float z) const {
+    return trail_property(*this, snow_depth, x, z);
+}
+
+float SnowCover::trail_solidity(float x, float z) const {
+    return trail_property(*this, snow_solidity, x, z);
+}
+
+SnowCover::Spray SnowCover::spray_at(float x, float z) const {
+    if (!map) return spray.front();
+    const auto filter = filter_at(*this, x, z);
+    const auto amount = [&](unsigned id) {
+        const float fraction = filter.fraction(id);
+        if (fraction == 0) return Spray{};
+        const auto& material = spray.at(id);
+        return Spray{material.dust * fraction, material.stream * fraction};
+    };
+    // G 1011769e: only the origin's IDs participate. Even a zero first
+    // weight selects two slots, and their contributions are averaged.
+    const auto first = amount(filter.origin.first);
+    if (filter.origin.first_weight == 255) return first;
+    const auto second = amount(filter.origin.second);
+    return {.5f * (first.dust + second.dust), .5f * (first.stream + second.stream)};
+}
+
+SnowCover::Trail SnowCover::trail_at(float x, float z) const {
+    if (!map) return {softness.front(), trail_width.front()};
+    const auto tile = tile_at(x, z);
+    return {blend(softness, tile), blend(trail_width, tile)};
+}
+
+float landing_impact(const HeightField& grid, const Trajectory& route, std::size_t index) {
+    if (index < landing_lookback || route.no_contact.at(index)) return 0;
+    const auto start = index - landing_lookback;
+    if (!std::all_of(route.no_contact.begin() + start, route.no_contact.begin() + index,
+                     [](std::uint8_t absent) { return absent != 0; })) return 0;
+    return landing_impact(grid, route.points.at(index), route.points.at(index - 1),
+                          route.orientations.at(index), &route.points.at(start));
+}
+
+float landing_impact(const HeightField& grid, const TrackPoint& point, const TrackPoint& previous,
+                     const glm::mat3& orientation, const TrackPoint* airborne_start) {
+    if (!airborne_start) return 0;
+    const glm::vec3 step(point.x - previous.x, point.y - previous.y, point.z - previous.z);
+    const float distance = glm::length(step);
+    if (distance < 1e-5f || distance > 2.f || !near_snow(grid, point, orientation[2])) return 0;
+    // A recorded contact can be an obstacle. Require both a sustained gap
+    // and decreasing terrain clearance to emit a landing burst on snow.
+    const double earlier = clearance(grid, *airborne_start);
+    if (earlier <= 1.2) return 0;
+    return float(std::clamp((earlier - clearance(grid, point)) / 1.5, 0., 1.));
+}
+} // namespace boarder

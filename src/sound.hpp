@@ -1,0 +1,87 @@
+#pragma once
+
+#include "installation.hpp"
+
+#include <memory>
+#include <span>
+
+namespace boarder {
+// The encoded payload borrows the input. Each byte is one G.711 sample;
+// stereo samples alternate left and right in file order.
+struct AuSamples {
+    std::uint32_t rate, channels, declared_bytes;
+    std::size_t trailing_bytes;
+    std::string_view encoded;
+
+    // Consume whole frames into a caller-owned PCM buffer.
+    std::span<const std::int16_t> decode(std::span<std::int16_t> output);
+};
+AuSamples read_au(std::string_view bytes);
+
+enum class SoundGroup { effects, voices, music };
+struct SoundEntry {
+    std::string_view key; // Borrows an Installation key or a MusicDirectory filename.
+    SoundGroup group;
+    std::string label;
+    float volume = 1;
+    int music_rate = 0; // No override: use the ADP filename convention.
+    bool tracks = false, halfpipe = false;
+};
+// Race lists keep missing songs as empty keys so their positions still count.
+enum class PlaylistUse { browser, race };
+std::vector<SoundEntry> music_playlist(const Installation& game, PlaylistUse use);
+std::vector<SoundEntry> sound_catalog(const Installation& game);
+
+// User filenames never enter the installation's case-folded resource index.
+class MusicDirectory {
+public:
+    explicit MusicDirectory(const fs::path& directory);
+    std::vector<SoundEntry> playlist() const &;
+    std::vector<SoundEntry> playlist() const && = delete;
+    const fs::path& require(std::string_view filename) const;
+    std::size_t skipped() const { return skipped_; }
+private:
+    std::map<std::string, fs::path, std::less<>> files_;
+    std::size_t skipped_ = 0;
+};
+
+// Playback is opened on the main thread. Keep the UTF-8 name, not an SDL
+// instance ID: IDs can change even between two players in the same process.
+// An empty name follows the system default. Changes apply on the next open.
+inline constexpr auto audio_output_key = "sound/outputDevice";
+void set_audio_output(std::string name);
+const std::string& audio_output();
+std::vector<std::string> audio_outputs();
+
+// Each independent player owns a reference to SDL audio until its last
+// device and stream have been released.
+struct AudioSubsystem {
+    AudioSubsystem();
+    ~AudioSubsystem();
+    AudioSubsystem(const AudioSubsystem&) = delete;
+    AudioSubsystem& operator=(const AudioSubsystem&) = delete;
+    std::uint32_t open_device(); // Caller closes the SDL logical playback device.
+    std::string output_warning;
+};
+[[noreturn]] void audio_error(const std::string& operation);
+
+// One SDL playback stream. Call update regularly until it returns false;
+// destroying the player stops immediately. No UI or device waits in update.
+class SoundPlayback {
+public:
+    SoundPlayback(const fs::path& file, SoundGroup group, int music_rate = 0);
+    ~SoundPlayback();
+    bool update(float gain, bool repeat);
+    // Suspend a started stream. Do not feed it again until resumed.
+    void pause(bool paused);
+    int rate() const;
+    int channels() const;
+    std::string_view output_warning() const;
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// Stream a single AU file on the selected device and wait for it to finish.
+void play_sound(const fs::path& file);
+} // namespace boarder

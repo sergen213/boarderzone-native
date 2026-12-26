@@ -1,0 +1,224 @@
+#include "career.hpp"
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace boarder;
+void require(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+Career field(int club, int opponents) {
+    Career career;
+    career.human.standings[0].club = club;
+    for (int i = 0; i < opponents; ++i) {
+        auto& player = career.opponents.emplace_back();
+        player.standings[0].club = club;
+        player.name = std::to_string(i);
+    }
+    return career;
+}
+
+void scores_and_draws() {
+    auto career = field(1, 27);
+    for (int i = 12; i < 25; ++i) career.opponents[i].standings[0].club = 2;
+    for (int i = 25; i < 27; ++i) career.opponents[i].standings[0].club = 3;
+    career.human.standings[0].points = 4;
+    std::uint32_t seed = 1;
+    const std::size_t order[]{3, 27, 1, 0, 4, 2};
+    StandingOrder standings;
+    const auto result = award_race(career, order, seed, standings);
+    require(result.place == 2 && result.points == 6 && result.standing == 1 && !result.ceremony &&
+            career.human.standings[0].points == 10 && career.completed[0] == 1,
+            "The previous leader stays ahead of both a racing and a simulated rival catching up");
+    const int scores[]{2, 4, 0, 10, 1, 0, 4, 2, 6, 1, 10, 0,
+                       10, 0, 4, 2, 6, 2, 1, 6, 0, 1, 4, 10, 0, 2, 4};
+    for (std::size_t i = 0; i < career.opponents.size(); ++i)
+        require(career.opponents[i].standings[0].points == scores[i],
+                "Nonparticipants draw from independent club pools in roster order");
+    require(seed == 2503793637u, "Empty pools must not consume random draws");
+}
+
+void ceremony() {
+    auto career = field(2, 17);
+    for (int i = 5; i < 11; ++i) career.opponents[i].standings[0].club = 1;
+    for (int i = 11; i < 17; ++i) career.opponents[i].standings[0].club = 3;
+    career.completed = {2, 7, 1, 2};
+    career.human.name = "Nora";
+    career.opponents[0].name = "Alex";
+    career.human.standings[1] = {17, 3};
+    career.opponents[5].standings[2] = {8, 2};
+    std::uint32_t seed = 1;
+    const std::size_t order[]{0, 1, 17, 2, 3, 4};
+    StandingOrder standings;
+    const auto result = award_race(career, order, seed, standings);
+    require(result.ceremony && result.previous_club == 2 && result.standing == 3 &&
+            result.place == 3 && result.points == 4, "Ceremony reports standings before promotion");
+    require(result.ranking.size() == 6 && result.ranking[0].name == "Alex" && result.ranking[0].points == 10 &&
+            result.ranking[2].name == "Nora" && result.ranking[2].points == 4 && result.ranking[5].points == 0,
+            "Ceremony must preserve the completed club, not the promoted roster with zero points");
+    require(career.human.standings[0] == ClubStanding{0, 3} &&
+            career.completed == std::array<std::uint32_t, 4>{0, 7, 1, 2} &&
+            career.human.standings[1] == ClubStanding{17, 3} &&
+            career.opponents[5].standings[2] == ClubStanding{8, 2},
+            "Promotion must reset only the championship round");
+    // Simulated lower club: 0,1,1,10,6,2. Upper: 10,0,4,2,6,2.
+    const int clubs[]{3, 3, 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 2, 3, 2, 3, 2};
+    for (std::size_t i = 0; i < career.opponents.size(); ++i)
+        require(career.opponents[i].standings[0] == ClubStanding{0, clubs[i]},
+                "All divisions must advance using the original club sizes and simulated points");
+    require(race_grid(career) == std::vector<std::size_t>{0, 1, 11, 13, 15, 17},
+            "New grid follows roster order, not the previous standings");
+    require(club_ranking(career, Discipline::Downhill, standings) == std::vector<std::size_t>{0, 1, 11, 13, 15, 17},
+            "Promotion must rebuild the new club in roster order, including riders from both former clubs");
+}
+
+void independent_series() {
+    auto career = field(1, 7);
+    career.completed = {2, 7, 2, 1};
+    career.human.standings[0].points = 12;
+    career.human.standings[1] = {7, 2};
+    career.human.standings[2] = {5, 3};
+    for (int i : {1, 3, 4, 5, 6}) career.opponents[i].standings[1].club = 2;
+    for (int i : {0, 2, 5}) career.opponents[i].standings[2].club = 3;
+    const auto before = career;
+    std::uint32_t seed = 1;
+    require(race_grid(career, Discipline::BigAir) == std::vector<std::size_t>{1, 3, 4, 5, 6, 7} &&
+            race_grid(career, Discipline::Halfpipe) == std::vector<std::size_t>{0, 2, 5, 7},
+            "Each series selects its own club from the same roster");
+    const std::size_t pipe_order[]{5, 0, 7, 2};
+    StandingOrder standings;
+    const auto pipe = award_race(career, pipe_order, seed, standings, Discipline::Halfpipe);
+    require(!pipe.ceremony && pipe.place == 3 && pipe.standing == 2 && pipe.points == 4 &&
+            career.completed == std::array<std::uint32_t, 4>{2, 7, 2, 2} &&
+            career.human.standings[2] == ClubStanding{9, 3} &&
+            career.opponents[5].standings[2].points == 10 && career.opponents[0].standings[2].points == 6,
+            "Halfpipe scores must follow finish order, not roster indices");
+    const auto after_pipe = career;
+    const std::size_t air_order[]{3, 7, 1, 6, 4, 5};
+    const auto air = award_race(career, air_order, seed, standings, Discipline::BigAir);
+    require(air.ceremony && air.previous_club == 2 && air.place == 2 && air.standing == 1 &&
+            career.completed == std::array<std::uint32_t, 4>{2, 7, 0, 2} &&
+            career.human.standings[0] == before.human.standings[0] &&
+            career.human.standings[1] == ClubStanding{0, 3} &&
+            career.human.standings[2] == after_pipe.human.standings[2],
+            "Big Air promotion must leave both other series in progress");
+    require(air.ranking.size() == 6 && air.ranking.front().points == 13 && air.ranking[1].points == 10,
+            "Exhibition ceremony must rank cumulative points from the active discipline");
+    require(career.opponents[1].standings[1].club == 3 && career.opponents[6].standings[1].club == 1,
+            "Exhibition ceremonies must promote and relegate the selected club's opponents");
+    for (std::size_t i = 0; i < career.opponents.size(); ++i)
+        require(career.opponents[i].standings[0] == before.opponents[i].standings[0] &&
+                career.opponents[i].standings[1].points == 0 &&
+                career.opponents[i].standings[2] == after_pipe.opponents[i].standings[2],
+                "Simulated and racing opponents must reset only their Big Air points");
+}
+
+void podium_tie() {
+    auto career = field(2, 6);
+    career.completed[0] = 2;
+    career.opponents[2].standings[0].points = 2;
+    const std::size_t order[]{0, 1, 6, 2, 3, 4};
+    std::uint32_t seed = 1;
+    StandingOrder standings;
+    const auto result = award_race(career, order, seed, standings);
+    require(result.standing == 4 && career.human.standings[0].club == 2 &&
+            career.opponents[2].standings[0].club == 3,
+            "A tie for third promotes the rider who entered the race ahead");
+}
+
+void consecutive_ties() {
+    auto career = field(2, 6);
+    career.human.name = "Nora";
+    // The other heat gives rival 5 zero, ten, then zero points.
+    std::uint32_t seed = 91;
+    StandingOrder standings;
+    const std::size_t win[]{6, 0, 1, 2, 3, 4};
+    const auto last = race_grid(career);
+    award_race(career, win, seed, standings);
+    const auto second = award_race(career, last, seed, standings);
+    require(second.standing == 2 &&
+            club_ranking(career, Discipline::Downhill, standings) == std::vector<std::size_t>{0, 6, 1, 5, 2, 3, 4},
+            "A tied starter keeps the lead over a simulated rival even when that rival comes first in the roster");
+    require(club_ranking(career, Discipline::Downhill, {}) == std::vector<std::size_t>{0, 1, 5, 6, 2, 3, 4},
+            "Rebuilding from a career without a live table must use roster order on equal points");
+    const auto third = award_race(career, last, seed, standings);
+    require(third.standing == 3 && third.ranking.size() == 7 && third.ranking[2].name == "Nora" &&
+            third.ranking[3].name == "5" && third.ranking[4].name == "2" &&
+            career.human.standings[0].club == 3 && career.opponents[5].standings[0].club == 2 &&
+            career.opponents[2].standings[0].club == 1,
+            "A three-way tie across promotion and demotion must preserve the previous heat's tie order");
+}
+
+void simulated_promotion() {
+    auto career = field(2, 11);
+    career.completed[0] = 2;
+    // The simulated club draws 0,1,1,10,6,2. Riders 8 and 9 tie for third.
+    const int points[]{11, 10, 0, 0, 4, 0};
+    for (int i = 0; i < 6; ++i) career.opponents[i + 5].standings[0] = {points[i], 1};
+    StandingOrder standings;
+    std::uint32_t seed = 1;
+    award_race(career, race_grid(career), seed, standings);
+    require(career.opponents[9].standings[0].club == 2 && career.opponents[8].standings[0].club == 1,
+            "The previous leader also wins a promotion tie in a fully simulated club");
+}
+
+void boundaries() {
+    std::uint32_t seed = 9;
+    StandingOrder standings;
+    for (int club : {1, 2, 3}) {
+        auto career = field(club, 5);
+        career.completed[0] = 2;
+        const auto last = award_race(career, race_grid(career), seed, standings);
+        require(last.standing == 6 && career.human.standings[0].club == (club == 1 ? 1 : club - 1),
+                "Bottom three drop one division unless already in the lowest club");
+    }
+    auto top = field(3, 5);
+    const std::size_t order[]{5, 0, 1, 2, 3, 4};
+    for (int race = 0; race < 3; ++race) {
+        const auto result = award_race(top, order, seed, standings);
+        require(result.ceremony == (race == 2) && result.standing == 1, "Round lasts three races");
+    }
+    require(top.human.standings[0] == ClubStanding{0, 3} && top.completed[0] == 0,
+            "A top club win restarts the championship without a fourth club");
+    auto small = field(3, 2);
+    small.completed[0] = 2;
+    const auto short_heat = award_race(small, race_grid(small), seed, standings);
+    require(short_heat.place == 3 && small.human.standings[0].club == 3 && seed == 9,
+            "A short grid has no phantom racers and a club of three has no relegation");
+}
+
+void malformed() {
+    auto career = field(1, 7);
+    career.opponents[1].standings[0].club = 2;
+    career.completed[0] = 2;
+    const auto before = career;
+    std::uint32_t seed = 42;
+    StandingOrder standings;
+    require(race_grid(career) == std::vector<std::size_t>{0, 2, 3, 4, 5, 7},
+            "Grid must skip other clubs and stop after five rivals");
+    for (const auto& order : std::vector<std::vector<std::size_t>>{
+             {}, {0, 2, 3, 4, 5}, {0, 2, 3, 4, 5, 7, 7}, {0, 2, 3, 4, 7, 7},
+             {0, 2, 3, 4, 5, 8}, {0, 1, 3, 4, 5, 7}, {0, 2, 3, 4, 6, 7}}) {
+        bool rejected = false;
+        try { award_race(career, order, seed, standings); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && career == before && seed == 42 && standings == StandingOrder{},
+                "Malformed results must not affect the ceremony, standings or random state");
+    }
+}
+} // namespace
+
+int main() try {
+    scores_and_draws();
+    ceremony();
+    independent_series();
+    podium_tie();
+    consecutive_ties();
+    simulated_promotion();
+    boundaries();
+    malformed();
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

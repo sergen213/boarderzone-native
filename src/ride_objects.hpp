@@ -1,0 +1,58 @@
+#pragma once
+#include "board_contact.hpp"
+#include "ride_sweep.hpp"
+#include <set>
+
+namespace boarder {
+using RideTriangle = std::array<glm::vec3, 3>;
+
+struct RideObject {
+    glm::vec3 center; // World-space broad-phase sphere, not necessarily the origin.
+    float radius;
+    glm::vec3 origin;
+    RideBasis rotation;
+    float scale;
+    std::span<const RideTriangle> triangles; // Object-local space mesh, in face order.
+    RideSoundEvent collision_sound{};
+    std::size_t placement = 0; // one-based Object_Data record, zero for unplaced bodies
+    glm::vec3 world_point(glm::vec3 point) const;
+};
+
+struct RideLegPose;
+struct BoardFrame {
+    glm::vec3 position;
+    RideBasis rotation;
+};
+BoardFrame board_frame(const RideBody& body, const RideLegPose& feet, glm::vec3 offset, bool reversed);
+using RideHull = std::array<glm::vec3, 8>;
+RideHull ride_hull(const RideBody& body, const BoardFrame& board);
+std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideHull& previous_shape,
+                                            const RideBody& trial, const RideHull& shape, glm::vec3 velocity,
+                                            std::span<const RideObject> objects);
+bool inside_ride_object(const RideBody& body, const RideHull& shape, std::span<const RideObject> objects,
+                        const HeightField& terrain);
+bool separate_ride_objects(RideBody& body, glm::vec3& previous_position, const RideHull& shape,
+                           std::span<const RideObject> objects, const HeightField& terrain);
+
+// G 1009bef0 / 1009cc30. Pass eligible objects in query order, with the
+// post-integration body. The fourth (upper-body) slot is always absent here.
+std::array<SceneryContact, 4> ride_object_contacts(const RideBody& body, const BoardProbeHeights& heights,
+                                                  std::span<const RideObject> objects);
+
+// Fitted static HX meshes and spline fences, shared across all riders.
+class RideObjects {
+public:
+    RideObjects(const Installation& game, const HeightField& terrain, std::string_view course_config,
+                std::string_view weather);
+    RideObjects(const RideObjects&) = delete;
+    RideObjects& operator=(const RideObjects&) = delete;
+    RideObjects(RideObjects&&) = default;
+    RideObjects& operator=(RideObjects&&) = default;
+    std::span<const RideObject> objects() const { return objects_; }
+
+private:
+    std::vector<std::vector<RideTriangle>> meshes_;
+    std::set<std::string> collision_files_; // Stable views across insertion and course moves.
+    std::vector<RideObject> objects_;
+};
+} // namespace boarder

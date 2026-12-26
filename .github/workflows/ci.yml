@@ -1,0 +1,96 @@
+name: Native Linux
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Create local-architecture packages on the trusted Arch runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '4'
+  QT_QPA_PLATFORM: offscreen
+  SDL_VIDEO_DRIVER: dummy
+  SDL_AUDIO_DRIVER: dummy
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Arch dependencies
+        run: |
+          pacman -Syu --needed --noconfirm git cmake ninja pkgconf clang shellcheck \
+            qt6-base qt6-wayland qt6-svg ttf-dejavu sdl3 libarchive unshield \
+            openssl glm nlohmann-json desktop-file-utils librsvg vulkan-headers vulkan-icd-loader shaderc
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure C++26 (Clang analysis in Debug, GCC in Release)
+        run: |
+          options=()
+          if [[ '${{ matrix.configuration }}' == Debug ]]; then
+            options+=(-DCMAKE_CXX_COMPILER=clang++
+              '-DCMAKE_CXX_CLANG_TIDY=clang-tidy;--checks=-*,clang-analyzer-core.*,clang-analyzer-cplusplus.*;--warnings-as-errors=clang-analyzer-*')
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.configuration }} \
+            -DCMAKE_CXX_STANDARD=26 -DCMAKE_CXX_STANDARD_REQUIRED=ON -DBUILD_TESTING=ON "${options[@]}"
+      - name: Compile
+        run: cmake --build build
+      - name: Unit tests and synthetic format fixtures
+        run: ctest --test-dir build --no-tests=error --output-on-failure
+      - name: Check installer and desktop integration
+        if: matrix.configuration == 'Release'
+        run: |
+          shellcheck packaging/build-appimage.sh packaging/AppRun
+          stage="$RUNNER_TEMP/install"
+          cmake --install build --prefix "$stage"
+          test -x "$stage/bin/boarderzone-native"
+          desktop-file-validate "$stage/share/applications/io.github.sergen213.BoarderZoneNative.desktop"
+          rsvg-convert "$stage/share/icons/hicolor/scalable/apps/io.github.sergen213.BoarderZoneNative.svg" > /dev/null
+
+  package:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.package && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, linux, boarderzone-packaging]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and test with the provisioned Arch toolchain
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DCMAKE_CXX_STANDARD=26 -DCMAKE_CXX_STANDARD_REQUIRED=ON
+          cmake --build build
+          ctest --test-dir build --no-tests=error --output-on-failure
+      - name: Assemble AppImage and portable archive offline
+        run: |
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD) packaging/build-appimage.sh build
+          cd dist
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BoarderZone-Native-${{ runner.arch }}-${{ github.sha }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          path: |
+            dist/BoarderZone-Native-*.AppImage
+            dist/BoarderZone-Native-*.tar.zst
+            dist/RELEASE-NOTES.txt
+            dist/SHA256SUMS

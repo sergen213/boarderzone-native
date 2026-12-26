@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Boarder Zone Native</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#132844"/>
+      <stop offset="1" stop-color="#127d9b"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="5" y="5" width="118" height="118" rx="26"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <path fill="url(#sky)" d="M5 5h118v118H5z"/>
+    <circle cx="93" cy="35" r="15" fill="#ffbc58"/>
+    <path fill="#82d6ec" d="M0 80 44 22l24 31 13-14 47 43v46H0z"/>
+    <path fill="#267699" d="m44 22 24 31-15 17 3-15zm37 17 47 43H96z"/>
+    <path fill="#f0fcff" d="m17 58 27-36 22 29-18-9-5 11-7-9zm50-4 14-15 22 20-19-7-3 6-6-7z"/>
+    <path fill="#fff" d="M0 72c35 19 93 0 128-16v72H0z"/>
+    <path fill="#b2e7f4" d="M0 82c23 10 57 7 81-5-10 11-36 24-81 28zm26 46c36-8 75-30 102-56v56z"/>
+    <g transform="rotate(-25 69 86)">
+      <rect x="25" y="74" width="88" height="24" rx="12" fill="#102c48"/>
+      <rect x="28" y="77" width="82" height="15" rx="7.5" fill="#ff614c"/>
+      <path fill="#ffcf67" d="M36 77h9l-7 15h-2a7.5 7.5 0 0 1 0-15zm55 0h6l-7 15h-6z"/>
+      <path fill="#102c48" d="m48 78 9-4 6 14-9 4zm26-4 9 4-6 14-9-4z"/>
+    </g>
+  </g>
+</svg>

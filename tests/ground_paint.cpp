@@ -1,0 +1,170 @@
+#include "ground_paint.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace boarder;
+
+void expect(bool ok, const char* message) {
+    if (!ok) throw std::logic_error(message);
+}
+void rejects(auto operation, std::string_view reason) {
+    try { operation(); }
+    catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).contains(reason)) return;
+        throw;
+    }
+    throw std::logic_error("Accepted malformed ground paint: " + std::string(reason));
+}
+void write(const fs::path& file, std::string_view bytes) {
+    fs::create_directories(file.parent_path());
+    std::ofstream output(file, std::ios::binary);
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    output << bytes;
+}
+struct Scratch {
+    fs::path path;
+    Scratch() {
+        auto pattern = (fs::temp_directory_path() / "boarder-paint-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create paint fixture");
+        path = pattern;
+    }
+    ~Scratch() { std::error_code ignored; fs::remove_all(path, ignored); }
+};
+const std::string key = "data/hill/paint.bin", path = "Data\\Hill\\PAINT.BIN";
+
+std::string word(unsigned value) {
+    std::string bytes;
+    for (int shift = 0; shift < 32; shift += 8) bytes += static_cast<char>(value >> shift);
+    return bytes;
+}
+std::string solid(unsigned id, unsigned weight = 255, unsigned second = 0, unsigned other = 0) {
+    return word(1) + word(1) + word(1) + static_cast<char>(weight) + static_cast<char>(other) +
+           static_cast<char>(id) + static_cast<char>(second);
+}
+
+// Three by five base tiles. Every filtered stream has partial tiles on both axes.
+unsigned weight(unsigned x, unsigned z) { return 1 + (x + 17 * z) % 254; }
+std::string pattern(unsigned level) {
+    const unsigned width = 48 >> level, height = 80 >> level;
+    std::string data = word((width + 15) / 16) + word((height + 15) / 16);
+    for (unsigned top = 0; top < height; top += 16) {
+        for (unsigned left = 0; left < width; left += 16) {
+            data += word(3);
+            for (unsigned i = 0; i < 256; ++i)
+                data += static_cast<char>(weight(left + i % 16, top + i / 16));
+            for (unsigned i = 0; i < 256; ++i) {
+                const bool padding = left + i % 16 >= width || top + i / 16 >= height;
+                data += static_cast<char>(padding ? 0xff : level + 1);
+            }
+        }
+    }
+    return data;
+}
+
+void levels() {
+    Scratch scratch;
+    write(scratch.path / key, pattern(0));
+    for (unsigned level = 1; level <= 3; ++level)
+        write(scratch.path / (key + std::to_string(level)), pattern(level));
+    const Installation game(scratch.path);
+    const MaterialMap base(game.require(path));
+    std::set<std::string> warnings;
+    unsigned validated = 0;
+    for (unsigned level = 0; level <= 3; ++level) {
+        const unsigned width = 48 >> level, height = 80 >> level;
+        const GroundPaint paint(game, path, base, width, height, 5, warnings, validated);
+        validated = paint.base_materials();
+        expect(validated == 3 && paint.used_materials() == (3u | (1u << (level + 1))),
+               "Wrong base/display material union");
+        for (unsigned z = 0; z <= height; ++z) {
+            for (unsigned x = 0; x <= width; ++x) {
+                const auto blend = paint.sample(x, z);
+                const auto expected = weight(std::min(x, width - 1), std::min(z, height - 1));
+                expect(blend.first == level + 1 && blend.second == 0 && blend.first_weight == expected &&
+                       blend.second_weight == 255 - expected, "Wrong level, coordinate or clamped edge");
+            }
+        }
+    }
+    const GroundPaint fine(game, path, base, 96, 160, 5, warnings);
+    expect(fine.sample(3, 5).first_weight == weight(1, 2) && fine.sample(96, 160).first_weight == weight(47, 79),
+           "Finer vertices did not repeat the base samples");
+    const GroundPaint mixed(game, path, base, 24, 20, 5, warnings);
+    expect(mixed.sample(1, 3).first_weight == weight(2, 12) && mixed.used_materials() == 3,
+           "Unequal strides selected a filtered map");
+    expect(warnings.empty() && base.sample(47, 79).first == 1, "Display selection disturbed the base map");
+}
+
+void malformed() {
+    Scratch scratch;
+    const auto file = scratch.path / key, level = scratch.path / (key + "1");
+    write(file, solid(1));
+    write(level, solid(2));
+    const Installation game(scratch.path);
+    std::set<std::string> warnings;
+    const auto load = [&] {
+        const MaterialMap base(file);
+        const GroundPaint paint(game, path, base, 8, 8, 3, warnings);
+    };
+    write(level, word(2) + word(1) + word(0) + word(0));
+    rejects(load, "dimensions");
+    write(level, word(1) + word(1) + word(3));
+    rejects(load, "Truncated");
+    write(level, solid(1, 254, 3, 1));
+    rejects(load, "material ID");
+    write(level, solid(2, 123, 1, 133));
+    rejects(load, "weights");
+    write(level, solid(2));
+    write(file, solid(3));
+    rejects(load, "material ID");
+    write(file, solid(1, 250));
+    rejects(load, "weights");
+}
+
+void overlays() {
+    Scratch scratch;
+    const auto root = scratch.path / "game", project = scratch.path / "studio", mod = scratch.path / "mod";
+    write(root / key, solid(0));
+    write(project / key, pattern(0));
+    const auto fallback = [&](const Installation& game) {
+        std::set<std::string> warnings;
+        const MaterialMap base(game.require(path));
+        const GroundPaint paint(game, path, base, 24, 40, 5, warnings);
+        expect(paint.used_materials() == 3 && paint.sample(1, 3).first_weight == weight(2, 6) &&
+               paint.sample(24, 40).first_weight == weight(47, 79), "Lost the edited base paint");
+        expect(warnings.size() == 1 && warnings.begin()->contains(key + "1"), "Missing paint fallback diagnostic");
+    };
+    fallback(Installation(root, {project}));
+    write(root / (key + "1"), "obsolete stream");
+    fallback(Installation(root, {project}));
+    write(mod / (key + "1"), pattern(1));
+    fallback(Installation(root, {project, mod}));
+
+    // A complete replacement from one owner is authoritative, even when
+    // its parent directories use different capitalization in the archive.
+    write(project / key, solid(1, 255, 4));
+    const auto level = project / "Data/Hill/Paint.BIN1";
+    write(level, solid(2, 255, 4));
+    const Installation game(root, {mod, project});
+    const MaterialMap base(game.require(path));
+    std::set<std::string> warnings;
+    const GroundPaint paint(game, path, base, 8, 8, 5, warnings);
+    expect(paint.sample(0, 0).first == 2 && paint.used_materials() == 6 && warnings.empty(),
+           "Failed to use matching overlay level or included a zero-weight ID");
+    write(level, solid(2, 0));
+    rejects([&] { GroundPaint invalid(game, path, base, 8, 8, 5, warnings); }, "weights");
+}
+} // namespace
+
+int main() try {
+    levels();
+    malformed();
+    overlays();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

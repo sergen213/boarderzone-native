@@ -1,0 +1,57 @@
+#pragma once
+
+#include "original_graphics.hpp"
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace boarder {
+namespace fs = std::filesystem;
+
+// Keys are normalized game-relative names. Values retain the original spelling.
+std::string resource_key(std::string_view name);
+// The normalized resource config sits one level above the event on ramps and halfpipes.
+std::string course_content_directory(std::string_view config);
+enum class CourseMode { Preview, Downhill, Practice, BigAir, Halfpipe };
+CourseMode course_mode(std::string_view normalized_config);
+class Installation {
+public:
+    explicit Installation(const fs::path& root);
+    Installation(const fs::path& root, const std::vector<fs::path>& overlays);
+    const fs::path& require(std::string_view name) const;
+    const std::map<std::string, fs::path>& files() const { return resources_; }
+private:
+    std::map<std::string, fs::path> resources_;
+};
+
+using TextureFile = std::map<std::string, fs::path>::value_type;
+const TextureFile& texture_file(const Installation& game, std::string_view path, TextureChoice choice = {});
+
+struct Catalog {
+    std::string edition, language;
+    std::vector<std::string> tracks, characters, boards, missing, missing_disc_media;
+    std::uintmax_t bytes = 0;
+};
+std::string game_edition(const Installation& installation);
+Catalog inspect_installation(const Installation& installation);
+void verify_installation(const Installation& installation);
+fs::path default_installation();
+
+// Called from the importing thread. Return false to cancel before publication.
+using Progress = std::function<bool(std::string_view message, std::uintmax_t bytes)>;
+void import_game(const fs::path& source, const fs::path& destination, const Progress& progress,
+                 std::string_view disc_language = {});
+
+struct HeightField {
+    std::uint32_t columns, rows;
+    float spacing;
+    std::vector<float> heights;
+};
+HeightField read_terrain(const Installation& installation, std::string_view resource_config);
+
+int show_launcher(const fs::path& destination, int argc, char** argv);
+} // namespace boarder

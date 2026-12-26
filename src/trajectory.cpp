@@ -1,0 +1,196 @@
+#include "trajectory.hpp"
+#include "save_data.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <glm/matrix.hpp>
+#include <stdexcept>
+#include <nlohmann/json.hpp>
+
+namespace boarder {
+namespace {
+using nlohmann::json;
+struct PoseRequest {
+    std::size_t index;
+    json report;
+};
+struct LoadOptions {
+    bool keep_tags = false;
+    bool with_orientation = false;
+    bool validate_motion = false;
+    bool animations_only = false;
+    std::vector<ReplayAnimation>* animations = nullptr;
+    PoseRequest* pose = nullptr;
+};
+
+Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
+    static_assert(std::endian::native == std::endian::little);
+    const auto length = std::filesystem::file_size(file);
+    auto require = [&](bool condition, const char* message) {
+        if (!condition) throw std::runtime_error(file.string() + ": " + message);
+    };
+    require(length >= 16 && length <= 16 * 1024 * 1024, "invalid trajectory length");
+    std::vector<char> bytes(length);
+    std::ifstream input(file, std::ios::binary);
+    require(bool(input.read(bytes.data(), length)), "truncated trajectory");
+    auto word = [&](std::size_t offset) {
+        std::uint32_t value;
+        std::memcpy(&value, bytes.data() + offset, 4);
+        return value;
+    };
+    auto coordinate = [&](std::size_t offset) {
+        const float value = std::bit_cast<float>(word(offset));
+        require(std::isfinite(value), "non-finite trajectory coordinate");
+        return value;
+    };
+    Trajectory result;
+    if (options.animations) options.animations->clear();
+    if (word(0) == 1) {
+        require(!options.pose && !options.validate_motion && !options.animations_only,
+                "an AI path does not contain replay poses");
+        require(length % 16 == 0, "incomplete AI path record");
+        result.points.reserve(length / 16);
+        if (options.keep_tags) {
+            result.tags.reserve(length / 16);
+            result.parameters.reserve(length / 16);
+        }
+        for (std::size_t offset = 0; offset < length; offset += 16) {
+            const auto tag = word(offset);
+            require(tag >= 1 && tag <= 3, "unknown AI path tag");
+            ++result.path_tags[tag - 1];
+            if (options.keep_tags) {
+                result.tags.push_back(static_cast<std::uint8_t>(tag));
+                result.parameters.push_back(std::bit_cast<float>(word(offset + 12)));
+            }
+            result.points.push_back({coordinate(offset + 4), 0, coordinate(offset + 8)});
+        }
+        return result;
+    }
+    require(length >= 24 && word(0) == 5 && word(12) == 1 && word(20) == 4, "unsupported replay header");
+    const std::size_t samples = word(4), name_bytes = word(8), marker_count = word(16);
+    const std::size_t marker_offset = 24 + name_bytes;
+    const std::size_t sample_offset = marker_offset + marker_count * 4;
+    constexpr std::size_t stride = 109;
+    // The final record is often all zeros, but not always. It isn't part of the declared sample count.
+    require(samples && name_bytes && marker_count <= samples &&
+            sample_offset + (samples + 1) * stride == length, "replay size does not match header");
+    const auto* name = bytes.data() + 24;
+    require(std::memchr(name, 0, name_bytes) == name + name_bytes - 1, "invalid rider name");
+    if (!options.animations_only) result.rider.assign(name, name_bytes - 1);
+    result.markers.reserve(marker_count);
+    for (std::size_t index = 0; index < marker_count; ++index) {
+        const auto marker = word(marker_offset + index * 4);
+        require(marker <= samples && (index == 0 || marker >= result.markers.back()), "invalid replay marker");
+        result.markers.push_back(marker);
+    }
+    auto no_contact = [&](std::size_t offset) {
+        const auto flag = static_cast<std::uint8_t>(bytes[offset + 108]);
+        require(flag <= 1, "invalid recording contact flag");
+        return flag;
+    };
+    if (auto* pose = options.pose) {
+        const auto index = pose->index;
+        require(index < samples, "sample outside this recording");
+        const auto offset = sample_offset + index * stride;
+        const auto animation = decode_replay_animation({bytes.data() + offset, stride});
+        pose->report = {{"rider", result.rider.empty() ? "" : decode_player_text(result.rider)}, {"sample", index}, {"samples", samples},
+                        {"no_contact", bool(no_contact(offset))},
+                        {"position", {coordinate(offset + 44), coordinate(offset + 48), coordinate(offset + 52)}},
+                        {"animation", describe_replay_animation(animation)}};
+        return result;
+    }
+    if (!options.animations_only) result.points.reserve(samples);
+    if (options.with_orientation) result.orientations.reserve(samples);
+    if (options.with_orientation || options.validate_motion) result.no_contact.reserve(samples);
+    if (options.animations) options.animations->reserve(samples);
+    for (std::size_t index = 0; index < samples; ++index) {
+        const auto offset = sample_offset + stride * index;
+        if (options.animations || options.validate_motion) {
+            const auto animation = decode_replay_animation({bytes.data() + offset, stride});
+            if (options.animations) options.animations->push_back(animation);
+        }
+        if (options.animations_only) continue;
+        if (options.validate_motion) coordinate(offset + 104); // recorded cant angle
+        const auto position = offset + 44;
+        result.points.push_back({coordinate(position), coordinate(position + 4), coordinate(position + 8)});
+        if (options.validate_motion) {
+            // At 2^20 a float has already lost 1/8 m precision. Larger
+            // values are unsafe for camera, map and 100 Hz speed arithmetic.
+            const auto& point = result.points.back();
+            constexpr float limit = 1 << 20;
+            require(std::abs(point.x) < limit && std::abs(point.y) < limit && std::abs(point.z) < limit,
+                    "replay position exceeds playback range");
+        }
+        if (options.with_orientation || options.validate_motion) {
+            result.no_contact.push_back(no_contact(offset));
+            glm::mat3 basis;
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    basis[column][row] = coordinate(position + 12 + 4 * (row * 3 + column));
+            const auto products = glm::transpose(basis) * basis;
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    require(std::abs(products[column][row] - (column == row ? 1.f : 0.f)) < 0.01f,
+                            "invalid recording orientation");
+            require(glm::determinant(basis) > 0, "reflected recording orientation");
+            if (options.with_orientation) result.orientations.push_back(basis);
+        }
+    }
+    return result;
+}
+} // namespace
+
+Trajectory read_trajectory_data(const std::filesystem::path& file, bool with_orientation,
+                                std::vector<ReplayAnimation>* animations) {
+    return load(file, {.keep_tags = true, .with_orientation = with_orientation, .animations = animations});
+}
+
+Trajectory read_replay_motion(const std::filesystem::path& file, bool with_orientation,
+                              std::vector<ReplayAnimation>* animations) {
+    return load(file, {.with_orientation = with_orientation, .validate_motion = true, .animations = animations});
+}
+
+std::vector<TrackPoint> read_trajectory(const std::filesystem::path& file) {
+    return load(file).points;
+}
+
+json inspect_replay_pose(const std::filesystem::path& file, std::size_t index) {
+    PoseRequest request{index, {}};
+    load(file, {.pose = &request});
+    return std::move(request.report);
+}
+
+std::vector<ReplayAnimation> read_replay_animations(const std::filesystem::path& file) {
+    std::vector<ReplayAnimation> frames;
+    load(file, {.animations_only = true, .animations = &frames});
+    return frames;
+}
+
+json inspect_trajectory(const std::filesystem::path& file, bool replay_only) {
+    const auto trajectory = replay_only ? read_replay_motion(file) : load(file);
+    const auto& points = trajectory.points;
+    auto coordinates = [](TrackPoint point) { return std::array{point.x, point.y, point.z}; };
+    double length = 0;
+    for (std::size_t index = 1; index < points.size(); ++index) {
+        const auto& previous = points[index - 1];
+        const auto& current = points[index];
+        length += std::hypot(double(current.x) - previous.x, double(current.y) - previous.y,
+                             double(current.z) - previous.z);
+    }
+    json report{{"samples", points.size()}, {"first", coordinates(points.front())},
+                {"last", coordinates(points.back())}, {"length_world_units", length}};
+    if (trajectory.path_tags[0] != 0) {
+        report["format"] = "AI path (XZ only)";
+        report["tag_counts"] = trajectory.path_tags;
+    } else {
+        report["format"] = "Replay 5";
+        report["rider"] = trajectory.rider.empty() ? "" : decode_player_text(trajectory.rider);
+        report["markers"] = trajectory.markers;
+    }
+    return report;
+}
+} // namespace boarder

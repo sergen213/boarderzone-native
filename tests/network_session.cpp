@@ -1,0 +1,146 @@
+#include "network_session.hpp"
+#include "snapshot.hpp"
+#include <chrono>
+#include <iostream>
+#include <thread>
+
+namespace {
+using namespace boarder;
+using namespace std::chrono_literals;
+
+void require(bool ok, const char* reason) {
+    if (!ok) throw std::logic_error(reason);
+}
+
+void until(auto complete) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!complete()) {
+        if (std::chrono::steady_clock::now() >= deadline) throw std::logic_error("Race session stalled");
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
+void rejected(auto work, std::string_view reason) {
+    try { work(); }
+    catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).contains(reason)) return;
+        throw;
+    }
+    throw std::logic_error("Invalid session state accepted");
+}
+
+void run() {
+    Workspace scratch(fs::temp_directory_path() / "network-session");
+    NetworkOptions settings;
+    settings.host = true;
+    settings.port = 0;
+    settings.rider = {"Zoë", "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt"};
+    settings.rules = {"Boarder Zone", "data/levels/village/tracks/easy/resource_config.txt", "day", 3, 2, 400};
+    for (const auto& key : {settings.rider.player, settings.rider.board, settings.rules.course}) {
+        fs::create_directories((scratch.root / key).parent_path());
+        write_new(scratch.root / key, "");
+    }
+    write_new(scratch.root / "boarderzone-edition.txt", "Boarder Zone\n");
+    auto ghost = settings;
+    ghost.rider.player = "data/characters/ghost_1/plrcnf.txt";
+    fs::create_directories((scratch.root / ghost.rider.player).parent_path());
+    write_new(scratch.root / ghost.rider.player, "");
+    const Installation game(scratch.root);
+    rejected([&] { NetworkSession invalid(game, ghost); }, "playable network rider");
+    NetworkSession host(game, settings);
+    settings.host = false;
+    settings.port = host.port();
+    host.ready(true);
+    rejected([&] { host.start(); }, "ready");
+    {
+        NetworkSession duplicate(game, settings);
+        rejected([&] { until([&] { host.poll_lobby(); return duplicate.poll_lobby(); }); }, "name already in use");
+    }
+    settings.rider.name = "Guest";
+    NetworkSession guest(game, settings);
+    const auto pump = [&] { host.poll_lobby(); guest.poll_lobby(); };
+    until([&] { pump(); return !guest.lobby().seats.empty(); });
+    require(guest.lobby().local_lane == 1 && guest.lobby().seats[0].rider.name == "Zoë", "Wrong remote roster");
+    guest.ready(true);
+    until([&] { pump(); return host.can_start() && guest.lobby().seats[1].ready; });
+    guest.ready(false);
+    until([&] { pump(); return !host.can_start() && !guest.lobby().seats[1].ready; });
+    guest.ready(true);
+    settings.rider.name = "Leaving";
+    auto other = std::make_unique<NetworkSession>(game, settings);
+    until([&] { pump(); other->poll_lobby(); return other->lobby().seats.size() == 3; });
+    require(!host.can_start() && !guest.can_start(), "Unready third player did not block start");
+    other->ready(true);
+    until([&] { pump(); other->poll_lobby(); return host.can_start(); });
+    host.start();
+    until([&] { return host.poll_lobby() && guest.poll_lobby() && other->poll_lobby(); });
+    for (unsigned round = 0; round < 2; ++round) {
+        host.loaded(123);
+        guest.loaded(123);
+        if (other) {
+            require(!host.racing(), "Countdown advanced before final load");
+            other->loaded(123);
+        }
+        until([&] { return host.racing() && guest.racing() && (!other || other->racing()); });
+        if (other) {
+            const RiderInput mixed{{.trick = true, .stick = StickAxes{0, 0}}};
+            rejected([&] { host.submit(mixed); }, "Invalid joystick");
+            rejected([&] { guest.submit(mixed); }, "Invalid joystick");
+            const RiderInput center{{.stick = StickAxes{0, 0}}};
+            const RiderInput held{{.cant = true, .jump = true, .stick = StickAxes{-32768, 32767}}, true};
+            const RiderInput leaving{{.stick = StickAxes{32767, -32768}}};
+            host.submit(center);
+            guest.submit(held);
+            other->submit(leaving);
+            for (auto* session : {&host, &guest, other.get()}) {
+                std::optional<FieldTick> frame;
+                until([&] { frame = session->advance(); return frame.has_value(); });
+                require(frame->tick == 0 && !frame->disconnected && frame->inputs[0] == center &&
+                        frame->inputs[1] == held && frame->inputs[2] == leaving, "Joystick samples changed in transit");
+            }
+            other.reset();
+        }
+        host.submit({{.left = true}});
+        require(!host.advance(), "Host predicted a missing guest input");
+        guest.submit({{.trick = true, .jump = true}, true});
+        std::optional<FieldTick> frame;
+        until([&] { frame = host.advance(); return frame.has_value(); });
+        require(frame->disconnected == 4 && frame->inputs[1].recover && frame->inputs[2] == RiderInput{},
+                "Disconnect changed live lane numbering or retained joystick input");
+        until([&] { frame = guest.advance(); return frame.has_value(); });
+        require(frame->tick == (round ? 0u : 1u) && frame->disconnected == 4 &&
+                frame->inputs[0] == RiderInput{{.left = true}} &&
+                frame->inputs[1] == RiderInput{{.trick = true, .jump = true}, true} && frame->inputs[2] == RiderInput{},
+                "Host and guest applied different controls");
+        if (!round) {
+            const RiderInput invalid{{.cant = true, .mouse = MouseAxes{512, 512}}};
+            rejected([&] { host.submit(invalid); }, "Invalid mouse");
+            rejected([&] { guest.submit(invalid); }, "Invalid mouse");
+            const RiderInput near_center{{.mouse = MouseAxes{513, 511}}};
+            const RiderInput edge{{.jump = true, .mouse = MouseAxes{0, MouseAxes::maximum}}, true};
+            host.submit(near_center);
+            guest.submit(edge);
+            for (auto* session : {&host, &guest}) {
+                until([&] { frame = session->advance(); return frame.has_value(); });
+                require(frame->tick == 2 && frame->disconnected == 4 && frame->inputs[0] == near_center &&
+                        frame->inputs[1] == edge && frame->inputs[2] == RiderInput{},
+                        "Mouse counters, buttons or lane assignment changed in transit");
+            }
+            guest.submit({{.right = true}}); // Already queued when everybody finishes early.
+            host.finish(456);
+            guest.finish(456);
+            until([&] { return host.confirmed(); });
+            until([&] { return guest.confirmed(); });
+        } else {
+            host.check(123);
+            guest.check(124);
+            rejected([&] { until([&] { return bool(guest.advance()); }); }, "diverged at tick 1");
+        }
+    }
+}
+} // namespace
+
+int main() {
+    try { run(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

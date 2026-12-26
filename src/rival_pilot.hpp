@@ -1,0 +1,43 @@
+#pragma once
+#include "rival.hpp"
+#include "trajectory.hpp"
+
+namespace boarder {
+struct RecoveryView {
+    glm::vec3 eye{}, forward{0, 0, 1};
+    float depth = 200;
+    bool protects(glm::vec3 rider) const;
+    bool shows_rival(glm::vec3 rider) const;
+    bool in_cone(glm::vec3 rider, float radius = 2.5f) const;
+};
+
+class RivalPilot {
+public:
+    RivalPilot(const Installation& game, std::string_view config, unsigned route);
+    void restart();
+    // G 1012a330: checked after drive, even on a visible blink frame.
+    bool can_collide() const { return cooldown_ == 0; }
+    RivalCommand drive(const HeightField& terrain, const RivalFrame& rider,
+                       std::span<const RivalFrame> others, const RecoveryView& view, std::uint32_t& seed);
+
+private:
+    Trajectory path_;
+    EvasionTuning evasion_;
+    float speed_fudge_, max_bend_, small_deviation_, large_deviation_, slant_, jump_init_;
+    RivalCommand command_;
+    std::size_t cursor_, jump_;
+    unsigned stalls_, cooldown_, blink_phase_;
+    bool trick_chosen_, simplify_next_;
+
+    // G writes two speeds into the path. The cursor never moves backwards,
+    // so only the most recent pair can still be read on this run.
+    struct LearnedSpeeds {
+        std::size_t first;
+        float here, next;
+    } learned_;
+    float parameter(std::size_t index) const;
+    std::size_t next_jump(std::size_t from) const;
+    void recover(const HeightField& terrain, glm::vec3 position);
+    float steer(const HeightField& terrain, const RivalFrame& rider, glm::vec3 aim, glm::vec3 offset);
+};
+} // namespace boarder

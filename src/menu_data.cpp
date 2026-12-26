@@ -1,0 +1,398 @@
+#include "menu_data.hpp"
+#include "world_config.hpp"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <stdexcept>
+
+namespace boarder {
+namespace {
+constexpr auto directory = "supreme/main_menu/main_menu/";
+// SR_UIT 1000e9a3 measures a row by the 'A' glyph on the Frnk plane.
+constexpr double line_height = 32;
+std::ifstream open_menu(const fs::path& file) {
+    if (fs::file_size(file) > 2 * 1024 * 1024) throw std::runtime_error("Menu file too large: " + file.string());
+    std::ifstream input(file);
+    if (!input) throw std::runtime_error("Cannot read menu: " + file.string());
+    return input;
+}
+std::string_view trim(std::string_view line) {
+    const auto begin = line.find_first_not_of(" \t\r\n");
+    if (begin == line.npos) return {};
+    return line.substr(begin, line.find_last_not_of(" \t\r\n") - begin + 1);
+}
+// Outer page records contain a Null_Render bounding box in a different,
+// unbalanced dialect. Only the inner property and mesh records are settings.
+Settings fields(std::ifstream& input, const fs::path& file) {
+    std::string source;
+    for (std::string line; std::getline(input, line);) {
+        if (trim(line) == "};") return parse_settings(file, source);
+        source += line;
+        source += '\n';
+    }
+    throw std::runtime_error("Truncated menu record: " + file.string());
+}
+std::string label(const MenuStrings& strings, const std::string& id) {
+    if (id.empty()) return {};
+    auto entry = strings.find(id);
+    if (entry == strings.end()) throw std::runtime_error("Missing menu text: " + id);
+    return entry->second;
+}
+} // namespace
+
+MenuStrings menu_strings(const Installation& game) {
+    auto input = open_menu(game.require(std::string(directory) + "english/menu_strings.txt"));
+    MenuStrings strings;
+    for (std::string line; std::getline(input, line);) {
+        auto source = trim(line);
+        const auto begin = source.find('{'), end = source.rfind('}');
+        if (begin == source.npos || end == source.npos || begin >= end || source.starts_with("//")) continue;
+        strings.emplace(trim(source.substr(0, begin)), source.substr(begin + 1, end - begin - 1));
+    }
+    return strings;
+}
+
+MenuPage menu_page(const Installation& game, const MenuStrings& strings, std::string_view id) {
+    const auto& file = game.require(std::string(directory) + std::string(id) + ".txt");
+    auto input = open_menu(file);
+    MenuPage page;
+    std::string line;
+    auto expect = [&](std::string_view record) {
+        if (!std::getline(input, line) || trim(line) != record)
+            throw std::runtime_error("Expected " + std::string(record) + " in " + file.string());
+    };
+    expect("Main_Menu_Page {");
+    expect("Main_Menu_Page {");
+    const auto header = fields(input, file);
+    if (text(header, "name") != id || resource_key(text(header, "background_template")) != "mainmenu_black")
+        throw std::runtime_error("Unsupported menu template: " + file.string());
+    page.title = label(strings, text(header, "title_id"));
+    page.subtitle = label(strings, text(header, "subtitle_id", ""));
+    while (std::getline(input, line)) {
+        if (trim(line) != "Menu_Button {") continue;
+        expect("Menu_Button {");
+        const auto button = fields(input, file);
+        expect("Sr_Mesh_Plane_Render {");
+        const auto mesh = fields(input, file);
+        expect("};");
+        const auto action = text(button, "name");
+        const auto point = vector3(button, "location");
+        if (page.buttons.size() == 128 || point.x < 0 || point.x >= 1024 || point.y < 0 || point.y >= 768)
+            throw std::runtime_error("Invalid menu layout: " + file.string());
+        page.buttons.push_back({action, resource_key(text(mesh, "name")), label(strings, action), {point.x, point.y}});
+    }
+    std::ranges::stable_sort(page.buttons, {}, [](const MenuButton& button) { return button.position.y; });
+    if (std::ranges::none_of(page.buttons, [](const auto& button) { return button.action != "ID_DUMMY"; }))
+        throw std::runtime_error("No selectable controls: " + file.string());
+    return page;
+}
+
+bool MenuSelectionControl::selectable() const {
+    return kind == "Menu_Button" || kind == "Menu_Radio_Button" || kind == "Track_Radio_Button" ||
+           kind == "Menu_Check_Box" || kind == "Prev_Next_Button" || kind == "Menu_Text_Field" ||
+           kind == "Menu_Selection_List";
+}
+
+MenuListRows MenuSelectionControl::list_rows(int plate_height) const {
+    const double step = line_height * (1 + double(line_gap.y));
+    if (kind != "Menu_Selection_List" || (item_type != "Player" && item_type != "Joined Net Player" &&
+        item_type != "Netgame" && item_type != "Server") || max_visible < 1 || step <= 0 || plate_height < line_height)
+        throw std::runtime_error("Invalid menu list: " + id);
+    // The network pickers request 15 rows on a 416-unit List_Plain.
+    // Only page through complete glyphs, including the last hit target.
+    const double fits = 1 + std::floor((plate_height - line_height) / step);
+    return {line_height * line_gap.x, step, int(std::min(double(max_visible), fits))};
+}
+
+void MenuListRows::select(int current, int count) {
+    selected = count > 0 ? std::clamp(current, 0, count - 1) : -1;
+    // Main_Menu 10015786 rebuilds the page containing the selected item.
+    first = selected < 0 ? 0 : selected / capacity * capacity;
+    visible = std::min(capacity, count - first);
+}
+
+int MenuListRows::hit(double y) const {
+    // UIT 100108b0 tests vertical spans in file order. Negative gaps can
+    // overlap, so the earlier line wins the shared part of two spans.
+    for (int row = 0; row < visible; ++row) {
+        const double top = row * step_y;
+        if (y < top) break;
+        if (y <= top + line_height) return first + row;
+    }
+    return -1;
+}
+
+std::string MenuSelectionControl::track_texture(bool down, std::string_view active_environment) const {
+    if (kind != "Track_Radio_Button") return {};
+    // The Hall of Fame leaves its trick venues blank to follow the environment
+    // group. Standalone ramp and halfpipe selectors specify fixed venues.
+    std::string_view venue = environment;
+    if (!active_environment.empty() && (type == "Tracks" || venue.empty())) venue = active_environment;
+    if (venue.empty()) return {};
+    std::string path = "data/levels/";
+    path.append(venue).append("/").append(type).append("/").append(level);
+    path += down ? "/menu_texture_down.tga" : "/menu_texture_normal.tga";
+    return resource_key(path);
+}
+
+MenuSelectionPage menu_selection_page(const Installation& game, const MenuStrings& strings, std::string_view id) {
+    const auto& file = game.require(std::string(directory) + std::string(id) + ".txt");
+    auto input = open_menu(file);
+    std::string line;
+    auto next = [&]() -> std::string_view {
+        while (std::getline(input, line)) {
+            const auto record = trim(line);
+            if (!record.empty() && !record.starts_with("//")) return record;
+        }
+        return {};
+    };
+    auto expect = [&](std::string_view record) {
+        if (next() != record) throw std::runtime_error("Expected " + std::string(record) + " in " + file.string());
+    };
+    auto null_render = [&]() {
+        // The box closes the render record on its own line, unlike a mesh.
+        const auto box = next();
+        if (!box.starts_with("{{") || !box.ends_with("}}};"))
+            throw std::runtime_error("Invalid menu bounds: " + file.string());
+    };
+    auto mesh = [&]() {
+        const auto name = resource_key(text(fields(input, file), "name"));
+        if (name.empty()) throw std::runtime_error("Unnamed menu mesh: " + file.string());
+        return name;
+    };
+
+    const bool dialog = id == "ID_ARE_YOU_SURE_DIALOG" || id == "ID_SAVE_ATTACK_PLR_DIALOG";
+    const bool overlay = id == "ID_IN_GAME_RESULTS";
+    const bool network_results = id == "ID_MULTIPLAYER_NETWORK_RACE_RESULTS" ||
+                                 id == "ID_MULTIPLAYER_NETWORK_RACE_TOTAL_RESULTS";
+    const bool race_picker = id == "ID_MULTIPLAYER_NETWORK_RACE_CHOOSE_RACE_TO_JOIN";
+    const auto record_type = dialog ? "Menu_Dialog {" : "Main_Menu_Page {";
+    expect(record_type);
+    expect(record_type);
+    const auto header = fields(input, file);
+    if (text(header, "name") != id) throw std::runtime_error("Wrong menu page: " + file.string());
+    MenuSelectionPage page;
+    if (dialog) {
+        const auto origin = vector3(header, "location");
+        if (origin.x < 0 || origin.x >= 1024 || origin.y < 0 || origin.y >= 768)
+            throw std::runtime_error("Invalid dialog location: " + file.string());
+        page.position = {origin.x, origin.y};
+        expect("Sr_Mesh_Plane_Render {");
+        page.mesh = mesh();
+    } else {
+        // Network result pages carry real buttons but may omit the entire
+        // title/background binding, or supply explicit empty strings.
+        const auto background = overlay || network_results ? text(header, "background_template", "")
+                                                           : text(header, "background_template");
+        if (!background.empty()) page.background_template = resource_key(background);
+        page.title_id = network_results ? text(header, "title_id", "") : text(header, "title_id");
+        page.subtitle_id = text(header, "subtitle_id", "");
+        page.title = label(strings, page.title_id);
+        // The standalone daytime page names an untranslated subtitle in both editions.
+        if (auto found = strings.find(page.subtitle_id); found != strings.end()) page.subtitle = found->second;
+        expect("Null_Render {");
+        null_render();
+    }
+    expect("};");
+
+    for (auto record = next(); !record.empty(); record = next()) {
+        // The in-game standings are drawn over the race, not a selectable
+        // page. Both editions close the outer container after the table.
+        if (overlay && record == "};" && next().empty()) break;
+        if (!record.ends_with(" {") || page.controls.size() == 128)
+            throw std::runtime_error("Invalid selector record: " + file.string());
+        auto& control = page.controls.emplace_back();
+        control.kind = record.substr(0, record.size() - 2);
+        expect(control.kind + " {");
+        const auto data = fields(input, file);
+        control.id = text(data, "name");
+        const auto point = vector3(data, "location");
+        if (point.x < 0 || point.x >= 1024 || point.y < 0 || point.y >= 768)
+            throw std::runtime_error("Invalid menu layout: " + file.string());
+        control.position = {point.x, point.y};
+
+        // Editor labels can contain stale translations and undefined-ID messages.
+        // Preview captions and ghost cells instead get their text from game state.
+        const auto& kind = control.kind;
+        if (kind == "Text_Shower") {
+            if (auto found = strings.find(control.id); found != strings.end()) control.label = found->second;
+            control.scale = number(data, "scale");
+            control.width = number(data, "width");
+            // The earlier race picker predates the caption edge vectors.
+            control.left_edge = race_picker ? vector3(data, "left_edge", {}) : vector3(data, "left_edge");
+            control.right_edge = race_picker ? vector3(data, "right_edge", {}) : vector3(data, "right_edge");
+        } else if (kind == "Keyboard_Configurer") {
+            // Unlike a radio button these are adjacent planes, each with its own focus state.
+            control.mesh = resource_key(text(data, "name_mesh"));
+            control.plate_mesh = resource_key(text(data, "code_mesh"));
+            control.line_gap = vector3(data, "gap");
+            if (control.mesh.empty() || control.plate_mesh.empty())
+                throw std::runtime_error("Missing keyboard row mesh: " + file.string());
+            expect("Null_Render {");
+            null_render();
+            expect("};");
+            continue;
+        } else if (kind == "Menu_Text_Field") {
+            // Character pages supply the current player's name at runtime.
+            if (auto found = strings.find(control.id); found != strings.end()) control.label = found->second;
+        } else if (kind == "Menu_Results_Shower" || kind == "Menu_Selection_List") {
+            const bool list = kind == "Menu_Selection_List";
+            if (list && (race_picker || id == "ID_MULTIPLAYER_NETWORK_RACE_START_GAME"))
+                control.line_gap = vector3(data, "item_gap", {});
+            else
+                control.line_gap = vector3(data, list ? "item_gap" : "line_gap");
+            if (list) {
+                control.item_type = text(data, "item_type");
+                if (control.item_type.empty() || control.line_gap.y <= -1)
+                    throw std::runtime_error("Invalid selection list: " + file.string());
+            }
+            const auto visible = number(data, list ? "visible_items" : "max_visible");
+            if (visible < 1 || visible != std::trunc(visible) || double(visible) > std::numeric_limits<int>::max())
+                throw std::runtime_error("Invalid visible row count: " + file.string());
+            control.max_visible = static_cast<int>(visible);
+        } else if (kind == "Character_Shower") {
+            control.orientation = vector3(data, "orientation");
+            control.rot_speed = vector3(data, "rot_speed");
+            control.offset = vector3(data, "offset");
+            control.bone_speed = number(data, "bone_speed");
+        } else if (kind == "Board_Shower") {
+            // Main_Menu 1002a511 overwrites these after parsing.
+            for (const auto* key : {"ring_radius", "ring_center_z_offset", "ring_x_rot", "ring_rotation_speed"})
+                if (const auto* field = find_setting(data, key)) number(*field);
+        } else if (kind == "Prev_Next_Button") {
+            control.item_type = text(data, "item_type");
+            const auto direction = number(data, "direction");
+            if (direction != 0 && direction != 1)
+                throw std::runtime_error("Invalid menu direction: " + file.string());
+            control.direction = static_cast<int>(direction);
+        } else if (kind != "Board_Logo") {
+            if (!control.selectable() && kind != "Quality_Bar")
+                throw std::runtime_error("Unsupported selector control: " + kind);
+            control.label = label(strings, control.id);
+            if (kind == "Quality_Bar") control.property = text(data, "property");
+            if (kind == "Menu_Radio_Button" || kind == "Track_Radio_Button") control.group = text(data, "group");
+            if (kind == "Track_Radio_Button") {
+                control.environment = text(data, "environment");
+                control.type = text(data, "type");
+                control.level = text(data, "level");
+            }
+        }
+
+        constexpr auto plane = "Sr_Mesh_Plane_Render {";
+        if (kind == "Track_Radio_Button") {
+            expect(plane);
+            control.plate_mesh = mesh();
+        }
+        if (kind == "Track_Radio_Button" || kind == "Menu_Radio_Button" || kind == "Menu_Check_Box") {
+            expect(plane);
+            control.selected_mesh = mesh();
+        }
+        const auto render = next();
+        if (render == plane) control.mesh = mesh();
+        else if (render == "Null_Render {" &&
+                 (kind == "Text_Shower" || kind == "Menu_Results_Shower" ||
+                  kind == "Character_Shower" || kind == "Board_Shower"))
+            null_render();
+        else throw std::runtime_error("Invalid selector render: " + file.string());
+        expect("};");
+    }
+    if (overlay) {
+        if (page.controls.size() != 1 || page.controls.front().kind != "Menu_Results_Shower")
+            throw std::runtime_error("Expected in-game results table: " + file.string());
+    } else if (std::ranges::none_of(page.controls, &MenuSelectionControl::selectable)) {
+        throw std::runtime_error("No selectable controls: " + file.string());
+    }
+    return page;
+}
+
+std::vector<std::string> menu_sequence(const Installation& game, std::string_view action) {
+    const auto& file = game.require(std::string(directory) + "sequences/" + std::string(action) + ".txt");
+    auto input = open_menu(file);
+    std::vector<std::string> steps;
+    char token;
+    if (input >> token && token == '{') {
+        do {
+            std::string id;
+            if ((input >> std::ws).peek() != '"' || !(input >> std::quoted(id)) || !id.starts_with("ID_") ||
+                steps.size() == 128 || !(input >> token)) break;
+            steps.push_back(std::move(id));
+            if (token == '}' && (input >> std::ws).eof()) return steps;
+        } while (token == ',');
+    }
+    throw std::runtime_error("Malformed menu sequence: " + file.string());
+}
+
+namespace {
+// The launcher draws translations only. Inspection can count general
+// transforms and lights without flattening a 3D scene to a menu.
+VueSummary read_vue(const fs::path& file, std::vector<MenuFrame>* timeline) {
+    auto input = open_menu(file);
+    VueSummary summary;
+    MenuFrame frame;
+    std::string command;
+    unsigned version;
+    auto scalar = [&] {
+        float value;
+        if (!(input >> value) || !std::isfinite(value) || std::abs(value) > 100000)
+            throw std::runtime_error("Invalid VUE coordinate: " + file.string());
+        return value;
+    };
+    input >> command;
+    if (!timeline && command == "camera") {
+        // Data/Main_Menu/Old/camera.vue is a camera record with no frame or version.
+        for (int i = 0; i < 8; ++i) scalar();
+        if (input >> command) throw std::runtime_error("Trailing standalone camera data");
+        summary.cameras = 1;
+        return summary;
+    }
+    if (command != "VERSION" || !(input >> version) || version != 202)
+        throw std::runtime_error("Expected a VUE 202 template: " + file.string());
+    while (input >> command) {
+        if (command == "frame") {
+            unsigned index;
+            if (!(input >> index) || index >= 4096) throw std::runtime_error("Invalid VUE frame index");
+            if (!summary.frames && !timeline) summary.first_frame = index;
+            if (index != summary.first_frame + summary.frames)
+                throw std::runtime_error("Expected consecutive VUE frames");
+            if (timeline && summary.frames) timeline->push_back(std::move(frame));
+            frame.clear();
+            ++summary.frames;
+        } else if (command == "transform" && summary.frames) {
+            std::string mesh;
+            if (!(input >> std::quoted(mesh)) || frame.size() >= 128) throw std::runtime_error("Invalid VUE mesh");
+            for (int i = 0; i < 9; ++i)
+                if (scalar() != (i % 4 == 0 ? 1.f : 0.f) && timeline)
+                    throw std::runtime_error("Expected a translation-only menu template");
+            const float x = scalar();
+            scalar(); // depth, drawn in layer order
+            const float y = -scalar();
+            if (!frame.try_emplace(resource_key(mesh), x, y).second) throw std::runtime_error("Duplicate VUE mesh");
+            ++summary.transforms;
+        } else if (command == "camera" && summary.frames) {
+            for (int i = 0; i < 8; ++i) scalar();
+            ++summary.cameras;
+        } else if (!timeline && command == "light" && summary.frames) {
+            std::string name;
+            if (!(input >> std::quoted(name)) || name.empty()) throw std::runtime_error("Invalid VUE light");
+            for (int i = 0; i < 6; ++i) scalar();
+            ++summary.lights;
+        } else throw std::runtime_error("Unsupported VUE command: " + command);
+    }
+    if (!summary.frames) throw std::runtime_error("Empty VUE template");
+    if (timeline) timeline->push_back(std::move(frame));
+    return summary;
+}
+} // namespace
+
+std::vector<MenuFrame> menu_timeline(const fs::path& file) {
+    std::vector<MenuFrame> frames;
+    read_vue(file, &frames);
+    return frames;
+}
+
+VueSummary inspect_vue(const fs::path& file) {
+    return read_vue(file, nullptr);
+}
+} // namespace boarder

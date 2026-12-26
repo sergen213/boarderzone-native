@@ -1,0 +1,106 @@
+#include "downhill.hpp"
+#include "rider_config.hpp"
+#include "halfpipe.hpp"
+#include "trick_tracker.hpp"
+
+namespace boarder {
+DownhillSettings read_downhill_settings(const RiderConfig& config, const BoardConfig& board) {
+    return {read_ride_force_tuning(config), board.friction, read_ride_impulse_tuning(config, board.speed_scale),
+            read_ride_finish_tuning(config), read_ride_control_tuning(config)};
+}
+
+DownhillState start_downhill(const HeightField& terrain, const RideStart& start) {
+    const auto p = start.body.position;
+    RideFinish motion{};
+    motion.speed = start.speed;
+    motion.no_contact = start.no_contact;
+    motion.clearance = float(ride_surface_height(terrain, p.x, p.z) - p.y);
+    motion.previous_clearance = motion.clearance;
+    return {start.body, start.velocity, start.inertia, motion, {}};
+}
+
+DownhillResult step_downhill(DownhillState& state, const DownhillSettings& settings, const RideSurface& surface,
+                             const RideInputState& keys, const RideAnimation& animation,
+                             const RideIntersections& intersections) {
+    auto& body = state.body;
+    auto& velocity = state.velocity;
+    const auto& terrain = surface.terrain();
+    const auto material = surface.sample(body.position.x, body.position.z);
+    const float mass = settings.forces.mass;
+    const bool airborne = state.motion.no_contact;
+    const float speed = state.motion.speed;
+    const auto input = ride_controls(settings.controls, keys, speed, animation.entry_state);
+    const auto& event = intersections.event;
+    GroundControls controls{animation.falling, input.squatting, animation.state, animation.first_offset,
+                            animation.second_offset, input.steering, input.cant_angle, event.pipe != nullptr,
+                            animation.direction_scale};
+    const bool push = animation.entry_state == 10 && release_ride_push(animation.state_seconds, animation.animation_state);
+    const auto& heights = animation.heights;
+    const glm::vec3 tip{0, heights[animation.reversed ? 2 : 1], animation.reversed ? -.42f : .42f};
+    const RideImpulseInputs action{speed, airborne, animation.reversed, push, material.blended.player_fall, tip,
+                                   animation.pending_state, keys.cant, animation.pitch};
+    auto reaction = prepare_ride_impulses(body, velocity, state.targets, settings.impulse, settings.forces,
+                                          controls, action, event.pipe);
+
+    GroundForces drag;
+    if (airborne) drag.resistance = ride_air_resistance(settings.forces, velocity.linear, controls.falling);
+    else drag = ride_ground_forces(settings.forces, settings.board, material.blended, controls,
+                                   body.rotation, velocity.linear, speed);
+    std::array<glm::vec3, 3> forces;
+    forces[0] = drag.resistance;
+    if (drag.direction) forces[1] = *drag.direction;
+    const unsigned count = drag.direction ? 3 : 2;
+    forces[count - 1] = gravity_force(mass);
+    const std::span<const glm::vec3> applied(forces.data(), count);
+    RideBody previous = body;
+    float seconds = .01f;
+    velocity = integrate_body(body, applied, seconds);
+    limit_ride_angular_momentum(body, mass);
+    std::optional<SweepImpact> impact;
+    auto* scene = intersections.scene;
+    std::optional<SweepHit> computed;
+    if (scene) {
+        const auto shape = ride_hull(body, scene->board);
+        computed = sweep_ride_objects(previous, scene->previous_shape, body, shape, velocity.linear, scene->objects);
+        scene->previous_shape = shape;
+    }
+    const auto* hit = scene ? (computed ? &*computed : nullptr) : first_sweep_hit(velocity.linear, intersections.solids);
+    if (hit) {
+        impact = sweep_impact(body, velocity.linear, *hit, mass);
+        if (auto fall = rate_ride_impact(impact->local_velocity_change, settings.impulse, controls,
+                                         animation.reversed, reaction ? 2 : animation.pending_state)) reaction = fall;
+        seconds = reintegrate_sweep(body, velocity, previous, *hit, impact->impulse, controls, applied, mass).seconds;
+    }
+    const auto scenery = scene ? ride_object_contacts(body, heights, scene->objects) : intersections.scenery;
+    const auto contact = evaluate_board_contact(terrain, body, heights, velocity.linear, scenery);
+    // G 1009a0d2 and 1009aca9: signal a fall even in the air. Landing
+    // observes the incoming basis and direction before momentum reduction.
+    if (event.tricks && (controls.falling || contact.probes[3].corrected)) event.tricks->fall();
+    if (airborne && !contact.no_contact) {
+        if (event.pipe) event.pipe->landed();
+        if (event.tricks) event.tricks->landing(forward_projection(body.rotation, travel_direction(velocity.linear)));
+    }
+    const auto target = event.pipe ? event.pipe->balance_target(animation.balance_target) : animation.balance_target;
+    const ContactResponseInputs response_input{state.inertia, mass, material.blended.friction_factor, animation.suppress_drag,
+                                               target, heights, airborne, seconds};
+    const auto response = apply_contact_response(body, velocity, previous, contact, terrain, response_input, controls);
+    // G 1009b28d: keep a shift if the mesh still overlaps. A clear query
+    // rolls it back and halves it. Only clear queries count toward five.
+    if (scene) {
+        separate_ride_objects(body, previous.position, scene->previous_shape, scene->objects, terrain);
+        // A sweep may have replaced the tick's initial basis at the impact.
+        scene->previous_rotation = previous.rotation;
+    } else if (!intersections.retry_overlaps.empty()) {
+        auto shift = intersections.separation_normal * .2f;
+        for (bool overlaps : intersections.retry_overlaps) {
+            if (overlaps) {
+                body.position += shift;
+                previous.position += shift;
+            } else shift *= .5f;
+        }
+    }
+    finish_ride(body, velocity, previous.position, state.motion, terrain, contact, settings.finish, animation.jump, event);
+    return {contact, response, previous.position, reaction, impact, seconds, push,
+            controls.falling || response.started_fall, input, scenery, hit ? hit->collision_sound : RideSoundEvent{}};
+}
+} // namespace boarder

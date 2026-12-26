@@ -1,0 +1,63 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace boarder {
+class Installation;
+
+// In the order used by CareerPlayer::standings.
+enum class Discipline { Downhill, BigAir, Halfpipe };
+
+struct ClubStanding {
+    int points = 0, club = 1;
+    bool operator==(const ClubStanding&) const = default;
+};
+struct CareerPlayer {
+    std::string name, character, board;
+    std::array<ClubStanding, 3> standings{}; // championship, ramp, halfpipe
+    float rating = 0; // only CPU ratings are saved
+    bool operator==(const CareerPlayer&) const = default;
+};
+struct Career {
+    CareerPlayer human;
+    std::vector<CareerPlayer> opponents;
+    // Championship races, original extra counter at +50, ramp events, pipe events.
+    std::array<std::uint32_t, 4> completed{};
+    bool operator==(const Career&) const = default;
+};
+
+// The front end draws from a single 15-bit stream, including skipped events.
+inline unsigned career_random(std::uint32_t& seed) {
+    seed = seed * 214013u + 2531011u;
+    return (seed >> 16) & 32767u;
+}
+
+Career create_career(const Installation& game, std::string name, std::string character,
+                     std::string board, std::uint32_t& seed);
+Career read_career(const std::filesystem::path& file);
+std::string encode_career(const Career& career);
+std::string encode_player_index(const std::vector<std::pair<int, std::string>>& slots);
+
+// Opponent indices; the human occupies the index just past the last opponent.
+std::vector<std::size_t> race_grid(const Career& career, Discipline discipline = Discipline::Downhill);
+// Runtime club tables, separate from the roster in a 005 save. Each nonempty
+// table contains all rider IDs in club order, retaining the previous order on ties.
+struct StandingOrder {
+    std::array<std::vector<std::size_t>, 3> disciplines;
+    bool operator==(const StandingOrder&) const = default;
+};
+std::vector<std::size_t> club_ranking(const Career& career, Discipline discipline, const StandingOrder& standings);
+struct RoundResult {
+    int place = 0, points = 0, standing = 0, previous_club = 0;
+    bool ceremony = false;
+    struct ClubEntry { std::string name; int points; };
+    std::vector<ClubEntry> ranking;
+};
+RoundResult award_race(Career& career, std::span<const std::size_t> finish_order, std::uint32_t& seed,
+                       StandingOrder& standings, Discipline discipline = Discipline::Downhill);
+} // namespace boarder

@@ -1,0 +1,679 @@
+#include "ride_objects.hpp"
+#include "fence_layout.hpp"
+#include "career.hpp"
+#include "model_axes.hpp"
+#include "ride_forces.hpp"
+#include "ride_legs.hpp"
+#include "surrender/hx.hpp"
+#include "world_config.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace boarder {
+namespace {
+using glm::vec3;
+using glm::dvec3;
+
+double dot_zyx(dvec3 a, dvec3 b) {
+    return a.z * b.z + a.y * b.y + a.x * b.x;
+}
+
+// HTL 100058f0. The second and third rows sum X and Z first. The same
+// operation on the transpose takes world-space points into object space.
+vec3 rotate(const RideBasis& m, dvec3 p, bool transpose = false) {
+    const int row = transpose ? 1 : 3, col = transpose ? 3 : 1;
+    return {float(m[col * 2] * p.z + m[col] * p.y + m[0] * p.x),
+            float(m[row + col * 2] * p.z + m[row] * p.x + m[4] * p.y),
+            float(m[8] * p.z + m[row * 2] * p.x + m[row * 2 + col] * p.y)};
+}
+
+// HTL 100021d0 adds the translation before rounding the row result.
+vec3 transform_point(const RideBasis& m, dvec3 p, vec3 origin) {
+    for (int k = 0; k < 3; ++k) {
+        const auto* row = &m[3 * k];
+        origin[k] = float(row[0] * p.x + row[1] * p.y + row[2] * p.z + origin[k]);
+    }
+    return origin;
+}
+
+struct Segment {
+    vec3 start, end;
+    float squared = std::numeric_limits<float>::max();
+    vec3 normal{};
+    bool odd = false;
+};
+
+// HTL 10002240 takes the differences in registers, storing only the cross.
+vec3 cross_at(vec3 origin, vec3 a, vec3 b) {
+    return vec3(glm::cross(dvec3(a) - dvec3(origin), dvec3(b) - dvec3(origin)));
+}
+
+// G 1011ae00 (non-3DNow path). Both endpoints and all three edges are
+// inclusive. Adjacent triangles can both count, changing intersection parity.
+bool triangle_hit(const Segment& ray, const RideTriangle& face, vec3 normal, float plane, vec3& point) {
+    const dvec3 delta = dvec3(ray.end) - dvec3(ray.start);
+    const double along = dot_zyx(delta, normal);
+    if (along == 0) return false;
+    const float denominator = float(along);
+    const float offset = float(plane - dot_zyx(ray.start, normal));
+    if (denominator > 0 ? (offset < 0 || offset > denominator) : (offset > 0 || offset < denominator)) return false;
+    const float t = offset / denominator;
+    point = ray.start + vec3(delta * double(t));
+    const vec3 edge = cross_at(face[0], face[1], point);
+    return dot_zyx(edge, cross_at(face[1], face[2], point)) >= 0 &&
+           dot_zyx(edge, cross_at(face[2], face[0], point)) >= 0;
+}
+
+void intersect(Segment& ray, const RideTriangle& face, vec3 normal, float plane) {
+    vec3 point;
+    if (!triangle_hit(ray, face, normal, plane, point)) return;
+
+    // G 10002f4d. Count every crossing, including ties, but keep the first
+    // normal at the nearest strictly smaller (unrounded) squared distance.
+    ray.odd = !ray.odd;
+    const dvec3 separation = dvec3(point) - dvec3(ray.start);
+    const double squared = dot_zyx(separation, separation);
+    if (squared < ray.squared) {
+        ray.squared = float(squared);
+        ray.normal = normal;
+    }
+}
+
+struct Probe {
+    vec3 local, direction;
+};
+
+// G 1009cca3–1009cd69. Cast back through the body origin, not along
+// the terrain normal. With zero displacement there is no crossing.
+std::array<Probe, 3> make_probes(const BoardProbeHeights& heights) {
+    constexpr std::array longitudinal{0.f, .42f, -.42f};
+    std::array<Probe, 3> probes;
+    for (unsigned i = 0; i < probes.size(); ++i) {
+        const vec3 local{0, heights[i], longitudinal[i]};
+        const float squared = float(dot_zyx(local, local));
+        probes[i] = {local, squared == 0 ? vec3(0) : vec3(-dvec3(local) * ride_inverse_root(squared))};
+    }
+    return probes;
+}
+
+void query_object(const RideBody& body, const std::array<Probe, 3>& probes, const RideObject& object,
+                  std::array<SceneryContact, 4>& contacts) {
+    // G 1009ce03, 10003570, 100039d0. Translation precedes rotation into
+    // the object's frame; each operation ends with a float store.
+    const float length = float(2.0 * object.radius + 3.1f);
+    const float inverse_scale = 1.f / object.scale;
+    const vec3 relative = body.position - object.origin;
+    std::array<Segment, 3> rays;
+    for (unsigned i = 0; i < rays.size(); ++i) {
+        const vec3 direction = rotate(body.rotation, probes[i].direction * length);
+        const vec3 position = transform_point(body.rotation, probes[i].local, relative);
+        auto& ray = rays[i];
+        ray.start = rotate(object.rotation, position, true) * inverse_scale;
+        ray.end = ray.start + rotate(object.rotation, direction, true) * inverse_scale;
+    }
+    for (const auto& face : object.triangles) {
+        const vec3 normal = cross_at(face[0], face[1], face[2]);
+        const float plane = float(dot_zyx(face[0], normal));
+        for (auto& ray : rays) intersect(ray, face, normal, plane);
+    }
+    // G 10003c2e checks slot zero even when processing a tip.
+    // The depth remains in mesh units. G 1009d359 takes the minimum over
+    // objects, before terrain selection or normal normalization.
+    const bool convert = rays[0].squared > 0;
+    for (unsigned i = 0; i < rays.size(); ++i) {
+        auto& ray = rays[i];
+        if (!ray.odd) continue;
+        float depth = ray.squared;
+        if (convert) depth = float(depth * ride_inverse_root(depth));
+        if (depth < contacts[i].depth) contacts[i] = {depth, rotate(object.rotation, ray.normal)};
+    }
+}
+
+vec3 object_point(const RideBody& body, vec3 point, const RideObject& object) {
+    const auto relative = transform_point(body.rotation, point, body.position - object.origin);
+    return rotate(object.rotation, relative, true) * (1.f / object.scale);
+}
+
+// G 10002210 / 100023a0: perpendicular distance inside the triangle,
+// otherwise the nearest point on any of its three closed edges.
+float squared_distance(vec3 center, const RideTriangle& face, vec3 normal) {
+    const double area = dot_zyx(normal, normal);
+    double closest = std::numeric_limits<float>::max();
+    bool inside = area > 0;
+    for (int i = 0; i < 3; ++i) {
+        const dvec3 delta = center - face[i], edge = face[(i + 1) % 3] - face[i];
+        const double length = dot_zyx(edge, edge);
+        if (length == 0) continue;
+        inside &= dot_zyx(glm::cross(edge, delta), normal) >= 0;
+        const auto to_edge = delta - edge * std::clamp(dot_zyx(delta, edge) / length, 0., 1.);
+        closest = std::min(closest, dot_zyx(to_edge, to_edge));
+    }
+    if (!inside) return float(closest);
+    const double distance = dot_zyx(center, normal) - float(dot_zyx(face[0], normal));
+    return float(distance * distance / area);
+}
+
+vec3 closest_normal(const RideObject& object, vec3 center, const HeightField& terrain) {
+    float nearest = std::numeric_limits<float>::max();
+    vec3 sum(0);
+    for (const auto& face : object.triangles) {
+        const auto normal = cross_at(face[0], face[1], face[2]);
+        const float distance = squared_distance(center, face, normal);
+        const double difference = double(distance) - nearest;
+        const bool tied = difference * difference < .0001f;
+        if (!tied && distance >= nearest) continue;
+        // G 10003238 / 10003338 excludes faces entirely buried in snow.
+        if (std::ranges::none_of(face, [&](vec3 point) {
+            const auto world = transform_point(object.rotation, point, object.origin);
+            return ride_surface_height(terrain, world.x, world.z) > world.y;
+        })) continue;
+        if (!tied) {
+            nearest = distance;
+            sum = normal;
+        } else sum += normal;
+    }
+    const auto direction = rotate(object.rotation, sum);
+    const auto length = float(dot_zyx(direction, direction));
+    return length > 0 ? vec3(dvec3(direction) * ride_inverse_root(length)) : vec3(0);
+}
+
+bool overlaps_hull(const RideBody& body, const RideHull& shape, const RideObject& object, vec3& center) {
+    // G 1009c7c0: a slightly oblique ray avoids parallel vertical walls.
+    const double reach = 2. * object.radius + 3.1f;
+    const auto local = rotate(body.rotation, vec3(float(.01f * reach), float(reach), float(.02f * reach)), true);
+    const auto step = rotate(object.rotation, rotate(body.rotation, local), true) * (1.f / object.scale);
+    std::array<Segment, 8> rays;
+    center = vec3(0);
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        rays[i].start = object_point(body, shape[i], object);
+        rays[i].end = rays[i].start + step;
+        center += rays[i].start;
+    }
+    center *= .125f;
+    for (const auto& face : object.triangles) {
+        const auto normal = cross_at(face[0], face[1], face[2]);
+        const float plane = float(dot_zyx(face[0], normal));
+        for (auto& ray : rays) {
+            vec3 point;
+            if (triangle_hit(ray, face, normal, plane, point)) ray.odd = !ray.odd;
+        }
+    }
+    return std::ranges::any_of(rays, &Segment::odd);
+}
+
+bool overlaps_objects(const RideBody& body, const RideHull& shape, std::span<const RideObject> objects,
+                      const HeightField& terrain, vec3* sum) {
+    bool found = false;
+    for (const auto& object : objects) {
+        if (!overlaps_board_query(body.position, object.center, object.radius)) continue;
+        vec3 center;
+        if (!overlaps_hull(body, shape, object, center)) continue;
+        if (!sum) return true;
+        found = true;
+        *sum += closest_normal(object, center, terrain);
+    }
+    return found;
+}
+
+std::string folded(std::string name) {
+    for (char& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return name;
+}
+
+struct Geometry {
+    vec3 low, high;
+    std::span<const RideTriangle> triangles;
+};
+
+struct Part {
+    vec3 offset;
+    bool enable_melt, bake;
+    std::vector<vec3> positions, visual_positions;
+    std::vector<surrender::Triangle> faces;
+    Geometry shared{};
+};
+
+struct ObjectPrototype {
+    std::vector<Part> parts;
+    std::string_view collision_sound_file;
+    unsigned texture_draws = 0;
+};
+
+surrender::Mesh& model_mesh(surrender::Database& database, const std::string& name) {
+    const auto it = std::ranges::find_if(database.meshes, [&](const auto& mesh) { return folded(mesh.name) == name; });
+    if (it == database.meshes.end() || it->triangles.empty())
+        throw std::runtime_error("Missing HX model: " + name);
+    return *it;
+}
+
+struct FenceModel {
+    FencePanel dimensions;
+    std::size_t face_count;
+    std::vector<vec3> visual, collision;
+    std::vector<surrender::Triangle> faces;
+
+    FenceModel(const Installation& game, const ModelAxes& axes, const Settings& spec) {
+        const auto config = read_settings(game.require(text(spec, "trimesh_file")));
+        const auto scale = vector3(config, "scale");
+        auto db = surrender::load_hx(game.require(text(config, "hx_file")));
+        const auto load = [&](std::string_view key, std::vector<vec3>& points) -> surrender::Mesh& {
+            auto& mesh = model_mesh(db, folded(text(config, key)));
+            points.reserve(mesh.positions.size());
+            for (const auto p : mesh.positions) points.push_back(axes.position(mesh, p, scale));
+            return mesh;
+        };
+        face_count = load("hx_mesh_name_lod0", visual).triangles.size();
+        dimensions = fence_panel(spec, visual);
+        if (find_setting(config, "hx_mesh_name_space_model"))
+            faces = std::move(load("hx_mesh_name_space_model", collision).triangles);
+    }
+};
+
+// Only the space model contributes triangles. The render LODs also
+// contribute to the origin used by every ray through the object.
+void load_parts(std::vector<Part>& parts, const Installation& game, const ModelAxes& axes,
+                const Settings& spec, bool billboard) {
+    for (const bool second : {false, true}) {
+        const auto file = second ? "trimesh_file_2" : "trimesh_file";
+        if (!find_setting(spec, file)) continue;
+        const auto config = read_settings(game.require(text(spec, file)));
+        if (!find_setting(config, "hx_mesh_name_space_model")) continue;
+        const auto name = folded(text(config, "hx_mesh_name_space_model"));
+        auto db = surrender::load_hx(game.require(text(config, "hx_file")));
+        auto& mesh = model_mesh(db, name);
+        const auto scale = vector3(config, "scale");
+        auto& part = parts.emplace_back();
+        const auto policy = model_policy(spec, billboard, second);
+        part.offset = policy.offset;
+        part.enable_melt = policy.fit;
+        part.bake = policy.bake;
+        part.faces = std::move(mesh.triangles);
+        part.positions.reserve(mesh.positions.size());
+        for (const auto& p : mesh.positions) part.positions.push_back(axes.position(mesh, p, scale));
+        if (!part.bake) continue;
+        for (int level = 0; level < 8; ++level) {
+            const auto lod = folded(text(config, "hx_mesh_name_lod" + std::to_string(level), ""));
+            if (lod.empty() || lod == name) continue;
+            const auto& visual = model_mesh(db, lod);
+            for (const auto& p : visual.positions)
+                part.visual_positions.push_back(axes.position(visual, p, scale));
+        }
+    }
+}
+
+float half_diagonal(vec3 extent) {
+    const dvec3 half = extent * .5f;
+    return std::sqrt(float(dot_zyx(half, half)));
+}
+
+struct FenceGroup {
+    FenceGroupBounds geometry;
+    std::vector<RideTriangle> faces;
+
+    void append(const FenceModel& model, const FenceLayout& layout, std::vector<vec3>& points) {
+        SceneryBounds visual, space;
+        for (const auto local : model.visual) visual.include(layout.transform(local));
+        points.clear();
+        points.reserve(model.collision.size());
+        for (const auto local : model.collision) {
+            const auto p = layout.transform(local);
+            space.include(p);
+            points.push_back(p);
+        }
+        const auto center = geometry.append(visual, space, model.face_count);
+        for (auto& p : points) p = (p - center) + center;
+        for (const auto& face : model.faces)
+            faces.push_back({points[face[0]], points[face[1]], points[face[2]]});
+    }
+
+    RideObject finish(std::vector<RideTriangle>& ordered) const {
+        constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
+        const auto& bounds = geometry.bounds;
+        const auto origin = bounds.center();
+        // G 10133ebd and 10003db0 insert consecutive blocks at the head
+        // of the collision list. Preserve both face order and winding within.
+        ordered.reserve(faces.size());
+        for (std::size_t end = faces.size(); end;) {
+            const auto begin = (end - 1) / 20 * 20;
+            for (auto i = begin; i < end; ++i) {
+                const auto& p = faces[i];
+                ordered.push_back({p[0] - origin, p[1] - origin, p[2] - origin});
+            }
+            end = begin;
+        }
+        return {origin, half_diagonal(bounds.high - bounds.low), origin, identity, 1, ordered};
+    }
+};
+
+// G 10133990: fit each mesh, store in world space, then subtract the
+// combined box midpoint from the collision vertices only. Transforming
+// rays by the inverse placement instead loses the world-coordinate stores.
+RideObject bake_object(std::vector<RideTriangle>& faces, std::vector<vec3>& points,
+                       const Part& part, const ModelPlacement& placement) {
+    constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
+    vec3 low(std::numeric_limits<float>::max()), high(std::numeric_limits<float>::lowest());
+    const auto include = [&](vec3 local) {
+        const auto p = placement.world(local);
+        low = glm::min(low, p);
+        high = glm::max(high, p);
+        return p;
+    };
+    for (const auto p : part.visual_positions) include(p);
+    points.clear();
+    points.reserve(part.positions.size());
+    for (const auto p : part.positions) points.push_back(include(p));
+    const vec3 center = (low + high) * .5f;
+    for (auto& p : points) p -= center;
+    faces.reserve(part.faces.size());
+    for (const auto& face : part.faces)
+        faces.push_back({points[face[0]], points[face[1]], points[face[2]]});
+    return {center, half_diagonal(high - low), center, identity, 1, faces};
+}
+
+Geometry geometry(std::vector<RideTriangle>& triangles, const Part& part, std::span<const vec3> positions) {
+    vec3 low = positions.front(), high = low;
+    for (const auto p : positions) {
+        low = glm::min(low, p);
+        high = glm::max(high, p);
+    }
+    triangles.reserve(part.faces.size());
+    for (const auto& face : part.faces)
+        triangles.push_back({positions[face[0]], positions[face[1]], positions[face[2]]});
+    return {low, high, triangles};
+}
+} // namespace
+
+bool inside_ride_object(const RideBody& body, const RideHull& shape, std::span<const RideObject> objects,
+                        const HeightField& terrain) {
+    return overlaps_objects(body, shape, objects, terrain, nullptr);
+}
+
+std::array<SceneryContact, 4> ride_object_contacts(const RideBody& body, const BoardProbeHeights& heights,
+                                                  std::span<const RideObject> objects) {
+    std::array<SceneryContact, 4> result{};
+    // G 10007f40 returns spatial candidates. A static course can use the
+    // same strict sphere filter directly, preserving the supplied order.
+    const auto overlaps = [&](const RideObject& o) { return overlaps_board_query(body.position, o.center, o.radius); };
+    auto it = std::ranges::find_if(objects, overlaps);
+    if (it == objects.end()) return result;
+    const auto probes = make_probes(heights);
+    do {
+        query_object(body, probes, *it, result);
+        it = std::find_if(it + 1, objects.end(), overlaps);
+    } while (it != objects.end());
+    return result;
+}
+
+ModelPlacement::ModelPlacement(const HeightField& terrain, glm::mat3 orientation, vec3 location,
+                               vec3 offset, float scale, float melt_height)
+    : terrain_(terrain), height_(melt_height) {
+    for (int i = 0; i < 9; ++i) {
+        rotation[i] = orientation[i % 3][i / 3];
+        forward_[i] = rotation[i] * scale;
+    }
+    if (height_ != 0) {
+        // G 10132669..101326fe scales by a stored reciprocal, then transposes.
+        const float reciprocal = 1.f / scale;
+        for (int i = 0; i < 9; ++i) inverse_[i] = orientation[i / 3][i % 3] * reciprocal;
+    }
+    origin = transform_point(rotation, offset, location);
+}
+
+// G 10132480 clamps the lower strip to its top edge, blends towards
+// ground in world space, then restores below-base offsets.
+vec3 ModelPlacement::fitted(vec3 vertex) const {
+    // G 10133ac5 / 1000d0ab skip only zero. For a negative height,
+    // every clamped vertex has a ratio above one and hence zero weight.
+    if (height_ == 0) return vertex;
+    float weight = 0, offset = 0;
+    if (vertex.y > -height_) {
+        if (height_ > 0) {
+            weight = float(1 - std::max(0., double(vertex.y) / -height_));
+            offset = std::max(0.f, vertex.y);
+        }
+        vertex.y = -height_;
+    }
+    vec3 point = transform_point(forward_, vertex, origin);
+    if (weight > 0) {
+        const double ground = ride_surface_height(terrain_, point.x, point.z);
+        point.y = float(std::min(ground, (ground - point.y) * weight + point.y)) + offset;
+    }
+    // G 1013279b stores the subtraction before the same batch transform
+    // as the forward pass (10132861; srVP_x86 100062a0 sums X, Y, then Z).
+    return transform_point(inverse_, point - origin, vec3(0));
+}
+
+vec3 ModelPlacement::world(vec3 vertex) const {
+    return transform_point(forward_, fitted(vertex), origin);
+}
+
+BoardFrame board_frame(const RideBody& body, const RideLegPose& feet, vec3 offset, bool reversed) {
+    // G 1008e240: each point is already in world space before subtraction.
+    // Composing a body-local matrix first skips three binary32 stores.
+    const auto world = [&](vec3 p) { return transform_point(body.rotation, p, body.position); };
+    const auto left = world(feet.left_helper), right = world(feet.right_helper), tip = world(feet.triangle);
+    const auto unit = [](vec3 v, float squared_length) {
+        if (!(squared_length > 0)) throw std::runtime_error("Degenerate board helper triangle");
+        return vec3(dvec3(v) * ride_inverse_root(squared_length));
+    };
+    // G 1008e2dc spills x² but keeps the y difference live. The
+    // perpendicular's length at 1008e3ac has no intermediate spill.
+    const vec3 span = left - right;
+    const double dy = double(left.y) - right.y;
+    const float xx = span.x * span.x;
+    auto z = unit(span, float(double(span.z) * span.z + dy * dy + xx));
+    if (reversed) z = -z;
+    const vec3 perpendicular(glm::cross(dvec3(right - tip), dvec3(z)));
+    const auto y = unit(perpendicular, float(dot_zyx(perpendicular, perpendicular)));
+    const vec3 x(glm::cross(dvec3(y), dvec3(z)));
+    RideBasis axes{x.x,y.x,z.x, x.y,y.y,z.y, x.z,y.z,z.z};
+    return {transform_point(axes, offset, (left + right) * .5f), axes};
+}
+
+RideHull ride_hull(const RideBody& body, const BoardFrame& board) {
+    // G 1009cb10 uses six board points (101c2500) and the two fixed
+    // body points created at G 10097cc4 and 10097cf0.
+    constexpr std::array corners{vec3(.14f,-.13f,.55f), vec3(-.14f,-.13f,.55f),
+                                 vec3(.14f,-.13f,-.55f), vec3(-.14f,-.13f,-.55f),
+                                 vec3(.2f,-.13f,0), vec3(-.2f,-.13f,0)};
+    RideHull hull;
+    for (std::size_t i = 0; i < corners.size(); ++i) {
+        const auto world = transform_point(board.rotation, corners[i], board.position);
+        hull[i] = ride_local_vector(body.rotation, world - body.position);
+    }
+    hull[6] = {0, -.1f, 0};
+    hull[7] = {0, -.6f, 0};
+    return hull;
+}
+
+std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideHull& previous_shape,
+                                            const RideBody& trial, const RideHull& shape, vec3 velocity,
+                                            std::span<const RideObject> objects) {
+    const auto middle = vec3((dvec3(previous.position) + dvec3(trial.position)) * .5);
+    const auto travel = dvec3(previous.position) - dvec3(trial.position);
+    const float radius = float(1.3f + .5 * std::sqrt(double(float(dot_zyx(travel, travel)))));
+    std::optional<SweepHit> best;
+    for (const auto& object : objects) {
+        const auto to_center = dvec3(object.center) - dvec3(middle);
+        const double reach = double(radius) + object.radius;
+        if (dot_zyx(to_center, to_center) >= reach * reach) continue;
+        std::array<Segment, 8> rays;
+        for (std::size_t i = 0; i < shape.size(); ++i) {
+            rays[i].start = object_point(previous, previous_shape[i], object);
+            rays[i].end = object_point(trial, shape[i], object);
+        }
+        float earliest = 1;
+        std::size_t index = 0;
+        vec3 local_normal{};
+        for (const auto& face : object.triangles) {
+            const auto normal = cross_at(face[0], face[1], face[2]);
+            const float plane = float(dot_zyx(face[0], normal));
+            for (std::size_t i = 0; i < rays.size(); ++i) {
+                const auto& ray = rays[i];
+                const auto delta = dvec3(ray.end) - dvec3(ray.start);
+                if (dot_zyx(delta, normal) > 0) continue;
+                vec3 point;
+                if (!triangle_hit(ray, face, normal, plane, point)) continue;
+                // G 10002c41: tiny segments count as immediate hits.
+                const auto to_hit = dvec3(point) - dvec3(ray.start);
+                const double length = dot_zyx(delta, delta);
+                const double fraction = length < .00001f ? 0 :
+                    std::sqrt(double(float(dot_zyx(to_hit, to_hit)))) * ride_inverse_root(float(length));
+                if (fraction < earliest) {
+                    earliest = float(fraction);
+                    local_normal = normal;
+                    index = i;
+                }
+            }
+        }
+        if (earliest >= (best ? best->fraction : 1.f)) continue;
+        const auto normal = rotate(object.rotation, local_normal);
+        if (dot_zyx(normal, velocity) > 0) continue;
+        const vec3 offset(dvec3(shape[index]) * double(earliest) +
+                          dvec3(previous_shape[index]) * double(1.f - earliest));
+        // G 1009988c saves the winning object. Its callbacks (100d7130,
+        // 100e5850) ignore the impulse and use unity gain and the sample rate.
+        best = SweepHit{earliest, normal, offset, object.collision_sound};
+    }
+    return best;
+}
+
+bool separate_ride_objects(RideBody& body, vec3& previous, const RideHull& shape,
+                           std::span<const RideObject> objects, const HeightField& terrain) {
+    vec3 sum(0);
+    if (!overlaps_objects(body, shape, objects, terrain, &sum)) return false;
+    const float squared = float(dot_zyx(sum, sum));
+    vec3 shift = squared > std::numeric_limits<float>::epsilon() ?
+                 vec3(dvec3(sum) * ride_inverse_root(squared)) : vec3(1, 0, 0);
+    shift *= .2f;
+    // G 1009b2e5 counts only rejected moves. Bound a malformed mesh that
+    // never lets the rider leave, rather than hanging the event loop.
+    unsigned rejected = 0;
+    for (unsigned tries = 0; rejected < 5; ++tries) {
+        if (tries == 512) throw std::runtime_error("Scenery separation did not converge");
+        const auto start = body.position;
+        body.position += shift;
+        if (overlaps_objects(body, shape, objects, terrain, nullptr)) previous += shift;
+        else {
+            body.position = start;
+            shift *= .5f;
+            ++rejected;
+        }
+    }
+    return true;
+}
+
+glm::vec3 RideObject::world_point(glm::vec3 point) const {
+    return transform_point(rotation, point * scale, origin);
+}
+
+RideObjects::RideObjects(const Installation& game, const HeightField& terrain, std::string_view course_config,
+                         std::string_view weather) {
+    const auto shared = read_settings(game.require("data/general/object_classes.txt"));
+    const auto selected = read_settings(game.require("data/general/" + std::string(weather) + "/object_classes.txt"));
+    const ModelAxes axes(game);
+    std::map<std::string, ObjectPrototype> prototypes;
+    FenceCatalog catalog;
+    for (const auto* definitions : {&shared, &selected})
+        for (const auto& entry : *definitions)
+            if (folded(entry.name) == "fence_mesh") catalog.add(entry.children);
+    std::map<int, FenceModel> fences;
+    std::uint32_t placement_random = 1;
+    std::size_t fence_faces = 0;
+    std::vector<vec3> melted;
+    const auto directory = course_content_directory(resource_key(course_config));
+    std::size_t record = 0;
+    auto append = [&](RideObject object) {
+        object.placement = record;
+        objects_.push_back(object);
+    };
+    for (const auto& placement : read_settings(game.require(directory + "object_data.txt"))) {
+        ++record;
+        const auto name = folded(placement.name);
+        if (name == "fence") {
+            if (number(placement.children, "safety_spline", 0) != 0) continue;
+            FenceLayout layout(placement.children, terrain);
+            FenceGroup group;
+            while (layout.more()) {
+                const auto id = catalog.resolve(layout.index());
+                if (!id) break;
+                const auto& panel = fences.try_emplace(*id, game, axes, catalog.model(*id)).first->second;
+                if (!layout.place(panel.dimensions, placement_random)) break;
+                fence_faces += panel.faces.size();
+                if (fence_faces > 1'000'000) throw std::runtime_error("Course exceeds fence collision limit");
+                if (group.geometry.full()) {
+                    if (!group.faces.empty()) append(group.finish(meshes_.emplace_back()));
+                    group.geometry = {};
+                    group.faces.clear();
+                }
+                group.append(panel, layout, melted);
+            }
+            // G 1001dbdd drops an unfinished group without visual faces.
+            if (group.geometry.visual_faces && !group.faces.empty()) append(group.finish(meshes_.emplace_back()));
+            continue;
+        }
+        auto [entry, inserted] = prototypes.try_emplace(name);
+        auto& [parts, collision_file, texture_draws] = entry->second;
+        if (inserted) {
+            for (const auto suffix : {"_class", "_mesh", "_2d_mesh"}) {
+                const auto key = name + suffix;
+                const auto& classes = find_setting(selected, key) ? selected : shared;
+                for (const auto& definition : classes) {
+                    if (folded(definition.name) != key) continue;
+                    // G 100d5244 / 100e5287: even a separate _Mesh block
+                    // uses the collision sound from its owning class.
+                    if (key.ends_with("_class")) {
+                        auto file = text(definition.children, "collision_sound_file", "");
+                        if (!file.empty()) collision_file = *collision_files_.insert(std::move(file)).first;
+                    }
+                    if (has_texture_animation(definition.children)) ++texture_draws;
+                    load_parts(parts, game, axes, definition.children, key.ends_with("_2d_mesh"));
+                }
+            }
+        }
+        // G 1004ca53 and 1001f73d use the same stream. A flame without
+        // collision still consumes a draw before the next fence is built.
+        for (unsigned i = 0; i < texture_draws; ++i) career_random(placement_random);
+        if (parts.empty()) continue;
+        const auto& settings = placement.children;
+        auto location = vector3(settings, "loc");
+        location.y = float(ride_surface_height(terrain, location.x, location.z));
+        location += vector3(settings, "offset", vec3(0));
+        const float scale = number(settings, "uniform_scale", 1);
+        if (scale <= 0) throw std::runtime_error("Invalid object scale for " + name);
+        const auto matrix = placement_basis(settings);
+        const float height = number(settings, "melt_height", 0);
+        // All meshes of one placement share its emitter and cooldown.
+        const RideSoundEvent sound{.file = collision_file, .source = objects_.size(), .position = location};
+        for (auto& part : parts) {
+            const ModelPlacement transform(terrain, matrix, location, part.offset, scale, part.enable_melt ? height : 0);
+            if (part.bake) {
+                append(bake_object(meshes_.emplace_back(), melted, part, transform));
+                objects_.back().collision_sound = sound;
+                continue;
+            }
+            Geometry mesh;
+            if (part.enable_melt && height != 0) {
+                melted.clear();
+                melted.reserve(part.positions.size());
+                for (const auto p : part.positions) melted.push_back(transform.fitted(p));
+                mesh = geometry(meshes_.emplace_back(), part, melted);
+            } else {
+                if (part.shared.triangles.empty())
+                    part.shared = geometry(meshes_.emplace_back(), part, part.positions);
+                mesh = part.shared;
+            }
+            // 3DE 10011420/100113c0 scales the space box before taking
+            // its midpoint and half-diagonal. G 1000d650 moves the center.
+            const vec3 low = mesh.low * scale, high = mesh.high * scale;
+            const vec3 center = (low + high) * .5f;
+            const dvec3 extent = dvec3(high) - dvec3(center);
+            const float radius = std::sqrt(float(dot_zyx(extent, extent)));
+            append({transform_point(transform.rotation, center, transform.origin), radius,
+                    transform.origin, transform.rotation, scale, mesh.triangles, sound});
+        }
+    }
+}
+} // namespace boarder

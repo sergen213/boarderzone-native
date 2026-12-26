@@ -1,0 +1,81 @@
+#include "ground_paint.hpp"
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+
+namespace boarder {
+namespace {
+unsigned checked_materials(const MaterialMap& map, unsigned columns, unsigned rows, unsigned palette_size) {
+    unsigned used = 0;
+    const auto include = [&](unsigned id, unsigned weight) {
+        if (!weight) return;
+        if (id >= palette_size || id >= std::numeric_limits<unsigned>::digits)
+            throw std::runtime_error("Ground material ID outside material list");
+        used |= 1u << id;
+    };
+    for (unsigned z = 0; z < rows; ++z) {
+        for (unsigned x = 0; x < columns; ++x) {
+            const auto blend = map.sample(x, z);
+            if (blend.first_weight + blend.second_weight != 255)
+                throw std::runtime_error("Invalid ground blend weights");
+            include(blend.first, blend.first_weight);
+            include(blend.second, blend.second_weight);
+        }
+    }
+    return used;
+}
+
+// Installation retains the winning file's path. Key normalization changes
+// case and separators, not length; compare roots even for mixed-case folders.
+std::string_view owner(const fs::path& file, std::size_t key_length) {
+    std::string_view path = file.native();
+    path.remove_suffix(key_length);
+    return path;
+}
+
+unsigned base_index(unsigned vertex, unsigned cells, unsigned samples) {
+    if (vertex >= cells) return samples - 1;
+    if (cells == samples) return vertex;
+    return std::uint64_t(vertex) * samples / cells;
+}
+} // namespace
+
+GroundPaint::GroundPaint(const Installation& game, const std::string& path, const MaterialMap& base,
+                         unsigned mesh_columns, unsigned mesh_rows, unsigned palette_size,
+                         std::set<std::string>& warnings, unsigned validated_base_materials)
+    : base_(base), columns_(mesh_columns), rows_(mesh_rows), base_materials_(validated_base_materials) {
+    if (!columns_ || !rows_) throw std::runtime_error("Invalid ground mesh dimensions");
+    if (!base_materials_) base_materials_ = checked_materials(base_, base_.columns(), base_.rows(), palette_size);
+    used_ = base_materials_;
+
+    // G 100afdd0 dispatches exact strides 1, 2, 4, 8 to levels 0..3.
+    if (base_.columns() % columns_ || base_.rows() % rows_) return;
+    const unsigned stride = base_.columns() / columns_;
+    if (stride != base_.rows() / rows_ || (stride != 2 && stride != 4 && stride != 8)) return;
+    auto key = resource_key(path);
+    key += stride == 2 ? '1' : stride == 4 ? '2' : '3';
+    const auto level = game.files().find(key);
+    if (level == game.files().end()) {
+        warnings.insert("Missing ground paint level: " + key + "; using base map");
+        return;
+    }
+    if (owner(game.require(path), path.size()) != owner(level->second, key.size())) {
+        warnings.insert("Ground paint level from a different overlay: " + key + "; using base map");
+        return;
+    }
+
+    // G 100c5620 rounds storage up to tiles but halves the logical sample
+    // dimensions independently. Padding is neither drawn nor palette data.
+    const auto padded = [](unsigned samples) { return (samples + 15) / 16 * 16; };
+    const auto& map = filtered_.emplace(level->second);
+    if (map.columns() != padded(columns_) || map.rows() != padded(rows_))
+        throw std::runtime_error("Ground paint level dimensions do not match base map: " + key);
+    used_ |= checked_materials(map, columns_, rows_, palette_size);
+}
+
+MaterialBlend GroundPaint::sample(unsigned x, unsigned z) const {
+    // G 100c5790 fetches discrete samples and repeats the last one at the edge.
+    if (filtered_) return filtered_->sample(std::min(x, columns_ - 1), std::min(z, rows_ - 1));
+    return base_.sample(base_index(x, columns_, base_.columns()), base_index(z, rows_, base_.rows()));
+}
+} // namespace boarder

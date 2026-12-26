@@ -1,0 +1,27 @@
+/.local/
+/.cache/
+/.zword/
+/build*/
+/dist/
+/goal.md
+*.zip
+*.rar
+*.7z
+*.iso
+*.ISO
+*.bin
+*.cue
+*.exe
+*.dll
+*.hx
+*.HX
+*.tga
+*.hms
+*.skl
+*.skn
+*.au
+*.adp
+*.AppImage
+/compile_commands.json
+/Boarder Zone/
+/Supreme Snowboarding/

@@ -1,0 +1,79 @@
+# Building and packaging Boarder Zone Native
+
+This development build contains a Linux launcher, graphical importer, experimental races and trick events, and inspection tools. It is not a complete game release. No original game files are required to build or run the synthetic tests. A player supplies their own [installation or supported media](import.md) **after** starting the launcher.
+
+## Build dependencies
+
+Use a recent C++26 compiler and standard library, CMake with C++26 support, Ninja and pkg-config. Package names below are for current distributions, not a promise that every stable or LTS toolchain is new enough. If configuration rejects C++26 or SDL3, use a newer toolchain or distribution rather than lowering the language standard or substituting SDL2.
+
+For the optional [opening movie](media.md#opening-movie) and replay export, install `ffmpeg` on PATH separately, including when running an AppImage. The packages do not bundle it.
+
+**Arch Linux and CachyOS** (also installs the standard packaging dependencies):
+
+```sh
+sudo pacman -Syu --needed base-devel cmake ninja pkgconf qt6-base qt6-wayland qt6-svg \
+  ttf-dejavu sdl3 libarchive unshield openssl glm nlohmann-json vulkan-headers vulkan-icd-loader shaderc \
+  desktop-file-utils librsvg squashfs-tools tar zstd
+```
+
+**Fedora** ([SDL3](https://packages.fedoraproject.org/pkgs/SDL3/SDL3-devel/), [unshield](https://packages.fedoraproject.org/pkgs/unshield/unshield-devel/), [JSON](https://packages.fedoraproject.org/pkgs/json/json-devel/), [GLM](https://packages.fedoraproject.org/pkgs/glm/glm-devel/)):
+
+```sh
+sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config qt6-qtbase-devel \
+  qt6-qtwayland qt6-qtsvg SDL3-devel libarchive-devel unshield-devel \
+  openssl-devel glm-devel json-devel vulkan-loader-devel vulkan-headers glslc
+```
+
+**Ubuntu** (enable Universe for [SDL3](https://packages.ubuntu.com/resolute/libsdl3-dev) and [unshield](https://packages.ubuntu.com/source/resolute/unshield)) **and Debian** ([SDL3 availability](https://packages.debian.org/search?keywords=libsdl3-dev)):
+
+```sh
+sudo apt update
+sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev \
+  qt6-qpa-plugins qt6-wayland libqt6svg6 libsdl3-dev libarchive-dev \
+  libunshield-dev libssl-dev libglm-dev nlohmann-json3-dev libvulkan-dev glslc
+```
+
+## Compile, test and install
+
+From the project root:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --parallel 4
+ctest --test-dir build --no-tests=error --output-on-failure
+build/boarderzone-native --help
+```
+
+For a debugger, use `-B build-debug -DCMAKE_BUILD_TYPE=Debug`; for optimized development with symbols, use `-B build-dev -DCMAKE_BUILD_TYPE=RelWithDebInfo`. Substitute the same directory in subsequent commands. For an ordinary per-user installation, run `cmake --install build --prefix "$HOME/.local"` and ensure `$HOME/.local/bin` is on the desktop session's `PATH`. The launcher, desktop entry and scalable icon install under `bin`, `share/applications` and `share/icons/hicolor/scalable/apps` respectively. No per-user installation is needed to build either portable package.
+
+## Offline packaging on Arch Linux
+
+Provision the build machine with trusted local copies of `linuxdeploy` and `appimagetool` on `PATH` (the Arch package names used here are `linuxdeploy-appimage` and `appimagetool-bin`, not official repository packages). The script does not fetch them or the runtime. By default it takes the Type 2 runtime from the local `linuxdeploy` AppImage and clears that tool's digest, signatures and update address in the staged copy only. For a standalone `linuxdeploy` binary, set `APPIMAGETOOL_RUNTIME_FILE` to an unpopulated, matching local Type 2 runtime file. Do not point it at a complete AppImage.
+
+Use a clean Release build and the matching system `qmake6`. The package includes Qt's X11 (`xcb`), Wayland and offscreen platforms, input, shell, image and SVG plugins and their library dependencies. No `linuxdeploy-plugin-qt` is required. The packager accepts only the launcher, licenses, attribution, desktop entry and icon from CMake. It never copies the source tree, game directories or a pre-existing AppDir. AppImage's raster icon is generated from the project's SVG.
+
+```sh
+packaging/build-appimage.sh build
+(cd dist && sha256sum --check SHA256SUMS)
+```
+
+`dist/` receives `BoarderZone-Native-<version>-<arch>.AppImage`, `BoarderZone-Native-<version>-<arch>.tar.zst`, `RELEASE-NOTES.txt` and `SHA256SUMS`. Each checksum list covers that invocation, not earlier versions. Run the executable AppImage or extract the archive and open its `AppRun`. Use the archive if FUSE mounting is unavailable. Both retain the host's system ABI and rely on compatible system libraries, fonts and graphics drivers. A build on a new Arch system is not a compatibility guarantee for older distributions or CPUs.
+
+For repeat builds use identical source, toolchain, library packages, runtime and target architecture. Set `SOURCE_DATE_EPOCH` to the same Unix timestamp before configuring and packaging (e.g. `export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)` in a checkout). Packaging defaults to zero for source trees without a timestamp. Compare both SHA-256 lists from separate clean builds before claiming byte-for-byte reproducibility. Rolling Arch mirrors are not a pinned build environment.
+
+## CI and release checks
+
+[Native Linux CI](../.github/workflows/ci.yml) compiles and tests Debug and Release on pushes and pull requests in Arch containers. Debug runs Clang static analysis; Release checks shell scripts, the installed launcher, desktop metadata and icon. Tests run offscreen with dummy SDL drivers and no original game data.
+
+To create artifacts, manually dispatch **Native Linux** from the default branch with **package** enabled. This requires a dedicated, disposable Arch Linux runner labelled `self-hosted`, `linux`, `boarderzone-packaging`, with the dependencies above, Git and both packaging tools. Restrict runner access to trusted workflows; do not give it private game files, credentials or a persistent developer workspace. The job rebuilds and tests, packages and checks the hashes, then stores workflow artifacts for seven days. It does not execute the packages, sign, tag, push or publish releases. After downloading a workflow artifact, restore the AppImage's executable bit if needed.
+
+Before distribution, review the archive contents, dependency licenses and corresponding source obligations. Check the packaged launcher on both Wayland and X11 with a fresh user profile. Verify a real import from your own media, close the launcher and reopen it without the source attached. For a command-line check set `IMAGE` to the exact AppImage path and `SOURCE` to your original source path:
+
+```sh
+work=$(mktemp -d)
+"$IMAGE" --help
+"$IMAGE" --game-dir "$work/game" --import "$SOURCE"
+"$IMAGE" --game-dir "$work/game" --self-test-json
+```
+
+If mounting is blocked, use `APPIMAGE_EXTRACT_AND_RUN=1` for these checks. This does not verify desktop mounting or interactive input. Keep imports, captures and reports outside release artifacts.

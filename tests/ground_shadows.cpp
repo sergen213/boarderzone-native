@@ -1,0 +1,152 @@
+#include "ground_shadows.hpp"
+#include "installation.hpp"
+#include "mesh_lighting.hpp"
+
+#include <fstream>
+#include <initializer_list>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <stdexcept>
+
+namespace {
+namespace fs = std::filesystem;
+const boarder::HeightField grid{7, 9, 1, std::vector<float>(63)}; // Truncate to 3 by 4, not 4 by 5.
+
+struct Fixture {
+    fs::path root = fs::temp_directory_path() / ("boarderzone-shadows-" + std::to_string(std::random_device{}()));
+
+    Fixture() {
+        if (!fs::create_directory(root)) throw std::runtime_error("Cannot create shadow fixture");
+    }
+    ~Fixture() {
+        std::error_code error;
+        fs::remove_all(root, error);
+    }
+
+    void write(std::initializer_list<std::uint32_t> words, std::initializer_list<int> bytes = {}) const {
+        std::ofstream output(root / "Shade.BIN", std::ios::binary);
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        for (auto word : words)
+            for (unsigned shift = 0; shift < 32; shift += 8) output.put(static_cast<char>(word >> shift));
+        for (int byte : bytes) output.put(static_cast<char>(byte));
+    }
+
+    boarder::GroundShadows load(std::set<std::string>& warnings, const boarder::HeightField& field = grid) const {
+        return boarder::read_ground_shadows(boarder::Installation(root), field, "shade", warnings);
+    }
+};
+
+void edges(const boarder::GroundShadows& shadows) {
+    if (shadows.visibility(3, 0) != 0 || shadows.visibility(0, 6) != 0 ||
+        shadows.visibility(-1.1f, 0) != 0 || shadows.visibility(0, -2) != 0 ||
+        shadows.visibility(std::numeric_limits<float>::quiet_NaN(), 0) != 0 ||
+        shadows.visibility(0, std::numeric_limits<float>::infinity()) != 0)
+        throw std::runtime_error("Out-of-grid shadow samples admitted sunlight");
+}
+
+const glm::vec3 towards_sun{.6f, -.8f, 0};
+
+void unavailable(const Fixture& fixture, bool missing) {
+    std::set<std::string> warnings;
+    auto shadows = fixture.load(warnings);
+    if (warnings.empty() || shadows.visibility(0, 0) != 1 || shadows.visibility(2, 5) != 1)
+        throw std::runtime_error("Unavailable shadows did not warn and clear the expected grid");
+    edges(shadows);
+    if (shadows.generated() || shadows.begin_bake(grid, towards_sun).has_value() != missing ||
+        shadows.generated() != missing || shadows.begin_bake(grid, towards_sun))
+        throw std::runtime_error("Only a missing map should produce a single shadow writer");
+    if (shadows.visibility(0, 0) != 1 || shadows.visibility(2, 5) != 1)
+        throw std::runtime_error("New shadow grid did not start clear");
+    edges(shadows);
+}
+
+void oversized_missing(const Fixture& fixture) {
+    const boarder::HeightField field{2048, 2049, 2, {}};
+    std::set<std::string> warnings;
+    auto shadows = fixture.load(warnings, field);
+    try {
+        shadows.begin_bake(field, towards_sun);
+    } catch (const std::runtime_error&) {
+        if (!shadows.generated()) return;
+    }
+    throw std::runtime_error("Allowed an oversized generated shadow map");
+}
+
+void volumes(const boarder::GroundShadows& shadows) {
+    boarder::HeightField field{7, 9, 1, std::vector<float>(63, -10.f)};
+    // The low part of the course uses the four-byte ground sampler.
+    if (shadows.volume_visibility(field, 0, -11, 0) != 1.f - 447.f / 1024)
+        throw std::runtime_error("Volume skipped filtered ground visibility");
+    // At x=2 the clamped control lookup rounds 1.5 to 2. The single
+    // depth byte there is 64, so the shadow ends 6.4 units above ground.
+    field.heights[2] = 1;
+    if (shadows.volume_visibility(field, 2, -5, 0) != 0 ||
+        shadows.volume_visibility(field, 2, -6, 0) != 1)
+        throw std::runtime_error("Volume height test used the wrong control, depth or scale");
+    // The last byte is available to the height test, even though the
+    // filtered lookup cannot gather a complete neighbourhood there.
+    field.heights[6 * field.columns + 4] = 1;
+    if (shadows.volume_visibility(field, 4, -20, 6) != 0 ||
+        shadows.volume_visibility(field, 4, -26, 6) != 1)
+        throw std::runtime_error("Volume used the ground filter's narrower bounds");
+
+    const std::array positions{glm::vec3(0, -6, 0), glm::vec3(2, -5, 2)};
+    const boarder::MeshShadowVolume volume(shadows, field, positions);
+    const float near_left = 1.f - 447.f / 1024;
+    const float far_left = 1.f - 641.f / 1024;
+    const float far_right = 1.f - 767.f / 1024;
+    if (volume.visibility({0, -6, 0}) != far_left || volume.visibility({0, -5, 2}) != near_left ||
+        volume.visibility({2, -5, 0}) != 0 || volume.visibility({2, -5, 2}) != 1 ||
+        volume.visibility({1, -5.5f, 1}) != (near_left + far_left + far_right + .5f) * .25f)
+        throw std::runtime_error("Volume lost the original corner order or interpolation");
+    const boarder::MeshShadowVolume point(shadows, field, std::span(positions).first(1));
+    if (point.visibility(positions.front()) != near_left)
+        throw std::runtime_error("Collapsed volume axes did not retain the sampled light");
+}
+
+void malformed(const Fixture& fixture, const boarder::HeightField& field = grid) {
+    std::set<std::string> warnings;
+    try {
+        fixture.load(warnings, field);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("Accepted malformed baked ground shadows");
+}
+} // namespace
+
+int main() try {
+    const Fixture fixture;
+    unavailable(fixture, true);
+    oversized_missing(fixture);
+    if (!fs::is_empty(fixture.root)) throw std::runtime_error("Generated missing shadows in the installation");
+    fixture.write({2, 3, 4});
+    unavailable(fixture, false);
+    fixture.write({1, 4, 3});
+    unavailable(fixture, false);
+    fixture.write({1, 3});
+    malformed(fixture);
+    fixture.write({1, 3, 4}, {0, 1, 2});
+    malformed(fixture);
+    fixture.write({1, 3, 4}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    malformed(fixture);
+    fixture.write({1, 2048, 2049});
+    fs::resize_file(fixture.root / "Shade.BIN", 12 + 2048 * 2049);
+    malformed(fixture, {2048, 2049, 2, {}});
+
+    fixture.write({1, 3, 4}, {0, 64, 1, 128, 255, 2, 3, 255, 255, 4, 255, 255});
+    std::set<std::string> warnings;
+    auto shadows = fixture.load(warnings);
+    if (shadows.begin_bake(grid, towards_sun) || shadows.generated())
+        throw std::runtime_error("Replaced a valid baked shadow map");
+    edges(shadows);
+    volumes(shadows);
+    if (!warnings.empty() || shadows.visibility(-1, 1) != 1.f - 447.f / 1024 ||
+        shadows.visibility(1.1f, 0) != 1.f - 322.f / 1024 || shadows.visibility(2, 5) != 1.f / 256)
+        throw std::runtime_error("Incorrect rounding, stride or attenuation of baked shadows");
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

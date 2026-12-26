@@ -1,0 +1,110 @@
+#include "ride_device.hpp"
+#include "installation.hpp"
+#include "save_data.hpp"
+#include <QSettings>
+#include <SDL3/SDL_mouse.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+
+namespace boarder {
+namespace {
+constexpr auto device_names = std::to_array({"Keyboard", "Joystick", "Mouse"});
+constexpr auto preference = "BZ_CONTROL_DEVICE";
+constexpr auto device_key = "controls/device";
+
+ControlDevice device_named(std::string_view name) {
+    for (unsigned i = 0; i < device_names.size(); ++i)
+        if (device_names[i] == name) return static_cast<ControlDevice>(i);
+    throw std::runtime_error("Expected Keyboard, Joystick or Mouse for the control device, got: " + std::string(name));
+}
+
+// DI 10002790 accumulates signed counts; 10001190 clamps and writes back
+// on read. Keep SDL's sub-count motion until it makes a whole count.
+void move_axis(std::uint16_t& counter, float& fraction, float motion) {
+    const float total = fraction + motion;
+    const float counts = std::trunc(total);
+    fraction = total - counts;
+    counter = std::uint16_t(std::clamp(counter + counts, 0.f, float(MouseAxes::maximum)));
+}
+} // namespace
+
+ControlDevice selected_control_device(const Installation& game) {
+    if (const auto* value = std::getenv(preference)) return device_named(value);
+    if (const auto* joystick = std::getenv("BZ_JOYSTICK"))
+        return std::string_view(joystick) == "1" ? ControlDevice::joystick : ControlDevice::keyboard;
+    // US 44a62d/44d414 and EU 44a61d/44d404 read and write the chosen
+    // device, not the keyboard fallback used when a joystick is unplugged.
+    QSettings settings("boarderzone-native", "viewer");
+    const auto saved = settings.value(device_key);
+    if (settings.status() != QSettings::NoError) {
+        std::cerr << "Cannot read " << settings.fileName().toStdString() << "; using installed controls.\n";
+    } else if (saved.isValid()) {
+        const auto name = saved.toString().toStdString();
+        const auto device = std::ranges::find(device_names, name);
+        if (device != device_names.end()) return static_cast<ControlDevice>(device - device_names.begin());
+        std::cerr << "Invalid " << device_key << " in " << settings.fileName().toStdString()
+                  << "; using installed controls.\n";
+    }
+    const auto file = game.files().find("saved_data/control_config.txt");
+    if (file == game.files().end()) return ControlDevice::keyboard;
+    return device_named(inspect_save_data(file->second).at("device").get_ref<const std::string&>());
+}
+
+void select_control_device(ControlDevice device) {
+    const auto* name = device_names[unsigned(device)];
+    // A one-off direct launch can still switch devices in the menu, but
+    // neither its override nor a subsequent selection should become permanent.
+    if (std::getenv(preference) || std::getenv("BZ_JOYSTICK")) {
+        if (setenv(preference, name, 1)) throw std::runtime_error("Cannot select control device");
+        return;
+    }
+    QSettings settings("boarderzone-native", "viewer");
+    settings.setValue(device_key, QString::fromLatin1(name));
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        throw std::runtime_error("Cannot save control device to " + settings.fileName().toStdString());
+}
+
+void MouseCounters::resume(bool primary_down) {
+    // A click used to return from the menu must not start a jump.
+    wait_for_release_ = primary_down;
+    jumping_ = false;
+}
+
+RideActions MouseCounters::sample(float dx, float dy, bool primary_down) {
+    if (!primary_down) wait_for_release_ = false;
+    const bool jump = primary_down && !wait_for_release_;
+    if (jump && !jumping_) {
+        // B 40f2b0 refreshes the device *before* setting both counters to 512.
+        position_ = {};
+        fraction_x_ = fraction_y_ = 0;
+    } else {
+        move_axis(position_.x, fraction_x_, dx);
+        move_axis(position_.y, fraction_y_, dy);
+    }
+    jumping_ = jump;
+    return {.jump = jump, .mouse = position_};
+}
+
+void RideMouse::capture(bool active) {
+    if (active == captured_) return;
+    if (!SDL_SetWindowRelativeMouseMode(window_, active)) throw std::runtime_error(SDL_GetError());
+    captured_ = active;
+    if (active) {
+        float dx, dy;
+        const auto held = SDL_GetRelativeMouseState(&dx, &dy);
+        counters_.resume(held & SDL_BUTTON_LMASK);
+    }
+}
+
+RideActions RideMouse::actions() {
+    if (!captured_) return {};
+    float dx, dy;
+    const auto held = SDL_GetRelativeMouseState(&dx, &dy);
+    return counters_.sample(dx, dy, held & SDL_BUTTON_LMASK);
+}
+} // namespace boarder

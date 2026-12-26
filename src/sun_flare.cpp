@@ -1,0 +1,158 @@
+#include "sun_flare.hpp"
+#include "dazzle.hpp"
+#include "world_config.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace boarder {
+void SunFlareOptics::read(const std::vector<Setting>& light) {
+    // G 1003ad70–1003bc94 registers seven slots. Count is a length, not a last index.
+    const float count = number(light, "sun_flare_count", 0);
+    if (count < 0 || count > max_layers || std::trunc(count) != count)
+        throw std::runtime_error("Invalid sun_flare_count");
+    count_ = unsigned(count);
+    if (!count_) return;
+    for (unsigned i = 0; i < count_; ++i) {
+        const auto suffix = std::to_string(i);
+        layers_[i] = {number(light, "sun_flare_size_" + suffix, 0),
+                      number(light, "sun_flare_location_" + suffix, 0),
+                      vector3(light, "sun_flare_gradient_" + suffix, glm::vec3(1))};
+    }
+    direction_ = vector3(light, "sun_flare_direction", {0, 0, 1});
+    const float length = glm::length(direction_);
+    if (length > 0) direction_ /= length;
+    sample_radius_ = number(light, "sun_flare_sample_area", 0) * .5f;
+    bias_ = number(light, "dazzle_z_bias", .3f);
+    white_out_ = number(light, "sun_flare_white_out", .3f);
+    white_out_size_ = number(light, "sun_flare_white_out_size", 2);
+    const float frames = number(light, "sun_flare_filter", 5);
+    // Bound allocations from course files to one MiB of sample history.
+    if (frames < 1 || frames > 1'048'576 || std::trunc(frames) != frames)
+        throw std::runtime_error("Invalid sun_flare_filter");
+    history_.assign(unsigned(frames), 0);
+    oldest_ = sum_ = 0;
+}
+
+SunFlareOptics::Projection SunFlareOptics::project(const render::SceneParams& camera, int width, int height,
+                                                  float visibility_width) const {
+    Projection sun{};
+    // G 1003c933–1003cad3: use the flare's own direction and 90% of the
+    // scenery cube width, independent of the sun light and the camera far plane.
+    const glm::mat3 view(camera.view);
+    const auto eye = view * (direction_ * (.9f * visibility_width));
+    const auto clip = camera.projection * glm::vec4(eye, 1);
+    if (std::abs(clip.z) >= clip.w) return sun;
+    sun.depth = -eye.z;
+    sun.basis = glm::transpose(view);
+    sun.axis = camera.cameraPosition + sun.basis[2] * eye.z;
+    sun.offset = sun.basis[0] * eye.x + sun.basis[1] * eye.y;
+    // G 1003d680: half extents size/640 and size/480 in clip space. Keep
+    // the original vertical scale and square pixels in a wider or taller view.
+    sun.half_extent = clip.w / (480 * camera.projection[1][1]);
+    const float x = clip.x / clip.w, y = clip.y / clip.w;
+    const float original_x = x * (.75f * width / height), original_y = y * .75f;
+    sun.radius_squared = std::min(1.f, original_x * original_x + original_y * original_y);
+
+    // G 1003cb0f–1003cdfc: centre, four cardinal offsets, four .7 diagonals.
+    // Test each anchor independently: some may survive beyond the screen edge.
+    constexpr glm::vec2 offsets[] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1},
+                                    {.7f, .7f}, {-.7f, .7f}, {-.7f, -.7f}, {.7f, -.7f}};
+    // G 1003ce01 appends the nine probes to the lamp list. The one
+    // depth bias loaded at 1003bd50 applies to every entry in that list.
+    const auto inverse_projection = glm::inverse(camera.projection);
+    for (const auto offset : offsets) {
+        auto marker = clip;
+        marker.x += camera.projection[0][0] * offset.x * sample_radius_;
+        marker.y += camera.projection[1][1] * offset.y * sample_radius_;
+        if (const auto sample = dazzle_sample(marker, bias_, {0, 0, width, height}, inverse_projection))
+            sun.samples[sun.on_screen++] = camera.cameraPosition + sun.basis * *sample;
+    }
+    return sun;
+}
+
+void SunFlareOptics::reset() {
+    std::fill(history_.begin(), history_.end(), 0);
+    oldest_ = sum_ = 0;
+}
+
+float SunFlareOptics::exposure(unsigned visible_samples) {
+    // G 1003cef1–1003cf6e, 1003d0bf: average the visible count including
+    // initial zeroes, then divide by all nine probes, not the on-screen count.
+    sum_ -= history_[oldest_];
+    sum_ += visible_samples;
+    history_[oldest_] = static_cast<unsigned char>(visible_samples);
+    if (++oldest_ == history_.size()) oldest_ = 0;
+    return (float(sum_) / float(history_.size())) / 9;
+}
+
+render::DrawItem SunFlareOptics::sprite(const Projection& sun, unsigned index, float exposure) const {
+    const auto& layer = layers_[index];
+    float extent = layer.size * sun.half_extent;
+    // G 1003d3e1–1003d438: white-out enlarges image one only. The input
+    // is squared screen radius, with no square root and a strict threshold.
+    if (index == 1 && sun.radius_squared < white_out_)
+        extent *= 1 + (1 - sun.radius_squared / white_out_) * white_out_size_;
+    render::DrawItem item;
+    item.model[0] = glm::vec4(sun.basis[0] * extent, 0);
+    item.model[1] = glm::vec4(sun.basis[1] * extent, 0);
+    item.model[2] = glm::vec4(sun.basis[2], 0);
+    item.model[3] = glm::vec4(sun.axis + sun.offset * (1 - layer.location), 1);
+    item.sortDepth = sun.depth;
+    // G 1003d220 restores the primary's unfiltered colour. The shader pair
+    // (1003e37f–1003e453, 1003d9c4) is ONE + ONE, LEQUAL then ALWAYS.
+    auto& material = item.material;
+    material.color = glm::vec4(index ? layer.gradient * exposure : layer.gradient, 1);
+    material.blend = render::BlendMode::Sum;
+    material.cull = render::CullMode::None;
+    material.depthTest = index == 0;
+    material.depthWrite = false;
+    material.lit = false;
+    material.fog = render::FogMode::None;
+    material.anisotropic = false;
+    return item;
+}
+
+void SunFlare::load(const CourseSource& source, CourseScene&) {
+    const auto& light = block(source.level, "Light_Class");
+    optics_.read(light);
+    if (!active()) return;
+    for (unsigned i = 0; i < optics_.count(); ++i) {
+        const auto name = text(light, "sun_flare_texture_name_" + std::to_string(i), "");
+        textures_[i] = name.empty() ? 0 : source.textures.texture(name);
+    }
+    if (quad_) return;
+    std::array<render::Vertex, 4> vertices;
+    for (unsigned i = 0; i < vertices.size(); ++i) {
+        const float u = float(i & 1), v = float(i >> 1);
+        vertices[i].uv0 = {u, v};
+        vertices[i].position = {2 * u - 1, 2 * v - 1, 0};
+    }
+    quad_ = source.renderer.createMesh({.vertices = vertices, .indices = {},
+                                        .topology = render::PrimitiveTopology::TriangleStrip,
+                                        .debugName = "Sun flare"});
+    if (!quad_) throw std::runtime_error("Cannot upload sun flare geometry");
+}
+
+unsigned SunFlare::draw(render::IRenderer& renderer, const CourseScene& scene, const LightOcclusion& occlusion,
+                        int width, int height, float visibility_width) {
+    if (!active()) return 0;
+    const auto sun = optics_.project(scene.lighting, width, height, visibility_width);
+    // Native occlusion replaces SurRender's colour marker and framebuffer lock.
+    unsigned visible = 0;
+    for (unsigned i = 0; i < sun.on_screen; ++i) visible += occlusion.visible(sun.samples[i]);
+    const float exposure = optics_.exposure(visible);
+    if (!exposure || !sun.depth) return 0;
+    unsigned submitted = 0;
+    for (unsigned i = 0; i < optics_.count(); ++i) {
+        auto item = optics_.sprite(sun, i, exposure);
+        if (item.model[0] == glm::vec4(0)) continue;
+        item.mesh = quad_;
+        item.material.baseTexture = textures_[i];
+        renderer.draw(item);
+        ++submitted;
+    }
+    return submitted;
+}
+} // namespace boarder

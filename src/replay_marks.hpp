@@ -1,0 +1,41 @@
+#pragma once
+#include "world.hpp"
+#include "graphics_quality.hpp"
+#include "trajectory.hpp"
+#include <array>
+#include <memory>
+#include <span>
+
+namespace boarder {
+inline constexpr std::array<glm::vec4, 5> ghost_colors{{{1.f, 0.3f, 0.05f, 0.88f}, {0.2f, 1.f, 0.5f, 0.88f},
+    {0.2f, 0.4f, 1.f, 0.88f}, {0.95f, 0.15f, 0.7f, 0.88f}, {1.f, 0.85f, 0.2f, 0.88f}}};
+
+// Static strips are built once. A seek changes the indexed range, never the surface.
+class ReplayMarks {
+public:
+    void load(const CourseSource& source, const Trajectory& recording, bool ground, unsigned palette = 0);
+    unsigned draw(render::IRenderer& renderer, double sample) const;
+    glm::vec4 color() const { return strip_.material.color; }
+private:
+    render::DrawItem strip_;
+    std::vector<unsigned> index_ends_;
+    bool ground_ = false;
+};
+
+class LiveRide;
+// Record contact on simulation ticks, upload only the changed end of the
+// trail on presentation frames. The course owns all mesh handles.
+class LiveSnow {
+public:
+    LiveSnow(const CourseSource& source, const CourseScene& scene, BoardTracks tracks, bool powder, float wind,
+             glm::vec2 board_half_extent);
+    ~LiveSnow();
+    void reset();
+    void step(const LiveRide& ride, bool emitting = true);
+    std::span<const ScenePart> prepare_tracks();
+    BoardEffectStats draw_effects();
+private:
+    struct Data;
+    std::unique_ptr<Data> data_;
+};
+} // namespace boarder

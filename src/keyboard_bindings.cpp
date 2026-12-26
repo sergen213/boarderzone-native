@@ -1,0 +1,127 @@
+#include "keyboard_bindings.hpp"
+#include <QSettings>
+#include <Qt>
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace boarder {
+namespace {
+constexpr auto variable = "BZ_KEYBOARD";
+constexpr auto keyboard_key = "controls/keyboard";
+constexpr int numpad(int key) { return key | int(Qt::KeypadModifier); }
+
+// HMG_Cetsup's KC_ captions without the prefix. This is a translation table,
+// not a keyboard layout: resolve the logical keys against SDL at event start.
+constexpr KeyboardBindings::Key keys[]{
+    {Qt::Key_Control, "CONTROL", SDLK_LCTRL, SDLK_RCTRL},
+    {Qt::Key_Shift, "SHIFT", SDLK_LSHIFT, SDLK_RSHIFT},
+    {Qt::Key_Alt, "ALT", SDLK_LALT, SDLK_RALT},
+    {Qt::Key_Left, "LEFT", SDLK_LEFT}, {Qt::Key_Right, "RIGHT", SDLK_RIGHT},
+    {Qt::Key_Up, "UP", SDLK_UP}, {Qt::Key_Down, "DOWN", SDLK_DOWN},
+    {Qt::Key_Space, "SPACE", SDLK_SPACE}, {Qt::Key_Tab, "TAB", SDLK_TAB},
+    {Qt::Key_Return, "ENTER", SDLK_RETURN, SDLK_KP_ENTER},
+    {Qt::Key_Backspace, "BACKSPACE", SDLK_BACKSPACE},
+    {Qt::Key_CapsLock, "CAPSLOCK", SDLK_CAPSLOCK}, {Qt::Key_NumLock, "NUMLOCK", SDLK_NUMLOCKCLEAR},
+    {Qt::Key_ScrollLock, "SCROLL", SDLK_SCROLLLOCK}, {Qt::Key_Print, "PRINT", SDLK_PRINTSCREEN},
+    {Qt::Key_Pause, "PAUSE", SDLK_PAUSE}, {Qt::Key_Cancel, "BREAK", SDLK_CANCEL},
+    {Qt::Key_Insert, "INSERT", SDLK_INSERT}, {Qt::Key_Delete, "DELETE", SDLK_DELETE},
+    {Qt::Key_Home, "HOME", SDLK_HOME}, {Qt::Key_End, "END", SDLK_END},
+    {Qt::Key_PageUp, "PGUP", SDLK_PAGEUP}, {Qt::Key_PageDown, "PGDOWN", SDLK_PAGEDOWN},
+    {Qt::Key_Asterisk, "ASTERISK", SDLK_ASTERISK, SDLK_KP_MULTIPLY},
+    {Qt::Key_Slash, "SLASH", SDLK_SLASH, SDLK_KP_DIVIDE},
+    {Qt::Key_Minus, "MINUS", SDLK_MINUS, SDLK_KP_MINUS},
+    {Qt::Key_Plus, "PLUS", SDLK_PLUS, SDLK_KP_PLUS},
+    {Qt::Key_Period, "POINT", SDLK_PERIOD, SDLK_KP_PERIOD},
+    {Qt::Key_Comma, "COMMA", SDLK_COMMA, SDLK_KP_COMMA},
+    {Qt::Key_Colon, "COLON", SDLK_COLON}, {Qt::Key_Semicolon, "SEMICOLON", SDLK_SEMICOLON},
+    {Qt::Key_A, "A", SDLK_A}, {Qt::Key_B, "B", SDLK_B}, {Qt::Key_C, "C", SDLK_C},
+    {Qt::Key_D, "D", SDLK_D}, {Qt::Key_E, "E", SDLK_E}, {Qt::Key_F, "F", SDLK_F},
+    {Qt::Key_G, "G", SDLK_G}, {Qt::Key_H, "H", SDLK_H}, {Qt::Key_I, "I", SDLK_I},
+    {Qt::Key_J, "J", SDLK_J}, {Qt::Key_K, "K", SDLK_K}, {Qt::Key_L, "L", SDLK_L},
+    {Qt::Key_M, "M", SDLK_M}, {Qt::Key_N, "N", SDLK_N}, {Qt::Key_O, "O", SDLK_O},
+    {Qt::Key_P, "P", SDLK_P}, {Qt::Key_Q, "Q", SDLK_Q}, {Qt::Key_R, "R", SDLK_R},
+    {Qt::Key_S, "S", SDLK_S}, {Qt::Key_T, "T", SDLK_T}, {Qt::Key_U, "U", SDLK_U},
+    {Qt::Key_V, "V", SDLK_V}, {Qt::Key_W, "W", SDLK_W}, {Qt::Key_X, "X", SDLK_X},
+    {Qt::Key_Y, "Y", SDLK_Y}, {Qt::Key_Z, "Z", SDLK_Z},
+    {Qt::Key_0, "0", SDLK_0}, {Qt::Key_1, "1", SDLK_1}, {Qt::Key_2, "2", SDLK_2},
+    {Qt::Key_3, "3", SDLK_3}, {Qt::Key_4, "4", SDLK_4}, {Qt::Key_5, "5", SDLK_5},
+    {Qt::Key_6, "6", SDLK_6}, {Qt::Key_7, "7", SDLK_7}, {Qt::Key_8, "8", SDLK_8},
+    {Qt::Key_9, "9", SDLK_9},
+    {Qt::Key_F1, "F1", SDLK_F1}, {Qt::Key_F2, "F2", SDLK_F2}, {Qt::Key_F3, "F3", SDLK_F3},
+    {Qt::Key_F4, "F4", SDLK_F4}, {Qt::Key_F5, "F5", SDLK_F5}, {Qt::Key_F6, "F6", SDLK_F6},
+    {Qt::Key_F7, "F7", SDLK_F7}, {Qt::Key_F8, "F8", SDLK_F8}, {Qt::Key_F9, "F9", SDLK_F9},
+    {Qt::Key_F10, "F10", SDLK_F10}, {Qt::Key_F11, "F11", SDLK_F11}, {Qt::Key_F12, "F12", SDLK_F12},
+    {numpad(Qt::Key_0), "NUMPAD_0", SDLK_KP_0}, {numpad(Qt::Key_1), "NUMPAD_1", SDLK_KP_1},
+    {numpad(Qt::Key_2), "NUMPAD_2", SDLK_KP_2}, {numpad(Qt::Key_3), "NUMPAD_3", SDLK_KP_3},
+    {numpad(Qt::Key_4), "NUMPAD_4", SDLK_KP_4}, {numpad(Qt::Key_5), "NUMPAD_5", SDLK_KP_5},
+    {numpad(Qt::Key_6), "NUMPAD_6", SDLK_KP_6}, {numpad(Qt::Key_7), "NUMPAD_7", SDLK_KP_7},
+    {numpad(Qt::Key_8), "NUMPAD_8", SDLK_KP_8}, {numpad(Qt::Key_9), "NUMPAD_9", SDLK_KP_9},
+};
+} // namespace
+
+bool KeyboardBindings::decode(std::string_view remaining) {
+    for (int i = 0; i < count; ++i) {
+        const auto comma = remaining.find(',');
+        if ((comma == remaining.npos) != (i == count - 1)) return false;
+        keys_[i] = std::ranges::find(keys, remaining.substr(0, comma), &Key::name);
+        if (keys_[i] == std::end(keys)) return false;
+        if (comma != remaining.npos) remaining.remove_prefix(comma + 1);
+    }
+    return true;
+}
+
+KeyboardBindings::KeyboardBindings() {
+    if (const char* value = std::getenv(variable)) {
+        session_only_ = true;
+        if (decode(value)) return;
+        std::cerr << "Invalid BZ_KEYBOARD: expected eight comma-separated key names; using default keys.\n";
+    } else {
+        // The original Control_Config.txt stores the device, not these keys.
+        QSettings settings("boarderzone-native", "viewer");
+        const auto saved = settings.value(keyboard_key);
+        if (settings.status() != QSettings::NoError) {
+            std::cerr << "Cannot read " << settings.fileName().toStdString() << "; using default keys.\n";
+        } else if (saved.isValid()) {
+            if (decode(saved.toString().toStdString())) return;
+            std::cerr << "Invalid saved " << keyboard_key << " in " << settings.fileName().toStdString()
+                      << ": expected eight comma-separated key names; using default keys.\n";
+        }
+    }
+
+    // US 448570 / EU 448560: replace all rows in menu order, including Menu.
+    constexpr int defaults[]{Qt::Key_Control, Qt::Key_Shift, Qt::Key_Alt, Qt::Key_Left,
+                             Qt::Key_Right, Qt::Key_Up, Qt::Key_Down, Qt::Key_Control};
+    for (int i = 0; i < count; ++i) keys_[i] = std::ranges::find(keys, defaults[i], &Key::qt_key);
+}
+
+bool KeyboardBindings::assign(int row, int qt_key, bool keypad) {
+    if (qt_key == Qt::Key_AltGr) qt_key = Qt::Key_Alt;
+    if (qt_key == Qt::Key_Enter) qt_key = Qt::Key_Return;
+    if (qt_key == Qt::Key_Backtab) qt_key = Qt::Key_Tab;
+    if (keypad && qt_key >= Qt::Key_0 && qt_key <= Qt::Key_9) qt_key = numpad(qt_key);
+    const auto* key = std::ranges::find(keys, qt_key, &Key::qt_key);
+    if (key == std::end(keys)) return false;
+    if (key == keys_[row]) return true;
+
+    // Duplicate keys are intentional: Main_Menu 10016A50 only compares the edited row.
+    std::string encoded;
+    for (int i = 0; i < count; ++i) {
+        if (i) encoded += ',';
+        encoded += (i == row ? key : keys_[i])->name;
+    }
+    if (session_only_) {
+        if (setenv(variable, encoded.c_str(), 1)) throw std::runtime_error("Cannot set session keyboard controls");
+    } else {
+        QSettings settings("boarderzone-native", "viewer");
+        settings.setValue(keyboard_key, QString::fromStdString(encoded));
+        settings.sync();
+        if (settings.status() != QSettings::NoError)
+            throw std::runtime_error("Cannot save keyboard controls to " + settings.fileName().toStdString());
+    }
+    keys_[row] = key;
+    return true;
+}
+} // namespace boarder

@@ -1,0 +1,239 @@
+#include "qualification.hpp"
+#include "installation.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace boarder;
+struct Directory {
+    fs::path root;
+    Directory() {
+        auto pattern = (fs::temp_directory_path() / "boarder-qualification-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create qualification fixture");
+        root = pattern;
+    }
+    ~Directory() { std::error_code error; fs::remove_all(root, error); }
+};
+
+void near(float value, float expected) {
+    if (!(std::abs(value - expected) < 0.00001f))
+        throw std::runtime_error("Expected " + std::to_string(expected) + ", got " + std::to_string(value));
+}
+
+void synthetic() {
+    Directory temp;
+    constexpr auto course = "data/levels/test/tracks/medium/resource_config.txt";
+    const auto mountain = temp.root / "Data/Levels/Test";
+    fs::create_directories(mountain / "Tracks/Medium");
+    fs::create_directories(mountain / "Ramp/Easy");
+    fs::create_directories(mountain / "Halfpipe/Easy");
+    std::ofstream(mountain / "Tracks/Medium/AI_Times_Config.txt") << "ai_minimum_time=20; ai_maximum_time=30;";
+    std::ofstream(mountain / "Ramp/Easy/AI_Qualification_Club_2_Config.txt")
+        << "score_0=12; score_1=19; variance=2; min=14; max=19;";
+    std::ofstream(mountain / "Halfpipe/Easy/AI_Qualification_Club_2_Config.txt")
+        << "score_0=24; score_1=14; variance=2; min=0; max=40;";
+    const Installation game(temp.root);
+    Career career;
+    career.human.standings[0].club = 2;
+    std::uint32_t seed = 1;
+    const auto solo = qualify(game, course, career, Qualifier::Time, {.seconds = 23, .finished = true}, seed);
+    if (solo.order != std::vector<std::size_t>{0} || solo.results.at(0).seconds != 23 || seed != 1)
+        throw std::runtime_error("A solo run must not simulate opponents");
+    career.opponents.resize(4);
+    career.opponents[1].standings[0].club = career.opponents[3].standings[0].club = 2;
+    const std::vector<std::size_t> original{1, 3, 4};
+    const auto skipped = qualify(game, course, career, Qualifier::Skip, {}, seed);
+    if (skipped.order != original || seed != 1 || qualifier_course(course, Qualifier::Skip) != course)
+        throw std::runtime_error("Skipping changed the grid, course or random stream");
+    const auto dnf = qualify(game, course, career, Qualifier::Time, {.seconds = 1}, seed);
+    if (dnf.order != original || seed != 3357800067u || !dnf.results.at(0).finished || dnf.results.at(2).finished)
+        throw std::runtime_error("An unfinished time overtook a finisher");
+    near(dnf.results[0].seconds, 20.041f);
+    near(dnf.results[1].seconds, 28.467f);
+    seed = 1;
+    const auto tie = qualify(game, course, career, Qualifier::Time, dnf.results[0], seed);
+    if (tie.order != std::vector<std::size_t>{1, 4, 3})
+        throw std::runtime_error("Time ties must preserve grid priority");
+
+    seed = 1;
+    const auto air = qualify(game, course, career, Qualifier::BigAir, {.score = 19}, seed);
+    if (air.order != std::vector<std::size_t>{3, 4, 1} || seed != 3884216597u)
+        throw std::runtime_error("Big Air tie, finish flag or judge draw mismatch");
+    near(air.results.at(0).score, 14);
+    near(air.results.at(1).score, 19);
+    near(air.results[0].components[0], 6.538f);
+    near(air.results[0].components[3], 7.462f);
+    near(air.results[1].components[0], 9.5f);
+
+    seed = 1;
+    const auto pipe = qualify(game, course, career, Qualifier::Halfpipe, {.score = 25}, seed);
+    if (pipe.order != std::vector<std::size_t>{4, 1, 3} || seed != 1030492215u)
+        throw std::runtime_error("Halfpipe order or judge draw mismatch");
+    near(pipe.results.at(0).score, 24.081978f);
+    near(pipe.results.at(1).score, 14.430241f);
+    const auto& parts = pipe.results[0].components;
+    near(parts[0], 12.040989f * 0.467f);
+    near(parts[1], 12.040989f * 0.334f);
+    near(parts[0] + parts[2], 12.040989f);
+    near(parts[1] + parts[3], 12.040989f);
+}
+
+void exhibition() {
+    Directory temp;
+    const auto ramp = temp.root / "Data/Levels/Forest/Ramp/Easy";
+    const auto pipe = temp.root / "Data/Levels/Village/Halfpipe/Easy";
+    fs::create_directories(ramp);
+    fs::create_directories(pipe);
+    std::ofstream(ramp / "AI_OEE_Club_2_Config.txt")
+        << "score_0=8; score_1=15; variance=0; min=0; max=20;";
+    std::ofstream(ramp / "AI_Qualification_Club_2_Config.txt")
+        << "score_0=18; score_1=12; variance=0; min=0; max=20;";
+    std::ofstream(pipe / "AI_OEE_Club_3_Config.txt")
+        << "score_0=29; score_1=33; variance=0; min=0; max=40;";
+    const Installation game(temp.root);
+    Career career;
+    std::uint32_t seed = 1;
+    if (event_course(career, Discipline::BigAir) != "data/levels/alpine/ramp/resource_config.txt")
+        throw std::runtime_error("The first Big Air club must use Alpine");
+    bool rejected = false;
+    try { judge_event(game, career, Discipline::Downhill, {}, seed); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected || seed != 1) throw std::runtime_error("Downhill cannot enter a solo exhibition event");
+
+    career.completed = {1, 7, 2, 0};
+    career.human.standings[0].club = career.human.standings[1].club = 2;
+    career.human.standings[2].club = 3;
+    career.opponents.resize(4);
+    for (int i : {1, 3}) career.opponents[i].standings[0].club = career.opponents[i].standings[1].club = 2;
+    for (int i : {0, 2}) career.opponents[i].standings[2].club = 3;
+    if (event_course(career, Discipline::BigAir) != "data/levels/forest/ramp/resource_config.txt" ||
+        event_course(career, Discipline::Halfpipe) != "data/levels/village/halfpipe/resource_config.txt")
+        throw std::runtime_error("The event club, not the number of completed events, must select the venue");
+
+    const auto air = judge_event(game, career, Discipline::BigAir, {.score = 15}, seed);
+    if (air.order != std::vector<std::size_t>{3, 4, 1} || seed != 3884216597u)
+        throw std::runtime_error("Big Air event must use exhibition judges and break ties in grid order");
+    near(air.results.at(0).score, 8);
+    near(air.results.at(1).score, 15);
+    near(air.results[0].components[0] + air.results[0].components[3], 8);
+    seed = 1;
+    const auto qualifier = qualify(game, "data/levels/forest/tracks/easy/resource_config.txt", career,
+                                   Qualifier::BigAir, {.score = 15}, seed);
+    if (qualifier.order != std::vector<std::size_t>{1, 4, 3})
+        throw std::runtime_error("Downhill qualification uses different judges on the same ramp");
+
+    seed = 1;
+    const auto halfpipe = judge_event(game, career, Discipline::Halfpipe, {.score = 34}, seed);
+    if (halfpipe.order != std::vector<std::size_t>{4, 2, 0} || seed != 1030492215u)
+        throw std::runtime_error("Halfpipe event must use its own field and both judge pairs");
+    const auto& parts = halfpipe.results.at(0).components;
+    near(parts[0] + parts[2], 14.5f);
+    near(parts[1] + parts[3], 14.5f);
+}
+
+void judge_settings() {
+    Directory temp;
+    constexpr auto course = "data/levels/alpine/tracks/easy/resource_config.txt";
+    const auto mountain = temp.root / "Data/Levels/Alpine";
+    fs::create_directories(mountain / "Tracks/Easy");
+    fs::create_directories(mountain / "Tracks/Medium");
+    fs::create_directories(mountain / "Ramp/Easy");
+    fs::create_directories(mountain / "Halfpipe/Easy");
+    std::ofstream(mountain / "Tracks/Easy/Resource_Config.txt") << "course=1;";
+    std::ofstream(mountain / "Tracks/Medium/AI_Times_Config.txt")
+        << "ai_minimum_time=16; ai_maximum_time=59.14417266845703;";
+    std::ofstream(mountain / "Ramp/Resource_Config.txt") << "course=1;";
+    std::ofstream(mountain / "Ramp/Easy/AI_Qualification_Club_1_Config.txt") << "score_0=12;";
+    std::ofstream(mountain / "Halfpipe/Easy/AI_OEE_Club_1_Config.txt")
+        << "score_0=20; score_1=44; max=44; variance=0;";
+    std::ofstream(mountain / "Halfpipe/Easy/AI_Qualification_Club_1_Config.txt")
+        << "score_0=20; score_1=bad;";
+    const Installation game(temp.root);
+    Career career;
+    career.opponents.resize(2);
+
+    std::uint32_t seed = 1;
+    const auto times = qualify(game, course, career, Qualifier::Time, {}, seed);
+    if (times.defaulted_file != "data/levels/alpine/tracks/easy/ai_times_config.txt" ||
+        times.results[0].seconds != 40.082f || times.results[1].seconds != 56.934f || seed != 3357800067u)
+        throw std::runtime_error("Missing time table must report its path and use the 40-60 second window");
+
+    // Draw 525 lands on a binary32 midpoint after 53-bit arithmetic. Keeping
+    // excess precision puts the first rival one ULP behind the human instead.
+    seed = 149;
+    constexpr float tied = 18.26506805419922f;
+    const auto precise = qualify(game, "data/levels/alpine/tracks/medium/resource_config.txt", career,
+                                 Qualifier::Time, {.seconds = tied, .finished = true}, seed);
+    if (!precise.defaulted_file.empty() || precise.results[0].seconds != tied ||
+        precise.order != std::vector<std::size_t>{0, 2, 1})
+        throw std::runtime_error("An exact time tie lost grid priority");
+
+    seed = 1;
+    const auto partial = qualify(game, course, career, Qualifier::BigAir, {}, seed);
+    if (!partial.defaulted_file.empty() || partial.results[0].score != 10 ||
+        partial.results[1].score != 0.050793126f || seed != 3884216597u)
+        throw std::runtime_error("A partial judge table must retain defaults for omitted fields");
+    seed = 1;
+    const auto missing = judge_event(game, career, Discipline::BigAir, {}, seed);
+    if (missing.defaulted_file != "data/levels/alpine/ramp/easy/ai_oee_club_1_config.txt" ||
+        missing.results[0].score != 0.040988516f || missing.results[1].score != partial.results[1].score)
+        throw std::runtime_error("Missing exhibition judges must not borrow qualification marks");
+
+    seed = 4;
+    const auto pipe = judge_event(game, career, Discipline::Halfpipe, {}, seed);
+    // The first pair uses a stored 945 * .001f; the second retains 159 * .001f.
+    if (pipe.results[0].components != std::array{9.450001f, 1.59f, 0.5499995f, 8.41f} ||
+        pipe.results[1].components != std::array{12.f, 12.f, 10.f, 10.f} || seed != 1802518722u)
+        throw std::runtime_error("Halfpipe fraction stores or paired excess transfers differ");
+
+    seed = 1;
+    bool rejected = false;
+    try { qualify(game, course, career, Qualifier::Halfpipe, {}, seed); }
+    catch (const std::runtime_error&) { rejected = true; }
+    if (!rejected || seed != 1) throw std::runtime_error("Malformed judge table used defaults or consumed draws");
+    rejected = false;
+    try { qualify(game, "data/levels/alpine/tracks/hard/resource_config.txt", career, Qualifier::Time, {}, seed); }
+    catch (const std::runtime_error&) { rejected = true; }
+    if (!rejected || seed != 1) throw std::runtime_error("Missing course accepted built-in times");
+}
+
+void installed(const fs::path& root) {
+    const Installation game(root);
+    constexpr auto course = "data/levels/alpine/tracks/hard/resource_config.txt";
+    Career career;
+    career.opponents.resize(5);
+    for (auto& opponent : career.opponents) opponent.standings[0].club = 3;
+    career.human.standings[0].club = 3;
+    std::uint32_t seed = 1;
+    const auto times = qualify(game, course, career, Qualifier::Time, {.seconds = 30, .finished = true}, seed);
+    if (times.order != std::vector<std::size_t>{0, 2, 3, 5, 1, 4} || seed != 3403800452u)
+        throw std::runtime_error("Wrong downhill grid for Alpine Hard");
+    near(times.results.at(0).seconds, 22.0492f);
+    seed = 1;
+    const auto air = qualify(game, course, career, Qualifier::BigAir, {}, seed);
+    near(air.results.at(0).score, 11.081977f);
+    near(air.results.at(4).score, 19.255743f);
+    if (seed != 3750785579u) throw std::runtime_error("Wrong Big Air random stream");
+    seed = 1;
+    const auto pipe = qualify(game, course, career, Qualifier::Halfpipe, {}, seed);
+    near(pipe.results.at(0).score, 16.122965f);
+    near(pipe.results.at(4).score, 34.58313f);
+    near(pipe.results[4].components[0], 10);
+    near(pipe.results[4].components[1], 10);
+    if (seed != 2800339366u) throw std::runtime_error("Wrong Halfpipe random stream");
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    synthetic();
+    exhibition();
+    judge_settings();
+    for (int i = 1; i < argc; ++i) installed(argv[i]);
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

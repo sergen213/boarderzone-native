@@ -1,0 +1,603 @@
+#include "downhill_sound.hpp"
+#include "live_ride.hpp"
+#include "media_reader.hpp"
+#include "path_report.hpp"
+#include "ride_audio.hpp"
+#include "ride_forces.hpp"
+#include "ride_sound_event.hpp"
+#include "sound.hpp"
+#include "world_config.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+namespace boarder {
+namespace {
+using Stream = std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)>;
+
+struct Sample {
+    std::unique_ptr<std::int16_t[]> storage;
+    std::span<const std::int16_t> pcm;
+    int channels, rate;
+
+    explicit Sample(const fs::path& file) {
+        const auto bytes = media::media_bytes(file);
+        auto au = read_au(bytes);
+        if (au.rate > 44100) throw std::runtime_error("Unsupported playback sample rate");
+        channels = static_cast<int>(au.channels);
+        rate = static_cast<int>(au.rate);
+        storage = std::make_unique_for_overwrite<std::int16_t[]>(au.encoded.size());
+        pcm = au.decode({storage.get(), au.encoded.size()});
+    }
+};
+
+// HMG_Sound Sample::Play_Handle 10001aa8..10001abe and 10001ba6..10001bb7
+// truncate the volume (after master gain) and signed pan to 64 steps.
+float channel_steps(double value) { return float(std::trunc(value * 64) / 64); }
+
+float channel_gain(float volume, float master) {
+    return channel_steps(double(std::clamp(volume, 0.f, 1.f)) * master);
+}
+
+int playback_rate(const Sample& clip, float base_rate) {
+    // HMG_Sound Source::Set_Base_Rate 10004640: multiply the AU
+    // default rate, then _ftol (truncate) before assigning the channel.
+    const double rate = clip.rate * double(base_rate);
+    if (!(rate >= 0 && rate <= std::numeric_limits<int>::max()))
+        throw std::runtime_error("Invalid downhill playback rate");
+    return static_cast<int>(rate);
+}
+
+std::size_t feed_frames(int needed, std::size_t frame_bytes) {
+    // SDL 3.4 withholds up to seven input frames for its resampling filter
+    // until flush. The first Get callback asks only for the nominal count;
+    // leave a small margin or the end of the first device buffer is silent.
+    // Subsequent requests already subtract any available queued output.
+    constexpr std::size_t lookahead = 8;
+    return (needed + frame_bytes - 1) / frame_bytes + lookahead;
+}
+
+struct StereoGain {
+    float left, right;
+};
+
+struct SourceMix {
+    double divisor = 1;
+    float floor = 0, pan = 0;
+    double listener_speed = 1, source_speed = 1;
+
+    // HMG_Sound 10004935..10004974 scales before dividing, truncates
+    // the rate to integer Hz and enforces a minimum of 200 Hz.
+    double rate(int nominal) const {
+        if (source_speed <= 0 || listener_speed == source_speed) return std::max(200, nominal);
+        return std::max(200., std::trunc(nominal * listener_speed / source_speed));
+    }
+
+    StereoGain gains(float volume, float master) const {
+        // Source::Set_Base_Volume caps before attenuation. Source::Update
+        // stores the attenuated float before the play handle applies master.
+        const double base = std::min(volume, 1.f);
+        const float gain = channel_gain(float(base / divisor + base * floor), master) / 32768;
+        return {gain * std::min(1.f, 1 - pan), gain * std::min(1.f, 1 + pan)};
+    }
+};
+
+struct RiderBus {
+    SourceMix mix; // Game thread only; the callback receives a stereo pair.
+    std::atomic<bool> failed = false;
+};
+
+struct Listener {
+    glm::vec3 eye, right, velocity;
+
+    SourceMix position(glm::vec3 source, glm::vec3 source_velocity, bool attenuate) const {
+        // HMG_Sound 1000480f..10004882: X is stored before squaring,
+        // Y and Z after subtraction stay wide for the distance only.
+        const float x = source.x - eye.x;
+        const double y = double(source.y) - eye.y, z = double(source.z) - eye.z;
+        const float squared = float(double(x) * x + z * z + y * y);
+        const float inverse = squared > 0 ? float(ride_inverse_root(squared)) : 0;
+        const auto radial = [&](glm::vec3 axis) {
+            return (double(float(z)) * axis.z + double(float(y)) * axis.y + double(x) * axis.x) * inverse;
+        };
+        const double side = std::clamp(radial(right), -1., 1.);
+        constexpr double sound_speed = 331.45f;
+        return {attenuate ? double(.075f) * squared + .1f : 1., 0,
+                channel_steps(float(side * side * side)), sound_speed + radial(velocity),
+                sound_speed + radial(source_velocity)};
+    }
+};
+
+// Feed on demand so a moving listener also affects the tail of a one-shot.
+// The stream is destroyed before its callback data can be reused or freed.
+struct RiderVoice {
+    RiderBus* bus = nullptr;
+    const Sample* clip = nullptr;
+    std::span<const std::int16_t> remaining;
+    bool repeat = false;
+    int nominal_rate = 0;
+    float ratio = 1;
+    float volume = 0, master = 1;
+    std::atomic<StereoGain> gains{};
+    std::atomic<bool> flushed = false;
+    Stream stream{nullptr, SDL_DestroyAudioStream};
+
+    void update_mix() {
+        if (!stream || flushed) return;
+        const auto& mix = bus->mix;
+        gains.store(mix.gains(volume, master));
+        const double hz = mix.rate(nominal_rate);
+        const auto next = std::clamp(static_cast<float>(hz / std::max(200, nominal_rate)), .01f, 100.f);
+        if (next == ratio) return;
+        if (!SDL_SetAudioStreamFrequencyRatio(stream.get(), next)) audio_error("Cannot retune rider sound");
+        ratio = next;
+    }
+
+    SDL_AudioStream* start(RiderBus& target, const Sample& sample, float gain, float rate, bool loop, float output) {
+        nominal_rate = playback_rate(sample, rate);
+        const SDL_AudioSpec spec{SDL_AUDIO_F32, 2, std::max(200, nominal_rate)};
+        stream.reset(SDL_CreateAudioStream(&spec, &spec));
+        if (!stream) audio_error("Cannot create rider stream");
+        bus = &target;
+        clip = &sample;
+        remaining = sample.pcm;
+        repeat = loop;
+        volume = gain;
+        master = output;
+        flushed = false;
+        ratio = 1;
+        update_mix();
+        if (!SDL_SetAudioStreamGetCallback(stream.get(), feed, this)) audio_error("Cannot feed rider sound");
+        return stream.get();
+    }
+
+    static void SDLCALL feed(void* context, SDL_AudioStream* stream, int needed, int) {
+        auto& voice = *static_cast<RiderVoice*>(context);
+        if (needed <= 0 || voice.remaining.empty()) return;
+        const auto [left, right] = voice.gains.load();
+        const auto channels = voice.clip->channels;
+        constexpr std::size_t frame_bytes = 2 * sizeof(float);
+        auto frames = feed_frames(needed, frame_bytes);
+        float buffer[512 * 2];
+        while (frames) {
+            const auto count = std::min({frames, voice.remaining.size() / channels, std::size(buffer) / 2});
+            for (std::size_t i = 0; i < count; ++i) {
+                buffer[2 * i] = voice.remaining[i * channels] * left;
+                buffer[2 * i + 1] = voice.remaining[i * channels + channels - 1] * right;
+            }
+            if (!SDL_PutAudioStreamData(stream, buffer, static_cast<int>(count * frame_bytes))) {
+                voice.bus->failed = true;
+                return;
+            }
+            frames -= count;
+            voice.remaining = voice.remaining.subspan(count * channels);
+            if (voice.remaining.empty()) {
+                if (!voice.repeat) {
+                    if (!SDL_FlushAudioStream(stream)) voice.bus->failed = true;
+                    voice.flushed = true;
+                    return;
+                }
+                voice.remaining = voice.clip->pcm;
+            }
+        }
+    }
+};
+
+struct RiderChannels {
+    RiderBus board, speech;
+    RiderVoice riding, canting, line;
+    // G 100a194f/195f and 100a1a3e/1a91: distinct simultaneous shots.
+    RiderVoice jump, landing, crunch, full_stop;
+
+    void position(const Listener& listener, glm::vec3 origin, glm::vec3 velocity, float floor) {
+        speech.mix = listener.position(origin, velocity, true);
+        board.mix = speech.mix;
+        board.mix.floor = floor;
+        for (auto* voice : {&riding, &canting, &jump, &landing, &crunch, &full_stop, &line})
+            voice->update_mix();
+    }
+
+    void stop_board() {
+        for (auto* voice : {&riding, &canting, &jump, &landing, &crunch, &full_stop})
+            voice->stream.reset();
+    }
+
+    void stop() {
+        stop_board();
+        line.stream.reset();
+        for (auto* bus : {&board, &speech}) {
+            bus->mix = {};
+            bus->failed = false;
+        }
+    }
+};
+
+struct StationaryVoice {
+    RiderBus bus;
+    RiderVoice voice;
+    glm::vec3 position{};
+    std::uint64_t started = 0;
+
+    void follow(const Listener& listener, bool attenuate) {
+        if (!voice.stream || voice.flushed) return;
+        bus.mix = listener.position(position, {}, attenuate);
+        voice.update_mix();
+    }
+};
+
+struct Loop {
+    std::span<const std::byte> clip, remaining;
+    std::size_t frame_bytes = 0;
+    std::atomic<bool> failed = false;
+    Stream stream{nullptr, SDL_DestroyAudioStream};
+
+    void attach(std::span<const std::byte> pcm, std::size_t frame_size) {
+        clip = remaining = pcm;
+        frame_bytes = frame_size;
+        if (!SDL_SetAudioStreamGetCallback(stream.get(), feed, this)) audio_error("Cannot feed downhill loop");
+    }
+
+    void stop() {
+        stream.reset();
+        failed = false;
+    }
+
+    // SDL consumes at the device clock, independently of the observer clock.
+    // Do not flush at the wrap: the resampler needs samples on both sides.
+    static void SDLCALL feed(void* context, SDL_AudioStream* stream, int needed, int) {
+        if (needed <= 0) return;
+        auto& loop = *static_cast<Loop*>(context);
+        const auto frame_bytes = loop.frame_bytes;
+        auto bytes = feed_frames(needed, frame_bytes) * frame_bytes;
+        while (bytes) {
+            const auto count = std::min(loop.remaining.size(), bytes);
+            if (!SDL_PutAudioStreamData(stream, loop.remaining.data(), static_cast<int>(count))) {
+                loop.failed = true;
+                return;
+            }
+            bytes -= count;
+            loop.remaining = loop.remaining.subspan(count);
+            if (loop.remaining.empty()) loop.remaining = loop.clip;
+        }
+    }
+};
+
+struct WindVoice {
+    SDL_AudioSpec spec{};
+    std::unique_ptr<Uint8, decltype(&SDL_free)> pcm{nullptr, SDL_free};
+    Uint32 bytes = 0;
+    Loop loop;
+
+    explicit WindVoice(const fs::path& file) {
+        Uint8* data = nullptr;
+        if (!SDL_LoadWAV(file.c_str(), &spec, &data, &bytes)) audio_error("Cannot load " + file.string());
+        pcm.reset(data);
+        const auto frame = SDL_AUDIO_FRAMESIZE(spec);
+        if (!frame || !bytes || bytes % frame) throw std::runtime_error("Invalid wind loop: " + file.string());
+    }
+
+    SDL_AudioStream* start() {
+        loop.stream.reset(SDL_CreateAudioStream(&spec, &spec));
+        if (!loop.stream) audio_error("Cannot create wind stream");
+        volume(0, 1);
+        loop.attach(std::as_bytes(std::span(pcm.get(), bytes)), SDL_AUDIO_FRAMESIZE(spec));
+        return loop.stream.get();
+    }
+
+    void volume(float gain, float output) {
+        if (loop.failed) throw std::runtime_error("Cannot queue wind loop");
+        // G 1010fe56 and 1010fefc start Sample handles, not music streams.
+        if (!SDL_SetAudioStreamGain(loop.stream.get(), channel_gain(gain, output)))
+            audio_error("Cannot set wind volume");
+    }
+};
+
+struct WindCurve {
+    float minimum, maximum, height_factor, speed_factor;
+
+    WindCurve(const Settings& fields, const std::string& prefix)
+        : minimum(number(fields, prefix + "vol_min")), maximum(number(fields, prefix + "vol_max")),
+          height_factor(number(fields, prefix + "h_vol_fact")), speed_factor(number(fields, prefix + "v_vol_fact")) {
+        if (maximum < minimum) throw std::runtime_error("Invalid wind volume range: " + prefix);
+    }
+
+    float advance(float gain, float height, float speed, float inertia) const {
+        const double target =
+            std::clamp(double(height) * height_factor + double(speed) * speed_factor, double(minimum), double(maximum));
+        return static_cast<float>(gain * (1.0 - inertia) + target * inertia);
+    }
+};
+
+struct Wind {
+    WindVoice hum, whistle;
+    float inertia;
+    WindCurve ride_hum, ride_whistle, camera_hum, camera_whistle;
+    std::optional<glm::vec3> previous;
+    WindGains gains;
+
+    Wind(const fs::path& hum_file, const fs::path& whistle_file, const Settings& fields)
+        : hum(hum_file), whistle(whistle_file), inertia(number(fields, "sound_inertia")), ride_hum(fields, "humm_"),
+          ride_whistle(fields, "whistle_"), camera_hum(fields, "camera_humm_"),
+          camera_whistle(fields, "camera_whistle_") {}
+
+    WindGains update(SDL_AudioDeviceID device, glm::vec3 eye, float surface, bool camera, float output) {
+        // G 1010fcc0 starts both loops silent. Seed from the first completed
+        // eye rather than counting the trip from the origin as camera motion.
+        if (!previous) {
+            SDL_AudioStream* streams[]{hum.start(), whistle.start()};
+            if (!SDL_BindAudioStreams(device, streams, 2)) audio_error("Cannot start wind playback");
+            previous = eye;
+        }
+        // G 101100e0: reject jumps over one world unit, but keep their new
+        // position as the baseline for the very next 100 Hz displacement.
+        const auto delta = eye - *previous;
+        previous = eye;
+        const float squared = glm::dot(delta, delta);
+        const float speed = squared > 1 ? 0.f : static_cast<float>(100 * std::sqrt(double(squared)));
+        const float height = surface - eye.y;
+        gains.hum = (camera ? camera_hum : ride_hum).advance(gains.hum, height, speed, inertia);
+        gains.whistle = (camera ? camera_whistle : ride_whistle).advance(gains.whistle, height, speed, inertia);
+        hum.volume(gains.hum, output);
+        whistle.volume(gains.whistle, output);
+        return gains;
+    }
+
+    void reset() {
+        hum.loop.stop();
+        whistle.loop.stop();
+        previous.reset();
+        gains = {};
+    }
+};
+
+std::uint64_t system_milliseconds() { return SDL_GetTicks(); }
+} // namespace
+
+struct DownhillSound::State {
+    const Installation& game;
+    AudioSubsystem audio;
+    std::map<std::string, Sample, std::less<>> samples;
+    std::set<std::string, std::less<>> unavailable;
+    const float player_floor;
+    float effects_gain = 1;
+    std::optional<Listener> listener;
+    std::vector<RiderChannels> riders; // Fixed size; callbacks retain slot addresses.
+    std::optional<Wind> wind;
+    std::optional<Sample> beep;
+    std::map<std::size_t, StationaryVoice> collisions, gates;
+    Milliseconds milliseconds;
+    std::uint64_t race_start;
+    SDL_AudioDeviceID device;
+
+    State(const Installation& installation, Milliseconds clock, float floor, std::size_t count)
+        : game(installation), player_floor(floor), riders(count), milliseconds(clock ? clock : system_milliseconds),
+          race_start(milliseconds()) {
+        if (!count) throw std::invalid_argument("A sound field needs a listener's rider");
+        try {
+            const auto& hum = game.require("data/snd/wind_humm.wav");
+            const auto& whistle = game.require("data/snd/wind_whistle.wav");
+            const auto classes = read_settings(game.require("data/general/object_classes.txt"));
+            wind.emplace(hum, whistle, block(classes, "Wind_Sound"));
+        } catch (const std::runtime_error& error) {
+            std::cerr << "Wind audio unavailable: " << error.what() << '\n';
+        }
+        try {
+            beep.emplace(game.require("data/snd/beep.au"));
+        } catch (const std::runtime_error& error) {
+            std::cerr << "Race gate audio unavailable: " << error.what() << '\n';
+        }
+        device = audio.open_device();
+    }
+    ~State() { SDL_CloseAudioDevice(device); }
+
+    const Sample& sample(std::string_view file) {
+        auto it = samples.find(file);
+        if (it == samples.end()) it = samples.try_emplace(std::string(file), game.require(file)).first;
+        return it->second;
+    }
+
+    const Sample* optional_sample(std::string_view file) {
+        if (file.empty() || unavailable.contains(file)) return nullptr;
+        try {
+            return &sample(file);
+        } catch (const std::runtime_error& error) {
+            unavailable.emplace(file);
+            std::cerr << "Rider sound unavailable: " << file << ": " << error.what() << '\n';
+            return nullptr;
+        }
+    }
+
+    void bind_effects(SDL_AudioStream** streams, int count) {
+        if (!SDL_BindAudioStreams(device, streams, count)) audio_error("Cannot start downhill playback");
+    }
+
+    void play_at(StationaryVoice& source, glm::vec3 position, const Sample& clip, float volume, float rate) {
+        // G 10106ab6..10106b0d: use the placement origin with zero velocity.
+        source.position = position;
+        source.bus.mix = listener ? listener->position(position, {}, true) : SourceMix{};
+        auto* stream = source.voice.start(source.bus, clip, volume, rate, false, effects_gain);
+        bind_effects(&stream, 1);
+    }
+
+    unsigned update(const RideAudioUpdate& event, std::size_t index) {
+        auto& rider = riders.at(index);
+        SDL_AudioStream* starts[4];
+        int count = 0;
+        if (rider.board.failed || rider.speech.failed) throw std::runtime_error("Cannot queue rider sound");
+        if (index == 0) {
+            for (const auto& [id, hit] : collisions)
+                if (hit.bus.failed) throw std::runtime_error("Cannot queue collision sound");
+            for (const auto& [id, gate] : gates)
+                if (gate.bus.failed) throw std::runtime_error("Cannot queue gate sound");
+        }
+        auto play = [&](RiderVoice& slot, const RideAudioVoice& voice, bool loop) {
+            if (const auto* clip = optional_sample(voice.file))
+                starts[count++] = slot.start(rider.board, *clip, voice.base_volume, voice.base_rate, loop, effects_gain);
+            else
+                slot.stream.reset();
+        };
+        auto loop = [&](RiderVoice& slot, const RideAudioVoice& voice) {
+            if (voice.file.empty()) {
+                slot.stream.reset();
+            } else if (voice.start) {
+                play(slot, voice, true);
+            } else if (slot.stream) {
+                slot.volume = voice.base_volume;
+                slot.gains.store(rider.board.mix.gains(slot.volume, slot.master));
+            }
+        };
+        loop(rider.riding, event.riding);
+        loop(rider.canting, event.canting);
+        const int loops = count;
+        if (event.impact.start) {
+            if (event.edge == RideAudioEdge::jump) play(rider.jump, event.impact, false);
+            else if (event.edge == RideAudioEdge::crunch) play(rider.crunch, event.impact, false);
+            else play(rider.landing, event.impact, false);
+        }
+        if (event.full_stop.start) play(rider.full_stop, event.full_stop, false);
+        // Effects requested together start on the same device buffer.
+        if (count) bind_effects(starts, count);
+        return count - loops;
+    }
+};
+
+DownhillSound::DownhillSound(const Installation& game, Milliseconds clock, float player_attenuation_floor, std::size_t riders)
+    : state_(std::make_unique<State>(game, clock, player_attenuation_floor, riders)) {}
+DownhillSound::~DownhillSound() = default;
+void DownhillSound::set_effects_gain(float gain) { state_->effects_gain = gain; }
+std::uint32_t DownhillSound::device() const { return state_->device; }
+std::string_view DownhillSound::output_warning() const { return state_->audio.output_warning; }
+unsigned DownhillSound::update(const RideAudioUpdate& update, std::size_t slot) { return state_->update(update, slot); }
+
+void DownhillSound::position_rider(std::size_t slot, glm::vec3 position, glm::vec3 velocity) {
+    if (state_->listener)
+        state_->riders.at(slot).position(*state_->listener, position, velocity, state_->player_floor);
+}
+
+void DownhillSound::deactivate_rider(std::size_t slot) { state_->riders.at(slot).stop(); }
+
+void DownhillSound::update_listener(const RideListener& view, bool dispatch) {
+    auto& state = *state_;
+    // G 100140bf..10014194: cross(forward, -Y), HTL inverse root,
+    // then store each component of the right vector as a float.
+    glm::vec3 right(view.forward.z, 0, -view.forward.x);
+    const float squared = float(double(right.x) * right.x + double(right.z) * right.z);
+    if (squared > 0) {
+        const double inverse = ride_inverse_root(squared);
+        right = {float(right.x * inverse), 0, float(right.z * inverse)};
+    }
+    const auto& listener = state.listener.emplace(view.eye, right, view.chase ? view.velocity : glm::vec3(0));
+    if (!dispatch) return;
+    // G 100a1c7d, 100a41b4: both use the published rider velocity. Only
+    // board effects get the player's attenuation floor.
+    position_rider(0, view.rider, view.velocity);
+    for (auto& [id, hit] : state.collisions) hit.follow(listener, true);
+    for (auto& [id, gate] : state.gates) gate.follow(listener, false);
+}
+
+bool DownhillSound::collision(const RideSoundEvent& event) {
+    auto& state = *state_;
+    if (event.file.empty()) return false;
+    const auto now = state.milliseconds();
+    const auto hit = state.collisions.find(event.source);
+    const auto last = hit == state.collisions.end() ? state.race_start : hit->second.started;
+    // G 101068ab/10106a50: like a gate, a placed object has its own real-time timer.
+    if (now - last < 2000) return false;
+    const auto* clip = state.optional_sample(event.file);
+    if (!clip) return false;
+    // Keep only playing or cooling-down placements, never an array indexed
+    // by the course's highest object ID. Don't evict a paused or draining tail.
+    std::erase_if(state.collisions, [&](const auto& entry) {
+        const auto& voice = entry.second.voice;
+        return now - entry.second.started >= 2000 && entry.first != event.source &&
+               (!voice.stream || (voice.flushed && SDL_GetAudioStreamAvailable(voice.stream.get()) == 0));
+    });
+    auto& source = state.collisions[event.source];
+    state.play_at(source, event.position, *clip, event.volume, event.rate);
+    source.started = now;
+    return true;
+}
+
+bool DownhillSound::rider_voice(const RideSoundEvent& event, float voices_gain, std::size_t slot) {
+    if (event.file.empty()) return false;
+    auto& rider = state_->riders.at(slot);
+    // G 100a38c0 releases the selected line before binding its replacement.
+    rider.line.stream.reset();
+    const auto* clip = state_->optional_sample(event.file);
+    if (!clip) return false;
+    auto* stream = rider.line.start(rider.speech, *clip, event.volume, event.rate, false, voices_gain);
+    if (!SDL_BindAudioStreams(device(), &stream, 1)) audio_error("Cannot start rider speech");
+    return true;
+}
+
+unsigned DownhillSound::update_race(const LiveFrame& frame, std::span<const int> gate_ticks,
+                                    std::span<const CourseGate> gates) {
+    auto& state = *state_;
+    if (!state.beep || !frame.tick) return 0;
+    if (state.listener && gates.size() != gate_ticks.size()) throw std::invalid_argument("Missing race gate positions");
+    unsigned started = 0;
+    for (std::size_t i = 0; i < gate_ticks.size(); ++i) {
+        if (gate_ticks[i] != int(frame.tick - 1)) continue;
+        // G 101068ab, 10106a8e: an OSD timer, not race time. Two successive
+        // plane hits and shared-start callbacks cannot stack the same gate.
+        auto& gate = state.gates[i];
+        const auto now = state.milliseconds();
+        if (now - (gate.voice.stream ? gate.started : state.race_start) < 2000) continue;
+        gate.started = now;
+        // G 10106b26 invokes the first spatial update at the gate position
+        // with zero velocity. G 10052504 then disables only attenuation for
+        // subsequent observer updates; pan and Doppler remain enabled.
+        const auto origin = state.listener ? glm::vec3(gates[i].center) : glm::vec3(0);
+        state.play_at(gate, origin, *state.beep, 1, 1);
+        ++started;
+    }
+    return started;
+}
+
+bool DownhillSound::has_wind() const { return state_->wind.has_value(); }
+
+WindGains DownhillSound::update_wind(glm::vec3 eye, float surface_height, bool camera_mode) {
+    if (!has_wind()) return {};
+    return state_->wind->update(device(), eye, surface_height, camera_mode, state_->effects_gain);
+}
+
+void DownhillSound::pause(bool paused) {
+    if (!(paused ? SDL_PauseAudioDevice(device()) : SDL_ResumeAudioDevice(device())))
+        audio_error("Cannot change rider playback state");
+}
+
+void DownhillSound::reset() {
+    stop_rider();
+    if (state_->wind) state_->wind->reset();
+    state_->gates.clear();
+    state_->collisions.clear();
+    state_->race_start = state_->milliseconds();
+}
+
+void DownhillSound::stop_motion() {
+    stop_board();
+    if (state_->wind) state_->wind->reset();
+}
+
+void DownhillSound::stop_board() {
+    auto& state = *state_;
+    for (auto& rider : state.riders) rider.stop_board();
+    for (auto& [id, hit] : state.collisions) hit.voice.stream.reset();
+}
+
+void DownhillSound::stop_rider() {
+    for (auto& rider : state_->riders) rider.stop();
+    for (auto& [id, hit] : state_->collisions) hit.voice.stream.reset();
+    state_->listener.reset();
+}
+} // namespace boarder

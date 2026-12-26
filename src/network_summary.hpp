@@ -1,0 +1,47 @@
+#pragma once
+#include "menu_results.hpp"
+#include <optional>
+
+namespace boarder {
+// No round index selects the totals, in the order supplied by run_network_game.
+struct NetworkStandings {
+    NetworkStandings(const MenuStrings& strings, const nlohmann::json& report, unsigned local_lane,
+                     std::optional<std::size_t> round = {});
+    std::string subtitle;
+    std::vector<std::vector<std::string>> rows;
+    std::size_t human_row = 0;
+};
+
+class NetworkSummary {
+public:
+    NetworkSummary(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
+                   const nlohmann::json& report, unsigned local_lane);
+    const MenuSelectionPage& page() const { return panel().layout; }
+    int initial_focus() const { return panel().ok; }
+    int hit(QPointF point) const;
+    int navigate(int from, int dx, int dy) const;
+    QRectF focus_bounds(int index) const;
+    void draw(QPainter& painter, int focus, double seconds, bool reduce_motion) const;
+    bool choose(int index);
+    bool back();
+
+private:
+    struct Panel {
+        MenuSelectionPage layout;
+        int ok = -1, back = -1;
+    } round_, total_;
+    struct Sheet {
+        std::string subtitle;
+        MenuResults table;
+    };
+    const MenuFont& font_;
+    const MenuSprites& sprites_;
+    MenuSelectionControl table_;
+    std::string review_label_;
+    std::vector<Sheet> sheets_; // Chronological races followed by totals.
+    std::size_t current_ = 0;
+    bool totals() const { return current_ + 1 == sheets_.size(); }
+    const Panel& panel() const { return totals() ? total_ : round_; }
+    void select(std::size_t index);
+};
+} // namespace boarder

@@ -1,0 +1,139 @@
+#include "ride_meters.hpp"
+#include "surrender/hx.hpp"
+#include "world_config.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+namespace boarder {
+RideMeterOffsets ride_meter_offsets(float jump, float spin, float flip) {
+    // Both editions G 100455fd..100457fb. The player getters at 100850d0,
+    // 10085150 and 10085160 expose load (+00), flip (+68), then spin (+64).
+    // Neither pending impulse nor elapsed time fades a released load here.
+    // G 1011d695 (EU 1011d5f5) adds 1 - scroll to the original UVs.
+    RideMeterOffsets offsets;
+    if (jump != 0) offsets.jump = 1 - .5f * jump;
+    if (flip < 0) offsets.flip_up = 1 + .5f * flip;
+    if (flip > 0) offsets.flip_down = 1 - .5f * flip;
+    if (spin < 0) offsets.spin_right = 1 + .5f * spin;
+    if (spin > 0) offsets.spin_left = 1 - .5f * spin;
+    return offsets;
+}
+
+glm::vec3 ride_meter_position(glm::vec3 point, float scale, glm::vec3 location) {
+    // G 1011d232..1011d310 (EU 1011d192..1011d270): invert and correct
+    // model Y before translating in clip space. Keep Z for the ribbon sort.
+    point *= scale;
+    point.y *= -4.f / 3;
+    point += location;
+    return {(1 + point.x) * 512, (1 + point.y) * 384, point.z};
+}
+
+RideMeters::RideMeters(const CourseSource& source) {
+    const auto settings = read_settings(source.game.require("data/general/system_classes.txt"));
+    const auto& display = block(settings, "on_screen_display");
+    const auto location = vector3(display, "loc");
+    const float scale = number(display, "scale");
+    std::map<std::string, surrender::Database> models;
+
+    auto load = [&](render::DrawItem& plane, const std::string& name) {
+        const auto config = read_settings(source.game.require("data/hud/meters/tricnf_" + name + ".txt"));
+        const auto materials = read_settings(source.game.require("data/hud/meters/matlist_" + name + ".txt"));
+        const auto& material = block(materials, "material");
+        const auto label = resource_key(text(material, "material_name"));
+        const auto file = text(config, "hx_file");
+        auto [entry, inserted] = models.try_emplace(resource_key(file));
+        if (inserted) entry->second = surrender::load_hx(source.game.require(file));
+        const auto& model = entry->second;
+        const auto mesh = std::ranges::find(model.meshes, text(config, "hx_mesh_name_lod0"), &surrender::Mesh::name);
+        if (mesh == model.meshes.end() || mesh->triangles.empty() || mesh->triangles.size() > 256 ||
+            mesh->texture_coordinates.size() != mesh->triangles.size() ||
+            mesh->material_ids.size() != mesh->triangles.size())
+            throw std::runtime_error("Invalid HUD meter mesh: " + name);
+
+        const auto model_scale = vector3(config, "scale");
+        std::vector<glm::vec3> positions;
+        positions.reserve(mesh->positions.size());
+        for (const auto& point : mesh->positions) {
+            const auto p = ride_meter_position(source.model_axes.position(*mesh, point, model_scale), scale, location);
+            extent_ = glm::max(extent_, glm::vec2(p));
+            positions.push_back(p);
+        }
+
+        // Spin and flip are folded ribbons. G 1011d3bc..1011d4e5 paints
+        // faces in reverse order of the depth of the edge opposite vertex 0.
+        std::vector<std::pair<float, std::size_t>> order;
+        order.reserve(mesh->triangles.size());
+        for (std::size_t i = 0; i < mesh->triangles.size(); ++i) {
+            const auto binding = model.material_names.find(mesh->material_ids[i]);
+            if (binding == model.material_names.end() || resource_key(binding->second) != label)
+                throw std::runtime_error("Unbound HUD meter material: " + name);
+            const auto& face = mesh->triangles[i];
+            order.emplace_back(positions[face[1]].z + positions[face[2]].z, i);
+        }
+        std::ranges::sort(order, std::greater{});
+        std::vector<render::Vertex> vertices;
+        vertices.reserve(order.size() * 3);
+        for (const auto& [depth, i] : order) {
+            const auto& uv = mesh->texture_coordinates[i];
+            for (int k = 0; k < 3; ++k) {
+                const auto& p = positions[mesh->triangles[i][k]];
+                auto& vertex = vertices.emplace_back();
+                vertex.position = {p.x, p.y, 0};
+                vertex.uv0 = {uv[2 * k], 1 - uv[2 * k + 1]};
+            }
+        }
+        auto& paint = plane.material;
+        paint.baseOffset = {1, 1}; // Frame has no scroll. The strips change only U.
+        paint.baseTexture = source.textures.texture(text(material, "texture"));
+        paint.blend = render::BlendMode::AlphaBlend;
+        paint.cull = render::CullMode::None;
+        paint.lit = paint.depthTest = paint.depthWrite = paint.anisotropic = false;
+        paint.fog = render::FogMode::None;
+        render::MeshDesc desc;
+        desc.vertices = vertices;
+        desc.debugName = name;
+        plane.mesh = source.renderer.createMesh(desc);
+        if (!plane.mesh) throw std::runtime_error("Cannot upload HUD meter: " + name);
+    };
+    load(frames_, "frames");
+    load(jump_, "jump");
+    load(spin_left_, "spin_left");
+    load(spin_right_, "spin_right");
+    load(flip_up_, "flip_up");
+    load(flip_down_, "flip_down");
+    if (!(extent_.x > 0 && extent_.y > 0)) throw std::runtime_error("Invalid HUD meter bounds");
+}
+
+void RideMeters::draw(render::IRenderer& renderer, int width, int height, float pixels_per_unit, float readout_bottom,
+                      float jump, float spin, float flip) const {
+    // Keep the meters below the speed and trick rows at every HUD scale.
+    const float scale = std::min({pixels_per_unit, (height - readout_bottom * pixels_per_unit) / extent_.y,
+                                  .5f * width / extent_.x});
+    render::SceneParams scene;
+    scene.shadows = false;
+    scene.projection[0][0] = 2 * scale / width;
+    scene.projection[1][1] = 2 * scale / height;
+    scene.projection[3] = {-1, -1, 0, 1};
+
+    // G 1004556d: only a ghost player hides the frame. Its three
+    // getters (10080660, 1007fd00, 1007fd10) all return zero, so the
+    // replay path skips this pass entirely.
+    renderer.setScene(scene);
+    renderer.draw(frames_);
+    const auto offsets = ride_meter_offsets(jump, spin, flip);
+    auto fill = [&](render::DrawItem& strip, float u) {
+        if (u == 0) return;
+        strip.material.baseOffset.x = u;
+        renderer.draw(strip);
+    };
+    fill(jump_, offsets.jump);
+    fill(flip_up_, offsets.flip_up);
+    fill(flip_down_, offsets.flip_down);
+    fill(spin_left_, offsets.spin_left);
+    fill(spin_right_, offsets.spin_right);
+}
+} // namespace boarder

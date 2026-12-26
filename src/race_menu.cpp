@@ -1,0 +1,624 @@
+#include "race_menu.hpp"
+#include "arcade.hpp"
+#include "championship.hpp"
+#include "menu_keys.hpp"
+#include "menu_model.hpp"
+#include "menu_results.hpp"
+#include "menu_progress.hpp"
+#include "network_session.hpp"
+#include "record_book.hpp"
+#include "roster_items.hpp"
+#include <QFile>
+#include <QKeyEvent>
+#include <QSettings>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+
+namespace boarder {
+namespace {
+constexpr std::string_view environments[]{"alpine", "forest", "village"};
+constexpr std::string_view difficulties[]{"easy", "medium", "hard"};
+constexpr auto hall = "ID_HALL_OF_FAME_SEQUENCE";
+constexpr auto credits = "TEXT_ID_CREDITS";
+constexpr auto hall_group = "ID_HALL_OF_FAME_TRACK_SELECTION";
+constexpr auto hall_button = "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_";
+constexpr auto practice = "ID_PRACTISE_MENU_SEQUENCE";
+constexpr auto attack = "ID_ARCADE_TIME_ATTACK_SEQUENCE";
+constexpr auto race = "ID_ARCADE_RACE_SEQUENCE";
+constexpr auto host = "ID_MULTIPLAYER_NETWORK_RACE_START_GAME_SEQUENCE";
+constexpr auto join = "ID_MULTIPLAYER_NETWORK_RACE_JOIN_GAME_SEQUENCE";
+constexpr auto network_name = "ID_NET_PLAYER_NAME";
+constexpr auto stop = "ID_STOP_SEQUENCE";
+constexpr auto guide = "ID_GUIDE_RIDER_ENABLED_CHECK_BOX";
+constexpr auto next = "ID_OK";
+constexpr auto previous = "ID_BACK";
+constexpr auto create_player = "ID_CREATE_PLAYER_SEQUENCE";
+constexpr auto championship_equipment = "ID_CHAMPIONSHIP_EQUIPMENT";
+constexpr auto exhibition_equipment = "ID_OEE_EQUIPMENT";
+constexpr auto profile_name = "ID_PLAYER_1_NAME";
+constexpr int quality_segments = 5;
+constexpr std::string_view daytime = "ID_DAYTIME_SELECTION_";
+constexpr std::string_view ghost_button = "ID_GHOST_PLAYER_", ghost_text = "TEXT_ID_GHOST_";
+
+unsigned index_of(std::string_view id, std::string_view prefix, unsigned count) {
+    if (!id.starts_with(prefix) || id.size() == prefix.size() ||
+        unsigned(id[prefix.size()] - '0') >= count) throw std::runtime_error("Invalid selector: " + std::string(id));
+    return id[prefix.size()] - '0';
+}
+std::string_view environment(std::string_view id) {
+    const auto index = index_of(id, "ID_ENVIRONMENT_SELECTION_ENVIRONMENT_", 4);
+    if (!index) throw std::runtime_error("Invalid environment index");
+    return environments[index - 1];
+}
+std::string_view difficulty(std::string_view id) {
+    const auto index = index_of(id, "ID_TRACK_SELECTION_TRACK_", 4);
+    if (!index) throw std::runtime_error("Invalid track index");
+    return difficulties[index - 1];
+}
+QPointF anchor(const MenuSelectionControl& c) { return {c.position.x, c.position.y}; }
+std::string latin(const std::string& utf8) { return QString::fromStdString(utf8).toLatin1().toStdString(); }
+
+bool interactive(const MenuSelectionControl& control) {
+    // Main_Menu 1000cd70: the empty plate beside Forward cannot take focus.
+    return control.id != "ID_DUMMY" && control.selectable();
+}
+
+bool name_field(std::string_view id) {
+    return id == "ID_ARCADE_PLAYER_NAME" || id == profile_name || id == network_name;
+}
+
+bool editable_player_name(std::string_view label) {
+    // Both editions' UIT editor (10018053, 1001857c, 10018873) limits the
+    // line to nine bytes and checks the mask at 10032aec before appending.
+    constexpr std::string_view allowed = "0123456789-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                         "\xe5\xe4\xf6\xc5\xc4\xd6., ";
+    return label.size() <= 9 && label.find_first_not_of(allowed) == label.npos;
+}
+
+std::string board_config(const std::string& id) {
+    return resource_key("data/boards/" + id + "/boardcnf.txt");
+}
+
+std::string description(const fs::path& path) {
+    std::ifstream input(path);
+    std::string heading, content;
+    if (fs::file_size(path) > 16384 || !(input >> heading) || heading != "Charasteristics" ||
+        (input >> std::ws).get() != '{') throw std::runtime_error("Invalid item description: " + path.string());
+    if (!std::getline(input, content, '}') || input.eof()) throw std::runtime_error("Missing item description");
+    for (char& c : content) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    return content;
+}
+
+std::string ghost_label(std::string_view id, const RecordBook& book) {
+    unsigned slot = index_of(id, ghost_text, 5);
+    for (const auto& row : book.times()) {
+        if (!row.has_replay) continue;
+        if (slot) { --slot; continue; }
+        if (id.ends_with("_NAME")) return latin(row.rider);
+        if (id.ends_with("_DATE")) return latin(row.date);
+        return standings_clock(row.times[2]);
+    }
+    return "-";
+}
+} // namespace
+
+RaceMenu::RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
+                   std::string_view action, const Unlocks& available)
+    : game_(game), font_(font), sprites_(sprites), strings_(strings),
+      unlocks_{available.track_mask, available.levels, {}},
+      offsets_(read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"))),
+      choices_(read_course_defaults(game)), event_(action) {
+    // Retain the board list only as selectable config paths, in saved order.
+    for (const auto& [id, enabled] : available.boards)
+        if (enabled) boards_.push_back(board_config(id));
+    if (boards_.empty()) throw std::runtime_error("No unlocked board");
+}
+
+bool RaceMenu::equipment() const {
+    return event_ == championship_equipment || event_ == exhibition_equipment;
+}
+
+bool RaceMenu::network() const {
+    return event_ == host || event_ == join;
+}
+
+std::string_view RaceMenu::forward_id(std::size_t page_index) const {
+    return equipment() || (event_ == hall && page_index == 2) ? previous : next;
+}
+
+void RaceMenu::load_page(std::string_view id) {
+    const auto forward = forward_id(pages_.size());
+    const auto& layout = pages_.emplace_back(menu_selection_page(game_, strings_, id));
+    font_.include(layout.title);
+    font_.include(layout.subtitle);
+    bool found = false;
+    for (const auto& c : layout.controls) {
+        if (c.id == forward && (!equipment() || c.mesh == "forward_button")) found = true;
+        for (const auto* key : {&c.mesh, &c.selected_mesh}) {
+            if (key->empty() || c.kind == "Board_Logo") continue;
+            if (!sprites_.contains(*key)) load_menu_sprites(sprites_, game_, *key);
+            if (!sprites_.contains(*key) || ((interactive(c) || c.kind == "Quality_Bar") &&
+                                            !sprites_.contains(*key + "_focus")))
+                throw std::runtime_error("Missing control plane: " + *key);
+        }
+    }
+    if (!found) throw std::runtime_error("Missing forward button on " + std::string(id));
+}
+
+void RaceMenu::load_equipment(const QSettings& prefs, std::string_view rider, std::string_view board) {
+    choices_.goofy = prefs.value("goofy", choices_.goofy).toBool();
+    if (const auto it = std::ranges::find(playable_riders, rider); it != playable_riders.end())
+        character_ = it - playable_riders.begin();
+    if (const auto it = std::ranges::find(boards_, board); it != boards_.end()) board_ = it - boards_.begin();
+    prepare(0);
+}
+
+RaceMenu::RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
+                   const Championship& profile, Discipline discipline)
+    : RaceMenu(game, font, sprites, strings,
+               discipline == Discipline::Downhill ? championship_equipment : exhibition_equipment,
+               profile.unlocks.value()) {
+    load_page(event_);
+    const auto& human = profile.career.human;
+    name_ = human.name;
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.beginGroup("originalMenu");
+    load_equipment(prefs, human.character, career_board(human));
+}
+
+RaceMenu::RaceMenu(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
+                   const MenuStrings& strings, std::string_view action, bool modded,
+                   std::span<const std::string> profile_names)
+    : RaceMenu(game, font, sprites, strings, action, menu_unlocks(game, root)) {
+    auto steps = menu_sequence(game, action);
+    if (event_ == hall) {
+        if (steps.size() != 2 || steps.front() != "ID_HALL_OF_FAME_CHOOSE_TRACK" || steps.back() != "ID_HALL_OF_FAME_RESULTS")
+            throw std::runtime_error("Invalid Hall of Fame sequence");
+        steps.emplace_back(credits);
+    } else if (network()) {
+        // The host script places CREATE between board and track. The native
+        // lobby needs the course up front, so defer connection until play.
+        const bool master = event_ == host;
+        if (steps.size() != (master ? 9u : 8u) ||
+            steps[0] != (master ? "ID_MULTIPLAYER_NETWORK_RACE_CHOOSE_SERVER" :
+                                  "ID_MULTIPLAYER_NETWORK_RACE_CHOOSE_GAME_TO_JOIN") ||
+            steps[1] != "ID_NETWORK_RACE_CHOOSE_CHARACTER" || steps[2] != "ID_NETWORK_RACE_CHOOSE_BOARD" ||
+            steps[3] != (master ? "ID_FUNCTION_NETWORK_RACE_CREATE_GAME" : "ID_FUNCTION_NETWORK_RACE_JOIN_GAME") ||
+            (master && steps[4] != "ID_NETWORK_RACE_MASTER_CHOOSE_TRACK") ||
+            steps[steps.size() - 4] != (master ? "ID_FUNCTION_NETWORK_RACE_MASTER_WAIT_FOR_GAME" :
+                                                 "ID_FUNCTION_NETWORK_RACE_WAIT_FOR_GAME") ||
+            steps[steps.size() - 3] != (master ? "ID_NETWORK_RACE_MASTER_RACE" : "ID_NETWORK_RACE_RACE") ||
+            steps[steps.size() - 2] != "ID_MULTIPLAYER_NETWORK_RACE_TOTAL_RESULTS" ||
+            steps.back() != "ID_FUNCTION_NETWORK_RACE_CLOSE_CONNECTION")
+            throw std::runtime_error("Invalid network race sequence: " + event_);
+        load_page(steps[1]);
+        load_page(steps[2]);
+        if (master) load_page(steps[4]);
+    } else {
+        const auto terminal = event_ == create_player ? "ID_FUNCTION_CREATE_PLAYER" :
+                              event_ == practice ? "ID_PRACTISE_RACE" : "ID_ARCADE_RACE";
+        if (steps.size() < 2 || steps.back() != terminal)
+            throw std::runtime_error("Invalid game sequence: " + event_);
+        steps.pop_back();
+    }
+    if (!network()) for (const auto& step : steps) load_page(step);
+    if ((event_ == create_player || network()) && !std::ranges::any_of(pages_.front().controls, [&](const auto& control) {
+            return control.id == (network() ? network_name : profile_name) && control.kind == "Menu_Text_Field";
+        })) throw std::runtime_error("Missing player name field for " + event_);
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.beginGroup(network() ? "originalMenu/network" : "originalMenu");
+    if (event_ == create_player) {
+        // 404260..4043b2 seeds the field from the new profile, not Arcade.
+        name_ = "Player";
+        reserved_names_ = opponent_names(game);
+        reserved_names_.insert(reserved_names_.end(), profile_names.begin(), profile_names.end());
+    } else {
+        if (!modded && event_ != practice && !network()) records_ = default_installation().parent_path() / "records";
+        const auto restore = [&](const char* field, auto values, std::string& out) {
+            const auto value = prefs.value(field).toString().toStdString();
+            if (std::ranges::contains(values, value)) out = value;
+        };
+        restore("environment", std::span(environments), choices_.environment);
+        if (event_ == hall) {
+            const auto saved = prefs.value("hallTrack", choices_.hall_track).toUInt();
+            if (saved < 5) choices_.hall_track = saved;
+            prepare(0);
+            return;
+        }
+        restore("difficulty", std::span(difficulties), choices_.difficulty);
+        restore("weather", std::array{"day", "night", "cloudy", "sunset"}, choices_.weather);
+        if (!track_available(unlocks_, choices_.difficulty)) {
+            const auto available = std::ranges::find_if(difficulties, [&](auto id) { return track_available(unlocks_, id); });
+            if (available != std::end(difficulties)) choices_.difficulty = *available;
+        }
+        if (network()) {
+            // US 448cff GetUserNameA -> 448dc6 ID_NET_PLAYER_NAME. Don't
+            // disclose a system login to peers, even on the first visit.
+            name_ = prefs.value(event_ == host ? "hostName" : "guestName").toString().toStdString();
+            if (!valid_race_name(name_)) name_ = event_ == host ? "Host" : "Guest";
+        } else {
+            choices_.ghosts = prefs.value("ghosts", choices_.ghosts).toUInt() & 31;
+            choices_.guide = prefs.value("guide", choices_.guide).toBool();
+            name_ = prefs.value("name", QString::fromStdString(arcade_name(game, ""))).toString().toStdString();
+        }
+    }
+    auto rider = prefs.value("character").toString().toStdString();
+    auto board = prefs.value("board").toString().toStdString();
+    if (event_ == create_player || network()) {
+        if (rider.empty()) rider = choices_.character;
+        if (board.empty()) board = board_config(choices_.board);
+    }
+    load_equipment(prefs, rider, board);
+}
+RaceMenu::~RaceMenu() = default;
+
+bool RaceMenu::animated() const {
+    return model_ || (results_ && results_->scrolling());
+}
+
+std::string RaceMenu::course() const {
+    if (event_ == practice) return "data/levels/practice/tracks/easy/resource_config.txt";
+    if (event_ == hall) {
+        const auto venue = "data/levels/" + choices_.environment;
+        if (choices_.hall_track < 3)
+            return venue + "/tracks/" + std::string(difficulties[choices_.hall_track]) + "/resource_config.txt";
+        return venue + (choices_.hall_track == 3 ? "/halfpipe/" : "/ramp/") + "resource_config.txt";
+    }
+    if (event_ == race || event_ == attack || event_ == host) return default_course(choices_);
+    return "data/levels/" + choices_.environment +
+           (event_ == "ID_ARCADE_HALF_PIPE_SEQUENCE" ? "/halfpipe/" : "/ramp/") + "resource_config.txt";
+}
+std::string RaceMenu::player() const {
+    return resource_key("data/characters/" + std::string(playable_riders[character_]) + "/plrcnf.txt");
+}
+
+void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
+    const auto& layout = pages_.at(page_index);
+    std::unique_ptr<MenuModel> model;
+    std::unique_ptr<MenuResults> results;
+    Settings board;
+    const MenuSelectionControl* board_preview = nullptr;
+    std::optional<RecordBook> book;
+    std::vector<Item> items(layout.controls.size());
+    const auto character_path = player();
+    const auto directory = [](const std::string& file) { return file.substr(0, file.rfind('/') + 1); };
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& c = layout.controls[i];
+        auto& item = items[i];
+        item.text = c.label;
+        if (c.kind == "Menu_Results_Shower") {
+            results = std::make_unique<MenuResults>(game_, strings_, font_, c, records_, page_index == 2 ? "" : course());
+        } else if (c.id == "TEXT_ID_SELECTED_TRACK") {
+            const auto id = hall_button + std::to_string(choices_.hall_track);
+            const auto& controls = pages_.front().controls;
+            const auto track = std::ranges::find(controls, id, &MenuSelectionControl::id);
+            if (track == controls.end()) throw std::runtime_error("Missing Hall of Fame track");
+            auto venue = choices_.environment;
+            venue.front() = char(std::toupper(static_cast<unsigned char>(venue.front())));
+            item.text = strings_.at("TEXT_ID_" + venue + "_" + track->type + "_" + track->level);
+        } else if (c.kind == "Character_Shower") {
+            model = std::make_unique<MenuModel>(game_, c, character_path);
+        } else if (c.kind == "Board_Shower" || c.kind == "Board_Logo" || c.kind == "Quality_Bar") {
+            if (board.empty()) board = read_settings(game_.require(directory(boards_[board_index]) + "menu_board_cnf.txt"));
+            if (c.kind == "Board_Shower") board_preview = &c;
+            else if (c.kind == "Board_Logo") load_menu_sprites(item.normal, game_, c.mesh, text(board, "logo_texture"));
+            else {
+                // Main_Menu 1002fa12/5e/aa: display ratings are independent of race friction.
+                const float amount = c.property == "Sidecut_Radius" ? number(board, c.property, 1) :
+                                     c.property == "Friction" ? number(board, c.property, 2) :
+                                     c.property == "Flexibility" ? number(board, c.property, 3) :
+                                     number(board, c.property);
+                if (amount < 0 || amount > quality_segments || std::trunc(amount) != amount)
+                    throw std::runtime_error("Invalid board quality: " + c.property);
+                item.quality = int(amount);
+                const auto offset = vector3(offsets_, "quality_bar_label_offset");
+                item.label_offset = {offset.x, offset.y};
+                item.label_scale = number(offsets_, "quality_bar_label_scale");
+            }
+        } else if (c.kind == "Track_Radio_Button") {
+            load_menu_sprites(item.normal, game_, c.plate_mesh, c.track_texture(false, choices_.environment));
+            load_menu_sprites(item.down, game_, c.plate_mesh, c.track_texture(true, choices_.environment));
+            item.bounds = item.normal.at(c.plate_mesh).bounds(anchor(c));
+            if (!item.normal.contains(c.plate_mesh + "_focus") || !item.down.contains(c.plate_mesh) ||
+                !item.down.contains(c.plate_mesh + "_focus")) throw std::runtime_error("Incomplete track plate");
+            if (c.group == "ID_TRACK_SELECTION") item.enabled = track_available(unlocks_, difficulty(c.id));
+        } else if (c.id == "TEXT_ID_CHARACTER_NAME")
+            item.text = character_display_name(game_, playable_riders[character_]);
+        else if (c.id == "TEXT_ID_CHARACTER_INFO") item.text = description(game_.require(directory(character_path) + "info_english.txt"));
+        else if (c.id == "TEXT_ID_BOARD_INFO") item.text = description(game_.require(directory(boards_[board_index]) + "info.txt"));
+        else if (c.id.starts_with(ghost_text)) {
+            if (!book) book.emplace(game_, course(), records_);
+            item.text = ghost_label(c.id, *book);
+        } else if (name_field(c.id)) item.text = latin(name_);
+        else if (c.kind == "Menu_Button" && c.id != credits) item.text.clear();
+        if (interactive(c)) {
+            const auto offset = vector3(offsets_, c.kind == "Menu_Check_Box" ? "check_box_label_offset" :
+                c.group == hall_group ? "small_track_radio_button_label_offset" :
+                c.kind == "Track_Radio_Button" ? "track_radio_button_label_offset" :
+                c.kind == "Menu_Radio_Button" ? "radio_button_label_offset" : "button_label_offset");
+            item.label_offset = {offset.x, offset.y};
+            item.bounds = item.bounds.united(sprites_.at(c.mesh).bounds(anchor(c)));
+            if (c.kind == "Track_Radio_Button") item.label_offset.setY(item.bounds.bottom() - c.position.y - 47);
+            if (c.kind == "Menu_Check_Box") item.bounds.setWidth(c.id == guide ? 338 : 570);
+        }
+        font_.include(item.text);
+    }
+    if (board_preview) {
+        if (step_ == page_index && model_) {
+            model_->set_board(game_, board);
+            model = std::move(model_);
+        } else model = std::make_unique<MenuModel>(game_, *board_preview, board);
+        quality_start_ = -1;
+    }
+    board_ = board_index;
+    model_ = std::move(model);
+    results_ = std::move(results);
+    items_ = std::move(items);
+    step_ = page_index;
+    editing_ = false;
+    select();
+}
+
+void RaceMenu::select() {
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+        const auto& c = page().controls[i];
+        bool& checked = items_[i].checked;
+        // US 44496c..444aef, EU 44495c..444adf: reject exact matches
+        // against the player index and the AI roster by disabling Forward.
+        if (event_ == create_player && !step_ && c.id == next)
+            items_[i].enabled = !name_.empty() && !std::ranges::contains(reserved_names_, name_);
+        if (network() && !step_ && c.id == next) items_[i].enabled = valid_race_name(name_);
+        if (c.group == "ID_ENVIRONMENT_SELECTION") checked = choices_.environment == environment(c.id);
+        else if (c.group == "ID_TRACK_SELECTION") checked = choices_.difficulty == difficulty(c.id);
+        else if (c.group == hall_group) checked = choices_.hall_track == index_of(c.id, hall_button, 5);
+        else if (c.group == "ID_DAYTIME_SELECTION") checked = choices_.weather == resource_key(c.id.substr(daytime.size()));
+        else if (c.group == "ID_STANCE_SELECTION") checked = choices_.goofy == (c.id == "ID_STANCE_SELECTION_GOOFY");
+        else if (c.id == guide) checked = choices_.guide;
+        else if (c.id.starts_with(ghost_button)) checked = choices_.ghosts & (1u << index_of(c.id, ghost_button, 5));
+    }
+}
+
+int RaceMenu::initial_focus() const {
+    const auto& controls = page().controls;
+    const auto button = forward_id(step_);
+    const auto index = std::ranges::find(controls, button, &MenuSelectionControl::id) - controls.begin();
+    if (items_[index].enabled) return int(index);
+    return int(std::ranges::find(controls, network() ? network_name : profile_name, &MenuSelectionControl::id) - controls.begin());
+}
+int RaceMenu::hit(QPointF point) const {
+    for (int i = int(items_.size()) - 1; i >= 0; --i)
+        if (items_[i].enabled && items_[i].bounds.contains(point)) return i;
+    return -1;
+}
+int RaceMenu::navigate(int from, int dx, int dy) const {
+    return menu_neighbor(from, dx, dy, int(items_.size()), [&](int i) {
+        return items_[i].enabled ? items_[i].bounds : QRectF{};
+    });
+}
+
+RaceMenu::KeyAction RaceMenu::edit(QKeyEvent& event) {
+    if (results_ && (event.key() == Qt::Key_Up || event.key() == Qt::Key_Down))
+        return results_->scroll(event.key() == Qt::Key_Up ? -1 : 1) ? KeyAction::update : KeyAction::pass;
+    if (!editing_) return KeyAction::pass;
+    // UIT::Text_Field receives characters, but does not consume the
+    // directional shortcuts dispatched afterwards by UI_Menu.
+    if (event.key() == Qt::Key_Left || event.key() == Qt::Key_Right ||
+        event.key() == Qt::Key_Up || event.key() == Qt::Key_Down) {
+        editing_ = false;
+        return KeyAction::pass;
+    }
+    if (event.key() == Qt::Key_Escape || event.key() == Qt::Key_Return || event.key() == Qt::Key_Enter) {
+        editing_ = false;
+        return KeyAction::update;
+    }
+    auto candidate = QString::fromStdString(name_);
+    if (event.key() == Qt::Key_Backspace) candidate.chop(1);
+    else candidate += event.text();
+    auto value = candidate.toStdString();
+    if (value == name_) return KeyAction::update;
+    const auto label = candidate.toLatin1().toStdString();
+    if (event_ == create_player ? editable_player_name(label) : value.empty() || valid_race_name(value)) {
+        font_.include(label);
+        name_ = std::move(value);
+        for (std::size_t i = 0; i < items_.size(); ++i)
+            if (name_field(page().controls[i].id)) items_[i].text = label;
+        if (event_ == create_player || network()) select();
+        return KeyAction::typed;
+    }
+    return KeyAction::update;
+}
+
+RaceMenu::Action RaceMenu::back() {
+    // Board arrows call Select_Item immediately (Main_Menu 1000dbac).
+    // US 44769c..4477d5 / EU -10h updates the active Championship or OEE
+    // rider before ID_BACK, so leaving by keyboard also keeps the change.
+    if (equipment()) return Action::play;
+    if (network() && std::ranges::contains(page().controls, stop, &MenuSelectionControl::id)) return Action::stop;
+    if (!step_) return Action::back;
+    prepare(event_ == hall ? 0 : step_ - 1);
+    return Action::page;
+}
+RaceMenu::Action RaceMenu::choose(int index) {
+    const auto& c = page().controls.at(index);
+    if (!items_[index].enabled) return Action::update;
+    editing_ = name_field(c.id);
+    if (c.id == stop && network()) return Action::stop;
+    if (c.id == previous) return back();
+    if (c.id == credits) {
+        prepare(2);
+        return Action::page;
+    }
+    if (c.id == next) {
+        if (event_ == hall) {
+            if (step_) return Action::back;
+            prepare(1);
+            QSettings prefs("boarderzone-native", "viewer");
+            prefs.setValue("originalMenu/environment", QString::fromStdString(choices_.environment));
+            prefs.setValue("originalMenu/hallTrack", choices_.hall_track);
+            return Action::page;
+        }
+        if (step_ + 1 == pages_.size()) return Action::play;
+        prepare(step_ + 1);
+        return Action::page;
+    }
+    if (c.kind == "Prev_Next_Button") {
+        const auto advance = [&](std::size_t index, std::size_t count) {
+            return (index + (c.direction ? 1 : count - 1)) % count;
+        };
+        if (c.item_type == "Character") {
+            character_ = advance(character_, playable_riders.size());
+            prepare(step_);
+        } else {
+            // 1000dd14..1000dd4a wraps and skips unavailable entries.
+            const auto selected = advance(board_, boards_.size());
+            if (selected != board_) prepare(step_, selected);
+        }
+        return Action::update;
+    } else if (c.group == "ID_ENVIRONMENT_SELECTION") {
+        choices_.environment = environment(c.id);
+        if (c.kind != "Track_Radio_Button") prepare(step_);
+    } else if (c.group == "ID_TRACK_SELECTION") choices_.difficulty = difficulty(c.id);
+    else if (c.group == hall_group) choices_.hall_track = index_of(c.id, hall_button, 5);
+    else if (c.group == "ID_DAYTIME_SELECTION") choices_.weather = resource_key(c.id.substr(daytime.size()));
+    else if (c.group == "ID_STANCE_SELECTION") choices_.goofy = c.id == "ID_STANCE_SELECTION_GOOFY";
+    else if (c.id == guide) choices_.guide = !choices_.guide;
+    else if (c.id.starts_with(ghost_button)) choices_.ghosts ^= 1u << index_of(c.id, ghost_button, 5);
+    select();
+    return Action::update;
+}
+
+NewPlayer RaceMenu::new_player() const {
+    return {name_, player(), boards_[board_], choices_.goofy};
+}
+
+void RaceMenu::save_choices(QSettings& prefs) const {
+    if (event_ != join) {
+        prefs.setValue("environment", QString::fromStdString(choices_.environment));
+        prefs.setValue("difficulty", QString::fromStdString(choices_.difficulty));
+        prefs.setValue("weather", QString::fromStdString(choices_.weather));
+    }
+    prefs.setValue("character", QString::fromLatin1(playable_riders[character_].data()));
+    prefs.setValue("board", QString::fromStdString(boards_[board_]));
+    prefs.setValue("goofy", choices_.goofy);
+}
+
+void RaceMenu::network_choices(NetworkOptions& options) const {
+    if (!network() || step_ + 1 != pages_.size() || !valid_race_name(name_))
+        throw std::logic_error("Incomplete network race selection");
+    if (event_ == host) {
+        const auto config = course();
+        if (!course_unlocked(unlocks_, config)) throw std::runtime_error("Choose an unlocked track");
+        game_.require(config);
+        options.rules.course = config;
+        options.rules.weather = choices_.weather;
+    }
+    options.rider = {name_, player(), boards_[board_], choices_.goofy};
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.beginGroup("originalMenu/network");
+    save_choices(prefs);
+    prefs.setValue(event_ == host ? "hostName" : "guestName", QString::fromStdString(name_));
+}
+
+QStringList RaceMenu::arguments() const {
+    if (event_ == create_player || equipment() || network()) throw std::logic_error("Player setup does not start a race");
+    const auto config = course();
+    if (!course_unlocked(unlocks_, config)) throw std::runtime_error("Choose an unlocked track");
+    game_.require(config);
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.beginGroup("originalMenu");
+    save_choices(prefs);
+    prefs.setValue("ghosts", choices_.ghosts);
+    prefs.setValue("guide", choices_.guide);
+    prefs.setValue("name", QString::fromStdString(name_));
+    QStringList args{"--play-course", QString::fromStdString(config), "--rider", QString::fromStdString(player()),
+                     QString::fromStdString(boards_[board_]), "--weather", QString::fromStdString(choices_.weather)};
+    if (event_ != practice) args << "--name" << QString::fromStdString(name_.empty() ? std::string(playable_riders[character_]) : name_);
+    if (!records_.empty()) args << "--record-book" << QFile::decodeName(records_.c_str());
+    if (choices_.goofy) args << "--goofy";
+    if (event_ == race) args << "--arcade";
+    else if (choices_.guide && game_.files().contains(course_content_directory(config) + "replays/guide.dat")) args << "--guide";
+    if (event_ == attack) {
+        args << "--time-attack";
+        const RecordBook book(game_, config, records_);
+        for (unsigned slot = 0; slot < 5; ++slot)
+            if ((choices_.ghosts & (1u << slot)) && book.has_ghost(game_, slot))
+                args << "--compare" << QString::fromStdString(course_content_directory(config) + "replays/replay_" + std::to_string(slot) + ".dat");
+    }
+    return args;
+}
+
+void RaceMenu::draw(QPainter& painter, int focus, double seconds, bool reduce_motion) const {
+    for (int i = 0; i < int(items_.size()); ++i) {
+        const auto& item = items_[i];
+        const auto& c = page().controls[i];
+        auto pos = anchor(c);
+        if (c.kind == "Menu_Results_Shower") {
+            results_->draw(painter, font_, sprites_, c, seconds, reduce_motion);
+            continue;
+        }
+        if (c.kind == "Character_Shower" || c.kind == "Board_Shower") {
+            model_->draw(painter, seconds, reduce_motion);
+            continue;
+        }
+        if (c.kind == "Board_Logo") {
+            item.normal.at(c.mesh).draw(painter, pos);
+            continue;
+        }
+        if (c.kind == "Text_Shower") {
+            if (c.id == "TEXT_ID_CHARACTER_INFO") {
+                std::string_view remaining = item.text;
+                while (!remaining.empty() && pos.y() < 628) {
+                    const float width = std::min(c.width, float(1008 - pos.x()));
+                    auto end = remaining.find(' ');
+                    while (end != remaining.npos) {
+                        const auto word = remaining.find(' ', end + 1);
+                        if (font_.width(remaining.substr(0, word)) * c.scale > width) break;
+                        end = word;
+                    }
+                    font_.draw(painter, pos, remaining.substr(0, end), c.scale, width);
+                    if (end == remaining.npos) break;
+                    remaining.remove_prefix(end + 1);
+                    pos += QPointF(25 * c.left_edge.x, 25);
+                }
+            } else {
+                const float width = c.id.starts_with(ghost_text) ? (c.id.ends_with("_NAME") ? 218 : 142) : c.width;
+                font_.draw(painter, pos, item.text, c.scale, width);
+            }
+            continue;
+        }
+        if (c.kind == "Quality_Bar") {
+            // 10014a10/10014b48: Move_After each plane, then paint the label over them.
+            const auto& off = sprites_.at(c.mesh);
+            const auto& on = sprites_.at(c.mesh + "_focus");
+            const auto width = off.image.width();
+            // The original sets all segments at once. Reveal them in order
+            // on the club page, using the preview clock rather than frame count.
+            if (quality_start_ < 0) quality_start_ = seconds;
+            const bool animate = equipment() && !reduce_motion;
+            for (int bar = 0; bar < quality_segments; ++bar) {
+                const bool lit = bar < item.quality && (!animate || seconds - quality_start_ >= bar * .04);
+                (lit ? on : off).draw(painter, pos + QPointF(width * bar, 0));
+            }
+            font_.draw(painter, pos + item.label_offset, item.text, item.label_scale, width * quality_segments);
+            continue;
+        }
+        painter.save();
+        if (!item.enabled) painter.setOpacity(.38);
+        const auto& key = item.checked ? c.selected_mesh : c.mesh;
+        const auto focused = i == focus || (editing_ && name_field(c.id));
+        const auto& sprite = sprites_.at(focused ? key + "_focus" : key);
+        sprite.draw(painter, pos);
+        if (!c.plate_mesh.empty()) {
+            const auto& plate = item.checked ? item.down : item.normal;
+            plate.at(focused ? c.plate_mesh + "_focus" : c.plate_mesh).draw(painter, pos);
+        }
+        if (!item.text.empty())
+            font_.draw(painter, pos + item.label_offset, item.text, 1, item.bounds.width() - item.label_offset.x() - 14);
+        painter.restore();
+    }
+}
+} // namespace boarder

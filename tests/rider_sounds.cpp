@@ -1,0 +1,239 @@
+#include "rider_sounds.hpp"
+#include "ride_audio.hpp"
+#include "ride_dispatch.hpp"
+
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+
+namespace {
+using namespace boarder;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+void expect(RideSoundEvent event, std::string_view file, float volume = .375f) {
+    if (event.file != file || event.volume != volume || event.rate != 1)
+        throw std::runtime_error("Expected rider clip " + std::string(file) + ", got " + std::string(event.file));
+}
+
+struct Fixture {
+    fs::path root = fs::temp_directory_path() / ("boarderzone-speech-" + std::to_string(std::random_device{}()));
+    Fixture() { check(fs::create_directory(root), "Cannot create rider speech fixture"); }
+    ~Fixture() { std::error_code error; fs::remove_all(root, error); }
+
+    void populate() const {
+        fs::create_directories(root / "Data/Characters/Test");
+        fs::create_directories(root / "Data/Characters/Alternate");
+        std::ofstream(root / "Data/Characters/Alternate/speech_cfg.txt") << R"(
+            base_volume=0.125; base_volume=0.5; BASE_VOLUME=0.75;
+            medium_hit_file="old.au"; medium_hit_file="new.au"; MEDIUM_HIT_FILE="wrong.au";
+            hop_3_file="first.au"; hop_3_file="last.au";
+            VICTORY_3_FILE="wrong.au"; out_of_my_way_3_file="unused.au";
+        )";
+        std::ofstream cfg(root / "Data/Characters/Test/speech_cfg.txt");
+        cfg.exceptions(std::ios::badbit | std::ios::failbit);
+        cfg << R"(
+            base_volume=0.375;
+            medium_hit_file="Voice/Hit.AU"; hard_hit_file="hard.au"; close_call_file="close.au";
+            medium_jump_file="jump.au"; death_scream_file="scream.au"; yippee_file="cheer.au";
+        )";
+        for (const char* key : {"easy_jump", "hop", "hard_landing", "hit_by_other", "victory"})
+            for (int i = 1; i <= 3; ++i)
+                cfg << key << '_' << i << "_file=\"" << key << i << ".au\";\n";
+    }
+};
+
+struct Rider {
+    RiderSounds voice;
+    RideDispatch control{};
+    glm::vec3 origin{}, published_velocity{};
+    HeightField terrain{4, 4, 1, std::vector<float>(16, 0)};
+
+    explicit Rider(const Installation& game, std::string_view player = "Data/Characters/Test/plrcnf.txt")
+        : voice(game, player) {}
+
+    RideSoundEvent step(double now, int entry, int state, bool selected = true) {
+        RideDispatchFrame frame{};
+        frame.entry_state = entry;
+        frame.state = state;
+        return voice.dispatch(frame, control, origin, published_velocity, 1.f, terrain, now, selected);
+    }
+
+    void fall(bool started = true) {
+        DownhillResult result{};
+        result.falling = true;
+        result.response.started_fall = started;
+        voice.accept(result);
+    }
+};
+
+void bindings(const Installation& game) {
+    Rider r(game, "Data/Characters/Alternate/plrcnf.txt");
+    r.fall();
+    r.fall(false); // A subsequent response cannot clear the pending fall edge.
+    expect(r.step(3, 11, 11), "new.au", .5f);
+    expect(r.step(6, 10, 1), "last.au", .5f);
+    // A selected, unconfigured line still replaces the previous sample.
+    expect(r.voice.victory(6, true), "<not set>", .5f);
+    check(r.voice.hit_by_other(8, true).file.empty(), "Blocked speech requested a missing sample");
+}
+
+void impacts(const Installation& game) {
+    Rider r(game);
+    r.fall();
+    check(r.step(2, 11, 11).file.empty(), "Fall spoke at exactly two seconds");
+    check(r.step(2.01, 11, 11).file.empty(), "Suppressed fall was deferred");
+    r.fall();
+    expect(r.step(2.02, 11, 11), "voice/hit.au");
+    r.fall(false);
+    check(r.step(5, 11, 11).file.empty(), "Continued tumble retriggered hit");
+    r.fall();
+    r.voice.cancel_fall();
+    check(r.step(5.01, 1, 1).file.empty(), "Manual recovery played the queued hit");
+
+    // +1c is read before dispatch writes the outgoing state. On the sync tick
+    // the new value is already 2, but this first hard impact must still speak.
+    r.control.recovery_state = 11;
+    r.control.previous_state = 2;
+    expect(r.step(5.02, 2, 11), "hard.au");
+    r.control.recovery_state = 1;
+    r.control.previous_state = 11;
+    check(r.step(8, 2, 2).file.empty(), "Repeated recovery ignored the preceding state-2 exit");
+    r.control.previous_state = 2;
+    expect(r.step(8.01, 2, 1), "close.au");
+    r.voice.cancel_fall();
+    r.control.previous_state = 10; // dispatch_ride records the outgoing push on release.
+    check(r.step(9, 10, 1).file.empty(), "Manual recovery reset the speech clock");
+    r.control.previous_state = 2;
+    expect(r.step(11, 2, 1), "close.au");
+}
+
+void releases(const Installation& game) {
+    Rider r(game);
+    r.control.charge.load_time = .6f;
+    check(r.step(3, 3, 4).file.empty(), "Exactly 60 percent charge spoke");
+    r.control.charge.load_time = .61f;
+    check(r.step(3.01, 3, 3).file.empty(), "Held charge spoke before release");
+    expect(r.step(3.02, 3, 5), "easy_jump3.au");
+    check(r.step(6, 10, 10).file.empty(), "Push pose spoke before release");
+    check(r.step(6.01, 10, 1, false).file.empty(), "Unselected rider spoke");
+    check(r.step(7, 10, 1).file.empty(), "Unselected release did not consume its cooldown");
+    // The unselected variant was drawn; the cooldown rejection drew nothing.
+    expect(r.step(9, 10, 1), "hop2.au");
+}
+
+void flight(const Installation& game) {
+    Rider r(game);
+    r.voice.reset(10);
+    r.origin = {2, 0, 2};
+    // A one-second projection over flat ground adds half the gravity back.
+    r.published_velocity = {0, -16, 0};
+    check(r.step(18, 6, 6).file.empty(), "Air timer opened at exactly eight seconds");
+    r.published_velocity.y = -10 - .5f * 9.81f;
+    check(r.step(18.01, 6, 6).file.empty(), "Trick spoke at exactly ten metres");
+    // A shifted display sample alone can put the projection over the limit.
+    r.origin.y = -.125f;
+    expect(r.step(18.02, 6, 8), "cheer.au");
+    expect(r.step(18.03, 10, 1), "hop3.au");
+    r.origin.y = 0;
+    r.published_velocity.y = -21;
+    check(r.step(21, 7, 7).file.empty(), "Natural flight bypassed the trick timer");
+    r.published_velocity.y = -15 - .5f * 9.81f;
+    check(r.step(27, 7, 7).file.empty(), "Natural flight spoke at exactly fifteen metres");
+    expect(r.step(27.01, 10, 1), "hop3.au");
+    r.published_velocity.y = -21;
+    expect(r.step(27.02, 7, 8), "scream.au");
+    check(r.step(30, 6, 6).file.empty(), "Trick bypassed the natural-flight timer");
+
+    // G 10096c28 runs after both airborne requests. The fall replaces
+    // the air line but does not undo its independent eight-second timer.
+    r.fall();
+    expect(r.step(36, 6, 6), "voice/hit.au");
+    check(r.step(40, 7, 7).file.empty(), "Replaced trick line lost its cooldown");
+    expect(r.step(44.01, 7, 7), "scream.au");
+}
+
+void materials(const Installation& game) {
+    Rider r(game);
+    RideAudioUpdate landing{};
+    landing.edge = RideAudioEdge::landing;
+    check(r.voice.material(landing, 3, true).file.empty(), "Ordinary landing requested a hard landing");
+    landing.full_stop.start = true;
+    expect(r.voice.material(landing, 3, true), "hard_landing3.au");
+    check(r.step(5, 10, 1).file.empty(), "Dispatch bypassed the full-stop cooldown");
+    expect(r.step(5.01, 10, 1), "hop3.au");
+    check(r.voice.material(landing, 6, true).file.empty(), "Full stop bypassed dispatch cooldown");
+
+    RideAudioUpdate jump{};
+    jump.edge = RideAudioEdge::jump;
+    r.voice.reset(10);
+    // Low bytes 41, 35, 190, 132: even a timer-blocked jump rolls first.
+    check(r.voice.material(jump, 12, true).file.empty(), "Jump spoke at exactly two seconds");
+    expect(r.voice.material(jump, 12.01, true), "jump.au");
+    check(r.voice.material(jump, 15, true).file.empty(), "Rejected jump draw spoke");
+    expect(r.step(15.01, 10, 1), "hop1.au");
+}
+
+void contact_and_finish(const Installation& game) {
+    Rider r(game);
+    check(r.voice.hit_by_other(2, true).file.empty(), "Contact spoke at exactly two seconds");
+    expect(r.voice.victory(2, true), "victory3.au");
+    // Victory during cooldown doesn't extend it. Contact shares the ordinary
+    // timer and a blocked contact doesn't draw, leaving the third roll for victory.
+    expect(r.voice.hit_by_other(2.01, true), "hit_by_other3.au");
+    check(r.step(3, 10, 1).file.empty(), "Push bypassed the contact cooldown");
+    check(r.voice.hit_by_other(4, true).file.empty(), "Contact bypassed its cooldown");
+    expect(r.voice.victory(4, true), "victory2.au");
+    expect(r.voice.victory(5, true), "victory1.au");
+    check(r.voice.hit_by_other(7, true).file.empty(), "Victory failed to consume a ready cooldown");
+
+    r.voice.reset();
+    check(r.voice.hit_by_other(3, false).file.empty(), "Unselected contact spoke");
+    check(r.voice.hit_by_other(4, true).file.empty(), "Unselected contact skipped its cooldown");
+    check(r.voice.victory(6, false).file.empty(), "Unselected victory spoke");
+    check(r.step(8, 10, 1).file.empty(), "Unselected victory skipped its cooldown");
+    expect(r.voice.hit_by_other(8.01, true), "hit_by_other2.au");
+    expect(r.voice.hit_by_other(11, true), "hit_by_other1.au");
+}
+
+void installed(const fs::path& root) {
+    const Installation game(root);
+    auto rider = [&](std::string_view player, std::string_view hit, std::string_view hop,
+                     std::string_view contact, std::string_view victory, float gain) {
+        Rider r(game, player);
+        r.fall();
+        expect(r.step(3, 11, 11), hit, gain);
+        expect(r.step(6, 10, 1), hop, gain);
+        expect(r.voice.hit_by_other(9, true), contact, gain);
+        expect(r.voice.victory(9, true), victory, gain);
+        for (auto file : {hit, hop, contact, victory}) game.require(file);
+    };
+    rider("Data/Characters/Akiko/plrcnf.txt", "data/snd/akiko/02bgs05a.au", "data/snd/akiko/oah03.au",
+          "data/snd/akiko/03gc05f.au", "data/snd/akiko/03gc05h.au", .25f);
+    rider("Data/Characters/Bulk_1/plrcnf.txt", "data/snd/akiko/02bgs05a.au", "data/snd/akiko/oah03.au",
+          "data/snd/akiko/03gc05f.au", "data/snd/akiko/03gc05h.au", .25f);
+    rider("Data/Characters/Karl/plrcnf.txt", "data/snd/karl/02bgs04a.au", "data/snd/karl/oah03.au",
+          "data/snd/karl/03gc04f.au", "data/snd/karl/03gc04h.au", .35f);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        Fixture fixture;
+        fixture.populate();
+        const Installation game(fixture.root);
+        bindings(game);
+        impacts(game);
+        releases(game);
+        flight(game);
+        materials(game);
+        contact_and_finish(game);
+        for (int i = 1; i < argc; ++i) installed(argv[i]);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

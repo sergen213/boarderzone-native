@@ -1,0 +1,58 @@
+# Reuse and compatibility matrix
+
+**Adopted:** HR's common renderer, shaders, canvas and paired GL/Vulkan backends under `third_party/hotrod/src`, with volk and the [upstream notices](../THIRD_PARTY.md). The viewer submits Boarder Zone draw items, not Hot Rod scenes. No upstream asset parser, swappable renderer, editor, UI, physics or game code is linked. The rest of the table records candidates from the initial [repository audit](repository-audit.md). No upstream test result is counted as a Boarder Zone pass.
+
+| Key | Upstream and commit | License of project code at that pin |
+|---|---|---|
+| HR | [hotrod-native `1900dc56a494`](https://github.com/sergen213/hotrod-native/tree/1900dc56a494867e5af72ccd9b7a46e5697fe968) | GPL-3.0-or-later |
+| G99 | [golazo99 `78052d0f6051`](https://github.com/sergen213/golazo99/tree/78052d0f6051bbd667142a0c08be43271988af84) | GPL-3.0-or-later; exclude artwork and original files |
+| IJH | [iron-john-hawk-native `a907edf42b42`](https://github.com/sergen213/iron-john-hawk-native/tree/a907edf42b421b3763619056750bb196440bd302) | GPL-3.0-only |
+| P2 | [pizza2-native `9308cd29305b`](https://github.com/sergen213/pizza2-native/tree/9308cd29305b668c723c3d16f673ba1e2e073e13) | GPL-3.0-only |
+| AXY | [axysnake-native `5aeaf5ab6520`](https://github.com/sergen213/axysnake-native/tree/5aeaf5ab6520f62549211c129269c17f0e2c538c) | **Hold**: README says GPL-3.0-or-later, AppStream GPL-3.0-only |
+
+Before copying any file, confirm the destination license, file-specific notices, dependencies and distribution terms. Preserve attribution and modifications, provide corresponding source where required, and record the actual downstream path and observed validation result here. GPL-3.0-only code cannot be assumed to carry a later-version option. Original games, restored art, local reference captures and third-party packages are outside the project-code grants.
+
+## SurRender: where sharing stops
+
+| HR source | Compatibility class and decision | Evidence now → validation required |
+|---|---|---|
+| `src/render/canvas.cpp` | **Direct candidate** for aspect-fit and canvas coordinate arithmetic, not a fixed menu resolution | Source only → test inverse mouse/warp mapping, clipping and pixel edges at 4:3, wide, ultrawide and portrait. |
+| `src/core/image.cpp`, `tests/unit/core_image.cpp` | **Minor adaptation**: isolate image decoding from paths/logging; expose canonical RGBA, not a new material policy | All 2,368 TGA headers fit supported type/depth combinations → compare decoded pixels, origin, palette indices, alpha and RLE against an independent decoder and original draws. Check keyed colours separately. |
+| `src/formats/cmx.{h,cpp}`, `src/formats/level.{h,cpp}` | **Incompatible as files**: reject direct CMX/LVL/PKG reuse; do not add a permissive fallback | Zero loose files pass the mandatory Cine footer test. All 326 HX headers instead identify a SurRender database → require a separately demonstrated HX grammar, bounded offsets, object links and malformed-input tests. |
+| `src/scene/model.cpp`, `level_scene.cpp`, `texture_cache.cpp` | **Format/version dependent**: only consider sharing decoded mesh, texture or draw representations after conversion; no shared on-disk reader established | Source only → compare indices, UVs, materials, draw order, mip choice and missing references across known assets and editions. Include resource origin in cache identity when mods override files. |
+| `src/scene/space.h`, `camera.cpp`, `src/formats/cmx.cpp` | **Unconfirmed**: coordinate signs, camera projection, node parenting, transform order and key sampling | Cine mirrors Z and samples parameter-block animation → measure known points, parent/child transforms, handedness, winding, FOV and pose at intermediate times here. Never infer by engine name. |
+| `src/scene/particles.cpp`, `src/formats/level.cpp` | **Concept only**: emitter transforms and collision visualisation. No evidence of Cine emitter packages, IVP surfaces or a shared terrain/visibility format | Compare observed emission directions, lifetimes, terrain contacts and visible sets to original captures before sharing any representation. |
+| `src/physics/vehicle.cpp`, `src/game/data.cpp`, `src/race/session.cpp`, `src/save/profile_io.cpp` | **Game-specific, excluded**: vehicle model, career, drag race, profile layout | No transplant. Board movement, race rules and save semantics need independent original observations. |
+
+The narrowest credible shared boundary today is **below game-specific parsing**: file access, decoded images, presentation and diagnostics. Neither a Cine reader nor an HX reader should be treated as a generic SurRender loader on this evidence.
+
+## Implementation candidates
+
+All entries below are **reviewed only, not integrated or exercised**. The last column is an acceptance criterion, not a claim of success.
+
+| Area | Pinned source module | Intended adaptation | Required check |
+|---|---|---|---|
+| Platform and display | HR `src/platform/platform.cpp`, `src/render/factory.cpp` | Isolate SDL lifecycle, mode selection and backend-specific window flags. | Resize, focus, display changes, unavailable backend and safe restart without losing input. |
+| Installation | HR `src/install/game_import.cpp`; G99 `assets/src/iso.cpp`, `tests/test_gamedata_iso.cpp` | Select extraction by proven media structure. Keep path rejection and staging ideas, not Hot Rod group names, FIFA allowlists or in-place writes. | Compare imported manifests to trusted installs; reject traversal, links and collisions. Simulate interruption, low space, repeat import and rollback without touching originals. |
+| VFS and settings | HR `src/core/vfs.cpp`, `settings.cpp`, `src/launcher/model.cpp` | Separate case-insensitive lookup from extraction safety. Keep native preferences distinct from original configuration. Do not require `resource.rod`. | Trace original search order, mixed separators, conflicting case and mod precedence. Round-trip unknown settings; constrain writes to the selected profile. |
+| Windows executable, if needed | IJH `src/runtime/loader.cpp`, `thread.cpp`; P2 `src/runtime/loader.cpp`, `src/win32/ddraw.cpp` | Evaluate **one** host lineage for i386 image layout, relocations, named/ordinal imports and guest thread state. Implement only observed interfaces; a 2D DirectDraw surface is not a 3D driver. | Inventory imports and module versions first. Check host architecture, LDT availability, calling conventions, callbacks and missing imports. Compare original and hosted state at controlled checkpoints. |
+| GL/Vulkan and asset lifetime | HR `src/render/{shader_interface,swappable_renderer}.cpp`, `src/render_gl/gl_renderer.cpp`, `src/render_vk/vk_renderer.cpp` | Share draw preparation, shaders and readback; map verified original render states before enhancements. Budget resource copies retained for switching. | Same draw stream on both backends; check depth, winding, fog, blend order, texture recycling and resize. Compare each separately to the original. |
+| Audio and video | HR `src/audio/{device,mixer}.cpp`, `src/media/video.cpp` | Consider voice management and frame scheduling. Identify actual codecs, loops and clocks first; do not assume title AVI or that `.au` is decoded. | Verify sample rate, channels, loop boundaries, pan, pause/seek and A/V drift on identified content. |
+| Input and UI | HR `src/input/input_system.cpp`, `src/ui/menu.cpp`; IJH `src/win32/dinput.cpp` | Separate device polling, tick input and presentation. Use buffered keyboard/relative mouse only if required. Replace wheel bindings and screen tables. | Compare edge events, key repeat, relative movement, controller remapping and menu hit tests across render rates. |
+| Save compatibility | P2 `src/game/saves.cpp`; IJH `src/core/atomic_file.cpp` | Validate saves before load and stage replacement in a profile directory. Do not copy slot IDs, guest addresses or symlink-following policy. | Original → native → original round-trip on copies, reject truncation and wrong versions, preserve prior bytes on failed writes. |
+| Multiplayer | HR `src/net/{protocol.h,session.cpp}`, `tests/unit/net_session.cpp`; G99 `net/src/session.cpp`, `tests/test_net.cpp` | Compare client/session separation with acknowledged input frames. Decide transport only after identifying original packet semantics. Keep any new protocol explicitly distinct. | Real two-process discovery, join, race, disconnect, loss/reorder, version mismatch and desync detection. Require original-peer evidence for interoperability. |
+| Physics | G99 `physics/src/jolt.cpp`, `simulation/src/ball_jolt.cpp`, `tests/test_ball_jolt.cpp` | Evaluate Jolt initialisation and stateless shape queries as optional tools. Do not inherit sphere response, numeric scale or timestep. | Compare fixed-input trajectories, contact normals, jumps and landings against original traces; replay state must not change with presentation rate. |
+| Enhanced RT | AXY `runtime/axy-runtime/renderer/vulkan/raytracing.cpp` | **Hold** pending license clarification. Study separation of static mesh instances and deforming geometry; do not couple Classic mode to RT. | Verify unsupported hardware path, bounded scratch and geometry lifetime, and identical Classic output with optional features disabled. |
+| Developer tools and regression | HR `src/devtools/selftest.cpp`, `tools/{cmxdump,lvldump,rendercompare}/main.cpp`; IJH `scripts/compare-shots.py` | Adapt batch diagnostics, step scripts, pixel differences and trace comparison to this game's formats and native pixel precision. | Separate generated fixtures from opt-in private data; report first divergent tick, pixel bounds, skipped cases and backend pair. Establish independent reference captures. |
+| AppImage | HR `scripts/build-appimage.sh`; P2 `packaging/{build-appimage.sh,content_gate.py}` | Adapt host-driver exclusions and a deny-by-default release allowlist. Exclude optional artwork paths; review dependency notices and sources. | Inspect unpacked artifact and source archive for proprietary files, private paths and embedded payloads; exercise clean startup and user-directed import. |
+
+## Study only, not code donors
+
+The [audit](repository-audit.md#other-requested-public-repositories) pins the following sources and records their license restrictions. Use independent designs; the proposed tests are not yet run.
+
+| Area | Source and restriction | Design question and validation |
+|---|---|---|
+| Editor | `openunderworld-editor` `src/edit/Commands.cpp`, `src/editor/LevelValidation.cpp` (restricted); two private references without reuse grants | Can an edit be previewed, cancelled and undone as one transaction? Check recovery, dangling references, out-of-bounds objects and reload of an exported track without mutating the base installation. |
+| Profiling | `sotr-native` `profile.cpp`, `tools/profile.py` (no grant) | Separate simulation, CPU submission, GPU work and presentation. Record percentiles from frame samples; distinguish rendered from generated frames, and verify counter overhead. |
+| Streaming and motion | `openunderworld` `src/game/Stream.cpp`, `worldcup98-native` `app/replay.cpp`, `citroen-c4-robot-linux` `src/core/frame_interpolation.cpp` (restricted) | Bound pending work and interpolate continuous poses only. Check teleports, scene changes and stable replay hashes with different render rates. |
+| Graphics scalability | `joan-native` `src/engine/rt_scene.cpp`, `pusu-uyanis-linux` `src/renderer_vulkan_rt.cpp` (restricted) | Expose capability failures and bound per-frame builds. Check foliage cutouts, missing features and memory pressure independently of Classic gameplay. |

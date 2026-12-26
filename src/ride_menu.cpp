@@ -1,0 +1,288 @@
+#include "ride_menu.hpp"
+#include "menu_art.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace boarder {
+namespace {
+bool music(std::string_view action) {
+    return action == "ID_IN_GAME_PREV_MUSIC" || action == "ID_IN_GAME_NEXT_MUSIC";
+}
+
+bool asks_first(std::string_view action, bool finished) {
+    // Quitting the whole series has a separate callback, including during replay.
+    if (action == "ID_QUIT_CHAMPIONSHIP" || action == "ID_QUIT_OEE") return true;
+    return !finished && (action == "ID_IN_GAME_QUIT_GAME" || action == "ID_QUIT_NETWORK_GAME" ||
+                         action == "ID_IN_GAME_RETIRE_RACE" || action == "ID_IN_GAME_SKIP_QUALIFICATION");
+}
+
+struct Canvas {
+    float scale;
+    glm::vec2 offset;
+
+    Canvas(int width, int height)
+        : scale(std::min(width / 1024.f, height / 768.f)),
+          offset((width - 1024 * scale) * .5f, (height - 768 * scale) * .5f) {}
+
+    glm::vec2 pixel(glm::vec2 point) const { return glm::round(offset + scale * point); }
+};
+} // namespace
+
+RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool allow_restart, bool has_music,
+                   bool can_save_ghost) {
+    const auto& game = source.game;
+    const auto strings = menu_strings(game);
+    const auto base = "ID_" + std::string(prefix) + "_IN_GAME_";
+    const auto offsets = read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"));
+    const auto label_offset = vector3(offsets, "button_label_offset");
+    MenuFont font(game, {});
+    MenuSprites sprites;
+    std::map<std::string, Picture> pictures;
+
+    // Bake the FRNK label into each distinct button state once, sharing it
+    // between live and finish pages. Neither the painter nor images survive setup.
+    auto picture = [&](const std::string& mesh, const std::string& id, const std::string& label,
+                       glm::vec2 position, bool dialog = false) {
+        auto [entry, inserted] = pictures.try_emplace(mesh + '/' + id);
+        if (inserted) {
+            const auto& panel = sprites.at(mesh);
+            auto image = panel.image.convertToFormat(QImage::Format_RGBA8888);
+            if (image.isNull()) throw std::runtime_error("Cannot allocate menu image: " + mesh);
+            font.include(label);
+            {
+                QPainter painter(&image);
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                // UIT aligns a button's text line left and vertically centered
+                // before applying its configured offset. Menu_Dialog::Locate
+                // places its title relative to the dialog's own anchor instead.
+                const QPointF text = dialog ? QPointF(16, 30) - panel.origin :
+                    QPointF(label_offset.x, (image.height() - 32) * .5 + label_offset.y);
+                font.draw(painter, text, label, 1, image.width() - 2 * float(text.x()));
+            }
+            render::TextureDesc desc;
+            desc.width = image.width();
+            desc.height = image.height();
+            desc.wrapU = desc.wrapV = render::Wrap::Clamp;
+            desc.debugName = entry->first;
+            desc.pixels = {image.constBits(), static_cast<std::size_t>(image.sizeInBytes())};
+            const auto texture = source.renderer.createTexture(desc);
+            if (!texture) throw std::runtime_error("Cannot upload menu image: " + desc.debugName);
+            entry->second = {texture, {panel.origin.x(), panel.origin.y()}, {image.width(), image.height()}};
+        }
+        auto result = entry->second;
+        result.position += position;
+        return result;
+    };
+
+    auto load = [&](Page& page, const std::string& name) {
+        auto layout = menu_selection_page(game, strings, name);
+        page.reserve(layout.controls.size());
+        for (auto& control : layout.controls) {
+            const auto& id = control.id;
+            if ((!allow_restart && id == "ID_IN_GAME_RESTART") || (!has_music && music(id))) continue;
+            const auto& mesh = control.mesh;
+            if (!sprites.contains(mesh)) load_menu_sprites(sprites, game, mesh);
+            const auto point = layout.position + control.position;
+            auto normal = picture(mesh, id, control.label, point);
+            auto focused = picture(mesh + "_focus", id, control.label, point);
+            page.push_back({std::move(control.id), normal, focused});
+        }
+        if (page.empty()) throw std::runtime_error("No enabled buttons on " + name);
+        return layout;
+    };
+    const auto find_button = [](Page& page, std::string_view action) {
+        return std::ranges::find(page, action, &Button::action);
+    };
+    const auto dialog = [&](Dialog& target, const std::string& name, const std::string& prompt) {
+        auto& buttons = target.buttons;
+        const auto layout = load(buttons, name);
+        // Dialog.HX also contains unused editor samples with unrelated materials.
+        if (!sprites.contains(layout.mesh)) load_menu_sprites(sprites, game, layout.mesh, {}, layout.mesh);
+        target.panel = picture(layout.mesh, name, strings.at(prompt), layout.position, true);
+        const auto yes = find_button(buttons, "ID_YES");
+        if (yes == buttons.end() || find_button(buttons, "ID_NO") == buttons.end())
+            throw std::runtime_error("Incomplete ride dialog: " + name);
+        target.yes = int(yes - buttons.begin());
+    };
+    load(live_, base + "MENU");
+    load(finish_, base + "FINISH_MENU");
+    dialog(confirmation_, "ID_ARE_YOU_SURE_DIALOG", "ID_ARE_YOU_SURE");
+    // B 419a4c..419aaa: top-five Time Attack uses its own panel and button positions.
+    if (can_save_ghost) dialog(ghost_, "ID_SAVE_ATTACK_PLR_DIALOG", "TEXT_ID_SAVE_GHOST");
+
+    // Both editions put Quit directly on top of Prev Music on network
+    // finish. Reuse the live Quit placement only for that collision.
+    auto quit = find_button(finish_, "ID_QUIT_NETWORK_GAME");
+    auto prev = find_button(finish_, "ID_IN_GAME_PREV_MUSIC");
+    if (quit != finish_.end() && prev != finish_.end() && quit->normal.position == prev->normal.position) {
+        const auto live = find_button(live_, quit->action);
+        if (live != live_.end()) {
+            const auto shift = live->normal.position - quit->normal.position;
+            quit->normal.position += shift;
+            quit->focused.position += shift;
+        }
+    }
+}
+
+void RideMenu::open(bool finish, bool can_restart) {
+    auto& buttons = finish ? finish_ : live_;
+    for (auto& button : buttons) button.enabled = can_restart || button.action != "ID_IN_GAME_RESTART";
+    // These pages have no preferred ID. The first enabled child in the file
+    // wins, even when another button is higher on the screen.
+    const auto first = std::ranges::find(buttons, true, &Button::enabled);
+    if (first == buttons.end()) throw std::runtime_error("No enabled ride menu commands");
+    focus_ = int(first - buttons.begin());
+    finished_ = finish;
+    pressed_ = pending_ = -1;
+    visible_ = true;
+}
+
+void RideMenu::offer_ghost() {
+    saving_ghost_ = visible_ = true;
+    focus_ = ghost_.yes;
+    pressed_ = -1;
+}
+
+const RideMenu::Page& RideMenu::page() const {
+    if (saving_ghost_) return ghost_.buttons;
+    if (pending_ >= 0) return confirmation_.buttons;
+    return finished_ ? finish_ : live_;
+}
+
+int RideMenu::hit(float x, float y, int width, int height) const {
+    const Canvas canvas(width, height);
+    const auto& buttons = page();
+    for (int i = int(buttons.size()) - 1; i >= 0; --i) {
+        if (!buttons[i].enabled) continue;
+        const auto& picture = i == focus_ ? buttons[i].focused : buttons[i].normal;
+        const auto start = canvas.pixel(picture.position);
+        const auto end = canvas.pixel(picture.position + picture.size);
+        if (x >= start.x && x < end.x && y >= start.y && y < end.y) return i;
+    }
+    return -1;
+}
+
+void RideMenu::navigate(glm::vec2 direction) {
+    // UIT Find::Component_In_Dir samples the facing edge and both sides of
+    // the inset candidate rectangle, penalizing points on the far side.
+    // Work in (forward, transverse) coordinates for all four directions.
+    const auto& buttons = page();
+    const auto& origin = buttons[focus_].normal;
+    const auto center = origin.position + origin.size * .5f;
+    const bool vertical = direction.y != 0;
+    const glm::vec2 across(vertical, !vertical);
+    const float half = glm::dot(origin.size, glm::abs(direction)) * .5f;
+    const float reach = half + glm::dot(origin.size, across) * .5f / std::sin(glm::radians(35.f));
+    const float slope = std::tan(glm::radians(35.f));
+    float best = std::numeric_limits<float>::infinity();
+    const int from = focus_;
+    for (int i = 0; i < int(buttons.size()); ++i) {
+        if (i == from || !buttons[i].enabled) continue;
+        const auto& candidate = buttons[i].normal;
+        const auto offset = candidate.position + candidate.size * .5f - center;
+        const float along = glm::dot(offset, direction), side = glm::dot(offset, across);
+        const float depth = glm::dot(candidate.size, glm::abs(direction)) * .4f;
+        const float span = glm::dot(candidate.size, across) * .4f;
+        auto sample = [&](float x, float y, float weight) {
+            if (x < half - 8 || std::abs(y) > (x + reach) * slope) return;
+            const float score = (x * x + y * y) * weight * weight;
+            if (score < best) { best = score; focus_ = i; }
+        };
+        const int rows = vertical ? 4 : 10, columns = vertical ? 10 : 4;
+        for (int j = 0; j <= columns; ++j)
+            sample(along - depth, side - span + 2 * span * j / columns, 1);
+        for (int j = 1; j <= rows; ++j) {
+            const float x = along - depth + 2 * depth * j / rows;
+            const float weight = 1 + 1.11f * j / rows;
+            sample(x, side - span, weight);
+            if (j < rows) sample(x, side + span, weight);
+        }
+    }
+}
+
+std::string_view RideMenu::activate() {
+    std::string_view action = page()[focus_].action;
+    if (saving_ghost_) {
+        saving_ghost_ = false;
+    } else if (pending_ >= 0) {
+        focus_ = std::exchange(pending_, -1);
+        if (action != "ID_YES") return {};
+        action = page()[focus_].action;
+    } else if (asks_first(action, finished_)) {
+        pending_ = focus_;
+        focus_ = confirmation_.yes;
+        return {};
+    }
+    if (!music(action)) visible_ = false;
+    return action;
+}
+
+std::string_view RideMenu::input(const SDL_Event& event, int width, int height) {
+    if (!visible_) return {};
+    if (event.type == SDL_EVENT_KEY_DOWN) {
+        pressed_ = -1;
+        const auto key = event.key.key;
+        if (saving_ghost_ && (key == SDLK_Y || key == SDLK_N || key == SDLK_ESCAPE)) {
+            visible_ = saving_ghost_ = false;
+            return key == SDLK_Y ? "ID_YES" : "ID_NO";
+        }
+        switch (key) {
+        case SDLK_ESCAPE:
+            if (pending_ >= 0) {
+                focus_ = std::exchange(pending_, -1);
+                return {};
+            }
+            visible_ = false;
+            return "ID_CONTINUE";
+        case SDLK_UP: navigate({0, -1}); break;
+        case SDLK_DOWN: navigate({0, 1}); break;
+        case SDLK_LEFT: navigate({-1, 0}); break;
+        case SDLK_RIGHT: navigate({1, 0}); break;
+        case SDLK_TAB: {
+            const auto& buttons = page();
+            const int count = int(buttons.size());
+            const int step = (event.key.mod & SDL_KMOD_SHIFT) ? count - 1 : 1;
+            do { focus_ = (focus_ + step) % count; } while (!buttons[focus_].enabled);
+            break;
+        }
+        case SDLK_RETURN: case SDLK_KP_ENTER: return activate();
+        }
+    } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
+        const int index = hit(event.motion.x, event.motion.y, width, height);
+        if (index >= 0) focus_ = index;
+    } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+               event.button.button == SDL_BUTTON_LEFT) {
+        const int index = hit(event.button.x, event.button.y, width, height);
+        if (index >= 0) focus_ = index;
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) pressed_ = index;
+        else if (std::exchange(pressed_, -1) == index && index >= 0) return activate();
+    } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) pressed_ = -1;
+    return {};
+}
+
+void RideMenu::draw(render::IRenderer& renderer, int width, int height) const {
+    if (!visible_) return;
+    const Canvas canvas(width, height);
+    renderer.setCanvas({width, height}, {0, 0, width, height});
+    auto draw = [&](const Picture& picture) {
+        const auto start = canvas.pixel(picture.position);
+        const auto end = canvas.pixel(picture.position + picture.size);
+        if (end.x > start.x && end.y > start.y)
+            renderer.sprite({.texture = picture.texture, .pos = start, .size = end - start});
+    };
+    if (saving_ghost_) {
+        draw(ghost_.panel);
+    } else if (pending_ >= 0) {
+        for (const auto& button : finished_ ? finish_ : live_)
+            if (button.enabled) draw(button.normal);
+        draw(confirmation_.panel);
+    }
+    const auto& buttons = page();
+    for (int i = 0; i < int(buttons.size()); ++i)
+        if (buttons[i].enabled) draw(i == focus_ ? buttons[i].focused : buttons[i].normal);
+}
+} // namespace boarder

@@ -1,0 +1,198 @@
+#pragma once
+
+#include "config.hpp"
+#include "ground_strip.hpp"
+#include "ground_shadows.hpp"
+#include "mesh_lighting.hpp"
+#include "lamp_grid.hpp"
+#include "light_occlusion.hpp"
+#include "installation.hpp"
+#include "model_axes.hpp"
+#include "snow_contact.hpp"
+#include "scenery_motion.hpp"
+#include "scenery_detail.hpp"
+#include "texture_color.hpp"
+#include <optional>
+#include "render/renderer.h"
+
+#include <QImage>
+#include <algorithm>
+#include <glm/glm.hpp>
+#include <set>
+
+namespace boarder {
+namespace render = hr::render;
+
+struct ReflectionPass {
+    render::TextureHandle texture = 0;
+    render::TextureCoordinates coordinates = render::TextureCoordinates::EyeSphere;
+
+    void submit(render::IRenderer& renderer, const render::DrawItem& base) const;
+};
+
+struct BoardEffectStats {
+    unsigned particles = 0, stream_triangles = 0, trail_segments = 0;
+};
+
+struct ScenePart {
+    render::DrawItem draw;
+    glm::vec3 center{}; // World-space (+Y down); facing planes keep the scaled local center.
+    float radius = 0;
+    ReflectionPass reflection;
+};
+
+struct LampHaloLayer {
+    glm::vec2 scale{};
+    float area = 0;
+    float power = 0;
+};
+
+struct LampHalo {
+    glm::vec3 position{}; // The visible bulb can differ from the point lighting the ground.
+    LampHaloLayer glow, centre;
+    float fade_start_squared = 0, fade_end_squared = 0;
+};
+
+struct CourseLamp {
+    render::PointLight light;
+    float intensity;
+    LampHalo halo{};
+};
+
+struct LampCarrier {
+    SceneryBounds bounds;
+    std::size_t first_lamp, lamp_count;
+};
+
+// One instance selects a contiguous run of material batches in objects.
+// Fences and morph streams have one run with no Trimesh detail settings.
+struct SceneryInstance {
+    std::size_t first, count;
+    SceneryCells cells;
+    std::optional<std::size_t> detail{};
+    glm::vec3 center{};
+    float radius = 0, scale = 1;
+};
+
+struct GroundRegion {
+    glm::vec3 center;
+    float radius;
+    glm::vec2 half_span;
+    std::array<unsigned, 4> ranges{}; // Contiguous draw ranges for the three strides.
+};
+
+struct GroundLayer {
+    render::DrawItem draw;
+    unsigned material;
+};
+
+struct CourseScene {
+    std::vector<GroundLayer> terrain;
+    std::vector<GroundRegion> regions;
+    GroundDetail ground_detail;
+    std::array<glm::vec2, 16> ground_velocity{};
+    unsigned scrolling_materials = 0;
+    std::vector<ScenePart> objects;
+    std::vector<SceneryInstance> instances;
+    std::vector<SceneryDetail> details;
+    SceneryMotion motion;
+    std::vector<render::DrawItem> sky; // Model transforms are relative to the camera.
+    std::vector<CourseLamp> lamps;
+    std::vector<LampCarrier> lamp_carriers;
+    LightOcclusion occlusion;
+    LampGrid lamp_grid;
+    GroundShadows trail_shadows;
+    std::set<std::string> warnings;
+    render::SceneParams lighting;
+    float projection_pixels = 0;
+    glm::vec3 background{};
+    bool snow_bounce = false;
+    bool lamps_enabled = true, player_lit = true, enable_texturing = true;
+    bool volumetric_shadows = true;
+    const HeightField* shadow_grid = nullptr;
+
+    std::span<const CourseLamp> active_lamps() const {
+        return lamps_enabled ? std::span(lamps) : std::span<const CourseLamp>{};
+    }
+
+    void light_model(MeshLighting& light, MeshLighting::Path path, const MeshCoefficients& coefficients,
+                     glm::vec3 center, float radius) const {
+        light.reset(path, coefficients, lighting.ambient, -lighting.sun.direction, lighting.sun.color, center, radius);
+        for (const auto id : lamp_grid.at(center.x, center.z)) {
+            const auto& lamp = lamps[id];
+            light.add_lamp(lamp.light.position, lamp.light.color, lamp.light.range, lamp.intensity);
+        }
+    }
+    std::optional<std::vector<glm::vec3>> shadow_triangles; // World-space triples, only during course load.
+    std::size_t shadow_inputs = 0;
+
+    // Bound both expansion of repeated instances and storage (108 MiB at
+    // 12 bytes per vertex). Count even rejected triangles against the CPU budget.
+    std::vector<glm::vec3>* shadow_batch(std::size_t vertices) {
+        if (!shadow_triangles) return nullptr;
+        constexpr std::size_t limit = 3 * 3'145'728;
+        if (vertices > limit - shadow_inputs) {
+            shadow_triangles.reset();
+            warnings.insert("Ray shadows disabled: course exceeds the shadow geometry budget");
+            return nullptr;
+        }
+        shadow_inputs += vertices;
+        auto& output = *shadow_triangles;
+        const auto needed = output.size() + vertices;
+        if (needed > output.capacity())
+            output.reserve(std::min(limit, std::max(needed, 2 * output.capacity())));
+        return &output;
+    }
+};
+
+// The renderer owns GPU allocations. Never load arbitrary OS paths from a game file.
+class TextureLibrary {
+public:
+    TextureLibrary(const Installation& game, render::IRenderer& renderer, TextureChoice choice = {});
+    const QImage& image(std::string_view game_path); // top-down RGBA8888, throws for missing/unsupported input
+    render::TextureHandle texture(std::string_view game_path, std::string_view format = {});
+    void mark_cutout(render::TextureHandle texture) { cutouts_.insert(texture); }
+    void load_coverage(LightOcclusion& occlusion) const;
+private:
+    const Installation& game_;
+    render::IRenderer& renderer_;
+    TextureChoice choice_;
+    std::set<render::TextureHandle> cutouts_;
+    struct Entry {
+        QImage image;
+        render::TextureHandle handle = 0;
+    };
+    // Keys borrow the installation's normalized names, never the request string.
+    std::map<std::pair<std::string_view, TexturePrecision>, Entry> cache_;
+    Entry& cached(const TextureFile& file, std::string_view format);
+};
+
+struct MeshSurface {
+    render::Material base;
+    ReflectionPass reflection;
+};
+
+MeshSurface mesh_surface(TextureLibrary& textures, const std::vector<Setting>* settings, bool two_sided);
+
+struct CourseSource {
+    const Installation& game;
+    const HeightField& grid;
+    const std::string directory; // data/levels/village/tracks/easy/ (contains object_data.txt)
+    const std::string config; // full normalized game-relative resource_config.txt name
+    const std::string weather; // night, day, sunset, cloudy
+    const std::vector<Setting> level; // parsed Level_Data.txt
+    TextureLibrary& textures;
+    render::IRenderer& renderer;
+    const ModelAxes model_axes{game};
+    std::optional<MaterialMap> replay_materials{};
+    SnowCover cover{};
+    GroundShadows ground_shadows{};
+    ShadowBake* shadow_bake = nullptr; // Active only while placing objects for a missing map.
+};
+
+glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,
+                       const glm::vec3& ambient, const GroundShadows& shadows);
+void build_ground(CourseSource& source, CourseScene& scene, bool occlusion);
+void build_scenery(const CourseSource& source, CourseScene& scene);
+void build_sky(const CourseSource& source, CourseScene& scene);
+} // namespace boarder

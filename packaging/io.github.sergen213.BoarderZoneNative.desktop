@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Boarder Zone Native
+GenericName=Snowboarding game launcher
+Comment=Import and verify your own Boarder Zone or Supreme Snowboarding installation
+Exec=boarderzone-native
+Icon=io.github.sergen213.BoarderZoneNative
+Terminal=false
+Categories=Game;SportsGame;
+Keywords=Supreme Snowboarding;Snowboard;Boarder Zone;

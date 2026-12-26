@@ -1,0 +1,97 @@
+#include "ground_shadows.hpp"
+#include "installation.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+
+namespace boarder {
+namespace {
+constexpr std::uint64_t max_shadow_samples = 4 * 1024 * 1024;
+}
+
+std::optional<ShadowBake> GroundShadows::begin_bake(const HeightField& grid, glm::vec3 towards_sun) {
+    if (!missing_ || !depth_.empty()) return std::nullopt;
+    const auto count = std::uint64_t(width_) * height_;
+    if (!count || count > max_shadow_samples) throw std::runtime_error("Invalid generated shadow map dimensions");
+    depth_.resize(count);
+    return ShadowBake(grid, towards_sun, width_, height_, depth_);
+}
+
+float GroundShadows::visibility(float x, float z) const {
+    // G 10048010: round to the nearest two-metre sample, then require all four neighbours.
+    const auto column = std::nearbyint(x * 0.5f);
+    const auto row = std::nearbyint(z * 0.5f);
+    if (!(column >= 0 && row >= 0 && column + 1 < width_ && row + 1 < height_)) return 0;
+    if (depth_.empty()) return 1;
+    const auto i = unsigned(row) * width_ + unsigned(column);
+    return 1.f - (depth_[i] + depth_[i + 1] + depth_[i + width_] + depth_[i + width_ + 1]) / 1024.f;
+}
+
+float GroundShadows::volume_visibility(const HeightField& grid, float x, float y, float z) const {
+    // G 10047f70, 100cb6d0: one clamped control, not the spline surface.
+    const float scale = 1.f / grid.spacing;
+    const auto control = [scale](float p, std::uint32_t count) {
+        return std::uint32_t(std::clamp(std::nearbyint(p * scale - .5f), 0.f, float(count - 1)));
+    };
+    const float ground = grid.heights[control(z, grid.rows) * grid.columns + control(x, grid.columns)];
+    // The original scales Y (not the difference) in this test. Preserve the
+    // x87 intermediate at the cutoff and the separate one-byte height test.
+    if (ground - double(.1f) * y < .5) return visibility(x, z);
+    const auto column = std::nearbyint(x * .5f);
+    const auto row = std::nearbyint(z * .5f);
+    unsigned depth = 0;
+    if (!depth_.empty() && column >= 0 && column < width_ && row >= 0 && row < height_)
+        depth = depth_[unsigned(row) * width_ + unsigned(column)];
+    return ground - double(.1f) * depth > y ? 1.f : 0.f;
+}
+
+GroundShadows read_ground_shadows(const Installation& game, const HeightField& grid, const std::string& resource,
+                                  std::set<std::string>& warnings) {
+    const auto name = resource_key(resource + ".bin");
+    const auto dimension = [&](std::uint32_t samples) {
+        const double size = samples * (grid.spacing * 0.5);
+        if (!(size >= 0 && size <= std::numeric_limits<std::uint32_t>::max()))
+            throw std::runtime_error("Invalid ground shadow dimensions: " + name);
+        return static_cast<std::uint32_t>(size);
+    };
+    GroundShadows shadows;
+    shadows.width_ = dimension(grid.columns);
+    shadows.height_ = dimension(grid.rows);
+
+    // G 10047cb7..10047d50 clears both absent and incompatible maps. Enter's
+    // second probe (1004b8a0) checks only whether the file opens, not its header.
+    // Replace the original output stream (1004b5d0) with an in-memory bake.
+    const auto entry = game.files().find(name);
+    std::ifstream file;
+    if (entry != game.files().end()) file.open(entry->second, std::ios::binary);
+    if (!file.is_open()) {
+        warnings.insert("Missing baked ground shadows: " + name);
+        shadows.missing_ = true;
+        return shadows;
+    }
+    std::uint32_t header[3];
+    if (!file.read(reinterpret_cast<char*>(header), sizeof(header)))
+        throw std::runtime_error("Truncated shadow header: " + name);
+    if constexpr (std::endian::native == std::endian::big)
+        for (auto& value : header) value = std::byteswap(value);
+    if (header[0] != 1) {
+        warnings.insert("Ignoring baked ground shadows of an unsupported version: " + name);
+        return shadows;
+    }
+    if (header[1] != shadows.width_ || header[2] != shadows.height_) {
+        warnings.insert("Ignoring baked ground shadows of the wrong dimensions: " + name);
+        return shadows;
+    }
+    const auto count = std::uint64_t(shadows.width_) * shadows.height_;
+    if (!count || count > max_shadow_samples || fs::file_size(entry->second) != sizeof(header) + count)
+        throw std::runtime_error("Invalid baked shadow map: " + name);
+    shadows.depth_.resize(count);
+    if (!file.read(reinterpret_cast<char*>(shadows.depth_.data()), count))
+        throw std::runtime_error("Truncated baked shadow map: " + name);
+    return shadows;
+}
+} // namespace boarder

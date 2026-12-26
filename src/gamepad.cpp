@@ -1,0 +1,112 @@
+#include "gamepad.hpp"
+#include <SDL3/SDL_init.h>
+#include <cstdlib>
+#include <iostream>
+
+namespace boarder {
+bool gamepad_connected() { return SDL_HasGamepad(); }
+
+Gamepad::Gamepad() : initialized_(SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+    if (initialized_) connect();
+    else std::cerr << "Gamepad unavailable: " << SDL_GetError() << '\n';
+}
+
+Gamepad::~Gamepad() {
+    if (device_) SDL_CloseGamepad(device_);
+    if (initialized_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+void Gamepad::connect() {
+    int count = 0;
+    auto* devices = SDL_GetGamepads(&count);
+    for (int i = 0; i < count; ++i) {
+        device_ = SDL_OpenGamepad(devices[i]);
+        if (device_) {
+            id_ = devices[i];
+            // A button held through launch or reconnection is not a new press.
+            for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
+                wait_release_[button] = SDL_GetGamepadButton(device_, static_cast<SDL_GamepadButton>(button));
+            break;
+        }
+    }
+    SDL_free(devices);
+}
+
+SDL_Keycode Gamepad::navigation(const SDL_Event& event, Screen screen) {
+    if (!initialized_) return SDLK_UNKNOWN;
+    if (event.type == SDL_EVENT_GAMEPAD_ADDED && !device_) connect();
+    if (event.type == SDL_EVENT_GAMEPAD_REMOVED && event.gdevice.which == id_) {
+        SDL_CloseGamepad(device_);
+        device_ = nullptr;
+        id_ = 0;
+        horizontal_ = vertical_ = 0;
+        connect();
+    }
+    if (!device_) return SDLK_UNKNOWN;
+    if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && event.gaxis.which == id_) {
+        // Hysteresis is only for discrete menu steps. Riding uses the raw axes.
+        const bool vertical = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY;
+        if (!vertical && event.gaxis.axis != SDL_GAMEPAD_AXIS_LEFTX) return SDLK_UNKNOWN;
+        auto& held = vertical ? vertical_ : horizontal_;
+        const int value = event.gaxis.value;
+        const int step = value < -16384 ? -1 : value > 16384 ? 1 : 0;
+        if (std::abs(value) < 8192) held = 0;
+        if (!step || step == held) return SDLK_UNKNOWN;
+        held = step;
+        if (screen != Screen::menu && screen != Screen::viewer) return SDLK_UNKNOWN;
+        if (vertical) return step < 0 ? SDLK_UP : SDLK_DOWN;
+        return step < 0 ? SDLK_LEFT : SDLK_RIGHT;
+    }
+    if (event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_UP) return SDLK_UNKNOWN;
+    if (event.gbutton.which != id_) return SDLK_UNKNOWN;
+    const auto button = event.gbutton.button;
+    if (button >= wait_release_.size()) return SDLK_UNKNOWN;
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        wait_release_[button] = false;
+        return SDLK_UNKNOWN;
+    }
+    if (wait_release_[button]) return SDLK_UNKNOWN;
+    // A menu direction held through Resume must not also steer the rider.
+    // Leave continuous ride input alone, including a held jump or cant.
+    if (button == SDL_GAMEPAD_BUTTON_SOUTH || button == SDL_GAMEPAD_BUTTON_EAST) {
+        if (screen == Screen::ride) return SDLK_UNKNOWN;
+        wait_release_[button] = true;
+        if (button == SDL_GAMEPAD_BUTTON_EAST) return SDLK_ESCAPE;
+        return screen == Screen::viewer || screen == Screen::replay ? SDLK_SPACE : SDLK_RETURN;
+    }
+    if (button == SDL_GAMEPAD_BUTTON_START || button == SDL_GAMEPAD_BUTTON_BACK) return SDLK_ESCAPE;
+    if (screen == Screen::ride || screen == Screen::replay || screen == Screen::finish) {
+        if (button == SDL_GAMEPAD_BUTTON_WEST) return SDLK_C;
+        if (button == SDL_GAMEPAD_BUTTON_NORTH) return SDLK_BACKSPACE;
+        if (button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) return SDLK_SPACE;
+        return SDLK_UNKNOWN;
+    }
+    wait_release_[button] = true;
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return SDLK_LEFT;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return SDLK_RIGHT;
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return SDLK_UP;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return SDLK_DOWN;
+    case SDL_GAMEPAD_BUTTON_WEST: return screen == Screen::viewer ? SDLK_C : SDLK_SPACE;
+    case SDL_GAMEPAD_BUTTON_NORTH: return screen == Screen::viewer ? SDLK_H : SDLK_BACKSPACE;
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return screen == Screen::viewer ? SDLK_MINUS : SDLK_PAGEUP;
+    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return screen == Screen::viewer ? SDLK_EQUALS : SDLK_TAB;
+    default: return SDLK_UNKNOWN;
+    }
+}
+
+std::optional<RideActions> Gamepad::actions() const {
+    if (!device_ || !SDL_GamepadConnected(device_)) return std::nullopt;
+    StickAxes axes{SDL_GetGamepadAxis(device_, SDL_GAMEPAD_AXIS_LEFTX),
+                   SDL_GetGamepadAxis(device_, SDL_GAMEPAD_AXIS_LEFTY)};
+    const auto pressed = [this](SDL_GamepadButton button) {
+        return !wait_release_[button] && SDL_GetGamepadButton(device_, button);
+    };
+    if (pressed(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) axes.x = SDL_JOYSTICK_AXIS_MIN;
+    else if (pressed(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) axes.x = SDL_JOYSTICK_AXIS_MAX;
+    if (pressed(SDL_GAMEPAD_BUTTON_DPAD_UP)) axes.y = SDL_JOYSTICK_AXIS_MIN;
+    else if (pressed(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) axes.y = SDL_JOYSTICK_AXIS_MAX;
+    return RideActions{.cant = pressed(SDL_GAMEPAD_BUTTON_EAST),
+                       .jump = pressed(SDL_GAMEPAD_BUTTON_SOUTH), .stick = axes};
+}
+} // namespace boarder

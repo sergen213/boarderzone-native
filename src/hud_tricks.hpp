@@ -1,0 +1,41 @@
+#pragma once
+#include "score_table.hpp"
+
+#include <format>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace boarder {
+struct HudTrickRecord {
+    std::string_view rider;
+    float value;
+};
+
+// B 425682..4256cc: both qualification (3/4) and Arcade (9/10)
+// read the first row of the sorted book, not the current rider's marks.
+inline HudTrickRecord hud_score(std::span<const TrickRow> scores) {
+    // B 461110 / 461270: the empty book still has a name and numeric target.
+    if (scores.empty()) return {"housemarque", 0};
+    return {scores.front().rider, scores.front().total()};
+}
+
+// G 10045e42 (live) and 1004597a (replay): %3.3f from the stored float.
+// The results table's truncation to hundredths is separate.
+inline std::string hud_score(float value) {
+    return std::format("{:.3f}", value);
+}
+
+struct HudTricks {
+    std::string_view caption;
+    float x, y, alpha;
+};
+
+// G 100aaf97 and 100ac587 send the landing name and FALL! to the same
+// line. The tracker owns expiry; LiveRide clears the line at finish.
+constexpr HudTricks hud_tricks(std::string_view caption) {
+    // G 10043502, 10044569: unit-scale proportional text, left anchored.
+    // SR_UIT 1000e139..1000e23a: default style zero, white at 80% opacity.
+    return {caption, 36, 290, .8f};
+}
+} // namespace boarder

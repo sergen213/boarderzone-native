@@ -1,0 +1,344 @@
+#include "race_field.hpp"
+#include "arcade.hpp"
+#include "rival_pilot.hpp"
+#include "rival_routes.hpp"
+#include "roster_items.hpp"
+#include "rider_config.hpp"
+#include "board_config.hpp"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <ranges>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+
+namespace boarder {
+namespace {
+double goal_distance(glm::vec3 position, glm::vec3 goal) {
+    const auto d = glm::dvec3(goal) - glm::dvec3(position);
+    // G 1009498d..a5 rounds the sum, but not the root before subtraction.
+    const float squared = float(d.y * d.y + d.z * d.z + d.x * d.x);
+    return std::sqrt(double(squared));
+}
+
+} // namespace
+
+void post_race_clocks(std::span<RaceResult> grid) {
+    // G 1005281b, 10052c2c and 100853d5 all use 1013daa0's first
+    // exact name match, unlike the scorer's last-match reference.
+    for (auto row = grid.begin(); row != grid.end(); ++row) {
+        auto first = std::ranges::find(grid.begin(), row, row->name, &RaceResult::name);
+        if (first != row) {
+            // The last callback wins independently at each gate. All actors
+            // share one increasing race clock, so simultaneous writes agree.
+            for (std::size_t i = 0; i < row->times.size(); ++i)
+                first->times[i] = std::max(first->times[i], row->times[i]);
+            first->crossed |= row->crossed;
+            row->times = {};
+            row->crossed = false;
+        }
+        first->eligible = first->crossed;
+    }
+}
+
+static void rank_results(std::span<RaceResult> grid) {
+    // B/E 424e22..424eec, 43bfd4/43bfc4: only a flagged challenger
+    // can displace the incumbent, even if the incumbent has no time.
+    for (auto first = grid.begin(); first != grid.end(); ++first) {
+        auto best = first;
+        for (auto it = first + 1; it != grid.end(); ++it)
+            if (it->eligible && it->times[2] < best->times[2]) best = it;
+        if (best != first) std::rotate(first, best, best + 1);
+    }
+}
+
+void classify_race(std::span<RaceResult> grid, std::size_t human_lane, std::uint32_t& seed) {
+    // B 426645 latches any matching crossing. B 424aa9..424b45 uses
+    // the last matching row for sector targets, not necessarily our lane.
+    const auto name = grid[human_lane].name;
+    auto* target = &grid[human_lane];
+    bool crossed = false;
+    for (auto& row : grid) {
+        if (row.name != name) continue;
+        target = &row;
+        crossed |= row.crossed;
+    }
+    const auto reference = crossed ? target->times : std::array{80.f, 160.f, 240.f};
+    const auto delay = [&] { return career_random(seed) % 10; };
+    for (std::size_t lane = 0; lane < grid.size(); ++lane) {
+        auto& row = grid[lane];
+        row.lane = lane;
+        if (&row != target && !row.crossed) {
+            for (std::size_t i = 0; i < row.times.size(); ++i) {
+                if (row.times[i] != 0) continue;
+                const double leg = double(reference[i]) - (i ? reference[i - 1] : 0.f);
+                row.times[i] = float(leg + delay() + (i ? row.times[i - 1] : 0.f));
+                row.synthesized[i] = true;
+            }
+            if (row.times[2] < reference[2]) {
+                row.times[2] = float(double(reference[2]) + delay());
+                row.synthesized[2] = true;
+            }
+        }
+        row.eligible = (row.crossed || &row != target) && eligible_race_time(row.times);
+    }
+    // B/E 424cd1: only an explicit end without a matching crossing
+    // replaces missing target clocks, and only after testing eligibility.
+    if (!crossed) {
+        for (std::size_t i = 0; i < target->times.size(); ++i) {
+            if (target->times[i] != 0) continue;
+            target->times[i] = 99999.f;
+            target->synthesized[i] = true;
+        }
+    }
+
+    rank_results(grid);
+}
+
+struct RaceField::Opponent {
+    std::size_t lane;
+    float rating;
+    RivalRoute route;
+    std::unique_ptr<LiveRide> ride;
+    RivalPilot pilot;
+};
+
+RaceField::RaceField(const Installation& game, const Championship& session, LiveRide& human)
+    : session_(&session), human_(human), goal_(human.finish_point()), initial_seed_(session.seed) {
+    if (!session.qualifier) throw std::runtime_error("Qualify or skip qualifying before racing");
+    const auto course = session.course();
+    const auto config = read_settings(game.require(course_content_directory(course) + "ai_ratings.txt"));
+    // B 41ef06..c4 advances the difficulty array on CPU rows only.
+    std::array<float, 5> ratings{};
+    std::size_t cpu = 0;
+    riders_.reserve(session.grid.order.size());
+    for (const auto id : session.grid.order) {
+        const auto& person = session.player(id);
+        const bool local = &person == &session.career.human;
+        riders_.emplace_back(person, local ? &human : nullptr);
+        if (!local) {
+            ratings.at(cpu) = number(config, "player_" + std::to_string(cpu));
+            ++cpu;
+        }
+    }
+    line_up(game, course, std::span(ratings).first(cpu));
+}
+
+RaceField::RaceField(const Installation& game, const ArcadeRace& arcade, LiveRide& human)
+    : human_(human), goal_(human.finish_point()), initial_seed_(arcade.seed) {
+    std::array<float, 5> ratings{};
+    riders_.reserve(arcade.opponents.size() + 1);
+    riders_.emplace_back(arcade.human, &human);
+    for (const auto& person : arcade.opponents) {
+        ratings.at(riders_.size() - 1) = person.rating;
+        riders_.emplace_back(person, nullptr);
+    }
+    line_up(game, arcade.course, std::span(ratings).first(arcade.opponents.size()));
+}
+
+void RaceField::line_up(const Installation& game, std::string_view course, std::span<const float> ratings) {
+    const auto starts = read_race_spawns(game, course, size());
+    reference_speed_ = rider_reference_speed(read_settings(game.require("data/characters/plrgencnf.txt")));
+    const auto handicap = read_settings(game.require("data/characters/handicap_cnf.txt"));
+    max_slowdown_ai_ = number(handicap, "max_slowdown_ai", 13);
+    const auto routes = rival_routes(game, course, ratings, initial_seed_);
+    opponents_.reserve(routes.size());
+    // G 1007a241 passes board index zero to 10094400. Only the human
+    // resolves the board named in the grid (1007a659..1007a6a6).
+    const auto cpu_board = routes.empty() ? std::string{} : first_board_config(game);
+    for (unsigned slot = 0; slot < size(); ++slot) {
+        auto& [person, rider] = riders_[slot];
+        if (rider) {
+            human_lane_ = slot;
+            human_.line_up(starts[slot], slot);
+            continue;
+        }
+        const auto cpu = opponents_.size();
+        const auto route = routes.at(cpu);
+        std::unique_ptr<LiveRide> ride(new LiveRide(game, human_, career_character(person), cpu_board,
+                                                    starts[slot], slot));
+        rider = ride.get();
+        opponents_.emplace_back(slot, ratings[cpu], route, std::move(ride), RivalPilot(game, course, route.number));
+    }
+    human_.simulation_seed() = initial_seed_;
+    observer_.emplace(game, human_, course_content_directory(course));
+}
+RaceField::~RaceField() = default;
+
+void RaceField::restart() {
+    human_.restart();
+    observer_->reset(human_, false);
+    result_count_ = 0;
+    finish_wait_.reset();
+    human_.simulation_seed() = initial_seed_;
+    for (auto& cpu : opponents_) {
+        cpu.ride->restart();
+        cpu.pilot.restart();
+    }
+}
+
+void RaceField::step(RideActions keys, bool recover, const RivalUpdate& observe) {
+    if (result_count_) return;
+    advance(keys, recover, observe);
+    // B 425dfa increments only a previously latched clock. B 426645
+    // accepts any finisher matching the local name, including an Arcade CPU.
+    if (finish_wait_) {
+        *finish_wait_ += .01f;
+    } else {
+        if (!human_.frame().terminal() && std::ranges::none_of(opponents_, [&](const Opponent& cpu) {
+                return cpu.ride->frame().terminal() && player(cpu.lane).name == player(human_lane_).name;
+            })) return;
+        finish_wait_ = 0;
+    }
+
+    // B 42668b waits strictly more than three seconds. Accept local
+    // input until the rider crosses; only then run out the remaining ticks.
+    if (*finish_wait_ <= 3.f) {
+        if (!human_.frame().terminal()) return;
+        const auto unfinished = [&] {
+            return std::ranges::any_of(opponents_, [](const Opponent& cpu) { return !cpu.ride->frame().terminal(); });
+        };
+        if (unfinished()) human_.project_runout([&] {
+            do {
+                advance({}, false, observe);
+                *finish_wait_ += .01f;
+            } while (*finish_wait_ <= 3.f && unfinished());
+        });
+    }
+    end_round(End::scored);
+    if (!human_.frame().terminal()) human_.end_unfinished_race();
+}
+
+void RaceField::end_round(End how) {
+    if (result_count_) return;
+    for (std::size_t i = 0; i < size(); ++i) {
+        const auto& actor = rider(i);
+        results_[i] = {.times = actor.scored_times(), .crossed = actor.frame().terminal(),
+                       .lane = i, .name = player(i).name};
+    }
+    auto grid = std::span(results_).first(size());
+    post_race_clocks(grid);
+    // Retire dispatches the normal scorer immediately (B 421060). Quit
+    // goes straight to awards at 41f243 with the unfilled table.
+    // Freeze the progression stream before any visible post-race motion.
+    result_seed_ = human_.simulation_seed();
+    if (how == End::scored) classify_race(grid, human_lane_, result_seed_);
+    else rank_results(grid);
+    result_count_ = size();
+}
+
+void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& observe) {
+    std::array<RivalFrame, 6> snapshots;
+    std::array<double, 6> distances;
+    float nearest = std::numeric_limits<float>::max(), farthest = 0;
+    for (std::size_t i = 0; i < size(); ++i) {
+        snapshots[i] = rider(i).snapshot();
+        distances[i] = goal_distance(snapshots[i].position, goal_);
+        nearest = std::min(nearest, float(distances[i]));
+        farthest = std::max(farthest, float(distances[i]));
+    }
+    const RecoveryView view{observer_->pose.eye, observer_->pose.forward, observer_->cone_depth};
+    const bool racing = !human_.frame().terminal();
+    const bool leading = racing && !opponents_.empty() && rank() == 1;
+    bool shared_start = false;
+    std::array<RivalFrame, 5> others;
+    others[0] = snapshots[human_lane_];
+    auto& seed = human_.simulation_seed();
+    // G 10094440 prepends each CPU. 1007a090 walks the head first:
+    // later pilots see the already updated positions and velocities.
+    for (std::size_t i = opponents_.size(); i-- > 0;) {
+        auto& cpu = opponents_[i];
+        // G 10094914 skips the write on a tie. Otherwise the pilot
+        // receives this speed before release, steering and any recovery.
+        if (farthest > nearest) {
+            const float gap = float(std::min(distances[cpu.lane] - nearest, 60.) * (1.f / 60));
+            const double penalty = cpu.route.bucket * double(.01f) * max_slowdown_ai_ * (1. - gap);
+            cpu.ride->set_rival_reference_speed(float(reference_speed_ - penalty));
+        }
+        // The finish signal stops the clock, not the actor or its list entry.
+        std::size_t count = 1;
+        for (std::size_t j = opponents_.size(); j-- > 0;) {
+            const auto& rival = opponents_[j];
+            if (j != i) others[count++] = snapshots[rival.lane];
+        }
+        auto input = cpu.pilot.drive(human_.terrain(), snapshots[cpu.lane], std::span(others).first(count),
+                                     view, seed);
+        cpu.ride->drive(input, seed);
+        if (observe) observe(cpu.lane, *cpu.ride, snapshots[cpu.lane].position);
+        snapshots[cpu.lane] = cpu.ride->snapshot();
+        shared_start |= cpu.ride->started();
+    }
+    if (racing) human_.move(keys, recover, leading);
+    else human_.ride_out({});
+    shared_start |= human_.started();
+    for (const auto& lane : riders_) if (!lane.ride->frame().terminal()) lane.ride->end_tick(shared_start);
+
+    // G 100949fc..10094ae1 gathers models AFTER the countdown increments.
+    // The human goes first here, unlike the order used for movement.
+    std::array<LiveRide*, 6> models;
+    std::size_t count = 0;
+    if (human_.frame().released) models[count++] = &human_;
+    for (auto& cpu : std::views::reverse(opponents_))
+        if (cpu.ride->frame().released && cpu.pilot.can_collide()) models[count++] = cpu.ride.get();
+    for (std::size_t first = 0; first < count; ++first)
+        for (std::size_t second = first + 1; second < count; ++second)
+            models[first]->collide_with(*models[second]);
+    observer_->follow(human_);
+}
+
+unsigned RaceField::rank() const {
+    unsigned place = 1;
+    for (const auto& row : results()) {
+        if (row.lane == human_lane_) return row.eligible ? place : 0;
+        ++place;
+    }
+    for (const auto& cpu : opponents_)
+        if (cpu.ride->frame().ahead_of(human_.frame().position.z)) ++place;
+    return place;
+}
+
+nlohmann::json RaceField::report() const {
+    using nlohmann::json;
+    auto rows = json::array();
+    for (std::size_t lane = 0; lane < size(); ++lane) {
+        const auto& actor = rider(lane);
+        const auto& frame = actor.frame();
+        auto row = actor.race_status();
+        row["lane"] = lane;
+        const auto& person = player(lane);
+        row["name"] = person.name;
+        row["character"] = person.character;
+        row["board"] = person.board;
+        row["board_config"] = actor.board_config().path;
+        row["human"] = &actor == &human_;
+        row["tick"] = frame.tick;
+        const auto velocity = actor.snapshot().velocity;
+        row["steering_velocity"] = {velocity.x, velocity.y, velocity.z};
+        if (frame.tick > human_.frame().tick) row["post_human_ticks"] = frame.tick - human_.frame().tick;
+        if (frame.phase == RacePhase::finished) row["seconds"] = time_attack_seconds(frame.elapsed);
+        if (const auto it = std::ranges::find(opponents_, lane, &Opponent::lane); it != opponents_.end()) {
+            row["rating"] = it->rating;
+            row["route"] = it->route.number;
+            row["bucket"] = it->route.bucket;
+        }
+        rows.push_back(std::move(row));
+    }
+    json report{{"rank", rank()}, {"riders", std::move(rows)}};
+    auto& classification = report["classification"] = json::array();
+    for (const auto& row : results()) {
+        classification.push_back({{"place", classification.size() + 1}, {"lane", row.lane},
+                                   {"times", row.times}, {"crossed", row.crossed}, {"eligible", row.eligible},
+                                   {"synthesized", row.synthesized}});
+    }
+    return report;
+}
+
+RoundResult RaceField::commit(Championship& session) const {
+    if (&session != session_ || !session.qualifier || results().empty())
+        throw std::runtime_error("No completed race for this championship");
+    std::array<std::size_t, 6> ids;
+    for (std::size_t i = 0; i < result_count_; ++i) ids[i] = session.grid.order[results_[i].lane];
+    session.seed = result_seed_;
+    return session.finish_race(std::span(ids).first(result_count_));
+}
+} // namespace boarder

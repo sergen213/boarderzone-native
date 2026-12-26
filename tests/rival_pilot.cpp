@@ -1,0 +1,297 @@
+#include "rival_pilot.hpp"
+#include "ride_surface.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace boarder;
+constexpr auto course = "Data/Levels/Village/Tracks/Easy/Resource_Config.txt";
+void check(bool ok, const char* reason) {
+    if (!ok) throw std::logic_error(reason);
+}
+bool near(float a, float b) { return std::abs(a - b) < .0001f; }
+
+struct Record { std::uint32_t tag; float x, z, parameter; };
+static_assert(sizeof(Record) == 16);
+using Path = std::array<Record, 32>;
+struct Fixture {
+    fs::path root;
+    Fixture() {
+        auto pattern = (fs::temp_directory_path() / "boarder-pilot-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create pilot fixture");
+        root = pattern;
+    }
+    ~Fixture() { std::error_code ec; fs::remove_all(root, ec); }
+    void populate() const {
+        fs::create_directories(root / "Data/Characters");
+        std::ofstream(root / "Data/Characters/plrgencnf.txt") << "jump_init_magnitude_factor=0.4;";
+        std::ofstream(root / "Data/Characters/AI_Steering_Tweak_Config.txt") << R"(
+            ai_evasion_range_sq=25; ai_evasion_short_sq=1; ai_evasion_too_short_sq=0.0125;
+            ai_evasion_curve_modifier=0.5; ai_evasion_factor=0.015;
+            ai_speed_fudge_factor=0.3; ai_squat_max_path_bend=0.09;
+            small_deviation_compensation=0.1; large_deviation_compensation=0.25;
+            surface_slant_compensation=0.2;
+        )";
+        const auto dir = root / "Data/Levels/Village/Tracks/Easy/AI_PATHS";
+        fs::create_directories(dir);
+        auto save = [&](unsigned index, const Path& path) {
+            std::ofstream out(dir / ("AI_Path_" + std::to_string(index) + ".dat"), std::ios::binary);
+            out.exceptions(std::ios::failbit | std::ios::badbit);
+            out.write(reinterpret_cast<const char*>(path.data()), sizeof(Record) * path.size());
+        };
+        Path straight;
+        for (std::size_t i = 0; i < straight.size(); ++i) straight[i] = {1, 10, 4 * float(i) - 8, 0};
+        save(0, straight);
+        auto jump = straight;
+        jump[7] = {2, 10, 20, 1};
+        save(1, jump);
+        auto blocked = straight;
+        blocked[18].tag = blocked[19].tag = 3;
+        save(2, blocked);
+        auto duplicate = straight;
+        duplicate[2].x = duplicate[3].x = duplicate[4].x = 12;
+        duplicate[1] = duplicate[2];
+        duplicate[6] = duplicate[7];
+        save(3, duplicate);
+        auto close = straight;
+        close[18] = close[19] = close[17];
+        close[19].x += 1.f / 2048;
+        save(4, close);
+        auto short_span = straight;
+        short_span[6] = {1, 0, 0, 0};
+        short_span[7] = {1, .00028f, .00096f, 0};
+        short_span[8] = {1, 0, 4, 0};
+        save(5, short_span);
+        auto bend = straight;
+        bend[6] = {1, 0, 16, 0};
+        bend[7] = {1, 0, 20, 10};
+        bend[8] = {1, 1.8218483f, 24, 0};
+        save(6, bend);
+        auto learned_jump = straight;
+        learned_jump[8] = {2, 10, 24, .4f};
+        save(7, learned_jump);
+    }
+};
+
+const HeightField flat{8, 8, 1, std::vector<float>(64)};
+struct Run {
+    RivalPilot pilot;
+    RivalFrame frame{{10, 0, 16}, {}, {1, 0, 0}, 0, 1, false, false, {0, 0, 1}};
+    std::uint32_t seed = 4;
+    explicit Run(const Installation& game, unsigned route = 0) : pilot(game, course, route) {}
+    RivalCommand tick(RecoveryView view = {}) { return pilot.drive(flat, frame, {}, view, seed); }
+};
+
+void steering_and_speed(const Installation& game) {
+    Run run(game);
+    run.frame.position.x = 9.5f;
+    run.frame.speed = 8;
+    const auto start = run.tick();
+    check(near(start.keys.steering, std::atan(.125f) + .01f) && start.keys.push && start.keys.crouch,
+          "Half-meter correction, direct axis or start push differs");
+    run.frame.reversed = true;
+    run.frame.state = 2;
+    const auto reversed = run.tick();
+    check(near(reversed.keys.steering, -start.keys.steering) && !reversed.simplify,
+          "Reversed stance or state-2 collision flag differs");
+    run.frame.position.x = 8;
+    run.frame.speed = 20;
+    const auto braking = run.tick();
+    check(near(braking.brake, 4.8f) && braking.keys.steering == -.99f && !braking.keys.push && !braking.keys.crouch,
+          "Learned limit failed to brake or saturate the axis");
+    run.pilot.restart();
+    const auto fresh = run.tick();
+    check(fresh.brake == 0 && near(fresh.keys.steering, -std::atan(.5f) - .1f),
+          "Restart retained learned limits or applied large correction before point 11");
+
+    Run duplicate(game, 3);
+    duplicate.frame.position.z = 0;
+    check(near(duplicate.tick().keys.steering, std::atan(.5f) + .1f), "Duplicate start bypassed point 2");
+    duplicate.frame.position.z = 25;
+    for (int i = 0; i < 4; ++i) duplicate.tick();
+    duplicate.frame.position.x = 9;
+    check(duplicate.tick().keys.steering == 0 && duplicate.tick().keys.steering > .3f,
+          "Duplicate segment did not skip exactly one input tick");
+}
+
+void projection_and_limits(const Installation& game) {
+    // The squared length lies below 1e-6f, but rounds up to it.
+    Run tiny(game, 5);
+    tiny.frame.position = {};
+    const auto skipped = tiny.tick();
+    check(skipped.keys.steering == 0 && !skipped.keys.crouch && tiny.tick().keys.crouch,
+          "Near-duplicate span was projected instead of skipping one tick");
+
+    // The bend is just under .09f; rounding the outgoing Z raises it above.
+    Run bend(game, 6);
+    bend.frame.position.x = 0;
+    bend.frame.speed = 5;
+    const auto slow = bend.tick();
+    check(slow.keys.push && slow.keys.crouch && slow.brake == 0, "Lost squat at a shallow bend or braked at 5");
+    bend.frame.speed = 10;
+    const auto limit = bend.tick();
+    check(limit.keys.push && !limit.keys.crouch && limit.brake == 5,
+          "Squat must include the next limit while braking uses the current point");
+    bend.frame.speed = 11;
+    check(!bend.tick().keys.push, "Squatted above the next speed limit");
+    bend.frame.speed = 0;
+    bend.frame.position.x = -10;
+    check(bend.tick().keys.steering == 1, "Solo steering exceeded the raw axis range");
+}
+
+void jump_and_trick(const Installation& game) {
+    // Crossing 6 -> 7 learns at 7 and 8. Point 8 is a jump whose
+    // original parameter gives zero charge range, not the new 2 * speed.
+    Run crossing(game, 7);
+    crossing.frame.position.z = 21;
+    crossing.frame.speed = 8;
+    check(crossing.tick().keys.jump, "Jump did not use the speed learned on the crossing tick");
+    crossing.frame.speed = 20;
+    const auto charging = crossing.tick();
+    check(charging.keys.jump && charging.brake == 0, "Braked against a learned limit while charging");
+
+    Run run(game, 1);
+    run.frame.speed = 4;
+    check(!run.tick().keys.jump, "Jump threshold incorrectly included equality");
+    run.frame.speed = 5;
+    check(run.tick().keys.jump, "Jump marker did not charge");
+    run.frame.position.x = 9;
+    const auto held = run.tick();
+    check(held.keys.jump && near(held.keys.steering, .1f), "Charging did not sight parallel to the path");
+    run.frame.position.z = 20;
+    check(run.tick().keys.jump, "Advanced the cursor at t == 1");
+    run.frame.position.z = 21;
+    check(!run.tick().keys.jump, "Did not release after crossing the jump marker");
+    run.frame.state = 6;
+    const auto trick = run.tick();
+    run.frame.state = 7;
+    check(trick.keys.trick && trick.keys.horizontal == 1 && trick.keys.longitudinal == 1 &&
+          run.tick().keys.trick && run.seed == 0xea170ae9u, "Trick choice did not persist for states 6/7");
+    run.frame.state = 1;
+    const auto landed = run.tick();
+    check(!landed.keys.trick && !landed.keys.horizontal && !landed.keys.longitudinal, "Trick survived landing");
+}
+
+void collision_range(const Installation& game) {
+    Run run(game);
+    const RecoveryView distant{{10, 0, -64}};
+    check(!run.tick(distant).simplify, "Steering modified contacts in the same tick");
+    run.frame.state = 2;
+    check(run.tick(distant).simplify, "Visible rider at exactly 80 m kept full contacts");
+    run.frame.state = 1;
+    check(!run.tick(distant).simplify, "State 2 did not restore contacts on the next tick");
+    check(!run.tick({{10, 0, -63.9f}}).simplify, "Nearby visible rider passed through scenery");
+    check(run.tick({{10, 0, 21}}).simplify, "Off-camera threshold must be strict at 5 m");
+    check(!run.tick({{10, 0, 20.9f}}).simplify, "Close rider behind the camera passed through scenery");
+    run.pilot.restart();
+    check(!run.tick(distant).simplify, "Restart retained the previous steering request");
+    run.frame.terminal = true;
+    run.frame.state = 6;
+    const auto seed = run.seed;
+    const auto finished = run.tick(distant);
+    check(finished.keys.steering == -1 && !finished.keys.push && !finished.keys.jump && run.seed == seed,
+          "Finished rider did not coast under the finish latch");
+}
+
+void recovery(const Installation& game) {
+    Run run(game, 2);
+    run.frame.position.z = 100;
+    for (int i = 0; i < 10; ++i) run.tick();
+    run.frame.position.z = 60; // cursor 16, nearest point 17, next two are type 3
+    for (int i = 0; i < 200; ++i) check(!run.tick().teleport, "Recovered before the stall threshold");
+    const RecoveryView watching{{40, 0, 60}, {-1, 0, 0}};
+    const auto nearby = run.tick(watching);
+    check(!nearby.teleport && !nearby.simplify, "Recovered in view or simplified a type-3 span");
+    const auto recovery = run.tick({watching.eye, {1, 0, 0}});
+    check(recovery.teleport && recovery.teleport->position == glm::vec3(10, 2, 72) &&
+          recovery.teleport->direction == glm::vec3(0, 0, -4), "Type-3 skip moved the recovery aim with the spawn");
+    for (int tick = 1; tick <= 25; ++tick) {
+        const auto next = run.tick();
+        check(!next.teleport && next.blink_hidden == (tick < 13 || tick == 25),
+              "Recovery repeated or did not blink on a 25-tick cycle");
+    }
+    check(!run.pilot.can_collide(), "Recovering pilot collided during the blink cycle");
+    for (int tick = 26; tick <= 500; ++tick) {
+        run.tick(watching);
+        check(run.pilot.can_collide() == (tick == 500), "Collision cooldown did not expire on the last decrement");
+    }
+    check(!watching.protects({9.99f, 0, 60}), "Visible rider beyond 30 m prevented recovery");
+    check(watching.shows_rival({-80, 0, 60}) && !watching.shows_rival({-80.01f, 0, 60}),
+          "Rival visibility must include 120 m without using the shorter contact range");
+    check(watching.shows_rival({44, 0, 60}) && !watching.shows_rival({44.01f, 0, 60}),
+          "Rival visibility lost the radius allowance behind the camera");
+    check(!RecoveryView{watching.eye, watching.forward, 10}.shows_rival({26, 0, 60}),
+          "Rider beyond the camera cone emitted snow");
+    check(watching.protects({40, 0, 65}) && !watching.protects({40, 0, 65.1f}),
+          "Cone apex did not allow for rider radius");
+    check(!RecoveryView{{40, 0, 60}, {-1, 0, 0}, 10}.protects({26, 0, 60}),
+          "Short observer depth did not allow recovery");
+    check(RecoveryView{{0, 100, 0}, {0, -.6f, .8f}}.protects({6.7494783f, 99, 1}),
+          "Rounding the vertical apex exposed a rider just inside the cone");
+    check(!RecoveryView{{}, {0, -.8f, .6f}}.protects({6.302518f, 0, 2}),
+          "Rounding depth before projection hid a rider just outside the cone");
+
+    auto stall = [](Run& rival, int cursor, glm::vec3 position) {
+        rival.frame.position.z = 120;
+        for (int i = 6; i < cursor; ++i) rival.tick();
+        rival.frame.position = position;
+        for (int i = 0; i < 200; ++i) rival.tick();
+        return rival.tick().teleport;
+    };
+    Run behind(game);
+    const auto lagging = stall(behind, 16, {10, 0, 48});
+    check(lagging && lagging->position.z == 60 && lagging->direction.z == -4,
+          "Falling behind the cursor moved the spawn back or the aim forward");
+
+    Run close(game, 4);
+    const auto distinct = stall(close, 16, {10, 0, 56});
+    check(distinct && distinct->direction == glm::vec3(1.f / 2048, 0, 0),
+          "Recovery must skip exact duplicates but retain sub-millimeter headings");
+
+    Run midpoint(game);
+    // Points 16 and 17 are both 4 + 25/2^26 squared meters away. The
+    // first distance rounds up on storage, so the second wins the comparison.
+    const auto rounded = stall(midpoint, 16, {10 + 5.f / 8192, 0, 58});
+    check(rounded && rounded->position.z == 64, "Recovery did not round the stored nearest distance");
+
+    Run boundary(game);
+    const auto last = stall(boundary, 28, {10, 0, 104});
+    check(last && last->position.z == 108, "Recovery rejected the last eligible nearest point");
+    Run end(game);
+    check(!stall(end, 28, {10, 0, 108}), "Recovered with fewer than four points left");
+    end.frame.position.x = 9;
+    check(end.tick().keys.steering == 0, "Refused recovery did not advance into the coasting span");
+}
+
+void installed(const Installation& game) {
+    const auto terrain = read_terrain(game, course);
+    Run run(game);
+    const auto spawn = read_solo_spawn(game, course);
+    run.frame.position = spawn.position;
+    const auto first = run.pilot.drive(terrain, run.frame, {}, {}, run.seed);
+    // Village Easy, route zero, points 6..8: t=-3.16693. The projected
+    // target is 1.66715 m right, 7.85650 m forward of the first start.
+    const auto normal = ride_surface_normal(terrain, spawn.position.x, spawn.position.z);
+    check(near(first.keys.steering, .309098f - normal.x * .2f) && !first.teleport && !first.brake,
+          "Village Easy route zero did not steer from the supplied start");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const Fixture fixture;
+        fixture.populate();
+        const Installation game(fixture.root);
+        steering_and_speed(game);
+        projection_and_limits(game);
+        jump_and_trick(game);
+        collision_range(game);
+        recovery(game);
+        for (int i = 1; i < argc; ++i) installed(Installation(argv[i]));
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

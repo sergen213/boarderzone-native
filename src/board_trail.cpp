@@ -1,0 +1,163 @@
+#include "board_trail.hpp"
+#include "ride_forces.hpp"
+#include "ride_surface.hpp"
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace boarder {
+TrailSettings TrailSettings::load(const Settings& settings) {
+    const auto parameter = [&](const char* key, float low, float high) {
+        const float value = number(settings, key);
+        if (!(value >= low && value <= high)) throw std::runtime_error(std::string("Invalid board trail ") + key);
+        return value;
+    };
+    const auto count = [&](const char* key, unsigned low, unsigned high) {
+        const float value = parameter(key, low, high);
+        if (std::trunc(value) != value) throw std::runtime_error(std::string("Noninteger board trail ") + key);
+        return unsigned(value);
+    };
+    TrailSettings result{
+        parameter("snow_trail_lenght", .001f, 10000), parameter("snow_trail_width", 0, 10),
+        parameter("snow_trail_depth", 0, 100), parameter("snow_trail_alpha", 0, 1),
+        parameter("snow_trail_yoff", 0, 1), parameter("snow_trail_impact", 0, 100),
+        count("snow_trail_polycount", 1, 4096), count("snow_trail_tile", 0, 65535),
+        unsigned(parameter("snow_trail_lifetime", 0, 1024))};
+    if ((result.segments + 1) * (result.retained + 1) > 65536)
+        throw std::runtime_error("Too many board trail rows");
+    return result;
+}
+
+BoardTrail::BoardTrail(TrailSettings settings)
+    : settings_(settings), rows_((settings.segments + 1) * (settings.retained + 1)), lengths_(settings.retained + 1) {}
+
+void BoardTrail::reset() {
+    active_ = completed_ = 0;
+    lengths_[0] = 0;
+    reposition();
+}
+
+bool BoardTrail::close_strip() {
+    // G 1004f530: hiding a rider finishes the current strip but freezes
+    // the sampling phase. Repeated hidden ticks cannot evict more strips.
+    if (!lengths_[active_]) return false;
+    finish();
+    return true;
+}
+
+void BoardTrail::reposition() {
+    // G 1004f450: a recovery preserves finished strips, unlike race restart.
+    close_strip();
+    tick_ = 0;
+    progress_ = 0;
+    previous_.fill(glm::vec3(0));
+}
+
+std::span<const TrailRow> BoardTrail::strip(unsigned index) const {
+    const auto slot = (active_ + lengths_.size() - completed_ + index) % lengths_.size();
+    return std::span(rows_).subspan(slot * (settings_.segments + 1), lengths_[slot]);
+}
+
+void BoardTrail::write(unsigned row, const TrailRow& profile) {
+    auto& dest = rows_[active_ * (settings_.segments + 1) + row];
+    dest = profile;
+    dest.v = float(double(progress_) / settings_.segments * settings_.tiles);
+    lengths_[active_] = row + 1;
+}
+
+void BoardTrail::finish() {
+    // G 1004fc08: lifetime counts completed meshes, not elapsed seconds.
+    completed_ = std::min(completed_ + 1, settings_.retained);
+    active_ = (active_ + 1) % lengths_.size();
+    lengths_[active_] = 0;
+}
+
+namespace {
+glm::vec3 unit(glm::vec3 v) {
+    const glm::dvec3 direction(v);
+    const float squared = float(glm::dot(direction, direction));
+    return squared == 0 ? glm::vec3(0, 0, 1) : glm::vec3(direction * ride_inverse_root(squared));
+}
+
+// G 1007bea4, 1008f370, 10051160. The board uses opposite corners,
+// not the sideways offset used by the hand and body trails.
+std::array<glm::vec3, 3> contact_points(glm::vec3 center, const glm::mat3& orientation,
+                                       glm::vec2 half_extent, BoardSlip slip, float width) {
+    constexpr unsigned corners[4][4] = {{0,2,3,1}, {1,3,2,0}, {2,0,1,3}, {3,1,0,2}};
+    const unsigned quadrant = slip.forward > 0 ? unsigned(slip.lateral < 0) :
+        slip.forward == 0 || slip.lateral == 0 ? 0 : slip.lateral < 0 ? 2 : 3;
+    const auto& order = corners[quadrant];
+    const glm::dvec3 x = glm::dvec3(orientation[0]) * double(half_extent.x);
+    const glm::dvec3 z = glm::dvec3(orientation[2]) * double(half_extent.y);
+    const glm::dvec3 origin(center);
+    const glm::vec3 board[] = {origin-x+z, origin+x+z, origin+x-z, origin-x-z};
+    center = (board[0] + board[1] + board[2] + board[3]) * .25f;
+    const float blend = std::max(0.f, std::abs(slip.lateral) - .9f) * 5.f;
+    const auto edge = [&](unsigned side) {
+        const auto point = board[order[side]] * (1.f - blend) + board[order[side + 2]] * blend;
+        return center + (point - center) * width;
+    };
+    return {edge(0), center, edge(1)};
+}
+} // namespace
+
+void BoardTrail::sample(const HeightField& grid, const SnowCover& cover, glm::vec3 center,
+                        const glm::mat3& orientation, glm::vec2 half_extent, BoardSlip slip) {
+    auto points = contact_points(center, orientation, half_extent, slip, settings_.width);
+    float gaps[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        auto& point = points[i];
+        const float height = float(ride_surface_height(grid, point.x, point.z));
+        gaps[i] = std::abs(height - point.y);
+        point.y = height;
+    }
+    center = points[1];
+    const auto direction = unit((center - previous_[0]) + (center - previous_[1]) + (center - previous_[2]));
+    // G 1004f212: the distance is from the last *committed* row. A
+    // partial step overwrites the moving end, it does not accumulate.
+    const float step = settings_.length / settings_.segments;
+    const float distance = glm::distance(center, previous_[1]);
+    if (distance > 2 * step) {
+        progress_ = 0;
+        lengths_[active_] = 0;
+    }
+    if (distance >= step) previous_ = points;
+    const float fraction = distance > 0 ? std::min(distance / step, 1.f) : .01f;
+    progress_ = std::floor(progress_) + fraction;
+    const bool out_of_reach = gaps[1] > settings_.depth;
+    if (out_of_reach && !lengths_[active_]) return;
+
+    // G 10050590: a single depth at the center but three independent
+    // solidity samples. Lighting changes at the sides, not the mesh shape.
+    TrailRow profile{};
+    const float depth = cover.trail_depth(center.x, center.z);
+    for (unsigned i = 0; i < 3; ++i) {
+        auto& lane = profile.lanes[i];
+        lane.surface = points[i];
+        lane.normal = lane.light_normal = ride_surface_normal(grid, points[i].x, points[i].z);
+        const float coverage = depth > 0 ? std::max(0.f, depth - gaps[i]) / depth : 0;
+        if (i != 1) {
+            auto edge = points[i] - center;
+            edge.y -= coverage;
+            const auto slope = i == 0 ? glm::cross(direction, edge) : glm::cross(edge, direction);
+            lane.light_normal = unit(lane.normal + settings_.impact * slope);
+        }
+        const float solidity = cover.trail_solidity(points[i].x, points[i].z);
+        lane.alpha = std::clamp((1 - solidity) * coverage * settings_.alpha, 0.f, 1.f);
+    }
+    const auto begin = [&] {
+        progress_ = .01f;
+        write(0, profile);
+    };
+    if (!lengths_[active_]) begin();
+    if (progress_ >= settings_.segments) {
+        progress_ = float(settings_.segments);
+        write(settings_.segments, profile);
+        finish();
+        if (out_of_reach) return;
+        begin();
+    }
+    write(unsigned(std::ceil(progress_)), profile);
+    if (out_of_reach) finish();
+}
+} // namespace boarder

@@ -1,0 +1,48 @@
+#pragma once
+#include "ride_sound_event.hpp"
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace boarder {
+class Installation;
+struct DownhillResult;
+struct HeightField;
+struct RideAudioUpdate;
+struct RideDispatch;
+struct RideDispatchFrame;
+
+// One speaker per rider. Requests borrow their keys from this object and
+// replace the previous voice. Use the same monotonic clock for all requests.
+class RiderSounds {
+public:
+    RiderSounds(const Installation& game, std::string_view player_config, double now_seconds = 0);
+    void reset(double now_seconds = 0);
+    void cancel_fall(); // Manual return resets controls, not the speech timers.
+
+    // After dispatch_ride, before moving the body. Use the display position
+    // from two ticks ago and the last published velocity, not live momentum.
+    // Selection gates playback, not cooldowns. Feed the next result to accept.
+    RideSoundEvent dispatch(const RideDispatchFrame& input, const RideDispatch& control,
+                            const glm::vec3& origin, const glm::vec3& published_velocity, float max_load_time,
+                            const HeightField& terrain, double now_seconds, bool selected);
+    void accept(const DownhillResult& result);
+    // Only at the selected rider's material audio update, not every physics tick.
+    RideSoundEvent material(const RideAudioUpdate& update, double now_seconds, bool selected);
+    RideSoundEvent hit_by_other(double now_seconds, bool selected);
+    RideSoundEvent victory(double now_seconds, bool selected);
+private:
+    using Variants = std::array<std::string, 3>;
+    std::string medium_hit_, hard_hit_, close_call_, medium_jump_, death_scream_, yippee_;
+    Variants easy_jump_, hop_, hard_landing_, hit_by_other_, victory_;
+    float volume_;
+    double last_voice_, last_air_;
+    std::uint32_t seed_;
+    int previous_state_;
+    bool fall_pending_;
+
+    unsigned draw(unsigned count);
+    RideSoundEvent speak(const std::string& file, bool selected) const;
+    RideSoundEvent ordinary(const Variants& variants, double now, bool selected);
+};
+} // namespace boarder

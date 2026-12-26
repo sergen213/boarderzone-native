@@ -1,0 +1,217 @@
+# Course viewer
+
+Select **View course in 3D** from Tracks or pass a game-relative configuration from `--list-tracks`:
+
+```sh
+build/boarderzone-native --game-dir "$GAME" \
+  --view-course data/levels/village/tracks/easy/resource_config.txt \
+  --weather night --sample 1800.5 --renderer=vulkan --width 960 --height 540 --hud \
+  --rider data/characters/akiko/plrcnf.txt data/boards/board_1/boardcnf.txt \
+  --dump-frame village-night.png
+```
+
+Omit `--dump-frame` for an interactive window. The default follows replay 0, then the course guide if there is no replay 0. `--recording` selects another game-relative recording in the same course. If neither exists, the camera starts at the authored player start. No racing or input simulation runs.
+
+Use `--local-replay FILE.dat` instead of `--recording` to watch a saved v5 run outside the installation. Select the original course explicitly: the file contains no course identifier. Use `--compare-local FILE.dat` for local comparisons or `--compare GAME_RELATIVE_DAT` for installed ones. Either can accompany either kind of primary recording, but a set of comparisons must use a single source. Primary and comparison must be distinct. AI routes are not timed recordings.
+
+To export a silent, lossless FFV1 movie, install `ffmpeg` on `PATH` and replace `--dump-frame NEW.png` with `--export-video NEW.mkv`. The output must be a new file. The viewer renders from `--sample` at `--speed` through the recording, independent of rendering speed. Use `--video-fps 60` (default, range 1–120) and `--video-frames 300` for a five-second clip if enough samples remain. Use a short clip first: lossless video can take substantial disk space. `--paused`, `--benchmark` and still capture are separate modes.
+
+On recordings the chase view uses the race camera's velocity history, offset, ground clearance, target filter and bank. It estimates velocity from successive positions at 100 Hz. Seeking backwards rebuilds the history; presentation interpolation never feeds a later tick. This is a race view of a recording, not the game's replay cuts. Static views and `--smooth-camera` use the viewer's separate framing model.
+
+Live and recorded views use the selected weather's `Variable.halfpipe` setting. Practice uses Halfpipe offsets in day, cloudy and night, but downhill offsets at sunset. The US game's reader (`0x100db8e7`, `0x100dba5e`) stores this flag separately from `stadion`. Both camera selectors (`0x100105b7`, `0x1001191a`) use that byte. This verifies the settings choice, not exact camera motion.
+
+Live rides use the course's start shot until the last part of the countdown, then blend into chase. The finish shot takes over at the course finish, not at a qualifying checkpoint. If the course lacks the requested shot, it uses a nearby spectator camera; courses without cameras keep chase. Post-race playback uses the course's spectator cameras. Classic keeps the authored view even when a ridge cuts across it. Replay clearance raises the camera when terrain blocks the view of the rider. Press C to follow the rider instead.
+
+Chase, shot selection and aim follow the [displayed rider](poses.md), including the leg and fall corrections. A moving rail uses the previous displayed position for zoom and for the two-unit minimum distance, but looks at the current rider.
+
+Space toggles playback. Left and Right pause and step a sample, or one second with Shift. Home and End go to the endpoints. F toggles free flight: mouse looks around, W A S D move, E and Q rise and descend, Shift accelerates. Esc closes the window. `--paused` starts still.
+
+**Field of view.** `--fov original` is the default. It gives a 90° horizontal view at 4:3 and keeps the same 73.74° vertical view at every size. Wider windows show more on the sides instead of stretching the picture. `--fov 20` through `--fov 120` override the vertical angle in degrees. An existing saved angle, including 60°, stays selected. In **3D settings** or **Display and effects**, step below 20° to restore **Original**. Launcher preferences do not override the CLI.
+
+The original six perspective scenes share a plane at distance 1 with horizontal bounds ±1 and vertical bounds ±0.75 (`Supreme_Game.dll` `1013dd62–1013dee9`, `1013e685`). The scene wrapper passes these values and the 0.1–320 clip distances to SurRender (`HMG_3DE.dll` `1000d450`, `1000d3d0`; `sr.dll` `100507d0`, `100506f0`, `10050223`). This is static evidence, not a matched Windows frame. The native width adjustment follows the [community FOV correction](research.md). When an explicit scenery width exceeds 320, the native far clip expands to that width. The optional clouds stay behind the course at either range.
+
+**F1** moves nearer, **F2** farther. Neither wraps. **C** cycles views. `--camera 1`, `2` or `3` selects a chase view with optional `--distance SCALE` (0.25–8). `--camera 4` selects **First person**. In the course viewer this needs a recording and `--rider PLAYER BOARD`. In a live ride the starting and finishing cameras still take priority. A fall switches to a safe chase view until recovery.
+
+First person hides only the followed rider and board. The eye follows the animated head, with upper-spine lean, shoulder direction in flight and terrain clearance. Chase distance and enhanced chase smoothing do not apply. The native camera samples the hidden rig every ten ticks without changing board contact or the physics clock. In a DAT, the camera uses the recorded contact bit; it does not infer falls.
+
+`--speed RATE` accepts 0.125–8. The minus and equals keys change playback speed. `--wind SPEED` adds horizontal particle drift from −30 to 30 units per second.
+ 
+On **Tracks**, select a timed recording, not Terrain only or an AI path. Choose the rider and board on **Characters**. The checkbox on Tracks shows the current selection. Compare adds a ghost from the same course. **R** hides or shows the loaded models. The recorded name is not a rig identifier: both the primary and comparison riders wear the selected model and board.
+
+`--sample` accepts fractional 100 Hz ticks, e.g. `1800.5` is 18.005 seconds. `--rider PLAYER_CONFIG BOARD_CONFIG` draws the animated model on the recorded path. Following a route without a rider requires no character assets unless you enable original tracks or powder. `--compare data/levels/village/tracks/easy/replays/replay_1.dat` adds a short colored path and, with `--rider`, a matching translucent model. Supply up to five distinct other recordings from the same course. They share the primary clock and disappear when their recordings end; these are not opponents.
+
+### Recorded HUD and lighting
+
+The HUD reads the installed `Data/Fonts/Frnk/Frnk.dat` cell and baseline, `frnk.chs` character widths and the original glyph images. A saved or modded `Data/General/HUD_Config.txt` can override the two side bars, their UVs, positions of readouts, place scale and replay labels. The file is optional. `bg_enabled = 0;` hides the bars, not the text. `speed_pos = {36,365,0};` moves the speed readout down. Bar textures are relative to `Data/Objects/hud/`. Put overrides in an [overlay](mods.md), not the installation. The two side stacks stay at their respective edges on wide displays.
+
+In races, Get Ready and Go use the player's configured zoom and time windows. Practice shows a target without a record-holder label. Arcade Halfpipe and Big Air show the standing record to three decimals, not a continuously updated personal score. The corresponding qualification events also show the running clock. Network Race shows the placing without a record comparison. The recording viewer below is a separate display, not a reconstruction of all race state from a DAT.
+
+`--hud` shows the recording name, clock and speed. `--hud-scale 0.5` through `2` also enables it. In the launcher, select a replay or guide and use **3D settings** to choose the HUD size. **H** hides or restores a loaded HUD. The first comparison's name and own clock appear at the right. The clock stops at the last marker in three-marker downhill recordings; other layouts show **File time**. Speed uses the distance to the next sample, so there is no reading at the final sample. These are not live scores, rank or simulated input.
+
+The capture report distinguishes `hud.elapsed_ticks` (100 Hz updates) from `hud.centiseconds` (the digits on screen). The original marked replay clock stores seconds at single precision, then truncates the hundredths. For example, 26 ticks after the start it shows `00:00:25`. Unmarked **File time** shows `00:00:26` at sample 26.
+
+`--sunlight 0` through `200` scales the configured directional light as a percentage. The default is 100. Ambient, lamps and the panorama are independent. [Ground lighting](ground.md#baked-shadows) uses the original sun color rather than applying a second intensity multiplier.
+
+Additional **3D settings** (off or unchanged by default):
+
+- `--smooth-camera` filters recorded motion over a symmetric 0.24-second window. On a live ride it keeps the filtered chase position, centers the rider, backs away to fit the narrower view angle and removes roll. Both modes lift the view over sampled terrain crests. Neither checks buildings or trees.
+- **Flakes relative to course** (`--snow-density original`) uses the installed `amount_of_snowflakes` by default. Low, Standard, High and Very High request 20%, 50%, 70% and 100% respectively. An explicit `--snow-density 25` through `200` replaces that multiplier, not the course count. Step below 25% in the launcher to restore Original. Fractional counts are truncated. A clear sky stays clear. The native limit is 16,384 flakes.
+- In live rides the flake box follows the camera in steps. Snow falls with game time, wraps horizontally and returns to the top at ground contact. Recorded-course seeking and custom crosswind instead calculate positions directly from time. The random stream is private to the display, not shared with racing. Reports distinguish the field size (`snowflakes`) from submitted sprites (`visible_snowflakes`).
+- **Course fog → Original** follows `enable_fog` in the installed detail settings. The supplied presets leave it off. Select **On** (`--course-fog`) or **Off** (`--no-course-fog`) to override that choice. The supplied weather files start fog at 700 and end at 1400, beyond the original far clip of 320. Enabling it alone usually makes no visible difference. A course overlay can set `fog_start`, `fog_end` and `fog_color` independently in `Light_Class`; omitted values default to 700, 1400 and black. The end must exceed the start.
+- **Additional haze** (`--haze 0` through `100`) is independent of course fog and mountain fog. It blends distant objects and terrain toward the course background color, starting at 30 units and reaching the selected percentage at 300. It leaves the panorama and HUD alone.
+- **Board tracks → Original** (`--original-tracks`) follows the board’s corners, angle and distance to the surface. Snow depth and solidity control the mark. The supplied settings retain five finished strips plus the one in progress. `original_track_segments` counts submitted sections, including transparent ends.
+- **Persistent** (`--tracks`) keeps the longer enhanced trail. It checks proximity at the centre, nose and tail and widens marks on skids and landings. Airborne samples and large position jumps break the strip. The oldest sections are recycled after about 32,000 moving samples in a live ride. The previous persistent-tracks checkbox maps to this choice.
+- **Game settings** follows `player_trail` and `player_snow_particles` independently in rides and recordings with a rider. An explicit trail style or spray choice takes priority, including **Off** (`--no-tracks`, `--no-powder`). Bare course previews do not enable these effects automatically. They are unavailable on AI path previews.
+- `--powder` enables both board effects. Contact and distance control individual dust particles; speed and board angle also control the continuous ribbon of snow in turns. Each surface has separate `dust_amount` and `stream_amount` settings. Dust picks up the local light at launch and drifts with crosswind. The ribbon follows the light as it moves. The frame report counts `powder_particles` and `stream_triangles` separately.
+- In a recording without `--rider`, the viewer uses Akiko and Board 1 for board motion without drawing a rider. Turning off snowfall does not disable either tracks or powder.
+- In a race each rider has separate tracks and spray, updated on riding ticks. Original marks stop at the edge of the opponent's visible run; already-launched snow keeps moving. Recovering starts a new strip. Persistent tracks also record travel off camera. Restart clears the old tracks. These effects do not change collisions, landing judgments or stored terrain.
+- The selected track style and spray switch override the installed player's settings. `ai_trail=0` and `ai_particles=0` in the installed graphics configuration suppress Original tracks and spray respectively for computer riders only. `ai_lit=0` uses model-space lighting for them. Network riders retain the player's settings. The top-level frame counts are for the local rider; `rival_effects` lists the other connected lanes separately.
+ 
+Vulkan 1.3 is tried first, then OpenGL 4.5. `--renderer=opengl` and `--renderer=vulkan` never fall back. Both share shaders and receive the same draw list. A display is required even for hidden PNG readback. Output must be a new file. `--benchmark N` submits N frames at successive recorded sample positions, holding at the end. The JSON includes last-frame draw counts and mean submission and presentation time; GPU timings are only reported if available. Neither the benchmark nor a renderer comparison establishes parity with Windows.
+
+### Graphics presets
+
+**Options → Graphics** selects Low, Standard, High, Very High or Custom from the original menu. Choose Custom to configure texture resolution and depth, player shadows, board trail, player lighting, volumetric shadows and snowflake lighting. Back keeps your choices in native preferences, not in the installation. Selecting a named level doesn't erase Custom. The launcher's **3D settings** also lets you return to the installed default.
+
+`--game-detail installed|low|standard|high|very-high|custom` selects the same level for a single run. For example, `--game-detail custom,resolution=high,depth=24,player-trail=off` keeps all other custom values from the game files. Resolution values in increasing order are `very-low`, `low`, `medium`, `high`. Depth `8` prefers palette textures, `16` uses reduced color precision and `24` requests full color. The original Compressed choice is unavailable on both supplied editions. Switches `player-shadow`, `player-trail`, `player-lit`, `volumetric-shadows` and `snowflakes-lit` take `on` or `off`.
+
+**Display and effects** opens the separate native renderer settings. Set window width and height independently of the preset, including wide aspect ratios. Renderer presets leave original detail, resolution, weather, field of view, HUD size and controller settings alone. Changing a setting to a combination outside the list shows **Custom**. Saving keeps the individual choices. Classic uses the installed artwork; it is not a claim of Windows picture parity.
+
+| `--preset` | Anisotropy | MSAA | Smooth recorded turns | Lit flakes and replay camera clearance | Local shadows | Smooth follow |
+|---|---:|---:|---|---|---|---|
+| `classic` | Off | Off | No | Original / No | No | No |
+| `classic-plus` | 4× | 2× | No | Original / No | No | No |
+| `low` | 2× | Off | Yes | No | No | No |
+| `medium` | 4× | 2× | Yes | Yes | No | No |
+| `high` | 8× | 4× | Yes | Yes | Yes | No |
+| `ultra` | 16× | 4× | Yes | Yes | Yes | No |
+| `cinematic` | 16× | 4× | Yes | Yes | Yes | Yes |
+
+Ultra and Cinematic also enable terrain ambient occlusion and lamp halos. Cinematic adds snow bounce lighting. No preset enables ray tracing. The track and spray switches are independent of all presets.
+
+On the command line put the preset first, then overrides, for example `--preset high --no-shadows --msaa 2 --width 2560 --height 1440`. `--classic` selects Classic. `--enhanced` keeps the earlier combination of 8× filtering, lit flakes, replay camera clearance and interpolated recorded turns, without enabling MSAA. Filtering and sample counts are requests, not measured hardware capabilities.
+
+- `--anisotropy` accepts 1, 2, 4, 8 or 16. `--msaa` accepts 1, 2 or 4. Use 1 to disable either.
+- `--visibility-width original` follows the installed [scenery settings](scenery.md#visibility-and-mesh-detail), as do Classic and Classic Plus. Use `--visibility-width 100` through `1200` to set the full width around the camera. Low uses 200, Medium 225, High 300, Ultra and `--enhanced` 600, Cinematic 900. This does not extend fog or change collision.
+- `--smooth-rider` interpolates [recorded headings](replay-animation.md#on-course-placement). `--replay-clearance` lifts race replay cameras over terrain. These are separate from `--smooth-camera`.
+- **Light falling snow → Original** reads the installed `snowflakes_lit` switch. `--light-snow` adds ambient light and nearby lamps from the flake’s [light grid cell](scenery.md#vertex-lighting) to the sunlight. `--no-light-snow` uses sunlight alone. `--shadows` and `--no-shadows` control local sun shadows separately.
+- `--terrain-occlusion` shades hollows according to how much sky the surrounding slopes block, without dimming the sun or lamps. `--lamp-halos` enables light sprites near lamps. Disable them with `--no-terrain-occlusion` or `--no-lamp-halos`.
+- `--no-lamps` disables point lights. [Mesh lighting](scenery.md#vertex-lighting) uses lamps near each model; `active_lamps` counts enabled course lights, not lights visible on screen. Drifting snow uses the nearest eight lamps to the camera. Low detail (`player_lit=0`) lights riders in model space rather than turning them full white. `--weather` accepts day, cloudy, sunset and night. `--no-snow` hides snowflakes without changing the riding surface.
+- `--snow-bounce` adds reflected light from surrounding snow to the ground. `--no-snow-bounce` disables it. It works on both renderers and does not change the riding surface.
+
+Computer opponents appear only within 120 world units and inside the original camera cone, except when blinking during recovery. The test runs before the opponent moves, even with tracks, spray and shadows switched off. It hides both board and body. [Body mesh detail](poses.md#on-course-detail) is a separate distance test.
+
+### Rider shadows
+
+**Volumetric shadows** shade the lit rider and board using the course's [ground shadow grid](ground.md#baked-shadows). They affect direct light, not ambient light or lamps. They do not turn on modern shadow maps.
+
+Classic reads `player_shadow` from the installation's graphics settings. Low turns it off. `ai_shadow` can turn off opponents' shadows separately. Each visible rider projects the configured body segments and board onto the slope. The stock observer changes detail beyond 5 and 10 units. First person keeps the rider's shadow, but translucent guides and comparison ghosts don't cast one.
+
+`--no-lamps` removes the extra projections under streetlights. `--shadows` replaces the sunlight projection with the moving shadow map when the rider mesh is shown. `--no-shadows` disables that enhancement, not the installed game's shadows. Captures report the number of projected quads as `rider_shadow_quads`, including per-lane counts in `rival_effects`.
+
+### Optional ray shadows
+
+Use `--renderer=vulkan --ray-shadows` for directional shadows from static opaque scenery and terrain. This requires Vulkan 1.3 with KHR ray queries, acceleration structures, deferred host operations and buffer device addresses. With OpenGL or an unsupported device, the game reports a warning and uses the shadow map instead. `--no-ray-shadows` disables ray tracing. Classic runs without the extra device features or geometry.
+
+Use `--shadows` as well to include nearby moving riders and alpha-tested foliage in the shadow map. Overlapping shadows do not combine to darken a surface twice. Ray queries check the first 160 world units toward the light, fading out between 160 and 200 units of view depth. This is a hard shadow, not ray-traced reflections or global illumination. Setting sunlight to zero skips the extra geometry. Captures report `requested_ray_shadows`, `ray_shadows`, `ray_triangles` and `dynamic_shadows` separately.
+
+### Weather
+
+- `--clouds` adds a moving cloud layer to the original panorama. Mountains painted into the background have no depth, so they cannot hide the clouds. `--mountain-fog` adds mist to distant terrain and scenery. The mist is denser at lower elevations and picks up the color of the directional light. The first 32 world units stay clear of this extra fog. **Additional haze** and the authored fog still work separately.
+- `--drifting-snow` blows loose snow over the ground. Set **Crosswind** or pass `--wind` with a nonzero speed, for example `--wind -12`. A negative speed reverses the drift. With no wind there is no drift.
+- `--no-snow` hides falling flakes only. Drifting snow, board spray and trails can still appear on a clear day. Use `--no-drifting-snow`, `--no-clouds` and `--no-mountain-fog` to switch off the new layers individually. All three are opt-in.
+
+Snowfall uses the course's flake size, speed and volume ahead of the camera. Terrain cuts off the falling column. Seeking reconstructs the field from time and camera position using a private random sequence, rather than replaying every earlier gust and camera move. This keeps captures repeatable but does not reproduce the original sequence of individual flakes.
+
+### Benchmarks
+
+Use `--benchmark-all-tracks N` instead of `--view-course` to measure every installed course in sorted path order, starting at sample zero. The test stops on an error. Percentiles include the first frame and any pipeline warmup. Peak RSS is the Linux process high-water mark across all preceding courses, not a VRAM counter.
+
+[Ground](ground.md) · [Sky and textures](textures.md) · [Scenery](scenery.md) · [HX binding](hx-materials.md)
+
+For a chronological plot, redirect a benchmark to JSON, then run `python3 tools/frame_times.py < run.json > times.svg`. The graph accepts either one course or the all-track array. Frame numbers start at 1. GPU samples appear when the result becomes available, not necessarily on the submission they measured. A gap means no reading, not zero time.
+
+- `frame_ms` runs from frame acquisition through submission and presentation. `mean_cpu_ms` splits that interval into passes and lists earlier `prepare` work separately. Deferred rendering, waits and queue flushes can fall in a later pass. These are CPU wall times, not per-pass GPU durations.
+- `last_frame_draws` separates scene, shadow and sprite draws. It sums to `draw_calls`; visibility and triangle counts describe the last frame, not the whole benchmark.
+- `uploads` totals texture and mesh creations and supplied payload bytes, including updates and CPU-generated mips. These are not live allocations. `builds` counts OpenGL shader compilation and program linking or Vulkan shader module and graphics pipeline creation. Vulkan cache hits count application pipeline lookups, not driver hits.
+- `process_rss_kib` is current process RSS. `device_heap_usage_bytes`, when available on Vulkan, is a driver estimate over device-local heaps. It is not a sum of asset sizes or necessarily dedicated VRAM.
+
+### Software comparison
+ 
+With Xvfb, Mesa llvmpipe and lavapipe, jq and ImageMagick installed, run the comparison below. If `ffmpeg` is available, it also compares a decoded movie frame with a direct seek on each backend.
+ 
+```sh
+tests/mesa-display.sh tests/compare-renderers.sh build/boarderzone-native "$GAME"
+```
+ 
+Set `LVP_ICD` to the lavapipe JSON manifest if it is not `/usr/share/vulkan/icd.d/lvp_icd.json`. This checks direct seeking against successive samples on each backend and compares the two final pictures. It does not compare against the Windows game. The test starts its own display, uses dummy audio and removes its temporary captures.
+
+To keep local captures of every installed course and authored weather, choose new output directories:
+
+```sh
+tests/mesa-display.sh tests/course-matrix.sh build/boarderzone-native "$GAME" opengl gl-scenes classic
+tests/mesa-display.sh tests/course-matrix.sh build/boarderzone-native "$GAME" vulkan vk-scenes classic
+python3 tools/compare_frames.py gl-scenes vk-scenes scene-diff
+```
+
+Inspect each `report.json`, then open `scene-diff/index.html` for the pairs and white changed-pixel masks. `metrics.json` records counts. The comparison is exact by default; different renderers can legitimately differ. Use `--max-changed-pixels N` for an explicit allowance per image. Missing, extra or differently sized frames still fail. You can also supply matching trees of privately captured menu, rider, HUD or original-game PNGs. Match camera, frame, settings, dimensions and edition yourself. Keep all images and reports private.
+
+The comparison also requests ray shadows on OpenGL and checks that the fallback image matches the shadow map. On a lavapipe build with ray-query support, set `BOARDERZONE_TEST_RAY_QUERIES=1` to require visible static shadows on Vulkan.
+ 
+## Original game menus
+ 
+Choose **Tools → Original game menus** or pass `--menu`. Use the mouse or arrow keys and Enter, Ctrl or Space. The forward arrow is selected by default on setup pages. Outside text entry, Esc or Backspace goes back. At the main menu, Quit or Esc asks for confirmation. Choose No or press Esc to stay. Arcade Race, Time Attack, Halfpipe, Big Air and Practice follow the installed page sequences. Click the name field, type a name and press Enter; an empty field uses the character name. The board page offers only unlocked equipment. Time Attack has five independent ghost checkboxes and a separate guide. Results are stored outside the installation; overlays disable local records.
+
+Championship and Exhibition use the installed player pages. Exhibition offers Pipe and Air before selecting a player. Click a name or use the arrows to change players and see the next track, club and points. **Create Player** accepts up to nine characters. A blank name or a name already used by another player or opponent disables **OK**. Backing out before equipment confirmation saves nothing. **OK** opens the current club with its standings table. Your row is highlighted. Use the mouse wheel or Page Up and Page Down to scroll a long table. **Change Board** commits the chosen board and stance when you use the forward arrow or Esc. **Practice** does not award points. **Exhibition** starts the selected trick event. For folder management or a Windows export, use **Tools → Championship (test)** in the launcher.
+
+**Network Race** uses the installed server and game lists, name, character, board, host track and waiting-room pages. The host opens the listener after choosing the course. Use **Connection settings** for IP addresses, ports and privacy. **Ready** and **Search LAN** are native actions. Back from total results reviews rounds, most recent first. The launcher still offers a tabbed lobby; `--network-menu=join` opens its Join tab directly. `--menu --headless --dump-frame NEW.png` captures the main page without starting audio.
+
+**Hall of Fame** lists times for Easy, Medium and Hard and scores for Pipe and Air in each environment, even before the harder tracks unlock. Choose a venue, then the forward arrow. Back returns to track selection; forward returns to the main menu. The Credits button reads the installed credits. Use Up/Down to scroll a long list manually.
+
+**Options → Graphics → Display and effects** shares display settings with the launcher's **3D settings**. The event still selects its own weather. **Sound** sets effects and voices together, and music separately, in five steps from Off to Max.
+
+**Controls** selects Keyboard, Joystick or Mouse. To rebind keys choose Configure Keyboard, select a row, then press a key. Duplicate assignments are allowed. Esc cancels capture and goes back. The original Menu row is editable but does not change the menu navigation keys or native pause.
+
+The native app remembers both the device and the eight keyboard rows across launches. It reads the installed `Saved_Data/Control_Config.txt` for the initial device, defaulting to Keyboard, and never writes there. A direct launch with `BZ_CONTROL_DEVICE` or `BZ_JOYSTICK` keeps device changes in that session only. Likewise, `BZ_KEYBOARD` overrides the key table for one session, for example `CONTROL,SHIFT,ALT,A,D,W,S,CONTROL` in menu order.
+ 
+The original 1024×768 coordinate space is scaled uniformly and centered. Drawing and hit testing share the same transform. The viewer uses the supplied HX button planes and material bindings, `Frnk` glyph images and widths, localized labels, `MainMenu_Black.vue` translations, page durations and AU cues. Typography, draw order, focus and transition timing still need comparison with the original.
+
+Main, rider and board pages share `snow.hms`. Sound and keyboard settings keep that background. Club ceremonies use `pokaal.hms`, `silver.hms` and `gold.hms` for the completed club, not the player's position. Without `snow.hms` the supplied `error.hms` plays instead, including at ceremonies. A missing individual trophy on a full installation is an error. **Reduce menu motion** freezes playback; a still capture shows the first picture rather than the initial empty surface. See [movie evidence](media.md#menu-movies).
+ 
+The board selector shows just the selected board, even after unlocking more. The original hides the other meshes (`Main_Menu.dll` `10010f9d–10010fec`, `sr.dll` `1005769f–10057766`) and snaps the ring to its target (`10010820`). **Options → Graphics → Accessibility** changes the initial game menu size, focus outline and motion independently of the course graphics preset. Manual window resizing keeps the original aspect ratio and mouse mapping.
+
+The selector uses `menu_board_cnf.txt`, not the board’s race handling. Sidecut radius, friction and flexibility bars start at 1, 2 and 3 respectively when unspecified. Preview scale is fixed at 0.013 per axis, replacing the triangle scale. The ring has radius 2, center Z 2.5 and tilt 0.4 radians regardless of the saved page values (`100347a7–1003480b`, `1002a511–1002a54f`). These overrides do not affect [the board on the slope](poses.md#board-files).
+
+## HX mesh preview
+
+Open a SurRender `.HX` file from your own installation. This is a geometry inspection tool, not a playable scene. **Actual game rendering and visual parity with the Windows game are unverified.**
+
+```text
+build/boarderzone-native --preview FILE [--renderer=software] [--dump-frame FILE.bmp]
+```
+
+For example, from the build tree's parent directory:
+
+```sh
+build/boarderzone-native --preview "$GAME/Data/Objects/zeppelin/zeppelin.HX"
+```
+
+Set `GAME` to your installation directory. The preview rotates automatically. Drag with the left mouse button to turn the model and stop the spin, scroll to zoom, press **Space** to pause or resume, **R** to reset, and **Esc** to close. Resizing keeps the same scale on both axes, including on ultrawide and portrait displays.
+
+## Capturing a frame
+
+`--dump-frame` writes the starting view as a BMP and exits without opening a visible window. Use a **new** output filename; the viewer does not overwrite existing files. To capture on a machine without a display or GPU:
+
+```sh
+SDL_VIDEODRIVER=dummy build/boarderzone-native \
+  --preview "$GAME/Data/Objects/zeppelin/zeppelin.HX" \
+  --renderer=software --dump-frame zeppelin.bmp
+```
+
+Omit `--renderer` for automatic SDL driver selection. `--renderer=opengl`, `--renderer=vulkan` and `--renderer=software` select an SDL presentation driver explicitly; availability depends on the SDL build and video environment. A requested driver that cannot start produces an error.
+
+## What the picture means
+
+The viewer fits all triangle meshes together using raw HX positions and an orthographic camera. It draws both sides of each face, using a CPU depth buffer, flat lighting and diagnostic colors. SDL displays the resulting image; selecting OpenGL or Vulkan does not change how the triangles are drawn. Captures read the SDL renderer output before presentation.
+
+The viewer does not apply object transforms, materials, textures, animation or the original camera. Parts may overlap or appear in the wrong orientation. The preview cannot establish original scene placement, shading or gameplay behavior. A file with no triangle geometry to fit is reported as an error.

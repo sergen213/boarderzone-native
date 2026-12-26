@@ -1,0 +1,18 @@
+# Native architecture
+
+The Linux executable reads original resources directly. The solo downhill simulation is a partial native rewrite, not the Windows program. Managed imports exclude original executables and DLLs. Neither installation nor play uses Wine, a PE loader, a Windows compatibility layer or translated machine code.
+
+- `libs/surrender` decodes only the verified HX database and mesh representation. It contains no game paths, platform state, graphics API or gameplay code.
+- `boarder_data` separates source-media extraction, immutable installation indexing, ordered configuration records, course control grids, material tiles, recorded trajectories, media and diagnostics. Game-relative names resolve through one index. Imported saves belong to the user; never write back to a source installation.
+- `boarder_launcher` uses Qt Widgets and a serialized background worker for import, verification, relief images and recorded paths. The [original game menus](rendering.md#original-game-menus) read installed page layouts, offer event setup and open native races. The audio browser and the menu use SDL streams. SDL3 also presents the separate mesh inspector; its camera and cadence are not simulation inputs.
+- Profiles resolve into a per-process ordered list of read-only resource roots. [Studio](studio.md) publishes separate overrides, never edits the base, and passes its project to the viewer as an overlay. A saved project is not a repackaged game.
+- The launcher starts the same executable in a child process for the [3D viewer](rendering.md). Import and verification are locked while it runs. Qt and the SDL graphics event loop never compete for events. Original course inputs feed one scene and both renderers; no renderer owns simulation state.
+- The installed program and AppImage have the same import and validation code. Only the executable, license notices, project artwork and packaging metadata are installed from this tree. No runtime downloads or centralized accounts are required.
+
+## Native gameplay and reference boundary
+
+The original program still runs **only for developer reference** in isolated Wine sessions. Zword analysis and measured traces inform readable C++ implementations. Keep original registration, trial and disc behavior intact; a build fingerprint is a trace identifier, not an entitlement check.
+
+`--play-course` starts at an authored solo start. Keyboard input drives the fixed clock, controller, terrain and scenery queries, two-way contact response, fall recovery, animation and gate timer. An optional `--compare` ghost uses recorded poses and independent split times; it cannot move or collide with the player. `--verify-ride` reports two distinct comparisons. The diagnostic branch takes recorded animation and contact inputs to isolate numerical discrepancies. The keyboard-only branch runs the same native simulation as the interactive course and uses observed states only for comparison. Neither comparison alone establishes end-to-end parity.
+
+Keep simulation, camera used by game logic, and presentation separate. The 100 Hz evidence and 20-tick cap are in [physics](physics.md). Widescreen presentation should preserve vertical projection, expand horizontally, and map HUD input by the inverse visual transform. Classic rendering must be compared to reference frames before applying optional changes. Lighting, particles, ray tracing and track displacement must never feed collision or scoring. Editor projects and mods need separately versioned overlays, not writes through the original resource index. Any network protocol needs its own version and bounded messages; replay files alone do not define the wire protocol.

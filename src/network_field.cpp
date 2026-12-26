@@ -1,0 +1,225 @@
+#include "network_field.hpp"
+#include "start_body.hpp"
+#include "rival_pilot.hpp"
+#include "trajectory.hpp"
+#include <algorithm>
+#include <bit>
+#include <nlohmann/json.hpp>
+#include <span>
+#include <stdexcept>
+
+namespace boarder {
+NetworkField::NetworkField(const Installation& game, const LobbyState& lobby, LiveRide& local)
+    : lobby_(lobby), local_(local) {
+    if (size() < 2 || size() > lobby.rules.capacity || lobby.rules.capacity > max_race_players ||
+        lobby.local_lane >= size() || !lobby.rules.ticks)
+        throw std::runtime_error("Invalid network race grid or time limit");
+    if (course_mode(lobby.rules.course) != CourseMode::Downhill)
+        throw std::runtime_error("Network races require a downhill course");
+
+    // Mode 8 assigns marker indices but does not stagger individual countdowns.
+    const auto starts = read_race_spawns(game, lobby.rules.course, size(), RaceGrid::Network);
+    const auto directory = course_content_directory(lobby.rules.course);
+    observers_.reserve(size());
+    snapshots_.resize(size());
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        if (lane == lobby.local_lane) {
+            local_.line_up(starts[lane], 0);
+        } else {
+            const auto& player = lobby.seats[lane].rider;
+            remote_[lane].reset(new LiveRide(game, local_, player.player, player.board, starts[lane], 0, player.goofy));
+        }
+        observers_.emplace_back(game, rider(lane), directory);
+    }
+    active_ = lane_mask();
+}
+
+LiveRide& NetworkField::rider(std::size_t lane) const {
+    if (lane >= size()) throw std::out_of_range("Invalid network rider lane");
+    return lane == lobby_.local_lane ? local_ : *remote_[lane];
+}
+
+bool NetworkField::disconnected(unsigned lane) const {
+    if (lane >= size()) throw std::out_of_range("Invalid network rider lane");
+    return disconnected_ & (1u << lane);
+}
+
+void NetworkField::restart() {
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        rider(lane).restart();
+        snapshots_[lane] = {};
+        observers_[lane].reset(rider(lane), false);
+    }
+    tick_ = disconnected_ = 0;
+    active_ = lane_mask();
+}
+
+void NetworkField::step(const FieldTick& input) {
+    if (input.tick != tick_) throw std::runtime_error("Network race tick out of sequence");
+    if ((input.disconnected & ~lane_mask()) || (input.disconnected & disconnected_) != disconnected_)
+        throw std::runtime_error("Invalid network race disconnect mask");
+    if (finished()) return;
+
+    disconnected_ = input.disconnected;
+    active_ &= ~disconnected_;
+    const bool leading = (lane_mask() & ~disconnected_ & ~(1u << lobby_.local_lane)) && rank() == 1;
+    // G 10121a49 consumes deliveries before movement. G 10121c45 sends
+    // after movement on ticks 0, 7, 14, ... . Native transport fixes delivery
+    // to the following tick on every peer, independent of real packet timing.
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        if (!(active_ & (1u << lane))) continue;
+        auto& remote = snapshots_[lane];
+        if (tick_ % 7 == 1) rider(lane).send_snapshot(remote, tick_ - 1);
+        remote.step();
+    }
+    // All participants observe the first start crossing on the same tick.
+    bool shared_start = false;
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        if (!(active_ & (1u << lane))) continue;
+        auto& ride = rider(lane);
+        const auto& controls = input.inputs[lane];
+        ride.move(controls.keys, controls.recover, lane == lobby_.local_lane && leading);
+        shared_start |= ride.started();
+    }
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        if (!(active_ & (1u << lane))) continue;
+        auto& ride = rider(lane);
+        ride.end_tick(shared_start);
+        if (ride.frame().terminal()) active_ &= ~(1u << lane);
+    }
+    // Each lane sees itself as the local player followed by the remote
+    // list in head-insertion order. Remote/remote pairs have no response.
+    // Keep the same default observer even during headless or spectator play.
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        if (!(active_ & (1u << lane))) continue;
+        auto& observer = observers_[lane];
+        const RecoveryView view{observer.pose.eye, observer.pose.forward, observer.cone_depth};
+        auto& local = rider(lane);
+        for (unsigned other = size(); other-- > 0;) {
+            if (lane == other || !(active_ & (1u << other))) continue;
+            auto& remote = snapshots_[other];
+            remote.observe(lane, view);
+            if (local.frame().released && remote.ready()) local.collide_with(remote, lane);
+        }
+        observer.follow(local);
+    }
+    if (++tick_ == lobby_.rules.ticks) active_ = 0;
+}
+
+bool NetworkField::ahead(unsigned lane, unsigned other) const {
+    const auto& a = rider(lane).frame();
+    const auto& b = rider(other).frame();
+    if (a.phase == RacePhase::finished || b.phase == RacePhase::finished) {
+        if (a.phase != b.phase) return a.phase == RacePhase::finished;
+        const float first = time_attack_seconds(a.elapsed), second = time_attack_seconds(b.elapsed);
+        if (first != second) return first < second;
+    }
+    return lane < other;
+}
+
+unsigned NetworkField::rank() const {
+    unsigned place = 1;
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        if (lane == lobby_.local_lane) continue;
+        if (!local_.frame().terminal() && !finished()) {
+            if (disconnected(lane)) continue;
+            const auto& remote = rider(lane).frame();
+            const auto& sample = snapshots_[lane];
+            const float z = tick_ > 1 ? sample.body().position.z : remote.position.z;
+            if (disconnected(lobby_.local_lane) || remote.terminal() || z > local_.frame().position.z) ++place;
+        } else if (ahead(lane, lobby_.local_lane)) ++place;
+    }
+    return place;
+}
+
+std::uint32_t NetworkField::checksum() const {
+    // Mix numeric words in lane order, never struct padding, pointers, the
+    // camera, or the identity of the peer displaying this simulation.
+    std::uint32_t value = 2166136261u;
+    const auto word = [&](std::uint32_t bits) {
+        value = (value ^ bits) * 16777619u;
+        value ^= value >> 16;
+    };
+    const auto scalar = [&](float number) { word(std::bit_cast<std::uint32_t>(number)); };
+    const auto vector = [&](glm::vec3 v) { scalar(v.x); scalar(v.y); scalar(v.z); };
+    word(tick_);
+    word(active_);
+    word(disconnected_);
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        const auto& frame = rider(lane).frame();
+        word(frame.tick);
+        vector(frame.position);
+        vector(frame.velocity);
+        for (int axis = 0; axis < 3; ++axis) vector(frame.rotation[axis]);
+        scalar(frame.speed);
+        scalar(frame.display_y);
+        for (float height : frame.probe_heights) scalar(height);
+        word(frame.control_state);
+        word(frame.animation_state);
+        word(frame.airborne);
+        word(frame.falling);
+        word(frame.reversed);
+        word(frame.ready);
+        word(frame.go);
+        word(frame.released);
+        word(unsigned(frame.phase));
+        scalar(frame.elapsed);
+        word(frame.checkpoints);
+        for (float split : frame.results) scalar(split);
+        const auto& remote = snapshots_[lane];
+        word(remote.resets());
+        word(remote.ready());
+        if (remote.ready()) {
+            vector(remote.body().position);
+            for (float axis : remote.body().rotation) scalar(axis);
+            vector(remote.velocity());
+        }
+    }
+    return value;
+}
+
+nlohmann::json NetworkField::report() const {
+    using nlohmann::json;
+    constexpr std::array points{10, 6, 4, 2, 1};
+    std::array<unsigned, max_race_players> lanes;
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        unsigned place = lane;
+        while (place && ahead(lane, lanes[place - 1])) {
+            lanes[place] = lanes[place - 1];
+            --place;
+        }
+        lanes[place] = lane;
+    }
+    const auto order = std::span(lanes).first(size());
+
+    auto rows = json::array();
+    for (const unsigned lane : order) {
+        const auto& ride = rider(lane);
+        const auto& frame = ride.frame();
+        const auto& player = lobby_.seats[lane].rider;
+        auto row = ride.race_status();
+        row["lane"] = lane;
+        row["snapshot_resets"] = snapshots_[lane].resets();
+        row["name"] = player.name;
+        row["character"] = player.player;
+        row["board"] = player.board;
+        row["goofy"] = player.goofy;
+        row["tick"] = frame.tick;
+        row["elapsed"] = frame.elapsed;
+        row["results"] = std::span(frame.results).first(frame.checkpoints + 1);
+        row["disconnected"] = disconnected(lane);
+        if (frame.phase == RacePhase::finished) {
+            row["status"] = "finished";
+            row["seconds"] = time_attack_seconds(frame.elapsed);
+            row["place"] = rows.size() + 1;
+            row["points"] = rows.size() < points.size() ? points[rows.size()] : 0;
+        } else {
+            row["status"] = active_ & (1u << lane) ? "active" : "dnf";
+            row["place"] = nullptr;
+            row["points"] = 0;
+        }
+        rows.push_back(std::move(row));
+    }
+    return {{"tick", tick_}, {"finished", finished()}, {"disconnected", disconnected_}, {"riders", std::move(rows)}};
+}
+} // namespace boarder

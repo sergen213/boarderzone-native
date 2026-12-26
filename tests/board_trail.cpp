@@ -1,0 +1,119 @@
+#include "board_trail.hpp"
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace boarder;
+void check(bool condition, const char* message) {
+    if (!condition) throw std::logic_error(message);
+}
+
+const HeightField flat{32, 32, 1, std::vector<float>(32 * 32, 0)};
+constexpr TrailSettings config{2, 1, 1, 1, .05f, .8f, 2, 4, 1};
+
+void move(BoardTrail& trail, float z, float y = 0, BoardSlip slip = {1, 0}) {
+    SnowCover cover;
+    cover.snow_depth[0] = .5f;
+    cover.snow_solidity[0] = .25f;
+    trail.sample(flat, cover, {8, y, z}, glm::mat3(1), {.25f,.75f}, slip);
+}
+
+void cadence() {
+    BoardTrail trail(config);
+    check(trail.due() && !trail.due() && trail.due(), "Board trail did not sample alternating ticks");
+    move(trail, 8);
+    const auto first = trail.strip(0);
+    check(first.size() == 2 && first[0].v == .02f && first[1].v == first[0].v, "Missing initial seam");
+    move(trail, 8.25f);
+    move(trail, 8.5f);
+    check(trail.strip(0).size() == 2 && trail.strip(0).back().v == 1, "Partial steps accumulated");
+    move(trail, 9);
+    move(trail, 9.25f);
+    check(trail.strip(0).size() == 3 && trail.strip(0).back().v == 2.5f, "Committed step lost or UV quantized");
+    move(trail, 10);
+    check(trail.strip_count() == 2 && trail.strip(0).back().v == 4 && trail.strip(1).front().v == .02f &&
+          trail.strip(0).back().lanes[2].surface == trail.strip(1).front().lanes[2].surface, "Rollover lost its seam");
+    move(trail, 11);
+    move(trail, 12);
+    check(trail.strip_count() == 2 && trail.strip(0).front().lanes[1].surface.z == 10,
+          "Oldest completed strip not recycled");
+    for (int i = 0; i < 500; ++i) move(trail, 12);
+    check(trail.strip_count() == 2, "Stationary board aged out a completed strip");
+    trail.reset();
+    check(trail.strip_count() == 0 && trail.due(), "Backward seek retained marks or cadence");
+}
+
+void contacts() {
+    BoardTrail trail(config);
+    move(trail, 8, -.25f);
+    const auto strip = trail.strip(0);
+    const auto& row = strip.front().lanes;
+    check(row[0].surface == glm::vec3(7.75f,0,8.75f) && row[2].surface == glm::vec3(8.25f,0,7.25f),
+          "Wrong pair of world corners");
+    check(row[1].alpha == .375f && row[1].light_normal == row[1].normal && row[0].light_normal != row[0].normal,
+          "Coverage or side lighting ignored the snow depth");
+    move(trail, 8.25f, .25f, {1,-.5f});
+    check(trail.strip(0).back().lanes[0].surface.x == 8.25f && trail.strip(0).back().lanes[1].alpha == .375f,
+          "Negative side or absolute gap");
+    move(trail, 8.5f, 0, {0,1});
+    check(std::abs(trail.strip(0).back().lanes[0].surface.z - 8.5f) < 1e-5f, "Broadside edge missed midpoint");
+    move(trail, 8.75f, -1);
+    move(trail, 9, -1.125f);
+    check(trail.strip_count() == 1 && trail.strip(0).back().lanes[1].surface.z == 9 &&
+          !trail.strip(0).back().lanes[1].alpha, "Out-of-reach point must finish with a transparent end");
+    move(trail, 9.25f, -2);
+    check(trail.strip_count() == 1, "Airborne strip started");
+    move(trail, 10);
+    check(trail.strip_count() == 2 && trail.strip(1).front().lanes[1].surface.z == 10, "Landing bridged a gap");
+    move(trail, 12);
+    check(trail.strip(1).front().lanes[1].surface.z == 10, "Exactly two lengths discarded the strip");
+    move(trail, 14.25f);
+    check(trail.strip_count() == 2 && trail.strip(1).front().lanes[1].surface.z == 14.25f &&
+          trail.strip(0).back().lanes[1].surface.z == 9, "Teleport did not discard just the active strip");
+}
+
+void interruptions() {
+    BoardTrail trail(config);
+    check(trail.due(), "Initial sample");
+    move(trail, 8);
+    move(trail, 8.5f);
+    check(trail.close_strip() && !trail.close_strip(), "A hidden rider closed the same strip twice");
+    check(!trail.due() && trail.due(), "Visibility restart lost the sampling phase");
+    move(trail, 9);
+    check(trail.strip_count() == 2 && trail.strip(0).back().lanes[1].surface.z == 8.5f &&
+          trail.strip(1).front().lanes[1].surface.z == 9, "New mark bridged the hidden area");
+    trail.reposition();
+    check(trail.due() && trail.strip_count() == 1 && trail.strip(0).front().lanes[1].surface.z == 9,
+          "Recovery erased the newest mark, retained too many or failed to reset cadence");
+    move(trail, 20);
+    check(trail.strip_count() == 2 && trail.strip(1).front().lanes[1].surface.z == 20,
+          "Recovery joined different parts of the course");
+}
+
+void limits() {
+    const auto load = [](const char* sizes) {
+        return TrailSettings::load(parse_settings("trail", std::string(
+            "snow_trail_lenght=20; snow_trail_width=1.8; snow_trail_tile=30; snow_trail_depth=1;"
+            "snow_trail_alpha=1; snow_trail_yoff=.05; snow_trail_impact=.8;") + sizes));
+    };
+    const auto settings = load("snow_trail_polycount=25; snow_trail_lifetime=5.75;");
+    check(settings.retained == 5, "Lifetime not truncated to completed meshes");
+    for (auto sizes : {"snow_trail_polycount=0; snow_trail_lifetime=5;",
+                       "snow_trail_polycount=25.5; snow_trail_lifetime=1;",
+                       "snow_trail_polycount=4096; snow_trail_lifetime=1024;"}) {
+        try { load(sizes); } catch (const std::runtime_error&) { continue; }
+        throw std::logic_error("Unsafe strip storage accepted");
+    }
+}
+} // namespace
+
+int main() try {
+    cadence();
+    contacts();
+    interruptions();
+    limits();
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

@@ -1,0 +1,892 @@
+#include "pose.hpp"
+#include "board_config.hpp"
+#include "bone_keys.hpp"
+#include "bone_math.hpp"
+#include "leg_correction.hpp"
+#include "ride_legs.hpp"
+#include "rider_config.hpp"
+#include "ride_objects.hpp"
+#include "media_reader.hpp"
+#include "model_axes.hpp"
+#include "replay_clock.hpp"
+#include "replay_transform.hpp"
+#include "trajectory.hpp"
+#include <array>
+#include "surrender/hx.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <numbers>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace boarder {
+namespace {
+using nlohmann::json;
+using glm::dquat;
+using glm::dvec3;
+using media::Sequence;
+using media::Track;
+
+json xyz(const dvec3& p) { return {p.x, p.y, p.z}; }
+
+struct Transform {
+    dquat rotation;
+    dvec3 position;
+
+    dvec3 apply(const dvec3& point) const { return position + rotation * point; }
+    Transform compose(const Transform& child) const {
+        return {glm::normalize(rotation * child.rotation), apply(child.position)};
+    }
+    json describe(double scale) const {
+        return {{"position", xyz(position * scale)},
+                {"rotation_wxyz", {rotation.w, rotation.x, rotation.y, rotation.z}}};
+    }
+};
+
+Transform decode(const media::Key& key) {
+    const auto& [x, y, z, tx, ty, tz] = key.transform;
+    const auto q = glm::angleAxis(double(z), dvec3(0, 0, 1)) * glm::angleAxis(double(y), dvec3(0, 1, 0)) *
+                   glm::angleAxis(double(x), dvec3(1, 0, 0));
+    return {q, {tx, ty, tz}};
+}
+
+struct Sample {
+    double time;
+    std::uint32_t first;
+    double fraction;
+     double start, end;
+ 
+     std::uint32_t replay_target() const { return first + (fraction != 0); }
+ 
+     static Transform interpolate(const Transform& a, const Transform& b, double fraction) {
+        if (fraction == 0) return a;
+        if (fraction == 1) return b;
+        const auto weight = glm::dot(a.rotation, b.rotation) < 0 ? -fraction : fraction;
+        return {glm::normalize(a.rotation * (1 - fraction) + b.rotation * weight),
+                a.position * (1 - fraction) + b.position * fraction};
+    }
+};
+
+Sample locate(const Sequence& animation, const Sample& current, double requested) {
+    if (!std::isfinite(requested)) throw std::runtime_error("Pose time must be finite");
+    const double time = std::clamp(requested, 0.0, double(animation.duration));
+    if (time == current.time) return current;
+    if (current.time >= 0 && time >= current.start && time < current.end)
+        return {time, current.first, (time - current.start) / (current.end - current.start), current.start, current.end};
+
+    // read_skl has checked that every track uses the same increasing times.
+    const auto& reference = animation.tracks.front();
+    std::uint32_t first = 0, last = animation.keys_per_bone - 1;
+    if (current.time >= 0 && time >= current.end && current.first + 1 < last) {
+        first = current.first + 1;
+        const double end = reference.key(first + 1).time;
+        if (time < end) return {time, first, (time - current.end) / (end - current.end), current.end, end};
+    }
+    while (last - first > 1) {
+        const auto mid = first + (last - first) / 2;
+        if (reference.key(mid).time <= time) first = mid;
+        else last = mid;
+    }
+    const double start = reference.key(first).time;
+    const double end = reference.key(last).time;
+    return {time, first, (time - start) / (end - start), start, end};
+}
+
+struct Bone {
+    Track track;
+    std::string parent;
+    int parent_index;
+    Transform start, end, local, global;
+
+    // The output skeleton of a replay has no SKL keys of its own. Reuse
+    // their storage for the two adjacent records, also when seeking backward.
+    Transform& replay_key(std::size_t index) { return index % 2 == 0 ? start : end; }
+};
+
+using BoneIndices = std::map<std::string_view, std::uint32_t>;
+
+void each_track(const Sequence& hierarchy, const Sequence& animation, auto bind) {
+    if (hierarchy.tracks.size() != animation.tracks.size())
+        throw std::runtime_error("SKL bone count differs from player hierarchy");
+    std::map<std::string_view, const Track*> tracks;
+    for (const auto& track : animation.tracks) tracks.emplace(track.name, &track);
+    // Only def_skl defines the tree. Clips may reorder sibling branches
+    // or name a different external parent.
+    for (const auto& bone : hierarchy.tracks) {
+        const auto it = tracks.find(bone.name);
+        if (it == tracks.end()) throw std::runtime_error("Missing animation track: " + std::string(bone.name));
+        bind(bone, *it->second);
+    }
+}
+
+BoneIndices bind_tracks(const Sequence& hierarchy, const Sequence& animation, std::vector<Bone>& bones) {
+    BoneIndices indices;
+    bones.reserve(hierarchy.tracks.size());
+    each_track(hierarchy, animation, [&](const Track& bone, const Track& track) {
+        const int parent = bone.root ? -1 : static_cast<int>(indices.at(bone.parent));
+        indices.emplace(track.name, bones.size());
+        bones.push_back({track, std::string(bone.parent), parent, {}, {}, {}, {}});
+    });
+    return indices;
+}
+
+// The game reduces each bone separately, so a shared frame index would
+// interpolate different time intervals in the torso, feet and helpers.
+struct RiderChannel {
+    Track track;
+    std::vector<std::uint32_t> retained;
+    bool root;
+    std::size_t first = 0;
+    float start = -1, end = -1;
+    bone::Transform a{}, b{};
+
+    bone::Transform decode_key(const media::Key& key) const {
+        auto value = bone::decode(key);
+        if (root) bone::rotate_root(value);
+        return value;
+    }
+
+    bone::Transform sample(float time) {
+        if (time < start || time > end) {
+            std::size_t low = 0, high = retained.size() - 1;
+            while (high - low > 1) {
+                const auto mid = (low + high) / 2;
+                if (track.key(retained[mid]).time < time) low = mid;
+                else high = mid;
+            }
+            const auto left = track.key(retained[low]), right = track.key(retained[high]);
+            a = first + 1 == low && end >= 0 ? b : decode_key(left);
+            b = decode_key(right);
+            first = low;
+            start = left.time;
+            end = right.time;
+        }
+        return bone::blend(a, b, float((double(time) - start) / (double(end) - start)));
+    }
+};
+
+// Both live and recorded poses blend local transforms, not vertices. Hold the source strings
+// in stable storage: the bound SKL tracks are views into those buffers.
+class BlendedPoses {
+    struct Clip {
+        std::string source;
+        float duration, current = -1;
+        std::vector<RiderChannel> channels;
+        std::vector<bone::Transform> values;
+
+        Clip(const fs::path& file, const Sequence& hierarchy)
+            : source(media::media_bytes(file)), values(hierarchy.tracks.size()) {
+            const auto sequence = media::read_skl(source);
+            if (sequence.keys_per_bone < 2) throw std::runtime_error("Expected multiple replay clip keys");
+            duration = sequence.duration;
+            channels.reserve(values.size());
+            each_track(hierarchy, sequence, [&](const Track& node, const Track& track) {
+                channels.push_back({track, rider_bone_keys(track, sequence.keys_per_bone), node.root});
+            });
+        }
+    };
+    struct ClipSource {
+        const Installation& game;
+        const Sequence& hierarchy;
+        RiderSequences sequences;
+        std::size_t bytes = 0;
+    };
+    std::optional<ClipSource> source_;
+    std::map<std::uint32_t, Clip> clips_;
+
+    Clip& bind(ReplayClip leaf) {
+        if (const auto it = clips_.find(leaf.index); it != clips_.end()) return it->second;
+        auto& source = source_.value();
+        const auto handle = leaf.handle();
+        const auto entry = source.sequences.find(handle);
+        if (entry == source.sequences.end()) throw std::runtime_error("Missing animation handle: " + std::string(handle));
+        const auto& file = source.game.require(entry->second.filename);
+        const auto size = fs::file_size(file);
+        if (size > 64 * 1024 * 1024 - source.bytes) throw std::runtime_error("Oversized replay clip set");
+        auto& clip = clips_.try_emplace(leaf.index, file, source.hierarchy).first->second;
+        source.bytes += size;
+        return clip;
+    }
+
+    std::span<const bone::Transform> evaluate(ReplayClip leaf) {
+        auto& clip = bind(leaf);
+        const float time = leaf.seconds(clip.duration);
+        if (time != clip.current) {
+            for (std::size_t i = 0; i < clip.channels.size(); ++i)
+                clip.values[i] = clip.channels[i].sample(time);
+            clip.current = time;
+        }
+        return clip.values;
+    }
+
+    std::vector<bone::Transform> work_, pair_, output_;
+    void evaluate_pair(const ReplayBlend<ReplayClip>& mix, std::span<bone::Transform> out) {
+        if (mix.second_weight == 0 || mix.second_weight == 1) {
+            std::ranges::copy(evaluate(mix.second_weight == 0 ? mix.first : mix.second), out.begin());
+            return;
+        }
+        auto a = evaluate(mix.first);
+        if (mix.first.index == mix.second.index && mix.first.phase != mix.second.phase) {
+            std::ranges::copy(a, work_.begin());
+            a = work_;
+        }
+        const auto b = evaluate(mix.second);
+        for (std::size_t i = 0; i < a.size(); ++i) out[i] = bone::blend(a[i], b[i], mix.second_weight);
+    }
+
+    void display_keys(const ReplayAnimation& animation, std::vector<Bone>& bones, auto destination) {
+        const auto values = local_keys(animation);
+        // The display skin and IK use authored axes. Undo the game root
+        // rotation here; the rider draw applies it once to the whole model.
+        constexpr dquat to_skeleton(.5, -.5, .5, -.5);
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            const auto& key = values[i];
+            auto orientation = glm::normalize(dquat(key.rotation));
+            if (bones[i].parent_index < 0) orientation = to_skeleton * orientation;
+            destination(bones[i]) = Transform{orientation, dvec3(key.position)};
+        }
+    }
+
+    std::array<std::size_t, 2> cached_;
+    void prepare(std::size_t index, std::vector<Bone>& bones) {
+        auto& cached = cached_[index % 2];
+        if (cached == index) return;
+        display_keys(records[index], bones, [&](Bone& node) -> Transform& { return node.replay_key(index); });
+        cached = index;
+    }
+
+public:
+    std::vector<ReplayAnimation> records;
+    BlendedPoses(const Installation& game, std::vector<ReplayAnimation> animations,
+                 const Sequence& hierarchy, const Settings& rig)
+        : source_(ClipSource{game, hierarchy, rider_sequences(rig)}),
+          work_(hierarchy.tracks.size()), pair_(work_.size()), output_(work_.size()), records(std::move(animations)) {
+        cached_.fill(records.size());
+        for (const auto& record : records) {
+            const auto load = [&](const auto& blend) {
+                if (blend.second_weight != 1) bind(blend.first);
+                if (blend.second_weight != 0) bind(blend.second);
+            };
+            if (record.pose.second_weight != 1) load(record.pose.first);
+            if (record.pose.second_weight != 0) load(record.pose.second);
+        }
+        // Recordings have a known, preloaded clip set. Only live input can
+        // introduce another handle after construction.
+        if (!records.empty()) source_.reset();
+    }
+
+    std::span<const bone::Transform> local_keys(const ReplayAnimation& animation) {
+        const auto& mix = animation.pose;
+        evaluate_pair(mix.second_weight == 1 ? mix.second : mix.first, output_);
+        if (mix.second_weight != 0 && mix.second_weight != 1) {
+            evaluate_pair(mix.second, pair_);
+            for (std::size_t i = 0; i < output_.size(); ++i)
+                output_[i] = bone::blend(output_[i], pair_[i], mix.second_weight);
+        }
+        return output_;
+    }
+
+    void sample_live(const ReplayAnimation& animation, std::vector<Bone>& bones) {
+        display_keys(animation, bones, [](Bone& node) -> Transform& { return node.local; });
+    }
+
+    Sample frame_at(double seconds, bool smooth) const {
+        if (!std::isfinite(seconds)) throw std::runtime_error("Pose time must be finite");
+        const double last = double(records.size() - 1);
+        double ticks = std::min(last, std::clamp(seconds, 0.0, last / 100.0) * 100);
+        ticks = smooth ? replay_display_tick(ticks) : std::floor(ticks + 1e-9);
+        const auto first = static_cast<std::uint32_t>(ticks);
+        return {ticks / 100.0, first, ticks - first, 0, 0};
+    }
+
+     void sample(const Sample& frame, std::vector<Bone>& bones) {
+         // G 1008dcfe..1008de45: a stance switch selects the next clip
+         // tree, but the leg distances still follow the fractional clock.
+         const auto target = frame.replay_target();
+         prepare(target, bones);
+         if (target == frame.first || records[frame.first].flip_output_z != records[target].flip_output_z) {
+             for (auto& bone : bones) bone.local = bone.replay_key(target);
+             return;
+         }
+         prepare(frame.first, bones);
+         for (auto& bone : bones)
+             bone.local = Sample::interpolate(bone.replay_key(frame.first), bone.replay_key(target), frame.fraction);
+    }
+};
+
+// Decode only the selected SKN parts. Substitute hierarchy indices once,
+// rather than parsing binary records and looking up bone names per frame.
+const media::SkinPart& skin_part(const media::Skin& skin, std::string_view name, bool helper) {
+    const auto part = std::ranges::find(skin.parts, name, &media::SkinPart::name);
+    if (part == skin.parts.end()) throw std::runtime_error("Missing SKN part: " + std::string(name));
+    if (helper && part->vertices != 1) throw std::runtime_error("Expected a single-vertex SKN helper");
+    return *part;
+}
+
+std::vector<media::Influence> bind_influences(const media::Skin& skin, const media::SkinPart& part,
+                                             const BoneIndices& indices) {
+    std::vector<media::Influence> influences;
+    influences.reserve(part.influences);
+    for (std::uint32_t i = 0; i < part.influences; ++i) {
+        auto record = part.influence(i);
+        const auto bone = skin.bones[record.bone];
+        const auto match = indices.find(bone);
+        // Stock tables include unused Dummy03/04/05 entries; only
+        // the bones referenced by an influence need to exist.
+        if (match == indices.end()) throw std::runtime_error("Missing skin bone: " + std::string(bone));
+        record.bone = match->second;
+        influences.push_back(record);
+    }
+    return influences;
+}
+
+struct BoundPart {
+    std::vector<media::Influence> influences;
+    std::vector<dvec3> positions;
+
+    void bind(const media::Skin& skin, std::string_view name, const BoneIndices& indices, bool helper = false) {
+        const auto& part = skin_part(skin, name, helper);
+        positions.resize(part.vertices);
+        influences = bind_influences(skin, part, indices);
+    }
+
+    void evaluate(const std::vector<Bone>& bones, double scale) {
+        dvec3 position(0);
+        std::uint32_t index = 0;
+        for (const auto& [bone, offset, weight, vertex] : influences) {
+            if (vertex != index) {
+                positions[index] = position * scale;
+                index = vertex;
+                position = dvec3(0);
+            }
+            position += bones[bone].global.apply({offset[0], offset[1], offset[2]}) * double(weight);
+        }
+        positions[index] = position * scale;
+    }
+};
+
+struct InfoPoint {
+    std::string name;
+    BoundPart part;
+};
+
+// Keep the validated SKN views and their backing bytes together until the
+// rider is gone. Only requested camera/shadow points need decoded influences.
+struct InfoSkin {
+    std::string bytes;
+    media::Skin skin;
+    BoneIndices indices;
+};
+
+// G 10012818..10012919 caches the four info-skin handles, not SKL joints.
+constexpr std::array<std::string_view, 4> head_handles{
+    "point_head", "point_lshoulder", "point_rshoulder", "point_spine3"
+};
+using HeadBindings = std::array<unsigned, head_handles.size()>;
+
+struct RawPose {
+    std::span<const bone::Frame> joints;
+    float scale;
+    bool flip_z;
+
+    glm::vec3 reflected(glm::vec3 point) const {
+        if (flip_z) point.z = -point.z;
+        return point;
+    }
+
+    glm::vec3 foot(unsigned index) const { return reflected(joints[index].position * scale); }
+
+    glm::vec3 helper(std::span<const media::Influence> influences) const {
+        glm::vec3 result(0);
+        for (const auto& [index, offset, weight, vertex] : influences) {
+            const auto& joint = joints[index];
+            const auto displacement = glm::vec3(offset[0], offset[1], offset[2]) * scale;
+            const auto position = glm::vec3(glm::dmat3(joint.basis) * dvec3(displacement) +
+                                             dvec3(joint.position * scale));
+            result = glm::vec3(dvec3(position) * double(weight) + dvec3(result));
+        }
+        return reflected(result);
+    }
+};
+
+json describe_skin(const RiderSkin& skin, const BoundPart& part) {
+    auto positions = json::array();
+    dvec3 lower = part.positions.front(), upper = lower;
+    for (const auto& p : part.positions) {
+        lower = glm::min(lower, p);
+        upper = glm::max(upper, p);
+        positions.push_back(xyz(p));
+    }
+    return {{"level", skin.slot}, {"skin_file", skin.skin_file}, {"name", skin.skin_name}, {"vertices", skin.vertices},
+            {"influences", part.influences.size()}, {"bounds", {{"min", xyz(lower)}, {"max", xyz(upper)}}},
+            {"positions", std::move(positions)}};
+}
+
+std::vector<RiderSkin> skin_levels(const Settings& settings, bool all) {
+    const auto& skin = block(settings, "skin");
+    constexpr std::string_view missing = "not_defined";
+    // SKN-only diagnostic rigs have no HX fields and may specify just a
+    // single unsuffixed part. Renderable rigs register only paired names.
+    bool has_mesh = find_setting(skin, "mesh_file") || find_setting(skin, "skin_mesh_name");
+    bool numbered = false;
+    for (unsigned slot = 0; slot < 5; ++slot) {
+        const auto suffix = "_lod" + std::to_string(slot);
+        has_mesh = has_mesh || find_setting(skin, "mesh_file" + suffix) || find_setting(skin, "skin_mesh_name" + suffix);
+        numbered = numbered || find_setting(skin, "skin_name" + suffix);
+    }
+    const bool single = !numbered;
+    std::vector<RiderSkin> result;
+    result.reserve(all && !single ? 5 : 1);
+    for (unsigned slot = 0; slot < (single ? 1u : 5u); ++slot) {
+        const auto suffix = single ? std::string{} : "_lod" + std::to_string(slot);
+        auto name = text(skin, "skin_name" + suffix, missing);
+        if (name == missing) continue;
+        auto mesh_name = text(skin, "skin_mesh_name" + suffix, missing);
+        if (has_mesh && mesh_name == missing) continue;
+
+        // G 1008cdec..1008cecb: a partial file override replaces neither file.
+        auto file = text(skin, "skin_file" + suffix, missing);
+        auto mesh_file = text(skin, "mesh_file" + suffix, missing);
+        if (file == missing || (has_mesh && mesh_file == missing)) {
+            file = text(skin, "skin_file");
+            if (has_mesh) mesh_file = text(skin, "mesh_file");
+        }
+        result.push_back({slot, has_mesh ? resource_key(mesh_file) : std::string{},
+                          has_mesh ? std::move(mesh_name) : std::string{},
+                          number(skin, "visible_pixel_radius" + suffix, .5f), 0, resource_key(file), std::move(name)});
+        if (!all) break;
+    }
+    if (result.empty()) throw std::runtime_error("No rider skin levels configured");
+    return result;
+}
+
+std::vector<BoundPart> bind_skins(const Installation& game, std::span<RiderSkin> skins, const BoneIndices& indices) {
+    std::vector<BoundPart> parts(skins.size());
+    for (unsigned i = 0; i < skins.size(); ++i) {
+        if (skins[i].vertices) continue; // already bound from a shared file
+        const auto bytes = media::media_bytes(game.require(skins[i].skin_file));
+        const auto data = media::read_skn(bytes);
+        for (unsigned j = i; j < skins.size(); ++j) {
+            if (skins[j].skin_file != skins[i].skin_file) continue;
+            parts[j].bind(data, skins[j].skin_name, indices);
+            skins[j].vertices = parts[j].positions.size();
+        }
+    }
+    return parts;
+}
+
+dvec3 unit(const dvec3& value) {
+    const auto length = glm::length(value);
+    if (!(length > 0)) throw std::runtime_error("Degenerate board attachment triangle");
+    return value / length;
+}
+
+} // namespace
+
+struct PoseSampler::Data {
+    std::string character, clip, skeleton, info_skin;
+    Settings mesh;
+    // G 1008ff20: a fresh character starts with its own placement.
+    double scale = .01f;
+    dvec3 offset{0}, board_scale{1};
+    std::string shadow_file = "testdata/bone_shadow_points";
+
+    // Track views refer to this string throughout the sampler's lifetime.
+    std::string source;
+    Sequence animation;
+    std::unique_ptr<BlendedPoses> blends;
+    std::optional<LegCorrection> leg_correction;
+    std::vector<Bone> bones;
+    std::vector<RiderSkin> skins;
+    std::vector<BoundPart> levels;
+    std::vector<InfoPoint> helpers;
+    BoundPart *left, *right, *triangle;
+    std::optional<InfoSkin> pending;
+    std::optional<HeadBindings> head_bindings;
+    std::vector<bone::Frame> raw;
+    unsigned left_foot = 0, right_foot = 0;
+    glm::dmat4 attachment{1};
+    Sample current{-1, 0, 0, 0, 0};
+    unsigned evaluated_levels = 0;
+    bool flip_z = false, suppress_root = false;
+
+    Data(const Installation& game, std::string_view player_config, std::string_view animation_file,
+         bool inspect_all, std::vector<ReplayAnimation> animations = {}, const ReplayAnimation* initial = nullptr)
+        : character(resource_key(player_config)),
+          clip(initial || !animations.empty() ? std::string{} : resource_key(animation_file)) {
+        const auto players = read_settings(game.require("data/characters/player_types.txt"));
+        const auto player = std::ranges::find_if(players, [&](const Setting& entry) {
+            return entry.name == "player" && resource_key(text(entry.children, "player_config_file")) == character;
+        });
+        if (player == players.end()) throw std::runtime_error("Unknown player configuration: " + character);
+        for (const auto& field : read_settings(game.require(character))) {
+            if (field.name == "uniform_scale") scale = number(field);
+            else if (field.name == "board_offset") offset = vector3(field);
+            else if (field.name == "board_scale") board_scale = vector3(field);
+            else if (field.name == "shadow_file") shadow_file = text(field);
+        }
+        if (scale <= 0) throw std::runtime_error("Invalid player uniform scale");
+
+        const auto rig = read_settings(game.require(text(player->children, "bone_config_file")));
+        const auto& config = block(rig, "bone_config");
+        skeleton = resource_key(text(config, "def_skl"));
+        const bool blended = initial || !animations.empty() || clip.ends_with(".dat");
+        source = media::media_bytes(game.require(blended ? skeleton : clip));
+        animation = media::read_skl(source);
+        if (animation.keys_per_bone < 2) throw std::runtime_error("SKL sequence needs at least two frames");
+        auto indices = blended || skeleton == clip ? bind_tracks(animation, animation, bones)
+            : bind_tracks(media::read_skl(media::media_bytes(game.require(skeleton))), animation, bones);
+
+        mesh = read_settings(game.require(text(player->children, "mesh_config_file")));
+        skins = skin_levels(mesh, inspect_all || initial || !animations.empty());
+        levels = bind_skins(game, skins, indices);
+        info_skin = text(config, "info_skin");
+        pending.emplace();
+        pending->bytes = media::media_bytes(game.require(info_skin));
+        pending->skin = media::read_skn(pending->bytes);
+        const auto& entries = block(rig, "info_skin");
+        helpers.reserve(entries.size());
+        for (const auto& entry : entries) {
+            if (entry.name != "skin_point") continue;
+            auto name = text(entry.children, "handle");
+            const bool display = inspect_all || name == "point_lfoot" || name == "point_rfoot" ||
+                                 name == "point_board_triangle";
+            auto& point = helpers.emplace_back(std::move(name), BoundPart{});
+            if (display) point.part.bind(pending->skin, point.name, indices, true);
+        }
+        const auto point = [&](std::string_view name) {
+            const auto it = std::ranges::find(helpers, name, &InfoPoint::name);
+            if (it == helpers.end()) throw std::runtime_error("Missing board helper: " + std::string(name));
+            return &it->part;
+        };
+        left = point("point_lfoot");
+        right = point("point_rfoot");
+        triangle = point("point_board_triangle");
+        if (blended) {
+            if (!initial && animations.empty()) animations = read_replay_animations(game.require(clip));
+            leg_correction = bind_leg_correction(indices, scale);
+            if (initial && leg_correction) {
+                left_foot = indices.at("Bip01 L Foot");
+                right_foot = indices.at("Bip01 R Foot");
+            }
+            blends = std::make_unique<BlendedPoses>(game, std::move(animations), animation, rig);
+            if (initial) set_live_pose(*initial);
+        }
+        if (blended && !inspect_all) pending->indices = std::move(indices);
+        else pending.reset();
+    }
+
+    bool live() const { return blends && blends->records.empty(); }
+
+    double duration() const { return blends ? blends->records.size() / 100.0 : animation.duration; }
+
+    void sample(double seconds, bool smooth_replay) {
+        if (live()) throw std::logic_error("Live poses have no playback timeline");
+        const auto next = blends ? blends->frame_at(seconds, smooth_replay) : locate(animation, current, seconds);
+        if (next.time == current.time) return;
+        if (blends) {
+            blends->sample(next, bones);
+        } else {
+            for (auto& bone : bones) {
+                if (current.time < 0 || current.first != next.first) {
+                    bone.start = current.time >= 0 && current.first + 1 == next.first
+                        ? bone.end : decode(bone.track.key(next.first));
+                    bone.end = decode(bone.track.key(next.first + 1));
+                }
+                bone.local = Sample::interpolate(bone.start, bone.end, next.fraction);
+            }
+        }
+        compose(next, blends ? std::span<const ReplayAnimation>(blends->records) : std::span<const ReplayAnimation>{});
+    }
+
+    void set_live_pose(const ReplayAnimation& frame) {
+        if (!live()) throw std::logic_error("Expected a live pose sampler");
+        blends->sample_live(frame, bones);
+        compose({}, {&frame, 1});
+    }
+
+    std::span<const media::Influence> influences(unsigned index) {
+        auto& point = helpers.at(index);
+        auto& bound = point.part.influences;
+        if (bound.empty())
+            bound = bind_influences(pending->skin, skin_part(pending->skin, point.name, true), pending->indices);
+        return bound;
+    }
+
+    // G 1008d9e8..1008da0d evaluates the info skin before leg correction.
+    // Only the scratch hierarchy changes; the displayed bones and skin stay valid.
+    RawPose sample_raw(const ReplayAnimation& animation) {
+        const auto keys = blends->local_keys(animation);
+        raw.resize(keys.size());
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto parent = bones[i].parent_index;
+            raw[i] = parent < 0 ? bone::root_frame(keys[i]) : bone::compose(raw[parent], keys[i]);
+        }
+        return {raw, float(scale), animation.flip_output_z};
+    }
+    void evaluate_helpers(std::span<const ReplayAnimation> frames, Sample next) {
+        for (auto& bone : bones) {
+            if (bone.parent_index < 0) {
+                bone.global = bone.local;
+                // G 1008d39c constructs rider frames with root suppression.
+                // BNI 1000341d zeros the global offset, not the stored key.
+                if (blends || suppress_root) bone.global.position = dvec3(0);
+            } else bone.global = bones[bone.parent_index].global.compose(bone.local);
+        }
+        if (leg_correction && !frames.empty()) leg_correction->apply(bones, frames, next.first, next.fraction);
+        left->evaluate(bones, scale);
+        right->evaluate(bones, scale);
+        triangle->evaluate(bones, scale);
+    }
+
+    void compose(const Sample& next, std::span<const ReplayAnimation> frames) {
+        current.time = -1; // A rejected attachment must not leave a valid cache key.
+        evaluate_helpers(frames, next);
+
+        // Direction reversal off. The player's offset is expressed in
+        // board axes, not bone units, and must not be scaled a second time.
+        const auto& l = left->positions.front();
+        const auto& r = right->positions.front();
+        const auto z = unit(l - r);
+        const auto y = unit(glm::cross(r - triangle->positions.front(), z));
+        const auto x = glm::cross(y, z);
+        const auto origin = (l + r) * 0.5 + x * offset.x + y * offset.y + z * offset.z;
+        attachment = {glm::dvec4(x, 0), glm::dvec4(y, 0), glm::dvec4(z, 0), glm::dvec4(origin, 1)};
+         flip_z = !frames.empty() && frames[next.replay_target()].flip_output_z;
+        current = next;
+        evaluated_levels = 0;
+    }
+
+    const BoundPart& evaluate(unsigned level) {
+        auto& part = levels.at(level);
+        const unsigned bit = 1u << level;
+        if (!(evaluated_levels & bit)) {
+            part.evaluate(bones, scale);
+            evaluated_levels |= bit;
+        }
+        return part;
+    }
+
+    RiderPose pose(std::optional<unsigned> level) {
+        std::span<const dvec3> positions;
+        if (level) positions = evaluate(*level).positions;
+        return {positions, attachment, flip_z};
+    }
+};
+
+PoseSampler::PoseSampler(const Installation& game, std::string_view player_config, std::string_view animation_file)
+    : data_(std::make_unique<Data>(game, player_config, animation_file, false)) {}
+PoseSampler::PoseSampler(const Installation& game, std::string_view player_config, std::vector<ReplayAnimation> animations) {
+    if (animations.empty()) throw std::runtime_error("Empty replay");
+    data_ = std::make_unique<Data>(game, player_config, std::string_view{}, false, std::move(animations));
+}
+PoseSampler::PoseSampler(const Installation& game, std::string_view player_config, ReplayAnimation initial)
+    : data_(std::make_unique<Data>(game, player_config, std::string_view{}, false,
+                                   std::vector<ReplayAnimation>{}, &initial)) {}
+PoseSampler::~PoseSampler() = default;
+double PoseSampler::duration() const { return data_->duration(); }
+void PoseSampler::suppress_root_motion() {
+    // Main_Menu 10032c5a requests the same BNI frame option as live riders.
+    data_->suppress_root = true;
+    data_->current.time = -1;
+}
+glm::dvec3 PoseSampler::board_offset() const { return data_->offset; }
+std::string_view PoseSampler::player_config() const { return data_->character; }
+const std::string& PoseSampler::shadow_file() const { return data_->shadow_file; }
+const Settings& PoseSampler::mesh_settings() const { return data_->mesh; }
+
+std::span<const RiderSkin> PoseSampler::skins() const { return data_->skins; }
+float PoseSampler::uniform_scale() const { return float(data_->scale); }
+
+RiderPose PoseSampler::sample(double seconds, std::optional<unsigned> level) {
+    data_->sample(seconds, true);
+    return data_->pose(level);
+}
+
+void PoseSampler::set_live_pose(const ReplayAnimation& animation) { data_->set_live_pose(animation); }
+
+RideLegPose PoseSampler::sample_feet(const ReplayAnimation& animation) {
+    auto& rig = *data_;
+    if (!rig.live() || !rig.leg_correction) throw std::runtime_error("Live rider needs two leg chains");
+    const auto pose = rig.sample_raw(animation);
+    return {pose.foot(rig.left_foot), pose.foot(rig.right_foot), pose.helper(rig.left->influences),
+            pose.helper(rig.right->influences), pose.helper(rig.triangle->influences)};
+}
+
+unsigned PoseSampler::info_point(std::string_view name) const {
+    // G 1007cdb0 indexes the rig's declaration list, not the SKN part table.
+    const auto& points = data_->helpers;
+    const auto it = std::ranges::find(points, name, &InfoPoint::name);
+    if (it == points.end()) throw std::runtime_error("Missing info skin point: " + std::string(name));
+    return static_cast<unsigned>(it - points.begin());
+}
+
+void PoseSampler::shadow_points(std::span<const unsigned> indices, std::span<glm::vec3> points,
+                                const ReplayAnimation& animation) const {
+    if (!data_->blends) throw std::logic_error("Shadow points require a rider animation");
+    if (indices.size() != points.size()) throw std::invalid_argument("Mismatched shadow point count");
+    if (indices.empty()) return;
+    const auto pose = data_->sample_raw(animation);
+    for (std::size_t i = 0; i < indices.size(); ++i)
+        points[i] = pose.helper(data_->influences(indices[i]));
+}
+
+const ReplayAnimation& PoseSampler::recorded_animation(std::size_t index) const {
+    if (!data_->blends || data_->live()) throw std::logic_error("Expected a recorded pose sampler");
+    return data_->blends->records.at(index);
+}
+
+HeadMarkers PoseSampler::head_markers(const ReplayAnimation& animation) {
+    if (!data_->blends) throw std::logic_error("Head markers require a rider animation");
+    if (!data_->head_bindings) {
+        HeadBindings bindings;
+        for (std::size_t i = 0; i < bindings.size(); ++i) bindings[i] = info_point(head_handles[i]);
+        data_->head_bindings = bindings;
+    }
+    const auto& parts = *data_->head_bindings;
+    const auto pose = data_->sample_raw(animation);
+    const auto marker = [&](unsigned index) { return pose.helper(data_->influences(index)); };
+    return {marker(parts[0]), marker(parts[1]), marker(parts[2]), marker(parts[3])};
+}
+
+HeadMarkers PoseSampler::recorded_head_markers(std::size_t index) {
+    return head_markers(recorded_animation(index));
+}
+
+BoardFrame PoseSampler::recorded_board(const Trajectory& recording, std::size_t index) {
+    // G 1008d741 -> 1008e240: the physics board uses the three uncorrected
+    // helpers, not the foot frame after display IK and temporal blending.
+    const auto& animation = recorded_animation(index);
+    const auto pose = data_->sample_raw(animation);
+    RideLegPose feet{};
+    feet.left_helper = pose.helper(data_->left->influences);
+    feet.right_helper = pose.helper(data_->right->influences);
+    feet.triangle = pose.helper(data_->triangle->influences);
+    const auto& point = recording.points[index];
+    const auto& rotation = recording.orientations[index];
+    RideBody body{};
+    body.position = {point.x, point.y, point.z};
+    for (int i = 0; i < 9; ++i) body.rotation[i] = rotation[i % 3][i / 3];
+    return board_frame(body, feet, data_->offset, animation.flip_output_z);
+}
+
+BoardGeometry PoseSampler::board_geometry(const surrender::Mesh& mesh, const Settings& triangle_config,
+                                          const BoardPlacement& placement, const ModelAxes& axes) const {
+    if (mesh.positions.empty() || mesh.triangles.empty()) throw std::runtime_error("Empty board mesh");
+    const auto scale = vector3(triangle_config, "scale", glm::vec3(.01f));
+    BoardGeometry board;
+    auto& vertices = board.vertices;
+    vertices.reserve(mesh.positions.size());
+    for (const auto& p : mesh.positions) vertices.emplace_back(axes.position(mesh, p, scale));
+
+    // SR imports only triangle corners. Unreferenced HX positions must
+    // affect neither the original center nor the final board dimensions.
+    glm::vec3 low(vertices[mesh.triangles.front()[0]]), high = low;
+    for (const auto& face : mesh.triangles) {
+        for (const auto index : face) {
+            const glm::vec3 p(vertices[index]);
+            low = glm::min(low, p);
+            high = glm::max(high, p);
+        }
+    }
+    auto shift = (low + high) * -.5f;
+    shift.y += placement.y_offset;
+
+    // HTL 100067d0, Rot_ZYX. The matrix stores floats; cos(y) and a
+    // reused product are rounded before completing the second row.
+    const double x = placement.rotation.x, y = placement.rotation.y, z = placement.rotation.z;
+    const double cx = std::cos(x), sx = std::sin(x);
+    const double cy = float(std::cos(y)), sy = std::sin(y);
+    const double cz = std::cos(z), sz = std::sin(z);
+    const glm::vec3 row_x(cz * cy, sy * sx * cz - sz * cx, sy * cx * cz + sz * sx);
+    const glm::vec3 row_y(sz * cy, sy * sx * sz + cz * cx, float(sy * cx) * sz - cz * sx);
+    const glm::vec3 row_z(-sy, cy * sx, cy * cx);
+    const glm::vec3 player_scale(data_->board_scale * data_->scale);
+    for (auto& v : vertices) {
+        // SR 10048b40, 10048a00, 10048910 store the result of each pass.
+        const dvec3 p(glm::vec3(v) + shift);
+        const glm::vec3 rotated(row_x.x * p.x + row_x.y * p.y + row_x.z * p.z,
+                                row_y.z * p.z + row_y.x * p.x + row_y.y * p.y,
+                                row_z.x * p.x + row_z.y * p.y + row_z.z * p.z);
+        v = rotated * player_scale;
+    }
+
+    // G 1007bea1..1007bf77 constructs ±max corners, not half-ranges.
+    high = glm::vec3(vertices[mesh.triangles.front()[0]]);
+    for (const auto& face : mesh.triangles)
+        for (const auto index : face) high = glm::max(high, glm::vec3(vertices[index]));
+    board.half_extent = {high.x, high.z};
+    return board;
+}
+
+void BoardGeometry::turn_for_goofy() {
+    // G 100887b0 -> HTL 10006170 -> SR 10048a00. Rotate the graphics
+    // once after measuring the deck, not when a trick changes stance.
+    constexpr double angle = std::numbers::pi_v<float>;
+    const double sine = float(std::sin(angle));
+    const double cosine = float(std::cos(angle));
+    for (auto& p : vertices) {
+        const double x = p.x;
+        p.x = float(cosine * x + sine * p.z);
+        p.z = float(-sine * x + cosine * p.z);
+    }
+}
+
+glm::vec2 PoseSampler::board_half_extent(const Installation& game, const BoardConfig& board) const {
+    const BoardAsset asset(game, board);
+    return board_geometry(asset.mesh(), asset.triangle, board.placement, ModelAxes(game)).half_extent;
+}
+
+glm::mat4 PoseSampler::live_board() const {
+    if (!data_->live()) throw std::logic_error("Expected a live pose sampler");
+    auto attachment = glm::mat4(data_->attachment);
+    if (data_->flip_z) attachment = reversed_attachment(attachment, float(data_->offset.z));
+    return skeleton_to_recording(data_->flip_z) * attachment;
+}
+
+RiderPose PoseSampler::live_pose(std::optional<unsigned> level) {
+    if (!data_->live()) throw std::logic_error("Expected a live pose sampler");
+    return data_->pose(level);
+}
+
+nlohmann::json inspect_pose(const Installation& game, std::string_view character_config,
+                            std::string_view animation_file, double seconds) {
+    if (!std::isfinite(seconds)) throw std::runtime_error("Pose time must be finite");
+    PoseSampler::Data pose(game, character_config, animation_file, true);
+    pose.sample(seconds, false);
+    json result = {{"player_config", pose.character}, {"animation_file", pose.clip}, {"hierarchy", pose.skeleton},
+                   {"space", "scaled_skeleton"}, {"uniform_scale", pose.scale},
+                   {"duration", pose.duration()}, {"requested_seconds", seconds}, {"seconds", pose.current.time},
+                   {"bone_count", pose.bones.size()}};
+    if (pose.blends) {
+        result["sample"] = pose.current.first;
+        result["recorded_animation"] = describe_replay_animation(pose.blends->records[pose.current.first]);
+        result["leg_correction"] = pose.leg_correction.has_value();
+         result["corrections_applied"] = pose.leg_correction.has_value();
+    } else {
+        result["keys_per_bone"] = pose.animation.keys_per_bone;
+        result["first_key"] = pose.current.first;
+        result["fraction"] = pose.current.fraction;
+    }
+    for (const auto& bone : pose.bones) {
+        result["bones"].push_back({{"name", bone.track.name}, {"parent", bone.parent}, {"root", bone.parent_index < 0},
+                                   {"local", bone.local.describe(pose.scale)}, {"global", bone.global.describe(pose.scale)}});
+    }
+    for (unsigned i = 0; i < pose.skins.size(); ++i)
+        result["lods"].push_back(describe_skin(pose.skins[i], pose.evaluate(i)));
+    const auto& m = pose.attachment;
+    auto& board = result["board"];
+    board = {{"info_skin", pose.info_skin}, {"origin", xyz(dvec3(m[3]))},
+             {"basis_columns", {xyz(dvec3(m[0])), xyz(dvec3(m[1])), xyz(dvec3(m[2]))}},
+             {"offset", xyz(pose.offset)}, {"scale", xyz(pose.board_scale)}, {"reverse_direction", false}};
+    for (auto& [name, point] : pose.helpers) {
+        if (&point != pose.left && &point != pose.right && &point != pose.triangle)
+            point.evaluate(pose.bones, pose.scale);
+        board["helpers"][name] = xyz(point.positions.front());
+    }
+    return result;
+}
+} // namespace boarder

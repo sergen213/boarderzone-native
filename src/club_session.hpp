@@ -1,0 +1,29 @@
+#pragma once
+#include "player_profiles.hpp"
+
+namespace boarder {
+struct NewPlayer;
+
+// An open club always refers to the displayed generation. On return from
+// a child process, read its published snapshot before offering another ride.
+class ClubSession {
+public:
+    ClubSession(const Installation& game, const fs::path& root, const PlayerProfiles& profiles,
+                fs::path folder, Discipline discipline);
+    const Championship& player() const { return player_; }
+    Discipline discipline() const { return discipline_; }
+    void refresh();
+    void equip(const NewPlayer& selection);
+    void skip_qualification();
+    void save();
+    QStringList arguments(QString action) const;
+private:
+    const Installation& game_;
+    const fs::path& root_;
+    const PlayerProfiles& profiles_;
+    fs::path folder_;
+    Discipline discipline_;
+    bool goofy_;
+    Championship player_;
+};
+} // namespace boarder
