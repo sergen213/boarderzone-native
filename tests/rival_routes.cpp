@@ -32,7 +32,7 @@ struct Fixture {
 };
 
 void handicap() {
-    RivalHandicap field(20, 13);
+    FieldHandicap field(20, 13);
     const glm::vec3 goal{0, 0, 0};
     field.measure({1000, 0, 0}, goal);
     const double tied = field.measure({0, 0, 1000}, goal);
@@ -50,7 +50,7 @@ void handicap() {
     // The manager starts its nearest search at ten million, not infinity.
     // Two equally distant riders beyond that limit still receive a speed.
     // Custom slowdown can exceed the base speed; the result isn't clamped.
-    RivalHandicap distant(17, 50);
+    FieldHandicap distant(17, 50);
     distant.measure({10'000'030, 0, 0}, goal);
     const double far = distant.measure({0, 0, 10'000'030}, goal);
     if (distant.speed(far, 100) != -8.16803551f)

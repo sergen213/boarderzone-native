@@ -215,6 +215,11 @@ void synthetic() {
     const auto low = surface.sample(7.25, 7.5);
     check(low.column == 14 && low.row == 8 && low.packed_word() == 0x0100718e,
           "Nearest-even index or row-major tile addressing is wrong");
+    // Bytes 142 and 113 expose both rounding boundaries: store each
+    // scaled weight as a float, but keep the two-factor sum in the register.
+    check(low.blended.friction_factor == 2.3294119238853455 &&
+          low.blended.direction_friction_factor == 5.215686619281769,
+          "Rider grip did not use the cached material weights");
     // The i² + 3j spline adds variance 1/3. Its four float row stores
     // are 10.223958969116211 + 3k, before the final Z blend and scaling.
     const double i = 7.25 / 2 - 1;

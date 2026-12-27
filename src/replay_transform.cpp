@@ -13,19 +13,6 @@ double cursor(std::size_t count, double sample) {
     return replay_display_tick(std::clamp(sample, 0.0, double(count - 1)));
 }
 
-glm::vec3 interpolate_position(std::span<const TrackPoint> points, std::size_t index, float fraction) {
-    const auto& start = points[index];
-    if (fraction == 0) return {start.x, start.y, start.z};
-    const auto& end = points[index + 1];
-    // G 1008de05 stores the complementary weight as float. HTL 100058a0
-    // keeps both products on the x87 stack until after their sum.
-    const float remaining = 1.f - fraction;
-    const auto blend = [=](float from, float to) {
-        return float(double(to) * fraction + double(from) * remaining);
-    };
-    return {blend(start.x, end.x), blend(start.y, end.y), blend(start.z, end.z)};
-}
-
 glm::mat3 interpolate_orientation(const glm::mat3& start, const glm::mat3& end, float fraction) {
     // G 1009f0ea..1009f129 stores both scaled matrices before adding them,
     // then runs the same row correction as live physics, not a true square root.
@@ -34,6 +21,19 @@ glm::mat3 interpolate_orientation(const glm::mat3& start, const glm::mat3& end, 
     return glm::transpose(rows);
 }
 } // namespace
+
+glm::vec3 interpolate_position(std::span<const TrackPoint> points, std::size_t index, float fraction) {
+    const auto& start = points[index];
+    if (fraction == 0) return {start.x, start.y, start.z};
+    const auto& end = points[index + 1];
+    // G 1008de05 and 1009ef91 store the complementary weight as float.
+    // HTL 100058a0 keeps both products on the x87 stack until after their sum.
+    const float remaining = 1.f - fraction;
+    const auto blend = [=](float from, float to) {
+        return float(double(to) * fraction + double(from) * remaining);
+    };
+    return {blend(start.x, end.x), blend(start.y, end.y), blend(start.z, end.z)};
+}
 
 glm::vec3 position_at(std::span<const TrackPoint> points, double sample) {
     const auto at = cursor(points.size(), sample);

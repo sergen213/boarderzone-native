@@ -100,9 +100,10 @@ private:
              std::string_view board, const RideSpawn& spawn, unsigned slot, bool goofy = false);
     void line_up(const RideSpawn& spawn, unsigned slot);
     glm::vec3 finish_point() const;
+    glm::vec3 geometry_position() const;
     RivalFrame snapshot() const;
     nlohmann::json race_status() const;
-    void set_rival_reference_speed(float speed);
+    void set_reference_speed(float speed);
     std::uint32_t& simulation_seed();
     void drive(const RivalCommand& command, std::uint32_t& seed);
     void end_unfinished_race();

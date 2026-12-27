@@ -12,24 +12,32 @@
 #include <stdexcept>
 
 namespace boarder {
-double RivalHandicap::measure(glm::vec3 position, glm::vec3 goal) {
+double FieldHandicap::goal_distance(glm::vec3 position, glm::vec3 goal) {
     const auto d = glm::dvec3(goal) - glm::dvec3(position);
-    // G 1009498d..a5 rounds the sum, but not the root before subtraction.
+    // G 100948ad..c5, 1009498d..a5 round the sum, not the root.
     const float squared = float(d.y * d.y + d.z * d.z + d.x * d.x);
-    const double distance = std::sqrt(double(squared));
+    return std::sqrt(double(squared));
+}
+
+void FieldHandicap::include(double distance) {
     nearest_ = std::min(nearest_, float(distance));
     farthest_ = std::max(farthest_, float(distance));
+}
+
+double FieldHandicap::measure(glm::vec3 position, glm::vec3 goal) {
+    const double distance = goal_distance(position, goal);
+    include(distance);
     return distance;
 }
 
-std::optional<float> RivalHandicap::speed(double distance, float route_bucket) const {
-    // G 10094914..ce skips the write on a tie. The 60 m cap is literal.
+std::optional<float> FieldHandicap::speed(double distance, std::optional<float> route_bucket) const {
+    // G 10094833..ee and 10094914..ce skip ties. The 60 m cap is literal.
     if (farthest_ <= nearest_) return std::nullopt;
     const float gap = float(std::min(distance - nearest_, 60.) * (1.f / 60));
     // US 1012a2e0 / EU 1012a240 also copy reference_speed_factor (+8c).
     // Native tuning already keeps that factor independent of board and speed.
-    const double penalty = route_bucket * double(.01f) * max_slowdown_ai_ * (1. - gap);
-    return float(reference_speed_ - penalty);
+    const double maximum = route_bucket ? *route_bucket * double(.01f) * max_slowdown_ : max_slowdown_;
+    return float(reference_speed_ - maximum * (1. - gap));
 }
 
 void post_race_clocks(std::span<RaceResult> grid) {
@@ -245,7 +253,7 @@ void RaceField::end_round(End how) {
 void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& observe) {
     std::array<RivalFrame, 6> snapshots;
     std::array<double, 6> distances;
-    RivalHandicap handicap(reference_speed_, max_slowdown_ai_);
+    FieldHandicap handicap(reference_speed_, max_slowdown_ai_);
     for (std::size_t i = 0; i < size(); ++i) {
         snapshots[i] = rider(i).snapshot();
         distances[i] = handicap.measure(snapshots[i].position, goal_);
@@ -264,7 +272,7 @@ void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& obser
         // G 1009482d skips the local +24 list for Race_Controller.
         // Only rivals (+2c) receive the adjustment before steering.
         if (const auto speed = handicap.speed(distances[cpu.lane], cpu.route.bucket))
-            cpu.ride->set_rival_reference_speed(*speed);
+            cpu.ride->set_reference_speed(*speed);
         // The finish signal stops the clock, not the actor or its list entry.
         std::size_t count = 1;
         for (std::size_t j = opponents_.size(); j-- > 0;) {

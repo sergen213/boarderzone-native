@@ -23,9 +23,12 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::logic_error(message);
 }
 
-void rejects(auto action, const char* message) {
+void rejects(auto action, const char* message, std::string_view diagnostic = {}) {
     try { action(); }
-    catch (const std::runtime_error&) { return; }
+    catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).contains(diagnostic), message);
+        return;
+    }
     throw std::logic_error(message);
 }
 
@@ -97,7 +100,12 @@ void round_trip(const fs::path& folder) {
     std::array<char, 109> tail;
     input.seekg(start + 4 * 109);
     input.read(tail.data(), tail.size());
-    require(input && tail == std::array<char, 109>{}, "Surplus slot contains stale sample data");
+    std::array<char, 109> unused{};
+    for (const auto offset : {56, 72, 88}) {
+        unused[offset + 2] = static_cast<char>(0x80);
+        unused[offset + 3] = 0x3f;
+    }
+    require(input && tail == unused, "Spare slot lost its identity basis or leaked stale sample data");
     input.close();
 
     // Playback must end on the recorded landing even without the writer's extra slot.
@@ -160,6 +168,42 @@ void unnamed_rider(const fs::path& file) {
             "Empty rider name shifted the markers or adjacent poses");
 }
 
+void replay_headers(const fs::path& file) {
+    RideReplay replay;
+    LiveFrame frame;
+    frame.tick = 1;
+    frame.position.x = 7;
+    replay.append(frame, pose, -.375f);
+    replay.save(file, "Rider", std::array{0u});
+
+    auto replace_header = [&](std::uint32_t version, std::uint32_t count, std::uint32_t width) {
+        std::fstream output(file, std::ios::in | std::ios::out | std::ios::binary);
+        const std::array header{version, 1u, count, width, 1u, 4u};
+        output.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+        output.write("A\0B\0\0\0", 6);
+        require(bool(output), "Could not change replay header");
+    };
+    replace_header(5, 3, 2);
+    const auto wide = read_replay_motion(file, true);
+    require(wide.rider.empty() && wide.markers == std::vector{0u} &&
+            wide.points.at(0).x == 7 && wide.cant_angles.at(0) == -.375f,
+            "Non-byte rider name was decoded or shifted the marker and sample fields");
+    replace_header(5, 6, 1);
+    rejects([&] { read_replay_motion(file); }, "Accepted an embedded NUL in a byte name");
+    replace_header(5, 3, 0);
+    rejects([&] { read_replay_motion(file); }, "Accepted a zero rider element width");
+    replace_header(5, 0x80000003u, 2);
+    rejects([&] { read_replay_motion(file); }, "Wrapped the rider field size");
+    replace_header(6, 3, 2);
+    rejects([&] { read_replay_motion(file); }, "Played samples from an unknown future version");
+    for (const auto version : {0u, 1u, 2u, 3u, 4u}) {
+        replace_header(version, 3, 2);
+        fs::resize_file(file, 8);
+        rejects([&] { read_replay_motion(file); }, "Did not diagnose a retired replay format",
+                "no longer supported");
+    }
+}
+
 void invalid(const fs::path& file) {
     RideReplay replay;
     LiveFrame frame;
@@ -196,6 +240,7 @@ int main() try {
     const Fixture fixture;
     round_trip(fixture.folder);
     unnamed_rider(fixture.folder / "unnamed.dat");
+    replay_headers(fixture.folder / "header.dat");
     invalid(fixture.folder / "invalid.dat");
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

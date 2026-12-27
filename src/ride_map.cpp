@@ -1,4 +1,5 @@
 #include "ride_map.hpp"
+#include "replay_transform.hpp"
 #include "ride_forces.hpp"
 #include "trajectory.hpp"
 #include "world_config.hpp"
@@ -9,23 +10,25 @@
 
 namespace boarder {
 std::size_t RideMap::Rider::ghost_end(std::span<const TrackPoint> points) {
-    // G 1009ebe4..1009ec26. The cursor rolls back on the first all-zero
-    // position as well as at the last record. Do not truncate the DAT.
-    const auto last = points.size() - 1;
-    for (std::size_t i = 0; i < last; ++i) {
-        const auto& p = points[i];
-        if (p.x == 0 && p.y == 0 && p.z == 0) return i;
+    // At unit speed with the reference nearest-even mode, G 1009ebb8
+    // converts tick - .5 to 0, 0, 2, 2, ... . Only those segment starts
+    // undergo the zero-position test. The first advance after seek is tick 1.
+    std::size_t index = 0;
+    for (; index < points.size() - 1; index += 2) {
+        const auto& p = points[index];
+        if (p.x == 0 && p.y == 0 && p.z == 0) break;
     }
-    return last;
+    return index == 0 ? 1 : index;
 }
 
 RideMap::Rider RideMap::Rider::ghost(unsigned slot, std::span<const TrackPoint> points,
                                    std::size_t sample, std::size_t end) {
-    // G 1009ec88..1009ecea: a secondary ghost holds the last segment,
-    // even for an early end. The next point still supplies its heading.
-    const auto index = sample < end ? sample : points.size() == 1 ? 0 : points.size() - 2;
-    const auto& here = points[index];
-    return {slot, {here.x, here.y, here.z}, replay_velocity(points, index)};
+    // G 1009ec2c..1009ecea: a secondary ghost rolls back one tick,
+    // then switches only the segment index to N-2. The map gets the
+    // segment's velocity but the interpolated position (10087fde, 100880a0).
+    const auto tick = std::min(sample, end - 1);
+    const auto index = sample < end ? sample - sample % 2 : points.size() == 1 ? 0 : points.size() - 2;
+    return {slot, interpolate_position(points, index, float(tick) - float(index)), replay_velocity(points, index)};
 }
 
 RideMap::Layout RideMap::Layout::make(glm::vec2 samples, float spacing, glm::vec2 anchor,

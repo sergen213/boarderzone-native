@@ -28,6 +28,9 @@ private:
     std::array<std::unique_ptr<LiveRide>, max_race_players> remote_;
     std::vector<RemoteRider> snapshots_;
     std::vector<LiveCamera> observers_;
+    glm::vec3 goal_;
+    float reference_speed_, max_slowdown_;
+    void apply_handicaps();
     unsigned tick_ = 0, disconnected_ = 0, active_;
     unsigned lane_mask() const { return (1u << size()) - 1; }
     bool ahead(unsigned lane, unsigned other) const;

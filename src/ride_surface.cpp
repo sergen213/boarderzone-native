@@ -169,6 +169,8 @@ RideSurfaceSample RideSurface::sample(double x, double z) const {
     // encode unrelated bytes: neither infer a complement nor renormalize.
     const auto& a = material(tile.first).factors;
     const auto& b = material(tile.second).factors;
+    // The rider caches both weights as floats at 100983f9 and 10098404.
+    // The separate position queries at 100b8e50/100b8f00 omit these stores.
     const float first = tile.first_weight * (1.f / 255.f);
     const float second = tile.second_weight * (1.f / 255.f);
     const auto blend = [&](double RideFactors::*field) {

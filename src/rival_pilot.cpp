@@ -11,7 +11,11 @@ namespace boarder {
 namespace {
 glm::dvec3 xz(const TrackPoint& point) { return {point.x, 0, point.z}; }
 glm::dvec3 xz(glm::vec3 point) { return {point.x, 0, point.z}; }
-double squared(glm::dvec3 v) { return glm::dot(v, v); }
+double squared(glm::dvec3 v) {
+    // HTL 100054a0: add Z and Y before X. At the observer range
+    // boundaries this can change which float the pilot stores.
+    return (v.z * v.z + v.y * v.y) + v.x * v.x;
+}
 
 bool visible_rival(const RecoveryView& view, glm::vec3 rider, float distance_sq) {
     // G 10129f38..62: independent of the shorter contact and recovery ranges.
@@ -86,12 +90,14 @@ void RivalPilot::recover(const HeightField& terrain, glm::vec3 position) {
     }
     if (nearest == points.size()) throw std::runtime_error("No AI route point within recovery range");
     // G 1012c411..441, c514: advance even when too close to the end to warp.
+    // The loader appends no sentinel. Bound both scans by the actual records.
     cursor_ = std::max(cursor_, nearest) + 1;
     while (cursor_ < points.size() && path_.tags[cursor_] == 3) ++cursor_;
     if (cursor_ >= points.size() || nearest + 4 > points.size()) return;
     const auto& point = points[cursor_];
     // G 1012c641..68c: aim from the spawn, but search from nearest + 2,
-    // even when that point lies behind the new cursor.
+    // even when that point lies behind the new cursor. HTL 10005cd0 tests
+    // exact equality; a short nonzero heading still goes to start_body.
     for (std::size_t i = nearest + 2; i < points.size(); ++i) {
         if (points[i].x == point.x && points[i].z == point.z) continue;
         const auto direction = xz(points[i]) - xz(point);
@@ -160,7 +166,9 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
     command_.teleport.reset();
     command_.brake = 0;
     // G 10129efc..9ff3 reads the *previous* steering decision before
-    // dispatching input. Always keep solids within 5 m, or 80 m in view.
+    // dispatching input. Only the AI-only heuristic viewer (10125382 /
+    // EU 101252e2) bypasses this policy. Races keep solids within 5 m,
+    // or 80 m in view.
     const float distance_sq = float(squared(glm::dvec3(rider.position) - glm::dvec3(view.eye)));
     const bool visible = visible_rival(view, rider.position, distance_sq);
     command_.simplify = simplify_next_ && distance_sq >= 25 && (distance_sq >= 6400 || !visible);

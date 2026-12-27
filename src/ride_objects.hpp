@@ -24,7 +24,11 @@ struct RideObject {
     std::size_t placement = 0; // one-based Object_Data record, zero for unplaced bodies
     // Indexed subsets of triangles, in collision order. Unindexed bodies use one block.
     std::span<const RideFaceBlock> blocks{};
+    // Course bodies carry the box used for octant membership. A bare span
+    // without boxes is already in query order.
+    std::optional<SceneryBounds> spatial_bounds{};
     glm::vec3 world_point(glm::vec3 point) const;
+    void index_live_mesh(std::span<const glm::vec3> vertices);
 };
 
 struct RideLegPose;
@@ -43,8 +47,8 @@ bool inside_ride_object(const RideBody& body, const RideHull& shape, std::span<c
 bool separate_ride_objects(RideBody& body, glm::vec3& previous_position, const RideHull& shape,
                            std::span<const RideObject> objects, const HeightField& terrain);
 
-// G 1009bef0 / 1009cc30. Pass eligible objects in query order, with the
-// post-integration body. The fourth (upper-body) slot is always absent here.
+// G 1009bef0 / 1009cc30. Use the post-integration body. The fourth
+// (upper-body) slot is always absent here.
 std::array<SceneryContact, 4> ride_object_contacts(const RideBody& body, const BoardProbeHeights& heights,
                                                   std::span<const RideObject> objects);
 

@@ -406,6 +406,8 @@ glm::vec3 LiveRide::finish_point() const {
     return glm::vec3(std::ranges::find_last(data_->gates, 3u, &CourseGate::stage).front().center);
 }
 
+glm::vec3 LiveRide::geometry_position() const { return data_->geometry_position(); }
+
 RivalFrame LiveRide::snapshot() const {
     const auto& f = frame();
     // G 10084de9..4e09 at t=1 returns the previous physics orientation,
@@ -566,7 +568,7 @@ void LiveRide::end_unfinished_race() {
     data_->publish_timer();
 }
 
-void LiveRide::set_rival_reference_speed(float speed) {
+void LiveRide::set_reference_speed(float speed) {
     data_->settings.impulse.reference_speed = speed;
 }
 

@@ -42,13 +42,13 @@ void ghost_markers() {
     const boarder::TrackPoint path[] = {{10, 20, 30}, {20, 50, 30}, {20, 40, 20}, {15, 10, 20}};
     const auto end = RideMap::Rider::ghost_end(path);
     const auto before = map.marker(RideMap::Rider::ghost(3, path, 1, end));
-    check(near(before.center, {-344, -156}) && near(before.down, {0, -32}),
-          "Ghost reached its final segment too early");
-    for (unsigned sample : {2u, 3u, 4u, 10000u}) {
+    check(near(before.center, {-344, -156}) && near(before.down, {-32, 0}),
+          "Odd tick should reach the next point without changing segment heading");
+    for (unsigned sample : {3u, 4u, 10000u}) {
         const auto ghost = RideMap::Rider::ghost(3, path, sample, end);
         const auto marker = map.marker(ghost);
-        check(ghost.slot == 3 && near(marker.center, {-344, -136}) && near(marker.down, {32, 0}),
-              "Ghost lost its slot, position or heading at the end of the recording");
+        check(ghost.slot == 3 && near(marker.center, {-354, -136}) && near(marker.down, {32, 0}),
+              "Ghost lost its slot, endpoint or heading at the end of the recording");
     }
 
     // A single-sample DAT has no segment. Even coincident markers retain
@@ -59,14 +59,20 @@ void ghost_markers() {
     check(near(single.center, moving.center) && near(single.down, {0, 32}),
           "Stationary ghost displaced or inherited another marker's heading");
 
-    const boarder::TrackPoint early[] = {{0, .001f, 0}, {0, -0.f, 0}, {9, 1, 2}, {20, 40, 20}, {15, 10, 20}};
+    const boarder::TrackPoint early[] = {{0, .001f, 0}, {0, 0, 0}, {0, -0.f, 0}, {20, 40, 20}, {15, 10, 20}};
     const auto stop = RideMap::Rider::ghost_end(early);
-    check(RideMap::Rider::ghost(3, early, 0, stop).position.y == .001f, "Nonzero height ended the ghost");
-    for (unsigned sample : {1u, 2u}) {
-        const auto marker = map.marker(RideMap::Rider::ghost(3, early, sample, stop));
-        check(near(marker.center, moving.center) && near(marker.down, moving.down),
-              "Zero position did not hold the secondary ghost on its final segment");
+    check(RideMap::Rider::ghost(3, early, 1, stop).position == glm::vec3(0),
+          "Nonzero height or a zero destination ended the ghost before its next segment");
+    for (unsigned sample : {2u, 3u, 10000u}) {
+        // Roll back to tick 1 but select segment 3: t = -2, not zero.
+        const auto ghost = RideMap::Rider::ghost(3, early, sample, stop);
+        check(ghost.position == glm::vec3(30, 100, 20) && near(map.marker(ghost).down, moving.down),
+              "Early end discarded the rolled-back clock or the final segment heading");
     }
+    const boarder::TrackPoint odd[] = {{1, 1, 1}, {0, 0, 0}, {9, 1, 2}, {20, 40, 20}, {15, 10, 20}};
+    const auto held = RideMap::Rider::ghost(3, odd, 10, RideMap::Rider::ghost_end(odd));
+    check(held.position == glm::vec3(20, 40, 20) && near(map.marker(held).down, moving.down),
+          "A zero at an odd index ended playback or an even last index was consumed");
 }
 
 void fit() {

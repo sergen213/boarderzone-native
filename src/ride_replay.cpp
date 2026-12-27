@@ -82,11 +82,17 @@ void RideReplay::save(const std::filesystem::path& file, std::string_view rider,
 
     // G 1009ff62..100a0019 writes element counts and widths, including the
     // name terminator. The inclusive loop at 100a0038..100a0096 emits one
-    // extra slot that the N-iteration loader (1009fcb1) never reads. Zero it
-    // rather than exposing unused storage or inventing another pose.
+    // extra slot that the N-iteration loader (1009fcb1) never reads.
     const Header header{5, std::uint32_t(size()), std::uint32_t(rider.size() + 1), 1,
                         std::uint32_t(markers.size()), 4};
-    constexpr Sample tail{};
+    // G 1009e324..1009e36a fills the first 6000 slots with the invalid
+    // sample from 1009f4b0 (identity basis). Never expose old samples,
+    // uninitialized padding or spare storage after the buffer grows.
+    Sample tail{};
+    if (size() < 6000) {
+        constexpr float one = 1;
+        for (const auto offset : {56, 72, 88}) std::memcpy(tail.data() + offset, &one, sizeof(one));
+    }
     std::ofstream output(file, std::ios::binary | std::ios::noreplace);
     if (!output) throw std::runtime_error("Cannot create new ride replay: " + file.string());
     output.write(reinterpret_cast<const char*>(header.data()), sizeof(header));

@@ -1,4 +1,6 @@
 #include "network_field.hpp"
+#include "race_field.hpp"
+#include "rider_config.hpp"
 #include "start_body.hpp"
 #include "rival_pilot.hpp"
 #include "trajectory.hpp"
@@ -16,6 +18,10 @@ NetworkField::NetworkField(const Installation& game, const LobbyState& lobby, Li
         throw std::runtime_error("Invalid network race grid or time limit");
     if (course_mode(lobby.rules.course) != CourseMode::Downhill)
         throw std::runtime_error("Network races require a downhill course");
+
+    goal_ = local_.finish_point();
+    reference_speed_ = rider_reference_speed(read_settings(game.require("data/characters/plrgencnf.txt")));
+    max_slowdown_ = number(read_settings(game.require("data/characters/handicap_cnf.txt")), "max_slowdown_human", 5);
 
     // Mode 8 assigns marker indices but does not stagger individual countdowns.
     const auto starts = read_race_spawns(game, lobby.rules.course, size(), RaceGrid::Network);
@@ -54,6 +60,30 @@ void NetworkField::restart() {
     active_ = lane_mask();
 }
 
+void NetworkField::apply_handicaps() {
+    // G 1009482d skips the local speed write only for Race_Controller.
+    // Multiplayer_Controller is a sibling. Each peer sees its own rider
+    // and the other riders' previous predictions, before packet delivery.
+    std::array<double, max_race_players> predicted;
+    unsigned visible = 0;
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        const auto& remote = snapshots_[lane];
+        if (disconnected(lane) || !remote.ready()) continue;
+        predicted[lane] = FieldHandicap::goal_distance(remote.body().position, goal_);
+        visible |= 1u << lane;
+    }
+    for (unsigned lane = 0; lane < size(); ++lane) {
+        const unsigned others = visible & ~(1u << lane);
+        if (!(active_ & (1u << lane)) || !others) continue;
+        auto& ride = rider(lane);
+        FieldHandicap field(reference_speed_, max_slowdown_);
+        const double distance = field.measure(ride.geometry_position(), goal_);
+        for (unsigned remaining = others; remaining; remaining &= remaining - 1)
+            field.include(predicted[std::countr_zero(remaining)]);
+        if (const auto speed = field.speed(distance)) ride.set_reference_speed(*speed);
+    }
+}
+
 void NetworkField::step(const FieldTick& input) {
     if (input.tick != tick_) throw std::runtime_error("Network race tick out of sequence");
     if ((input.disconnected & ~lane_mask()) || (input.disconnected & disconnected_) != disconnected_)
@@ -63,6 +93,7 @@ void NetworkField::step(const FieldTick& input) {
     disconnected_ = input.disconnected;
     active_ &= ~disconnected_;
     const bool leading = (lane_mask() & ~disconnected_ & ~(1u << lobby_.local_lane)) && rank() == 1;
+    apply_handicaps();
     // G 10121a49 consumes deliveries before movement. G 10121c45 sends
     // after movement on ticks 0, 7, 14, ... . Native transport fixes delivery
     // to the following tick on every peer, independent of real packet timing.

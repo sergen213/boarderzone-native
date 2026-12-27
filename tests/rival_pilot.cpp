@@ -1,5 +1,6 @@
 #include "rival_pilot.hpp"
 #include "ride_surface.hpp"
+#include "start_body.hpp"
 
 #include <array>
 #include <cmath>
@@ -240,6 +241,17 @@ void collision_range(const Installation& game) {
     run.frame.state = 2;
     const auto edge = run.tick(distant);
     check(edge.simplify && !edge.pose_hidden, "Contact range at 80 m changed the visible pose cadence");
+
+    // Z² + Y² rounds up before adding X², putting the stored norm exactly
+    // at 6400. Adding X² and Y² first would put it one float below.
+    Run rounded(game);
+    const RecoveryView offset{{17 * 0x1p-35f, 0, 0x1p-19f}};
+    rounded.frame.position = {0x1p-7f, 31 * 0x1p-24f, 80};
+    rounded.tick(offset);
+    check(rounded.tick(offset).simplify, "Observer range lost the Z-first squared-distance sum");
+    rounded.frame.position.y = 29 * 0x1p-24f;
+    check(!rounded.tick(offset).simplify, "Observer range rounded a nearby rider out to 80 m");
+
     run.frame.state = 1;
     check(!run.tick(distant).simplify, "State 2 did not restore contacts on the next tick");
     check(!run.tick({{10, 0, -63.9f}}).simplify, "Nearby visible rider passed through scenery");
@@ -334,6 +346,28 @@ void recovery(const Installation& game) {
     const auto distinct = stall(close, 16, {10, 0, 56});
     check(distinct && distinct->direction == glm::vec3(1.f / 2048, 0, 0),
           "Recovery must skip exact duplicates but retain sub-millimeter headings");
+    const auto rotation = start_rotation({0, 1, 0}, distinct->direction);
+    check(near(rotation[2], 1) && near(rotation[8], 0), "Short warp heading lost its forward axis at launch");
+
+    // No padding follows the last route record. Neither exhausted scan
+    // may start the cooldown or pass a zero heading to the physics reset.
+    Run blocked(game);
+    auto& tags = blocked.path.track.tags;
+    for (std::size_t i = 17; i < tags.size(); ++i) tags[i] = 3;
+    check(!stall(blocked, 16, {10, 0, 56}) && blocked.pilot.can_collide(),
+          "Recovered beyond a trailing run of blocked points");
+
+    Run repeated(game);
+    auto& points = repeated.path.track.points;
+    for (std::size_t i = 17; i < points.size(); ++i) points[i] = {0, 0, 60};
+    points.back().x = -0.f;
+    check(!stall(repeated, 16, {10, 0, 56}) && repeated.pilot.can_collide(),
+          "Duplicate route tail supplied a zero warp direction");
+    repeated.restart();
+    points.back().x = 1;
+    const auto tail = stall(repeated, 16, {10, 0, 56});
+    check(tail && tail->direction == glm::vec3(1, 0, 0) && !repeated.pilot.can_collide(),
+          "Recovery ignored the only distinct heading at the end of the route");
 
     Run midpoint(game);
     // Points 16 and 17 are both 4 + 25/2^26 squared meters away. The

@@ -33,7 +33,7 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     auto require = [&](bool condition, const char* message) {
         if (!condition) throw std::runtime_error(file.string() + ": " + message);
     };
-    require(length >= 16 && length <= 16 * 1024 * 1024, "invalid trajectory length");
+    require(length >= 8 && length <= 16 * 1024 * 1024, "invalid trajectory length");
     std::vector<char> bytes(length);
     std::ifstream input(file, std::ios::binary);
     require(bool(input.read(bytes.data(), length)), "truncated trajectory");
@@ -49,9 +49,8 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     };
     Trajectory result;
     if (options.animations) options.animations->clear();
-    if (word(0) == 1) {
-        require(!options.pose && !options.validate_motion && !options.animations_only,
-                "an AI path does not contain replay poses");
+    const auto version = word(0);
+    if (version == 1 && !options.pose && !options.validate_motion && !options.animations_only) {
         require(length % 16 == 0, "incomplete AI path record");
         result.points.reserve(length / 16);
         if (options.keep_tags) {
@@ -70,19 +69,27 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
         }
         return result;
     }
-    require(length >= 24 && word(0) == 5 && word(12) == 1 && word(20) == 4, "unsupported replay header");
-    const std::size_t samples = word(4), name_bytes = word(8), marker_count = word(16);
-    const std::size_t marker_offset = 24 + name_bytes;
-    const std::size_t sample_offset = marker_offset + marker_count * 4;
+    // G 1009f7ae: versions 0..4 throw; newer unknown versions yield no playable samples.
+    require(version >= 5, "replay format is no longer supported");
+    require(version == 5 && length >= 24 && word(20) == 4, "unsupported replay header");
+    const std::size_t samples = word(4), name_count = word(8), name_width = word(12), marker_count = word(16);
     constexpr std::size_t stride = 109;
+    require(samples && samples <= length / stride && marker_count <= samples &&
+            name_count && name_width && name_count <= (length - 24) / name_width,
+            "replay size does not match header");
+    const std::size_t marker_offset = 24 + name_count * name_width;
+    const std::size_t sample_offset = marker_offset + marker_count * 4;
     // G 1009fba1..1009fccd reads exactly N samples and stops at N-1.
     // The writer adds one unused slot. Accept either layout, not a partial record.
     const auto sample_end = sample_offset + samples * stride;
-    require(samples && name_bytes && marker_count <= samples &&
-            (length == sample_end || length == sample_end + stride), "replay size does not match header");
-    const auto* name = bytes.data() + 24;
-    require(std::memchr(name, 0, name_bytes) == name + name_bytes - 1, "invalid rider name");
-    if (!options.animations_only) result.rider.assign(name, name_bytes - 1);
+    require(length == sample_end || length == sample_end + stride, "replay size does not match header");
+    // G 1009fa23..1009fade consumes the entire field but substitutes an empty
+    // name for non-byte elements. Never interpret them as a narrow string.
+    if (name_width == 1) {
+        const auto* name = bytes.data() + 24;
+        require(std::memchr(name, 0, name_count) == name + name_count - 1, "invalid rider name");
+        if (!options.animations_only) result.rider.assign(name, name_count - 1);
+    }
     result.markers.reserve(marker_count);
     for (std::size_t index = 0; index < marker_count; ++index) {
         const auto marker = word(marker_offset + index * 4);

@@ -274,6 +274,73 @@ void fence_groups() {
           "Split on accumulated space vertices but retain visual bounds for the origin");
 }
 
+void live_bounds() {
+    RideObject object{{}, 4, {3, 5, 7}, quarter_turn, 2, {}};
+    const std::array vertices{glm::vec3(1, 1, 1), glm::vec3(2, 0, 2), glm::vec3(1.5f, .5f, 1.5f)};
+    object.index_live_mesh(vertices);
+    // The first two vertices extend all three maxima, so only the last
+    // vertex contributes to the minimum.
+    check(object.spatial_bounds->low == glm::vec3(1.8f, 7.8f, 9.8f) &&
+          object.spatial_bounds->high == glm::vec3(3.2f, 9.2f, 11.2f),
+          "live box must apply scale, rotation and translation before upper-first reduction and padding");
+    object.index_live_mesh({});
+    check(object.spatial_bounds->low == object.origin && object.spatial_bounds->high == object.origin,
+          "an empty live mesh collapses to its origin without padding");
+}
+
+void spatial_priority() {
+    RideBody body{};
+    body.rotation = identity;
+    RideTriangle left{{{0, .25f, -2}, {0, .25f, 2}, {-2, .25f, 0}}};
+    RideTriangle right{{{0, .25f, -2}, {0, .25f, 2}, {2, .25f, 0}}};
+    const auto side = [&](float direction, const RideTriangle& face, std::size_t source) {
+        RideObject object{body.position, 3, body.position, identity, 1, {&face, 1}, {.file = {}, .source = source}};
+        auto& box = object.spatial_bounds.emplace();
+        box.include(body.position + glm::vec3(0, .25f, -2));
+        box.include(body.position + glm::vec3(direction, .25f, 2));
+        return object;
+    };
+    body.position = {0, 0, 8};
+    std::array objects{side(2, right, 1), side(-2, left, 2)};
+    const auto center = [&] { return ride_object_contacts(body, {.5f, .5f, .5f}, objects)[0]; };
+    check(center().normal.y == -8, "across the root split the lower half is popped first");
+    body.position.x = 16;
+    objects = {side(-2, left, 2), side(2, right, 1)};
+    check(center().normal.y == 8, "adjacent leaf members are visited immediately in ascending octant order");
+
+    std::swap(right[0], right[1]);
+    auto start = body, end = body;
+    start.position.y = -8192;
+    end.position.y = 8192;
+    std::swap(objects[0], objects[1]);
+    const auto sweep = sweep_ride_objects(start, {}, end, {}, {0, 1, 0}, objects);
+    check(sweep && sweep->collision_sound.source == 2, "a covered subtree visits even leaf siblings in reverse");
+
+    // More than the original cache reserve, all in the same leaf. A
+    // distinct last member must not be dropped or merged by placement.
+    std::vector<RideObject> many(60, objects[0]);
+    const auto nearer = plane(.375f);
+    many.back().triangles = {&nearer, 1};
+    check(close(ride_object_contacts(body, {.5f, .5f, .5f}, many)[0].depth, .125f),
+          "all strict sphere matches remain eligible beyond the reserved count");
+}
+
+void spatial_deduplication() {
+    const HeightField flat{8, 8, 1, std::vector<float>(64, 1)};
+    const RideTriangle both{{{-1, .25f, -2}, {1, .25f, -2}, {0, .25f, 2}}};
+    const RideTriangle right{{{0, .25f, -2}, {0, .25f, 2}, {2, .25f, 0}}};
+    std::array objects{RideObject{{}, 3, {}, identity, 1, {&both, 1}},
+                       RideObject{{}, 3, {}, identity, 1, {&right, 1}}};
+    objects[0].spatial_bounds = SceneryBounds{{-1, .25f, -2}, {1, .25f, 2}};
+    objects[1].spatial_bounds = SceneryBounds{{0, .25f, -2}, {2, .25f, 2}};
+    RideBody body{};
+    body.rotation = identity;
+    glm::vec3 previous{};
+    check(separate_ride_objects(body, previous, {}, objects, flat) &&
+          body.position.x > .5f && body.position.y == 0 && previous == body.position,
+          "one four-leaf and one two-leaf obstacle must cancel once each, selecting the fallback X axis");
+}
+
 void transforms_and_selection() {
     RideBody body{};
     body.position = {3, 5, 7};
@@ -307,6 +374,9 @@ int main() try {
     fence_models();
     fence_placement();
     fence_groups();
+    live_bounds();
+    spatial_priority();
+    spatial_deduplication();
     transforms_and_selection();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

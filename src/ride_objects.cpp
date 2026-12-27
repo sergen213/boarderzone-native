@@ -256,17 +256,110 @@ bool overlaps_hull(const RideBody& body, const RideHull& shape, const RideObject
     return std::ranges::any_of(rays, &Segment::odd);
 }
 
+bool intersects(const SceneryBounds& box, const SceneryBounds& cell) {
+    for (int i = 0; i < 3; ++i)
+        if (box.high[i] <= cell.low[i] || box.low[i] >= cell.high[i]) return false;
+    return true;
+}
+
+bool covers(const SceneryBounds& box, const SceneryBounds& cell) {
+    for (int i = 0; i < 3; ++i)
+        if (box.low[i] > cell.low[i] || box.high[i] < cell.high[i]) return false;
+    return true;
+}
+
+// G 1009bef0 only uses strict sphere matches. Filter those first, then
+// reconstruct the occupied cells of that small subset instead of building
+// another mutable tree shared by the riders.
+void visit_candidates(std::span<const RideObject> objects, vec3 center, float radius, auto matches, auto visit) {
+    std::array<const RideObject*, 16> local;
+    std::vector<const RideObject*> spill;
+    std::size_t count = 0;
+    for (const auto& object : objects) {
+        if (!matches(object)) continue;
+        if (count < local.size()) local[count] = &object;
+        else {
+            if (count == local.size()) spill.assign(local.begin(), local.end());
+            spill.push_back(&object);
+        }
+        ++count;
+    }
+    if (!count) return;
+    std::span<const RideObject*> pending(spill.empty() ? local.data() : spill.data(), count);
+
+    // G 1009785b / 10008120: the box on a cache miss includes a margin.
+    // No cross-tick cache here. Stock root and volume threshold (8000)
+    // yield nine splits, including the final split into overlapping leaves.
+    const double extent = double(radius) + 1.7f;
+    const SceneryBounds query{vec3(dvec3(center) - extent), vec3(dvec3(center) + extent)};
+    const SceneryBounds root{vec3(-4096), {4096, 6000, 4096}};
+    const bool in_scene = intersects(query, root);
+    constexpr int leaf_depth = 9;
+
+    // G 100065f0 / 10007730: a member stops at the first cell it
+    // surrounds on each path. Clearing the pointer on first emission
+    // replaces the query stamp, not a comparison of mesh or owner IDs.
+    const auto merge = [&](const SceneryBounds& cell, int depth) {
+        bool descendants = false;
+        for (auto& object : pending) {
+            if (!object) continue;
+            if (object->spatial_bounds) {
+                const auto& box = *object->spatial_bounds;
+                if (!in_scene || !intersects(box, cell)) continue;
+                if (depth != leaf_depth && !covers(box, cell)) {
+                    descendants = true;
+                    continue;
+                }
+            }
+            if (!visit(*object)) {
+                pending = {};
+                return false;
+            }
+            object = nullptr;
+        }
+        return descendants;
+    };
+
+    // G 100081e0: partial nodes emit immediate members in ascending
+    // octant order, draining covered subtrees in place. Only the other
+    // descendants wait on the LIFO. A covered subtree is preorder 7..0.
+    const auto descend = [&](auto& self, const SceneryBounds& cell, int depth, bool covered) -> void {
+        std::array<SceneryBounds, 8> deferred;
+        unsigned count_deferred = 0;
+        const auto middle = cell.center();
+        for (unsigned i = 0; i < 8 && !pending.empty(); ++i) {
+            const auto octant = covered ? 7 - i : i;
+            auto child = cell;
+            // HTL 10008eb0: a set X/Y/Z bit replaces the upper endpoint.
+            for (int axis = 0; axis < 3; ++axis)
+                (octant & (1u << axis) ? child.high : child.low)[axis] = middle[axis];
+            if (!covered && !intersects(query, child)) continue;
+            if (!merge(child, depth)) continue;
+            if (covered || covers(query, child)) self(self, child, depth + 1, true);
+            else deferred[count_deferred++] = child;
+        }
+        while (count_deferred && !pending.empty()) self(self, deferred[--count_deferred], depth + 1, false);
+    };
+    if (merge(root, 0)) descend(descend, root, 1, covers(query, root));
+}
+
+void visit_board_candidates(std::span<const RideObject> objects, vec3 center, auto visit) {
+    visit_candidates(objects, center, 1.3f, [&](const RideObject& object) {
+        return overlaps_board_query(center, object.center, object.radius);
+    }, visit);
+}
+
 bool overlaps_objects(const RideBody& body, const RideHull& shape, std::span<const RideObject> objects,
                       const HeightField& terrain, vec3* sum) {
     bool found = false;
-    for (const auto& object : objects) {
-        if (!overlaps_board_query(body.position, object.center, object.radius)) continue;
+    visit_board_candidates(objects, body.position, [&](const RideObject& object) {
         vec3 center;
-        if (!overlaps_hull(body, shape, object, center)) continue;
-        if (!sum) return true;
+        if (!overlaps_hull(body, shape, object, center)) return true;
         found = true;
+        if (!sum) return false;
         *sum += closest_normal(object, center, terrain);
-    }
+        return true;
+    });
     return found;
 }
 
@@ -401,7 +494,7 @@ struct FenceGroup {
             const auto& p = faces[i];
             return RideTriangle{p[0] - origin, p[1] - origin, p[2] - origin};
         });
-        return {origin, half_diagonal(bounds.high - bounds.low), origin, identity, 1, ordered};
+        return {origin, half_diagonal(bounds.high - bounds.low), origin, identity, 1, ordered, {}, 0, {}, bounds};
     }
 };
 
@@ -428,7 +521,7 @@ RideObject bake_object(std::vector<RideTriangle>& faces, std::vector<vec3>& poin
         const auto& face = part.faces[i];
         return RideTriangle{points[face[0]], points[face[1]], points[face[2]]};
     });
-    return {center, half_diagonal(high - low), center, identity, 1, faces};
+    return {center, half_diagonal(high - low), center, identity, 1, faces, {}, 0, {}, SceneryBounds{low, high}};
 }
 
 Geometry geometry(auto& mesh, const Part& part, std::span<const vec3> positions) {
@@ -455,16 +548,12 @@ bool inside_ride_object(const RideBody& body, const RideHull& shape, std::span<c
 std::array<SceneryContact, 4> ride_object_contacts(const RideBody& body, const BoardProbeHeights& heights,
                                                   std::span<const RideObject> objects) {
     std::array<SceneryContact, 4> result{};
-    // G 10007f40 returns spatial candidates. A static course can use the
-    // same strict sphere filter directly, preserving the supplied order.
-    const auto overlaps = [&](const RideObject& o) { return overlaps_board_query(body.position, o.center, o.radius); };
-    auto it = std::ranges::find_if(objects, overlaps);
-    if (it == objects.end()) return result;
-    const auto probes = make_probes(heights);
-    do {
-        query_object(body, probes, *it, result);
-        it = std::find_if(it + 1, objects.end(), overlaps);
-    } while (it != objects.end());
+    std::optional<std::array<Probe, 3>> probes;
+    visit_board_candidates(objects, body.position, [&](const RideObject& object) {
+        if (!probes) probes = make_probes(heights);
+        query_object(body, *probes, object, result);
+        return true;
+    });
     return result;
 }
 
@@ -557,10 +646,11 @@ std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideH
     const auto travel = dvec3(previous.position) - dvec3(trial.position);
     const float radius = float(1.3f + .5 * std::sqrt(double(float(dot_zyx(travel, travel)))));
     std::optional<SweepHit> best;
-    for (const auto& object : objects) {
+    visit_candidates(objects, middle, radius, [&](const RideObject& object) {
         const auto to_center = dvec3(object.center) - dvec3(middle);
         const double reach = double(radius) + object.radius;
-        if (dot_zyx(to_center, to_center) >= reach * reach) continue;
+        return dot_zyx(to_center, to_center) < reach * reach;
+    }, [&](const RideObject& object) {
         std::array<Segment, 8> rays;
         for (std::size_t i = 0; i < shape.size(); ++i) {
             rays[i].start = object_point(previous, previous_shape[i], object);
@@ -584,15 +674,16 @@ std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideH
                 index = i;
             }
         });
-        if (earliest >= (best ? best->fraction : 1.f)) continue;
+        if (earliest >= (best ? best->fraction : 1.f)) return true;
         const auto normal = rotate(object.rotation, local_normal);
-        if (dot_zyx(normal, velocity) > 0) continue;
+        if (dot_zyx(normal, velocity) > 0) return true;
         const vec3 offset(dvec3(shape[index]) * double(earliest) +
                           dvec3(previous_shape[index]) * double(1.f - earliest));
         // G 1009988c saves the winning object. Its callbacks (100d7130,
         // 100e5850) ignore the impulse and use unity gain and the sample rate.
         best = SweepHit{earliest, normal, offset, object.collision_sound};
-    }
+        return true;
+    });
     return best;
 }
 
@@ -626,6 +717,26 @@ bool separate_ride_objects(RideBody& body, vec3& previous, const RideHull& shape
 
 glm::vec3 RideObject::world_point(glm::vec3 point) const {
     return transform_point(rotation, point * scale, origin);
+}
+
+// G 1000d1f3 calls 3DE 10011500 (EU 100114c0) on all space vertices,
+// not just those referenced by faces. An upper update skips the lower
+// test on that axis, even for the first vertex.
+void RideObject::index_live_mesh(std::span<const vec3> vertices) {
+    auto& bounds = spatial_bounds.emplace();
+    if (vertices.empty()) {
+        bounds.low = bounds.high = origin;
+        return;
+    }
+    for (const auto local : vertices) {
+        const auto point = world_point(local);
+        for (int axis = 0; axis < 3; ++axis) {
+            if (point[axis] > bounds.high[axis]) bounds.high[axis] = point[axis];
+            else if (point[axis] < bounds.low[axis]) bounds.low[axis] = point[axis];
+        }
+    }
+    bounds.low -= .2f;
+    bounds.high += .2f;
 }
 
 RideObjects::RideObjects(const Installation& game, const HeightField& terrain, std::string_view course_config,
@@ -727,7 +838,8 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
                 continue;
             }
             Geometry mesh;
-            if (part.enable_melt && height != 0) {
+            const bool fitted = part.enable_melt && height != 0;
+            if (fitted) {
                 melted.clear();
                 melted.reserve(part.positions.size());
                 for (const auto p : part.positions) melted.push_back(transform.fitted(p));
@@ -745,6 +857,7 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
             const float radius = std::sqrt(float(dot_zyx(extent, extent)));
             append({transform_point(transform.rotation, center, transform.origin), radius,
                     transform.origin, transform.rotation, scale, mesh.triangles, sound, record, mesh.blocks});
+            objects_.back().index_live_mesh(fitted ? melted : part.positions);
         }
     }
 }

@@ -31,14 +31,18 @@ void classify_race(std::span<RaceResult> grid, std::size_t human_lane, std::uint
 
 // Measure every lane before assigning speeds. The field extrema are
 // floats, but the individual distance stays unrounded for the gap.
-class RivalHandicap {
+class FieldHandicap {
 public:
-    RivalHandicap(float reference_speed, float max_slowdown_ai)
-        : reference_speed_(reference_speed), max_slowdown_ai_(max_slowdown_ai) {}
+    FieldHandicap(float reference_speed, float max_slowdown)
+        : reference_speed_(reference_speed), max_slowdown_(max_slowdown) {}
+    static double goal_distance(glm::vec3 position, glm::vec3 goal);
+    void include(double distance);
     double measure(glm::vec3 position, glm::vec3 goal);
-    std::optional<float> speed(double distance, float route_bucket) const;
+    // Only AI riders have a route multiplier. A human is not bucket 100:
+    // multiplying by the rounded 0.01f would introduce a rounding error.
+    std::optional<float> speed(double distance, std::optional<float> route_bucket = std::nullopt) const;
 private:
-    float reference_speed_, max_slowdown_ai_;
+    float reference_speed_, max_slowdown_;
     float nearest_ = 10'000'000, farthest_ = 0; // G 100945cc..d4
 };
 

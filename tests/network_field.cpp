@@ -1,4 +1,5 @@
 #include "network_field.hpp"
+#include "race_field.hpp"
 #include "installation.hpp"
 #include "roster_items.hpp"
 #include "workspace.hpp"
@@ -74,6 +75,38 @@ void close_grid(const char* directory, const Catalog& catalog) {
     field.step({field.tick(), 2});
     require(trailing.frame().velocity == launch && trailing.report().at("rider_contacts") == 0,
             "Disconnected snapshot still collided at release");
+}
+
+void network_handicap(const char* directory, const Catalog& catalog) {
+    FieldHandicap field(20, 20);
+    field.include(100);
+    require(!field.speed(100), "A tied field must preserve the board's reference speed");
+    field.include(170);
+    require(field.speed(100) == 0 && field.speed(130) == 10 && field.speed(170) == 20,
+            "Human catch-up used an AI route weight or exceeded sixty metres");
+
+    Workspace overlay(std::filesystem::temp_directory_path() / "network-handicap");
+    const auto characters = overlay.root / "data/characters";
+    const auto course = overlay.root / "data/levels/village/tracks/easy";
+    std::filesystem::create_directories(characters);
+    std::filesystem::create_directories(course);
+    std::ofstream(course / "object_data.txt") <<
+        "Player_Start_Location { loc={731,0,225}; };"
+        "Player_Start_Location { loc={735,0,205}; };"
+        "Start_Point { loc={731,0,240}; }; Finish_Point { loc={731,0,1100}; };";
+    const auto run = [&](unsigned slowdown, bool alone) {
+        std::ofstream(characters / "handicap_cnf.txt") << "max_slowdown_human = " << slowdown << ";";
+        const Installation game(directory, {overlay.root});
+        LobbyState lobby{{catalog.edition, "data/levels/village/tracks/easy/resource_config.txt", "night", 2, 1, 500}, {}, 0};
+        for (const auto* name : {"Leading", "Trailing"})
+            lobby.seats.push_back({{name, "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt"}, true});
+        auto local = local_ride(game, lobby);
+        NetworkField race(game, lobby, local);
+        while (race.tick() < 375) race.step({race.tick(), std::uint8_t(alone ? 2 : 0)});
+        return local.frame().speed;
+    };
+    require(run(10, false) < run(0, false), "Leading network rider ignored the configured human slowdown");
+    require(run(10, true) == run(0, true), "Disconnected rider still affected catch-up");
 }
 
 void finish_awards(const char* directory, const Catalog& catalog) {
@@ -246,6 +279,7 @@ int main(int argc, char** argv) {
         const Installation game(argv[i]);
         const auto catalog = inspect_installation(game);
         close_grid(argv[i], catalog);
+        network_handicap(argv[i], catalog);
         finish_awards(argv[i], catalog);
         play(game, catalog, 2);
         play(game, catalog, 8);
