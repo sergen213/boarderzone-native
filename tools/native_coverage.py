@@ -13,61 +13,69 @@ import subprocess
 TOOLS = Path(__file__).resolve().parent
 
 
-def rows(name):
-    with (TOOLS / name).open(encoding='utf-8', newline='') as f:
-        yield from csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE)
+SUMMARY_COLUMNS = ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer',
+                   'complete', 'partial', 'failed', 'unsupported', 'rewritten', 'partial_native')
 
 
-def images():
-    result = {}
-    for row in rows('native_modules.tsv'):
+def ledger_rows(filename):
+    with (TOOLS / filename).open(encoding='utf-8', newline='') as ledger:
+        yield from csv.DictReader(ledger, delimiter='\t', quoting=csv.QUOTE_NONE)
+
+
+def pinned_images():
+    image_hashes = {}
+    for row in ledger_rows('native_modules.tsv'):
         for edition in ('US', 'EU'):
             digest = row[edition]
             if digest == '-':
                 continue
-            key = edition, row['module']
-            if key in result or not re.fullmatch('[0-9a-f]{64}', digest):
-                raise ValueError(f'Invalid or duplicate module: {key}')
-            result[key] = digest
-    return result
+            module_key = edition, row['module']
+            if module_key in image_hashes or not re.fullmatch('[0-9a-f]{64}', digest):
+                raise ValueError(f'Invalid or duplicate module: {module_key}')
+            image_hashes[module_key] = digest
+    return image_hashes
 
 
-def ghidra_results(root, digest, spans=None):
+def ghidra_results(pass_directory, digest, body_ranges=None, symbols=None):
     """Validate the per-image index and contiguous offsets into its private text."""
-    result = {}
-    offset = 0
-    with (root / f'{digest}.tsv').open(encoding='utf-8', newline='') as f:
-        for row in csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE):
+    results = {}
+    text_offset = 0
+    with (pass_directory / f'{digest}.tsv').open(encoding='utf-8', newline='') as index_file:
+        for row in csv.DictReader(index_file, delimiter='\t', quoting=csv.QUOTE_NONE):
             address = int(row['address'], 16)
-            size = int(row['size'])
-            if (row['sha256'] != digest or address in result or int(row['offset']) != offset or
+            byte_count = int(row['size'])
+            if (row['sha256'] != digest or address in results or int(row['offset']) != text_offset or
                     row['status'] not in ('rendered', 'warning', 'failed') or
-                    size < 0 or (not size and row['status'] != 'failed')):
+                    byte_count < 0 or (not byte_count and row['status'] != 'failed')):
                 raise ValueError(f'Invalid independent result for {digest} at {address:#x}')
             # Compiler exception continuations can live inside another routine.
             # Keep the independent output but do not promote these to function starts.
-            handler = row['name'].startswith(('Unwind@', 'Catch@'))
-            result[address] = (row['status'], handler)
-            if spans is not None:
-                for pair in row['ranges'].split(','):
-                    lo, hi = pair.split('-')
-                    spans.append((int(lo, 16), int(hi, 16), address))
-            offset += size
-    if (root / f'{digest}.txt').stat().st_size != offset:
+            is_handler = row['name'].startswith(('Unwind@', 'Catch@'))
+            results[address] = (row['status'], is_handler)
+            if symbols is not None and not is_handler:
+                name = row['name']
+                if name and not name.startswith(('FUN_', 'thunk_FUN_', 'FID_conflict:', 'Ordinal_', 'switchD_')):
+                    symbols[address] = name
+            if body_ranges is not None:
+                for body_range in row['ranges'].split(','):
+                    start, end = body_range.split('-')
+                    body_ranges.append((int(start, 16), int(end, 16), address))
+            text_offset += byte_count
+    if (pass_directory / f'{digest}.txt').stat().st_size != text_offset:
         raise ValueError(f'Incomplete independent analysis for {digest}')
-    return result
+    return results
 
 
-def body_owners(spans, addresses):
+def body_owners(body_ranges, addresses):
     """An entry inside a disjoint tail range is not a second decompilation."""
     if not addresses:
         return {}
     owners = {}
     pending = iter(sorted(addresses))
     address = next(pending)
-    for lo, hi, entry in sorted(spans):
-        while address <= hi:
-            if address >= lo:
+    for start, end, entry in sorted(body_ranges):
+        while address <= end:
+            if address >= start:
                 owners[address] = entry
             address = next(pending, None)
             if address is None:
@@ -75,56 +83,56 @@ def body_owners(spans, addresses):
     return owners
 
 
-def independent(directory, digest, spans=None):
-    root = directory / 'independent'
-    if not root.exists():
+def independent_results(directory, digest, body_ranges=None, symbols=None):
+    pass_directory = directory / 'independent'
+    if not pass_directory.exists():
         return {}
-    result = ghidra_results(root, digest, spans)
-    if not result:
+    results = ghidra_results(pass_directory, digest, body_ranges, symbols)
+    if not results:
         raise ValueError(f'Empty independent inventory for {digest}')
-    return result
+    return results
 
 
-def seeded_results(directory, digest, expected):
-    root = directory / 'seeded'
-    if not root.exists():
+def seeded_results(directory, digest, expected_starts):
+    pass_directory = directory / 'seeded'
+    if not pass_directory.exists():
         return {}, {}
-    starts = {int(line, 16) for line in (root / f'{digest}.starts').read_text().splitlines()}
-    if starts != expected:
+    starts = {int(line, 16) for line in (pass_directory / f'{digest}.starts').read_text().splitlines()}
+    if starts != expected_starts:
         raise ValueError(f'Stale targeted analysis for {digest}; rerun the seeded pass')
     if not starts:
         return {}, {}
-    spans = []
-    results = ghidra_results(root, digest, spans)
+    body_ranges = []
+    results = ghidra_results(pass_directory, digest, body_ranges)
     if results.keys() - starts:
         raise ValueError(f'Inconsistent targeted analysis for {digest}')
-    owners = body_owners(spans, starts - results.keys())
-    statuses = {a: results[a][0] if a in results else 'not_created' for a in starts}
+    owners = body_owners(body_ranges, starts - results.keys())
+    statuses = {address: results[address][0] if address in results else 'not_created' for address in starts}
     return statuses, owners
 
 
-def reviewed_rows(index, filename):
-    result = {}
-    for row in rows(filename):
+def reviewed_rows(image_hashes, filename):
+    reviewed = {}
+    for row in ledger_rows(filename):
         edition, module, address = row['edition'], row['module'], row['address']
         if (None in row or not all(row.values()) or not re.fullmatch('0x[0-9a-f]{8}', address)):
             raise ValueError(f'Invalid {filename} entry: {row}')
         if edition == 'BOTH':
-            digest = index['US', module]
-            if digest != index['EU', module]:
+            digest = image_hashes['US', module]
+            if digest != image_hashes['EU', module]:
                 raise ValueError(f'Different binaries cannot share an entry: {module}')
         else:
-            digest = index[edition, module]
-        key = digest, int(address, 16)
-        if key in result:
+            digest = image_hashes[edition, module]
+        function_key = digest, int(address, 16)
+        if function_key in reviewed:
             raise ValueError(f'Duplicate mapping: {module} {address}')
-        result[key] = row
-    return result
+        reviewed[function_key] = row
+    return reviewed
 
 
-def links(index):
-    result = reviewed_rows(index, 'native_functions.tsv')
-    for row in result.values():
+def native_links(image_hashes):
+    links = reviewed_rows(image_hashes, 'native_functions.tsv')
+    for row in links.values():
         if row['status'] not in ('partial', 'rewritten'):
             raise ValueError(f'Invalid native status: {row}')
         for column, folder in [('source', 'src'), ('test', 'tests')]:
@@ -133,50 +141,73 @@ def links(index):
             path = (TOOLS.parent / row[column]).resolve()
             if not path.is_relative_to(TOOLS.parent / folder) or not path.is_file():
                 raise ValueError(f'Invalid {column}: {row[column]}')
-    return result
+    return links
 
 
-def verify_artifact(store, digest, address, artifact):
-    doc = json.loads(subprocess.check_output(['zword', 'read-decompilation', '--store', store, digest,
-                                              hex(address), artifact, '--limit', '1']))
-    if (doc['binary_id'], doc['address'], doc['artifact_id']) != (digest, address, artifact):
+def verify_artifact(store, digest, address, artifact_id):
+    response = json.loads(subprocess.check_output(['zword', 'read-decompilation', '--store', store, digest,
+                                                   hex(address), artifact_id, '--limit', '1']))
+    if (response['binary_id'], response['address'], response['artifact_id']) != (digest, address, artifact_id):
         raise ValueError(f'Wrong decompilation artifact: {digest} {address:#x}')
 
 
-def report(directory, index, reviewed, rules, output, verify):
-    inputs = json.loads((directory / 'images.json').read_text())
-    if (len(inputs) != len(index) or
-            {(r['edition'], r['module']): r['sha256'] for r in inputs} != index):
+def _function_name(rule, link, record, symbol):
+    """Prefer reviewed behavior. A symbol or a structural role is not a rewrite."""
+    if rule:
+        return rule['behavior'], 'original_rule'
+    if link:
+        return link['behavior'], 'native_rule'
+    if symbol:
+        return symbol, 'ghidra'
+    if role := record.get('runtime'):
+        if role.startswith('forward to '):
+            target = role.split(' via ')[0]
+            if '!' in target and not target.split('!', 1)[1].startswith(('?', '#')):
+                return target, 'import'
+        else:
+            return role.rsplit(' 0x', 1)[0], 'stream'
+    if role := record.get('scene'):
+        # A dispatch slot alone is not evidence for a method name.
+        if not role.startswith('method: '):
+            return role.split(' 0x', 1)[0].removesuffix(' at').removesuffix(':'), 'scene'
+    return '', ''
+
+
+def write_coverage_report(directory, image_hashes, links, original_rules, output, verify_workers):
+    manifest = json.loads((directory / 'images.json').read_text())
+    if (len(manifest) != len(image_hashes) or
+            {(image['edition'], image['module']): image['sha256'] for image in manifest} != image_hashes):
         raise ValueError('Analysis is not for the reviewed US and EU images')
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
               'test', 'independent', 'seeded', 'containing_body', 'original_rule', 'runtime_role', 'scene_role',
-              'artifact', 'sha256']
+              'function_name', 'name_source', 'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
     total = Counter()
-    for digest in dict.fromkeys(index.values()):
-        names = [(e, m) for (e, m), h in index.items() if h == digest]
-        edition = '+'.join(e for e, _ in names)
-        module = names[0][1]
-        data = json.loads((directory / f'{digest}.json').read_text())
-        sweep = data['sweep']
-        functions = {int(a, 16): f for a, f in data['functions'].items()}
+    for digest in dict.fromkeys(image_hashes.values()):
+        image_keys = [key for key, image_hash in image_hashes.items() if image_hash == digest]
+        editions = '+'.join(edition for edition, _ in image_keys)
+        module = image_keys[0][1]
+        inventory = json.loads((directory / f'{digest}.json').read_text())
+        sweep = inventory['sweep']
+        functions = {int(address, 16): record for address, record in inventory['functions'].items()}
         summary = Counter()
-        spans = []
-        second = independent(directory, digest, spans)
-        remaining = functions.keys() - second.keys()
-        owners = body_owners(spans, remaining)
-        seeded, other_owners = seeded_results(directory, digest, remaining - owners.keys())
-        summary['inside_independent'] += len(owners)
-        summary['inside_seeded'] += len(other_owners)
-        summary['outside_bodies'] += len(remaining - owners.keys() - seeded.keys()) + sum(
-            status == 'not_created' and a not in other_owners for a, status in seeded.items())
+        body_ranges = []
+        symbols = {}
+        discovered = independent_results(directory, digest, body_ranges, symbols)
+        unmatched = functions.keys() - discovered.keys()
+        independent_owners = body_owners(body_ranges, unmatched)
+        seeded, seeded_owners = seeded_results(directory, digest, unmatched - independent_owners.keys())
+        summary['inside_independent'] += len(independent_owners)
+        summary['inside_seeded'] += len(seeded_owners)
+        summary['outside_bodies'] += len(unmatched - independent_owners.keys() - seeded.keys()) + sum(
+            status == 'not_created' and address not in seeded_owners for address, status in seeded.items())
         for address, status in seeded.items():
             summary['seeded_' + status] += 1
             if functions[address]['status'] == 'partial':
                 summary['zword_partial_seeded_' + status] += 1
-        for address, (status, handler) in second.items():
-            if handler:
+        for address, (status, is_handler) in discovered.items():
+            if is_handler:
                 summary['exception_' + status] += 1
             elif address not in functions:
                 raise ValueError(f'Missing independent address {module} {address:#x}; rerun decompile_game.py')
@@ -184,69 +215,73 @@ def report(directory, index, reviewed, rules, output, verify):
                 summary['independent_' + status] += 1
                 if functions[address]['status'] == 'partial':
                     summary['zword_partial_' + status] += 1
-        for address, info in functions.items():
-            origin, status = info['origin'], info['status']
+        for address, record in functions.items():
+            origin, zword_status = record['origin'], record['status']
             if (origin not in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer')
-                    or status not in ('complete', 'partial', 'failed', 'unsupported')):
-                raise ValueError(f'Unrecognized analysis: {module} {address:#x} {info}')
-            if status in ('complete', 'partial') and not info['artifact']:
+                    or zword_status not in ('complete', 'partial', 'failed', 'unsupported')):
+                raise ValueError(f'Unrecognized analysis: {module} {address:#x} {record}')
+            if zword_status in ('complete', 'partial') and not record['artifact']:
                 raise ValueError(f'Missing artifact ID: {module} {address:#x}')
             summary[origin] += 1
-            summary[status] += 1
-            summary[origin + '_' + status] += 1
+            summary[zword_status] += 1
+            summary[origin + '_' + zword_status] += 1
         if (sweep['binary_id'] != digest or sweep['candidate_count'] != summary['sweep'] or
-                any(sweep[k] != summary['sweep_' + k] for k in ('complete', 'partial', 'failed', 'unsupported')) or
-                summary['additional'] > data['independent_candidates'] or sweep['pending']):
-            raise ValueError(f'Inconsistent sweep: {module} {edition}')
+                any(sweep[status] != summary['sweep_' + status]
+                    for status in ('complete', 'partial', 'failed', 'unsupported')) or
+                summary['additional'] > inventory['independent_candidates'] or sweep['pending']):
+            raise ValueError(f'Inconsistent sweep: {module} {editions}')
         summary['zero_assumptions'] = sweep['complete_zero_assumptions']
         summary['partial_discovery'] = int(sweep['discovery_status'] != 'complete')
-        if verify:
-            with ThreadPoolExecutor(max_workers=verify) as pool:
-                for _ in pool.map(lambda a: verify_artifact(directory / 'store', digest, a, functions[a]['artifact']),
-                                  (a for a, info in functions.items() if info['artifact'])):
+        if verify_workers:
+            with ThreadPoolExecutor(max_workers=verify_workers) as pool:
+                for _ in pool.map(lambda address: verify_artifact(directory / 'store', digest, address,
+                                                                 functions[address]['artifact']),
+                                  (address for address, record in functions.items() if record['artifact'])):
                     pass
-        for ledger in (reviewed, rules):
-            for h, a in ledger:
-                if h == digest and a not in functions:
-                    raise ValueError(f'Missing reviewed address {module} {a:#x}; rerun decompile_game.py')
-        for address, info in sorted(functions.items()):
-            row = reviewed.get((digest, address), {})
-            native = row.get('status', 'unmapped')
-            summary['partial_native' if native == 'partial' else native] += 1
-            other, handler = second.get(address, ('', False))
-            rule = rules.get((digest, address))
+        for ledger in (links, original_rules):
+            for image_hash, address in ledger:
+                if image_hash == digest and address not in functions:
+                    raise ValueError(f'Missing reviewed address {module} {address:#x}; rerun decompile_game.py')
+        for address, record in sorted(functions.items()):
+            link = links.get((digest, address), {})
+            native_status = link.get('status', 'unmapped')
+            summary['partial_native' if native_status == 'partial' else native_status] += 1
+            independent_status, is_handler = discovered.get(address, ('', False))
+            rule = original_rules.get((digest, address))
             if rule:
                 summary['rule_open' if rule['remaining'] != '-' else 'rule_resolved'] += 1
-            if info.get('runtime'):
-                kind = 'import_jump' if info['runtime'].startswith('forward to ') else 'stream_runtime'
-                summary[kind] += 1
-                if info['status'] == 'partial':
-                    summary[kind + '_partial'] += 1
-            if info.get('scene'):
-                if info['scene'].startswith('factory for '):
-                    kind = 'scene_factory'
-                elif info['scene'].startswith('method: '):
-                    kind = 'scene_method'
+            if record.get('runtime'):
+                runtime_kind = 'import_jump' if record['runtime'].startswith('forward to ') else 'stream_runtime'
+                summary[runtime_kind] += 1
+                if record['status'] == 'partial':
+                    summary[runtime_kind + '_partial'] += 1
+            if record.get('scene'):
+                if record['scene'].startswith('factory for '):
+                    scene_kind = 'scene_factory'
+                elif record['scene'].startswith('method: '):
+                    scene_kind = 'scene_method'
                 else:
-                    kind = 'scene_lifetime'
-                summary[kind] += 1
-                if info['status'] == 'partial':
-                    summary[kind + '_partial'] += 1
-            if native == 'unmapped' and not rule and not info.get('runtime') and not info.get('scene'):
+                    scene_kind = 'scene_lifetime'
+                summary[scene_kind] += 1
+                if record['status'] == 'partial':
+                    summary[scene_kind + '_partial'] += 1
+            if native_status == 'unmapped' and not rule and not record.get('runtime') and not record.get('scene'):
                 summary['unclassified'] += 1
-            owner = ''
-            if address in owners:
-                owner = f'independent:0x{owners[address]:08x}'
-            elif address in other_owners:
-                owner = f'seeded:0x{other_owners[address]:08x}'
-            writer.writerow([module, edition, f'0x{address:08x}', info['origin'],
-                             info['status'], native, row.get('behavior'), row.get('source'),
-                             row.get('test'), 'exception_' + other if handler else other,
-                             seeded.get(address), owner, rule['behavior'] if rule else '', info.get('runtime'),
-                             info.get('scene'), info.get('artifact'), digest])
+            containing_body = ''
+            if address in independent_owners:
+                containing_body = f'independent:0x{independent_owners[address]:08x}'
+            elif address in seeded_owners:
+                containing_body = f'seeded:0x{seeded_owners[address]:08x}'
+            function_name, name_source = _function_name(rule, link, record, symbols.get(address))
+            if name_source:
+                summary['named_' + name_source] += 1
+            writer.writerow([module, editions, f'0x{address:08x}', record['origin'],
+                             record['status'], native_status, link.get('behavior'), link.get('source'),
+                             link.get('test'), 'exception_' + independent_status if is_handler else independent_status,
+                             seeded.get(address), containing_body, rule['behavior'] if rule else '', record.get('runtime'),
+                             record.get('scene'), function_name, name_source, record.get('artifact'), digest])
         total.update(summary)
-        print(module, edition, *(summary[k] for k in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer', 'complete',
-                                                      'partial', 'failed', 'unsupported', 'rewritten', 'partial_native')))
+        print(module, editions, *(summary[column] for column in SUMMARY_COLUMNS))
     return total
 
 
@@ -258,18 +293,18 @@ def main():
     args = parser.parse_args()
     if args.verify and not args.directory:
         parser.error('--verify requires a private results directory')
-    index = images()
-    reviewed = links(index)
-    rules = reviewed_rows(index, 'original_rules.tsv')
-    print(len(index), 'images,', len(set(index.values())), 'distinct,', len(reviewed), 'native links,',
-          len(rules), 'original rules')
+    image_hashes = pinned_images()
+    links = native_links(image_hashes)
+    original_rules = reviewed_rows(image_hashes, 'original_rules.tsv')
+    print(len(image_hashes), 'images,', len(set(image_hashes.values())), 'distinct,', len(links), 'native links,',
+          len(original_rules), 'original rules')
     if args.directory:
-        print('Module editions sweep additional table alignment manual ghidra runtime complete partial failed unsupported rewritten partial_native')
-        target = args.directory / 'coverage.tsv'
-        pending = target.with_suffix('.tmp')
-        with pending.open('w', newline='') as f:
-            counts = report(args.directory, index, reviewed, rules, f, args.verify)
-        pending.replace(target)
+        print('Module editions', *SUMMARY_COLUMNS)
+        report_path = args.directory / 'coverage.tsv'
+        pending = report_path.with_suffix('.tmp')
+        with pending.open('w', newline='') as output:
+            counts = write_coverage_report(args.directory, image_hashes, links, original_rules, output, args.verify)
+        pending.replace(report_path)
         print(json.dumps(counts, sort_keys=True))
 
 

@@ -10,37 +10,38 @@ import re
 import struct
 import subprocess
 
-from native_coverage import images, independent, links, reviewed_rows
+from native_coverage import independent_results, native_links, pinned_images, reviewed_rows
 
 
 # These are supplied system redistributables and an uninstaller, not game logic.
 EXCLUDED = {'mfc42.dll', 'msvcp60.dll', 'msvcrt.dll', 'ws2help.dll', 'ws2_32.dll', 'uninstall.exe'}
 
 
-def modules(us, eu, host):
-    for edition, root in [('US', us), ('EU', eu)]:
-        files = [p for p in root.iterdir() if p.is_file() and p.suffix.lower() in ('.exe', '.dll')
-                 and p.name.lower() not in EXCLUDED]
+def original_modules(us_directory, eu_directory, eu_host):
+    for edition, directory in [('US', us_directory), ('EU', eu_directory)]:
+        files = [path for path in directory.iterdir() if path.is_file() and path.suffix.lower() in ('.exe', '.dll')
+                 and path.name.lower() not in EXCLUDED]
         if edition == 'EU':
-            files.append(host)
-        names = {p.name.lower() for p in files}
+            files.append(eu_host)
+        names = {path.name.lower() for path in files}
         if len(names) != len(files) or not {'supreme_game.dll', 'supreme_server.dll', 'main_menu.dll',
                                              'boarderz.exe' if edition == 'US' else 'supreme.exe'} <= names:
             raise ValueError(f'{edition}: missing core game modules or duplicate module names')
-        for path in sorted(files, key=lambda p: p.name.lower()):
-            with path.open('rb') as f:
-                yield edition, path, hashlib.file_digest(f, 'sha256').hexdigest()
+        for path in sorted(files, key=lambda module: module.name.lower()):
+            with path.open('rb') as image:
+                yield edition, path, hashlib.file_digest(image, 'sha256').hexdigest()
 
 
-def command(*args):
+def json_command(*args):
     return json.loads(subprocess.check_output(args))
 
 
-def pages(store, digest, sweep, operation):
+def sweep_entries(store, digest, sweep_id, operation):
     offset = 0
     while offset is not None:
-        page = command('zword', operation, '--store', store, digest, sweep, '--offset', str(offset), '--limit', '128')
-        if (page['binary_id'], page['sweep_id'], page['offset']) != (digest, sweep, offset):
+        page = json_command('zword', operation, '--store', store, digest, sweep_id,
+                            '--offset', str(offset), '--limit', '128')
+        if (page['binary_id'], page['sweep_id'], page['offset']) != (digest, sweep_id, offset):
             raise ValueError(f'{digest}: inconsistent {operation} page')
         yield from page['entries']
         next_offset = page['next_offset']
@@ -50,16 +51,16 @@ def pages(store, digest, sweep, operation):
 
 
 def sweep_image(store, digest, path, workers):
-    plan = command('zword', 'sweep-prepare', '--store', store, path)
-    if plan['binary_id'] != digest:
+    sweep = json_command('zword', 'sweep-prepare', '--store', store, path)
+    if sweep['binary_id'] != digest:
         raise ValueError(f'Image changed during import: {path.name}')
-    sweep = plan['sweep_id']
-    if plan['pending']:
-        subprocess.run(['zword', 'sweep-run', '--store', store, digest, sweep, '--all', '--workers', str(workers)],
+    sweep_id = sweep['sweep_id']
+    if sweep['pending']:
+        subprocess.run(['zword', 'sweep-run', '--store', store, digest, sweep_id, '--all', '--workers', str(workers)],
                        stdout=subprocess.DEVNULL, check=True)
-        plan = command('zword', 'sweep-progress', '--store', store, digest, sweep)
-    entries = pages(store, digest, sweep, 'sweep-page')
-    checks = pages(store, digest, sweep, 'sweep-integrity')
+        sweep = json_command('zword', 'sweep-progress', '--store', store, digest, sweep_id)
+    entries = sweep_entries(store, digest, sweep_id, 'sweep-page')
+    checks = sweep_entries(store, digest, sweep_id, 'sweep-integrity')
     records = {}
     for index, (entry, check) in enumerate(zip(entries, checks, strict=True)):
         address = entry['candidate']['address']
@@ -68,19 +69,19 @@ def sweep_image(store, digest, path, workers):
                 check['integrity'] != 'verified' or check['recorded_status'] != result['status']):
             raise ValueError(f'{path.name} {address:#x}: unverified result {check}')
         records[address] = dict(origin='sweep', status=result['status'], artifact=result['decompilation_artifact_id'])
-    if len(records) != plan['candidate_count'] or plan['pending']:
+    if len(records) != sweep['candidate_count'] or sweep['pending']:
         raise ValueError(f'{path.name}: incomplete sweep')
-    return plan, records
+    return sweep, records
 
 
-def additional_entries(path):
+def radare2_starts(path):
     # A second, independent entry-point finder recovers indirect methods missed by
     # the PE index. Use addresses only, not inferred sizes or translated text.
-    functions = command('r2', '-N', '-q', '-A', '-c', 'aflj', path.resolve())
+    functions = json_command('r2', '-N', '-q', '-A', '-c', 'aflj', path.resolve())
     return {row['addr'] for row in functions if row['type'] == 'fcn' and row['ninstrs'] > 0}
 
 
-def import_slots(path, base):
+def import_slots(path, image_base):
     # GNU objdump prints PE32 import slots as RVAs. An ordinal identifies a
     # slot in one DLL, not a symbol name. Do not guess names from other images.
     headers = subprocess.check_output(['objdump', '-p', path.resolve()], env=dict(os.environ, LC_ALL='C'))
@@ -93,90 +94,98 @@ def import_slots(path, base):
         elif library and len(fields) == 4 and re.fullmatch('[0-9a-f]{8}', fields[0]):
             rva, ordinal, hint, symbol = fields
             if ordinal == '<none>' and symbol != '<none>':
-                imports[base + int(rva, 16)] = (library, symbol)
+                imports[image_base + int(rva, 16)] = (library, symbol)
             elif ordinal.isdecimal() and hint == symbol == '<none>':
-                imports[base + int(rva, 16)] = (library, '#' + ordinal)
+                imports[image_base + int(rva, 16)] = (library, '#' + ordinal)
     return imports
 
 
-def stream_initializers(imports, blocks):
+def stream_initializers(imports, code_sections):
     """Recognize complete MSVC narrow/wide stream lifetime groups, not arbitrary thunks."""
-    groups = {}
+    stream_roles = {}
     # call constructor; tail-jump to registration. Both object methods load
     # the same this pointer and jump through complementary named imports.
     pattern = re.compile(rb'\xe8\x0b\0\0\0\xe9\x16\0\0\0.{6}'
                          rb'\xb9(.{4})\xff\x25(.{4}).{5}'
                          rb'\x68(.{4})\xe8(.{4})\x59\xc3.{4}'
                          rb'\xb9\1\xff\x25(.{4})', re.S)
-    for start, block in blocks:
-        for match in pattern.finditer(block):
-            entry = start + match.start()
-            obj, ctor, callback, distance, dtor = struct.unpack('<IIIiI', b''.join(match.groups()))
+    for section_start, code in code_sections:
+        for match in pattern.finditer(code):
+            entry = section_start + match.start()
+            guard, constructor_slot, callback, registrar_delta, destructor_slot = struct.unpack(
+                '<IIIiI', b''.join(match.groups()))
             if callback != entry + 48:
                 continue
-            library, kind = imports.get(ctor, ('', ''))
-            if kind not in ('??0Init@ios_base@std@@QAE@XZ', '??0_Winit@std@@QAE@XZ'):
+            library, constructor_name = imports.get(constructor_slot, ('', ''))
+            if constructor_name not in ('??0Init@ios_base@std@@QAE@XZ', '??0_Winit@std@@QAE@XZ'):
                 continue
-            if imports.get(dtor) != (library, '??1' + kind[3:]):
+            if imports.get(destructor_slot) != (library, '??1' + constructor_name[3:]):
                 continue
             # Require the CRT registration wrapper and its _onexit import.
-            target = match.start() + 42 + distance
-            if target < 44 or target + 9 > len(block) or block[target:target+5] != b'\xff\x74\x24\x04\xe8':
+            wrapper_offset = match.start() + 42 + registrar_delta
+            if (wrapper_offset < 44 or wrapper_offset + 9 > len(code) or
+                    code[wrapper_offset:wrapper_offset + 5] != b'\xff\x74\x24\x04\xe8'):
                 continue
-            if struct.unpack_from('<i', block, target + 5)[0] != -53 or block[target-31:target-29] != b'\xff\x15':
+            if (struct.unpack_from('<i', code, wrapper_offset + 5)[0] != -53 or
+                    code[wrapper_offset - 31:wrapper_offset - 29] != b'\xff\x15'):
                 continue
-            slot, = struct.unpack_from('<I', block, target - 29)
-            if imports.get(slot, ('', ''))[1] != '_onexit':
+            onexit_slot, = struct.unpack_from('<I', code, wrapper_offset - 29)
+            if imports.get(onexit_slot, ('', ''))[1] != '_onexit':
                 continue
-            stream = 'wide' if '_Winit' in kind else 'narrow'
-            for i, role in enumerate(('initialize', 'construct', 'register destruction', 'destroy')):
-                groups[entry + i * 16] = f'{role} {stream} stream guard {obj:#010x}'
-    return groups
+            stream = 'wide' if '_Winit' in constructor_name else 'narrow'
+            for index, role in enumerate(('initialize', 'construct', 'register destruction', 'destroy')):
+                stream_roles[entry + index * 16] = f'{role} {stream} stream guard {guard:#010x}'
+    return stream_roles
 
 
-def _scene_methods(start, block, data, tables, factory, targets):
+def _scene_methods(section_start, code, data_sections, table_targets, factory, factory_callees):
     """Trace only the compact factory forms where the primary table is explicit."""
-    placement, resource, delete = targets
-    pos = factory - start
+    placement_constructor, resource_constructor, deallocator = factory_callees
+    factory_offset = factory - section_start
     # (relative base call, primary table store). Both act on the allocation in ESI.
-    for call, store, base in ((0x40, 0x45, placement), (0x33, 0x49, resource),
-                              (0x35, 0x4a, resource), (0x35, 0x51, resource), (0x33, 0x38, resource)):
-        if (block[pos + call - 2:pos + call + 1] != b'\x8b\xce\xe8' or
-                block[pos + store:pos + store + 2] != b'\xc7\x06'):
+    for call_offset, store_offset, base_constructor in (
+            (0x40, 0x45, placement_constructor), (0x33, 0x49, resource_constructor),
+            (0x35, 0x4a, resource_constructor), (0x35, 0x51, resource_constructor),
+            (0x33, 0x38, resource_constructor)):
+        call = factory_offset + call_offset
+        store = factory_offset + store_offset
+        if code[call - 2:call + 1] != b'\x8b\xce\xe8' or code[store:store + 2] != b'\xc7\x06':
             continue
-        distance, = struct.unpack_from('<i', block, pos + call + 1)
-        if factory + call + 5 + distance != base:
+        constructor_delta, = struct.unpack_from('<i', code, call + 1)
+        if factory + call_offset + 5 + constructor_delta != base_constructor:
             continue
-        address, = struct.unpack_from('<I', block, pos + store + 2)
-        for low, section in data:
-            if low <= address <= low + len(section) - 12:
-                slots = struct.unpack_from('<III', section, address - low)
+        table_address, = struct.unpack_from('<I', code, store + 2)
+        for data_start, section in data_sections:
+            if data_start <= table_address <= data_start + len(section) - 12:
+                slots = struct.unpack_from('<III', section, table_address - data_start)
                 break
         else:
-            raise ValueError(f'Invalid scene table {address:#x}')
-        if not all(s in tables for s in slots):
-            raise ValueError(f'Non-method in scene table {address:#x}')
+            raise ValueError(f'Invalid scene table {table_address:#x}')
+        if not all(method in table_targets for method in slots):
+            raise ValueError(f'Non-method in scene table {table_address:#x}')
         # Slot zero destroys unconditionally and frees only for flag bit 0.
-        offset = slots[0] - start
-        if (block[offset:offset + 4] != b'\x56\x8b\xf1\xe8' or
-                block[offset + 8:offset + 17] != b'\xf6\x44\x24\x08\x01\x74\x09\x56\xe8' or
-                block[offset + 21:offset + 30] != b'\x83\xc4\x04\x8b\xc6\x5e\xc2\x04\x00'):
-            raise ValueError(f'Unexpected deleting destructor at {slots[0]:#x}')
-        destroy_call, delete_call = struct.unpack_from('<i9xi', block, offset + 4)
-        if slots[0] + 21 + delete_call != delete:
-            raise ValueError(f'Unexpected deallocator for {address:#x}')
-        yield slots[0], f'destroy and conditionally free (table {address:#010x})'
-        yield slots[0] + 8 + destroy_call, 'destructor'
-        for i in (1, 2):
-            yield slots[i], f'table {address:#010x} slot +{4 * i:02x}'
+        deleting_destructor = slots[0]
+        offset = deleting_destructor - section_start
+        if (code[offset:offset + 4] != b'\x56\x8b\xf1\xe8' or
+                code[offset + 8:offset + 17] != b'\xf6\x44\x24\x08\x01\x74\x09\x56\xe8' or
+                code[offset + 21:offset + 30] != b'\x83\xc4\x04\x8b\xc6\x5e\xc2\x04\x00'):
+            raise ValueError(f'Unexpected deleting destructor at {deleting_destructor:#x}')
+        destructor_delta, deallocator_delta = struct.unpack_from('<i9xi', code, offset + 4)
+        if deleting_destructor + 21 + deallocator_delta != deallocator:
+            raise ValueError(f'Unexpected deallocator for {table_address:#x}')
+        yield deleting_destructor, f'destroy and conditionally free (table {table_address:#010x})'
+        yield deleting_destructor + 8 + destructor_delta, 'destructor'
+        for slot in (1, 2):
+            yield slots[slot], f'table {table_address:#010x} slot +{4 * slot:02x}'
         return
 
 
-def scene_initializers(blocks, data, tables):
+def scene_initializers(code_sections, data_sections, table_targets):
     """Recover complete named Initialiser groups in the two pinned game DLLs."""
-    # Constructor, destructor and CRT exit registrar, independently traced per image.
-    targets = {0x100d9da0: (0x100d9e90, 0x1014404c, (0x100d33f0, 0x100d9f80, 0x10143d4a)),
-               0x100d9d00: (0x100d9df0, 0x10143fac, (0x100d3350, 0x100d9ee0, 0x10143caa))}
+    # Initializer constructor -> destructor, CRT exit registrar and factory callees.
+    targets_by_constructor = {
+        0x100d9da0: (0x100d9e90, 0x1014404c, (0x100d33f0, 0x100d9f80, 0x10143d4a)),
+        0x100d9d00: (0x100d9df0, 0x10143fac, (0x100d3350, 0x100d9ee0, 0x10143caa))}
     identifier = re.compile(rb'\w+\0')
     # The CRT startup table calls a binder then jumps to exit registration.
     setup = re.compile(rb'\xe8\x0b\0\0\0\xe9(.{4}).{6}'
@@ -187,162 +196,171 @@ def scene_initializers(blocks, data, tables):
                          rb'\x8a\x0d(.{4})\xb0(.)\x84\xc8\x75\x12\x0a\xc8\x88\x0d\3'
                          rb'\xb9(.{4})\xe9(.{4})\xc3', re.S)
     roles = {}
-    factories = {}
-    methods = {}
-    guards = set()
-    for start, block in blocks:
-        for match in setup.finditer(block):
-            entry = start + match.start()
-            if entry not in tables:
+    names_by_factory = {}
+    method_owners = {}
+    exit_guards = set()
+    for section_start, code in code_sections:
+        for match in setup.finditer(code):
+            entry = section_start + match.start()
+            if entry not in table_targets:
                 continue
-            jump, factory, label, obj, call = struct.unpack('<iIIIi', b''.join(match.groups()))
-            ctor = entry + 36 + call
-            if ctor not in targets:
+            registration_delta, factory, name_address, initializer, constructor_delta = struct.unpack(
+                '<iIIIi', b''.join(match.groups()))
+            constructor = entry + 36 + constructor_delta
+            if constructor not in targets_by_constructor:
                 continue
-            destroy, registrar, bases = targets[ctor]
-            registration = entry + 10 + jump
-            tail = cleanup.match(block, registration - start) if start <= registration else None
-            if not tail:
+            destructor, exit_registrar, factory_callees = targets_by_constructor[constructor]
+            registration = entry + 10 + registration_delta
+            cleanup_match = cleanup.match(code, registration - section_start) if section_start <= registration else None
+            if not cleanup_match:
                 raise ValueError(f'Missing initializer cleanup at {registration:#x}')
-            callback, call, flag, mask, owner, jump = struct.unpack('<IiIBIi', b''.join(tail.groups()))
-            if (callback != registration + 16 or registration + 10 + call != registrar or
-                    callback + 30 + jump != destroy or owner != obj or mask.bit_count() != 1 or
-                    (flag, mask) in guards or not start <= factory < start + len(block)):
+            callback, registrar_delta, guard_byte, mask, cleanup_object, destructor_delta = struct.unpack(
+                '<IiIBIi', b''.join(cleanup_match.groups()))
+            if (callback != registration + 16 or registration + 10 + registrar_delta != exit_registrar or
+                    callback + 30 + destructor_delta != destructor or cleanup_object != initializer or
+                    mask.bit_count() != 1 or (guard_byte, mask) in exit_guards or
+                    not section_start <= factory < section_start + len(code)):
                 raise ValueError(f'Inconsistent initializer at {entry:#x}')
-            guards.add((flag, mask))
-            name = next((identifier.match(section, label - base)
-                         for base, section in data if base <= label < base + len(section)), None)
-            if not name:
-                raise ValueError(f'Invalid initializer name at {label:#x}')
-            key = name[0][:-1].decode('ascii')
-            roles[entry] = f'initialize {key} then register cleanup at {registration:#010x}'
-            roles[entry + 16] = f'bind {key} to factory {factory:#010x} on {obj:#010x}'
-            roles[registration] = f'register {key} exit callback {callback:#010x}'
-            roles[callback] = f'unlink {key} on first exit only: {flag:#010x} mask {mask:#04x}'
-            if factory not in factories:
-                for address, role in _scene_methods(start, block, data, tables, factory, bases):
-                    methods.setdefault(address, []).append((factory, role))
-            factories.setdefault(factory, []).append(key)
-    if len(roles) != 4 * len(guards) or roles.keys() & factories.keys():
+            exit_guards.add((guard_byte, mask))
+            name_match = next((identifier.match(section, name_address - data_start)
+                               for data_start, section in data_sections
+                               if data_start <= name_address < data_start + len(section)), None)
+            if not name_match:
+                raise ValueError(f'Invalid initializer name at {name_address:#x}')
+            name = name_match[0][:-1].decode('ascii')
+            roles[entry] = f'initialize {name} then register cleanup at {registration:#010x}'
+            roles[entry + 16] = f'bind {name} to factory {factory:#010x} on {initializer:#010x}'
+            roles[registration] = f'register {name} exit callback {callback:#010x}'
+            roles[callback] = f'unlink {name} on first exit only: {guard_byte:#010x} mask {mask:#04x}'
+            if factory not in names_by_factory:
+                for address, role in _scene_methods(section_start, code, data_sections, table_targets,
+                                                    factory, factory_callees):
+                    method_owners.setdefault(address, []).append((factory, role))
+            names_by_factory.setdefault(factory, []).append(name)
+    if len(roles) != 4 * len(exit_guards) or roles.keys() & names_by_factory.keys():
         raise ValueError('Overlapping initializer groups')
-    for factory, names in factories.items():
+    for factory, names in names_by_factory.items():
         roles[factory] = 'factory for ' + ', '.join(names)
-    if roles.keys() & methods.keys():
+    if roles.keys() & method_owners.keys():
         raise ValueError('Scene method overlaps an initializer or factory')
-    for address, owners in methods.items():
-        roles[address] = 'method: ' + '; '.join(f'{role} of {", ".join(factories[f])}' for f, role in owners)
+    for address, owners in method_owners.items():
+        roles[address] = 'method: ' + '; '.join(
+            f'{role} of {", ".join(names_by_factory[factory])}' for factory, role in owners)
     return roles
 
 
-def dispatch_and_padding(path):
+def scan_image(path):
     # Only called for the pinned PE32 originals. A run of code pointers picks
     # up indirect calls (notably the speech vtable) and CRT initializers.
     # Alignment after a return is weaker evidence; keep it in its own bucket.
     image = memoryview(path.read_bytes())
-    pe, = struct.unpack_from('<I', image, 60)
-    count, = struct.unpack_from('<H', image, pe + 6)
-    optional, = struct.unpack_from('<H', image, pe + 20)
-    base, = struct.unpack_from('<I', image, pe + 24 + 28)
-    sections = pe + 24 + optional
-    code = []
-    blocks = []
-    data = []
-    aligned = set()
-    for i in range(count):
-        name, size, rva, length, offset, flags = struct.unpack_from('<8sIIII12xI', image, sections + 40 * i)
-        block = image[offset:offset + min(size, length)]
+    pe_offset, = struct.unpack_from('<I', image, 60)
+    section_count, = struct.unpack_from('<H', image, pe_offset + 6)
+    optional_header_size, = struct.unpack_from('<H', image, pe_offset + 20)
+    image_base, = struct.unpack_from('<I', image, pe_offset + 24 + 28)
+    section_table = pe_offset + 24 + optional_header_size
+    code_ranges = []
+    code_sections = []
+    data_sections = []
+    aligned_starts = set()
+    for index in range(section_count):
+        name, virtual_size, rva, raw_size, file_offset, flags = struct.unpack_from(
+            '<8sIIII12xI', image, section_table + 40 * index)
+        section = image[file_offset:file_offset + min(virtual_size, raw_size)]
         if flags & 0x20000000:
-            start = base + rva
-            code.append((start, start + len(block)))
-            blocks.append((start, block))
-            for match in re.finditer(rb'(?:\xc3|\xc2.\x00)(?:\x90{2,}|\xcc{2,})(?=[^\x90\xcc\x00])', block, re.S):
-                address = start + match.end()
+            section_start = image_base + rva
+            code_ranges.append((section_start, section_start + len(section)))
+            code_sections.append((section_start, section))
+            for match in re.finditer(rb'(?:\xc3|\xc2.\x00)(?:\x90{2,}|\xcc{2,})(?=[^\x90\xcc\x00])', section, re.S):
+                address = section_start + match.end()
                 if address % 16 == 0:
-                    aligned.add(address)
+                    aligned_starts.add(address)
         elif name.rstrip(b'\0') in (b'.data', b'.rdata'):
-            data.append((base + rva, block))
-    tables = set()
-    for _, block in data:
+            data_sections.append((image_base + rva, section))
+    table_targets = set()
+    for _, section in data_sections:
         previous = None
-        for pointer, in struct.iter_unpack('<I', block[:len(block) // 4 * 4]):
-            if not any(lo <= pointer < hi for lo, hi in code):
+        for pointer, in struct.iter_unpack('<I', section[:len(section) // 4 * 4]):
+            if not any(start <= pointer < end for start, end in code_ranges):
                 previous = None
                 continue
             if previous is not None:
-                tables.update((previous, pointer))
+                table_targets.update((previous, pointer))
             previous = pointer
-    imports = import_slots(path, base)
-    forwarders = {}
-    for start, block in blocks:
+    imports = import_slots(path, image_base)
+    import_jumps = {}
+    for section_start, code in code_sections:
         # Only classify an existing candidate whose very first instruction
         # transfers to an actual import. Never discover starts by opcode alone.
-        for match in re.finditer(rb'\xff\x25(.{4})', block, re.S):
+        for match in re.finditer(rb'\xff\x25(.{4})', code, re.S):
             slot = int.from_bytes(match[1], 'little')
             if slot in imports:
                 library, symbol = imports[slot]
-                forwarders[start + match.start()] = f'forward to {library}!{symbol} via {slot:#010x}'
-    scene = scene_initializers(blocks, data, tables) if path.name == 'Supreme_Game.dll' else {}
-    return tables, aligned, stream_initializers(imports, blocks), forwarders, scene
+                import_jumps[section_start + match.start()] = f'forward to {library}!{symbol} via {slot:#010x}'
+    scene_roles = scene_initializers(code_sections, data_sections, table_targets) if path.name == 'Supreme_Game.dll' else {}
+    return table_targets, aligned_starts, stream_initializers(imports, code_sections), import_jumps, scene_roles
 
 
 def decompile_entry(store, digest, address):
     # Zword saves the whole artifact. Do not export its text into this report.
-    data = command('zword', 'decompile-at', '--store', store, digest, hex(address), '--limit', '1')
-    if data.get('binary_id') != digest or data.get('address') != address or not data.get('decompilation'):
-        raise ValueError(f'{digest} {address:#x}: {data.get("error", "no pinned result")}')
-    result = data['decompilation']
+    response = json_command('zword', 'decompile-at', '--store', store, digest, hex(address), '--limit', '1')
+    if response.get('binary_id') != digest or response.get('address') != address or not response.get('decompilation'):
+        raise ValueError(f'{digest} {address:#x}: {response.get("error", "no pinned result")}')
+    result = response['decompilation']
     status = result['status']
-    if status == 'complete' and data['graph']['status'] != 'complete':
+    if status == 'complete' and response['graph']['status'] != 'complete':
         status = 'partial'
     return address, dict(status=status, artifact=result['artifact_id'])
 
 
-def analyze(out, digest, path, workers, reviewed, refresh):
-    store = out / 'store'
-    target = out / f'{digest}.json'
-    if target.exists() and not refresh:
-        saved = json.loads(target.read_text())
-        plan = saved['sweep']
-        if plan['binary_id'] != digest or not store.is_dir():
+def analyze_image(directory, digest, path, workers, reviewed_starts, refresh):
+    store = directory / 'store'
+    inventory_path = directory / f'{digest}.json'
+    if inventory_path.exists() and not refresh:
+        saved = json.loads(inventory_path.read_text())
+        sweep = saved['sweep']
+        if sweep['binary_id'] != digest or not store.is_dir():
             raise ValueError(f'{path.name}: invalid cached analysis; refresh required')
-        records = {int(a, 16): row for a, row in saved['functions'].items()}
-        r2_count = saved['independent_candidates']
-        other = set()
+        records = {int(address, 16): row for address, row in saved['functions'].items()}
+        radare2_count = saved['independent_candidates']
+        radare2_candidates = set()
     else:
-        plan, records = sweep_image(store, digest, path, workers)
-        other = additional_entries(path)
-        r2_count = len(other)
-    tables, aligned, guards, forwarders, scene = dispatch_and_padding(path)
-    recovered = {a for a, (_, handler) in independent(out, digest).items() if not handler}
-    origins = {}
-    for kind, addresses in [('additional', other), ('table', tables), ('alignment', aligned),
-                            ('manual', reviewed), ('ghidra', recovered), ('runtime', guards.keys()),
-                            ('initializer', scene.keys())]:
+        sweep, records = sweep_image(store, digest, path, workers)
+        radare2_candidates = radare2_starts(path)
+        radare2_count = len(radare2_candidates)
+    table_targets, aligned_starts, stream_roles, import_jumps, scene_roles = scan_image(path)
+    ghidra_starts = {address for address, (_, is_handler) in independent_results(directory, digest).items()
+                     if not is_handler}
+    new_origins = {}
+    for origin, addresses in [('additional', radare2_candidates), ('table', table_targets),
+                              ('alignment', aligned_starts), ('manual', reviewed_starts), ('ghidra', ghidra_starts),
+                              ('runtime', stream_roles.keys()), ('initializer', scene_roles.keys())]:
         for address in addresses - records.keys():
-            origins.setdefault(address, kind)
-    roles = guards | {a: role for a, role in forwarders.items() if a in records or a in origins}
-    if not origins and target.exists() and not refresh:
-        if (roles == {a: row['runtime'] for a, row in records.items() if 'runtime' in row} and
-                scene == {a: row['scene'] for a, row in records.items() if 'scene' in row}):
+            new_origins.setdefault(address, origin)
+    runtime_roles = stream_roles | {address: role for address, role in import_jumps.items()
+                                    if address in records or address in new_origins}
+    if not new_origins and inventory_path.exists() and not refresh:
+        if (runtime_roles == {address: row['runtime'] for address, row in records.items() if 'runtime' in row} and
+                scene_roles == {address: row['scene'] for address, row in records.items() if 'scene' in row}):
             return
-    print(f'{path.name}: {len(records)} indexed, {len(origins)} new starts', flush=True)
+    print(f'{path.name}: {len(records)} indexed, {len(new_origins)} new starts', flush=True)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for address, entry in pool.map(lambda a: decompile_entry(store, digest, a), sorted(origins)):
-            records[address] = dict(origin=origins[address], **entry)
+        for address, entry in pool.map(lambda start: decompile_entry(store, digest, start), sorted(new_origins)):
+            records[address] = dict(origin=new_origins[address], **entry)
     for address, row in records.items():
-        if address in roles:
-            row['runtime'] = roles[address]
+        if address in runtime_roles:
+            row['runtime'] = runtime_roles[address]
         else:
             row.pop('runtime', None)
-        if address in scene:
-            row['scene'] = scene[address]
+        if address in scene_roles:
+            row['scene'] = scene_roles[address]
         else:
             row.pop('scene', None)
-    pending = target.with_suffix('.tmp')
-    with pending.open('w') as f:
-        json.dump(dict(sweep=plan, independent_candidates=r2_count,
-                       functions={hex(k): v for k, v in sorted(records.items())}), f)
-    pending.replace(target)
+    pending = inventory_path.with_suffix('.tmp')
+    with pending.open('w') as inventory:
+        json.dump(dict(sweep=sweep, independent_candidates=radare2_count,
+                       functions={hex(address): row for address, row in sorted(records.items())}), inventory)
+    pending.replace(inventory_path)
 
 
 def main():
@@ -355,23 +373,24 @@ def main():
     parser.add_argument('--refresh', action='store_true', help='Rebuild reports from original media and the Zword store')
     args = parser.parse_args()
     os.umask(0o077)
-    out = args.out.resolve()
-    for root in [args.us, args.eu, args.host.parent]:
-        if out.is_relative_to(root.resolve()):
+    directory = args.out.resolve()
+    for media_root in [args.us, args.eu, args.host.parent]:
+        if directory.is_relative_to(media_root.resolve()):
             parser.error('Do not write analysis inside original media')
-    out.mkdir(parents=True, exist_ok=True)
-    inputs = list(modules(args.us, args.eu, args.host))
-    pinned = images()
-    if {(ed, p.name): h for ed, p, h in inputs} != pinned:
+    directory.mkdir(parents=True, exist_ok=True)
+    modules = list(original_modules(args.us, args.eu, args.host))
+    pinned = pinned_images()
+    if {(edition, path.name): digest for edition, path, digest in modules} != pinned:
         parser.error('Missing, extra or changed game module: expected the pinned US and EU media')
-    reviewed = links(pinned).keys() | reviewed_rows(pinned, 'original_rules.tsv').keys()
-    index = [{'edition': ed, 'module': p.name, 'sha256': h} for ed, p, h in inputs]
-    manifest = out / 'images.json'
-    if manifest.exists() and json.loads(manifest.read_text()) != index:
+    reviewed = native_links(pinned).keys() | reviewed_rows(pinned, 'original_rules.tsv').keys()
+    images = [{'edition': edition, 'module': path.name, 'sha256': digest} for edition, path, digest in modules]
+    manifest = directory / 'images.json'
+    if manifest.exists() and json.loads(manifest.read_text()) != images:
         parser.error('Image set changed: choose a separate analysis directory')
-    manifest.write_text(json.dumps(index, indent=2) + '\n')
-    for digest, path in {h: p for _, p, h in inputs}.items():
-        analyze(out, digest, path, args.workers, {a for h, a in reviewed if h == digest}, args.refresh)
+    manifest.write_text(json.dumps(images, indent=2) + '\n')
+    for digest, path in {digest: path for _, path, digest in modules}.items():
+        reviewed_starts = {address for image_hash, address in reviewed if image_hash == digest}
+        analyze_image(directory, digest, path, args.workers, reviewed_starts, args.refresh)
 
 
 if __name__ == '__main__':

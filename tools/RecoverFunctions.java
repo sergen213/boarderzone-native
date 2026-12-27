@@ -24,19 +24,19 @@ public class RecoverFunctions extends GhidraScript {
 
     // A separate, unanalysed import for starts missed by independent discovery.
     // Never split an existing instruction or force overlapping function bodies.
-    private Iterable<Function> seededFunctions(Path seeds) throws Exception {
+    private Iterable<Function> seededFunctions(Path startList) throws Exception {
         var functions = new ArrayList<Function>();
-        for (String line : Files.readAllLines(seeds)) {
+        for (String startAddress : Files.readAllLines(startList)) {
             monitor.checkCancelled();
-            var address = toAddr(Long.decode(line));
-            var function = getFunctionAt(address);
-            if (function == null && getFunctionContaining(address) == null) {
-                var instruction = getInstructionContaining(address);
-                if (instruction == null) {
-                    disassemble(address);
+            var entry = toAddr(Long.decode(startAddress));
+            var function = getFunctionAt(entry);
+            if (function == null && getFunctionContaining(entry) == null) {
+                var containingInstruction = getInstructionContaining(entry);
+                if (containingInstruction == null) {
+                    disassemble(entry);
                 }
-                if (getInstructionAt(address) != null) {
-                    function = createFunction(address, null);
+                if (getInstructionAt(entry) != null) {
+                    function = createFunction(entry, null);
                 }
             }
             if (function != null) {
@@ -48,43 +48,43 @@ public class RecoverFunctions extends GhidraScript {
 
     @Override
     protected void run() throws Exception {
-        String digest = currentProgram.getExecutableSHA256().toLowerCase();
-        Path root = Path.of(getScriptArgs()[0]);
-        Path index = root.resolve(digest + ".tsv");
-        Path pending = root.resolve(digest + ".tmp");
-        if (Files.exists(index)) {
-            throw new IOException("Result already exists for " + digest);
+        String imageHash = currentProgram.getExecutableSHA256().toLowerCase();
+        Path outputDirectory = Path.of(getScriptArgs()[0]);
+        Path indexPath = outputDirectory.resolve(imageHash + ".tsv");
+        Path pendingIndex = outputDirectory.resolve(imageHash + ".tmp");
+        if (Files.exists(indexPath)) {
+            throw new IOException("Result already exists for " + imageHash);
         }
         Iterable<Function> functions = getScriptArgs().length == 1
             ? currentProgram.getFunctionManager().getFunctions(true)
-            : seededFunctions(root.resolve(digest + ".starts"));
+            : seededFunctions(outputDirectory.resolve(imageHash + ".starts"));
         var decompiler = new DecompInterface();
-        long offset = 0;
-        try (var out = Files.newBufferedWriter(pending);
-             var text = new BufferedOutputStream(Files.newOutputStream(root.resolve(digest + ".txt")))) {
+        long textByteOffset = 0;
+        try (var indexWriter = Files.newBufferedWriter(pendingIndex);
+             var textWriter = new BufferedOutputStream(Files.newOutputStream(outputDirectory.resolve(imageHash + ".txt")))) {
             if (!decompiler.openProgram(currentProgram)) {
                 throw new IOException(decompiler.getLastMessage());
             }
-            out.write("sha256\taddress\tstatus\toffset\tsize\tranges\tname\n");
+            indexWriter.write("sha256\taddress\tstatus\toffset\tsize\tranges\tname\n");
             for (var function : functions) {
                 monitor.checkCancelled();
                 var result = decompiler.decompileFunction(function, 30, monitor);
-                var code = result.decompileCompleted() ? result.getDecompiledFunction() : null;
-                String source = code == null ? "" : code.getC();
-                String message = result.getErrorMessage();
-                boolean diagnostic = message != null && !message.isBlank();
+                var decompiledFunction = result.decompileCompleted() ? result.getDecompiledFunction() : null;
+                String source = decompiledFunction == null ? "" : decompiledFunction.getC();
+                String diagnostic = result.getErrorMessage();
+                boolean hasDiagnostic = diagnostic != null && !diagnostic.isBlank();
                 String status = source.isBlank() ? "failed" :
-                    diagnostic || source.contains("WARNING:") ? "warning" : "rendered";
-                byte[] bytes = (diagnostic ? message + "\n" + source : source).getBytes(StandardCharsets.UTF_8);
-                text.write(bytes);
-                out.write("%s\t0x%08x\t%s\t%d\t%d\t%s\t%s\n".formatted(digest,
-                    function.getEntryPoint().getOffset(), status, offset, bytes.length,
+                    hasDiagnostic || source.contains("WARNING:") ? "warning" : "rendered";
+                byte[] recordBytes = (hasDiagnostic ? diagnostic + "\n" + source : source).getBytes(StandardCharsets.UTF_8);
+                textWriter.write(recordBytes);
+                indexWriter.write("%s\t0x%08x\t%s\t%d\t%d\t%s\t%s\n".formatted(imageHash,
+                    function.getEntryPoint().getOffset(), status, textByteOffset, recordBytes.length,
                     bodyRanges(function), function.getName().replaceAll("[\\t\\r\\n]", " ")));
-                offset += bytes.length;
+                textByteOffset += recordBytes.length;
             }
         } finally {
             decompiler.dispose();
         }
-        Files.move(pending, index, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(pendingIndex, indexPath, StandardCopyOption.ATOMIC_MOVE);
     }
 }
