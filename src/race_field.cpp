@@ -166,18 +166,21 @@ void RaceField::line_up(const Installation& game, std::string_view course, std::
     const auto cpu_board = routes.empty() ? std::string{} : first_board_config(game);
     for (unsigned slot = 0; slot < size(); ++slot) {
         auto& [person, rider] = riders_[slot];
+        // B/E 424fc9: Arcade Race returns zero at 4034c0; Championship
+        // downhill returns one second per grid row at 422460.
+        const unsigned delay = session_ ? slot : 0;
         if (rider) {
             human_lane_ = slot;
             // G 1007a1fa/215 skips CPUs with no paths before consuming
             // a start marker. The delay still advances at 1007a7d7.
-            human_.line_up(starts[opponents_.size()], slot);
+            human_.line_up(starts[opponents_.size()], delay);
             continue;
         }
         if (routes.empty()) continue;
         const auto cpu = opponents_.size();
         const auto& route = routes.at(cpu);
         std::unique_ptr<LiveRide> ride(new LiveRide(game, human_, career_character(person), cpu_board,
-                                                    starts[slot], slot));
+                                                    starts[slot], delay));
         rider = ride.get();
         // G 10127431 -> 1007a512 -> 1012a247: even a second draw of
         // the same number passes the original point array to the pilot.

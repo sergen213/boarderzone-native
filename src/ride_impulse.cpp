@@ -23,6 +23,8 @@ RideImpulseTuning read_ride_impulse_tuning(const RiderConfig& config, float boar
 }
 
 glm::vec3 rival_brake_impulse(glm::vec3 velocity, float mass, float brake) {
+    // G 1009de87..de95: the x87 lower branch also rejects unordered requests.
+    if (!(brake >= 0)) return glm::vec3(0);
     // G 1009deae..dfaf: unlike travel_direction, the brake tests the
     // length after storing both transverse squares, before rounding x².
     const double x = double(velocity.x) * velocity.x;

@@ -2,6 +2,7 @@
 #include "world_config.hpp"
 #include "mesh_materials.hpp"
 #include "mesh_normals.hpp"
+#include "placement_mask.hpp"
 #include "fence_layout.hpp"
 #include "career.hpp"
 #include "ride_surface.hpp"
@@ -750,15 +751,16 @@ public:
         const auto weather = read("data/general/" + source_.weather + "/object_classes.txt");
         index(shared);
         index(weather);
+        PlacementMask mask;
+        mask.configure(shared);
+        mask.configure(weather);
+        mask.configure(source_.level);
         const auto objects = read(source_.directory + "object_data.txt");
         std::vector<Placement> placements;
         for (const auto& entry : objects) {
             const auto name = folded(entry.name);
-            // Editor crosses/cameras and race triggers are not render models.
-            if (name == "camera" || name == "player_start_location" || name == "fixplane_point" ||
-                name == "start_point" || name == "finish_point" || name.starts_with("check_point_")) continue;
             try {
-                collect(placements, name, entry.children);
+                if (mask.includes(name, entry.children)) collect(placements, name, entry.children);
             } catch (const std::runtime_error& error) {
                 scene_.warnings.insert(entry.name + ": " + error.what());
             }

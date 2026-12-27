@@ -132,6 +132,9 @@ void static_tree() {
         Tree_Class { trimesh_file="data/tree.txt"; collision_sound_file="tree.au"; }
         Sign_Class { trimesh_file="data/sign.txt"; }
         Banner_Class { trimesh_file="data/banner.txt"; }
+        Sign_Avalanche_Class { collision_sound_file="sign.au"; }
+        Sign_Avalanche_Mesh { trimesh_file="data/tree.txt"; }
+        Avalanche_Barrier_Class { trimesh_file="data/tree.txt"; collision_sound_file="barrier.au"; }
     )";
     std::ofstream(data / "general/day/object_classes.txt") << "// no overrides";
     std::ofstream(data / "object_data.txt") << R"(
@@ -166,6 +169,27 @@ void static_tree() {
           "The space model must rotate and scale about the grounded parent");
     check(tree.center == glm::vec3(-1,20,0) && close(tree.radius, std::sqrt(17.f)),
           "The last assignment to a distant visual level must contribute to the collision bounds");
+
+    fs::create_directories(data / "day");
+    std::ofstream(data / "day/level_data.txt") << "Object_Data_File { object_inclusion_mask=16777217; }";
+    std::ofstream(data / "object_data.txt") << R"(
+        Avalanche_Barrier { loc={0,0,0}; level_inclusion_mask=2; }
+        Sign_Avalanche { loc={1,0,3}; level_inclusion_mask=1; }
+        Tree { loc={0,0,0}; level_inclusion_mask=0; }
+        Object_Data_File { object_inclusion_mask=-2147483648; }
+        Sign_Avalanche { loc={0,0,0}; level_inclusion_mask=16777217; }
+        Avalanche_Barrier { loc={1,0,3}; level_inclusion_mask=-2147483648; }
+        Object_Data_File { object_inclusion_mask=0; }
+        Tree { loc={0,0,0}; }
+        Object_Data_File {}
+        Tree { loc={1,0,3}; }
+    )";
+    const RideObjects filtered(Installation(fixture.root), terrain, "data/resource_config.txt", "day");
+    const auto bodies = filtered.objects();
+    check(bodies.size() == 3 && bodies[0].placement == 2 && bodies[0].collision_sound.file == "sign.au" &&
+          bodies[1].placement == 6 && bodies[1].collision_sound.file == "barrier.au" &&
+          bodies[2].placement == 10 && bodies[2].collision_sound.file == "tree.au",
+          "Course masks must gate meshes and their emitters in record order without renumbering placements");
 }
 
 void radial_depth() {

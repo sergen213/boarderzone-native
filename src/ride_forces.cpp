@@ -160,14 +160,20 @@ bool allows_direction(const GroundControls& controls) {
 CantingDamping::CantingDamping(float start_speed, float end_speed, float end_factor)
     : minimum_(std::min(1.f, end_factor)), maximum_(std::max(1.f, end_factor)) {
     // G 1009772d and 100d2f00: the offset uses the unrounded slope.
-    if (start_speed == end_speed) throw std::runtime_error("Canting damping speeds must differ");
-    const double slope = (double(end_factor) - 1) / (double(end_speed) - start_speed);
+    // Coincident speeds give an infinite slope under masked x87 division.
+    // With identical output bounds the slope is immaterial.
+    const double slope = start_speed != end_speed ? (double(end_factor) - 1) / (double(end_speed) - start_speed)
+                         : end_factor == 1 ? 0 : std::copysign(std::numeric_limits<double>::infinity(), end_factor - 1);
     slope_ = float(slope);
     offset_ = float(1 - slope * start_speed);
 }
 
 double CantingDamping::operator()(float speed) const {
-    return std::clamp<double>(double(speed) * slope_ + offset_, minimum_, maximum_);
+    // G 1009bc49..62 and 10099146..72: unordered skips the upper
+    // clamp but selects the lower bound for both grip and yaw.
+    const double value = double(speed) * slope_ + offset_;
+    if (value > maximum_) return maximum_;
+    return value >= minimum_ ? value : minimum_;
 }
 
 RideForceTuning read_ride_force_tuning(const RiderConfig& config) {

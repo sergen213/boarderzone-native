@@ -1,6 +1,7 @@
 #include "ride_impulse.hpp"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -24,6 +25,9 @@ struct Rider {
 };
 
 void rival_brake() {
+    check(rival_brake_impulse({3, 0, -4}, 60, -5) == vec3(0), "Negative brake accelerated a rival");
+    check(rival_brake_impulse({3, 0, -4}, 60, std::numeric_limits<float>::quiet_NaN()) == vec3(0),
+          "Unordered brake contaminated rival momentum");
     // Stored squares tie at FLT_EPSILON; the unrounded travel direction
     // would still apply a full brake impulse against this tiny velocity.
     const vec3 boundary(0, 0x1.000002p-12f, 0x1.fffffcp-13f);

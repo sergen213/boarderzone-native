@@ -222,6 +222,8 @@ def _function_name(rule, link, record, symbol, seeded_symbol=None):
             return role.split(' 0x', 1)[0].removesuffix(' at').removesuffix(':'), 'scene'
     if role := record.get('container'):
         return role, 'container'
+    if role := record.get('surrender'):
+        return role, 'surrender'
     return '', ''
 
 
@@ -233,7 +235,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
               'test', 'independent', 'seeded', 'containing_body', 'interior', 'original_rule', 'runtime_role', 'scene_role',
               'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'startup_role', 'course_context_role',
-              'container_role', 'forwarded_from', 'function_name', 'name_source',
+              'container_role', 'forwarded_from', 'surrender_role', 'function_name', 'name_source',
               'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
@@ -356,6 +358,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                     summary['course_context_only'] += 1
                 elif record.get('container'):
                     summary['container_only'] += 1
+                elif record.get('surrender'):
+                    summary['surrender_only'] += 1
                 else:
                     summary['unclassified'] += 1
             containing_body = ''
@@ -375,7 +379,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                              record.get('scene'), record.get('class_slot'), record.get('lifetime'),
                              record.get('receiver'), record.get('scene_hook'), record.get('startup'),
                              record.get('course_context'), record.get('container'), record.get('forwarded_from'),
-                             function_name, name_source,
+                             record.get('surrender'), function_name, name_source,
                              record.get('artifact'), digest])
         total.update(summary)
         print(module, editions, *(summary[column] for column in SUMMARY_COLUMNS))

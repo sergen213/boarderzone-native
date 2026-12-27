@@ -1,11 +1,17 @@
 #pragma once
 
+#include "config.hpp"
 #include "installation.hpp"
 #include "lamp_grid.hpp"
 #include <glm/glm.hpp>
 #include <span>
 
 namespace boarder {
+struct SnowfallTexture {
+    std::string name, format;
+    explicit SnowfallTexture(const std::vector<Setting>& settings);
+};
+
 // Detail files store a float multiplier; the native percentage, when set,
 // replaces it. Neither changes the course's authored count.
 unsigned snowfall_count(float authored, float detail, int percent);

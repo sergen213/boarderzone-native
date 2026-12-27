@@ -300,6 +300,8 @@ void malformed() {
     reject([&] { decode_message(version); });
     version[0] = 15; // No local rider slowdown against predicted opponents.
     reject([&] { decode_message(version); });
+    version[0] = 16; // Ignored level inclusion masks when loading collision objects.
+    reject([&] { decode_message(version); });
     for (const auto& packet : {raw(0), raw(255), raw(3, {2}), raw(4, {0}), raw(7, {0, 1, 0xd4, 0xc1, 0, 0}),
                                raw(7, {0, 0, 0, 0, 3, 0, 0, 0, 0, 0}), raw(7, {0, 0, 0, 0, 255, 0}),
                                raw(7, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),

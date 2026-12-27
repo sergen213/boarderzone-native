@@ -28,7 +28,9 @@ For a local check without a second terminal, run `boarderzone-native --self-test
 
 Network recordings require the same starting lane, player count and protocol. A solo recording or a recording from an older network build cannot reproduce rider contacts. Plain, unversioned input scripts still work.
 
-## Native protocol version 16
+## Native protocol version 17
+
+Version 17 skips collision objects excluded by the active level mask. On a modified course an older peer could hit an obstacle that is absent for other riders. The packet layout is unchanged. Use matching game data and the same protocol on all computers.
 
 Version 16 applies the human catch-up setting to network races. A rider near the front has a lower target speed. The penalty decreases with distance behind the leader and reaches zero at 60 metres. Each rider sees the last predicted positions of connected opponents. Older peers and network recordings are incompatible.
 

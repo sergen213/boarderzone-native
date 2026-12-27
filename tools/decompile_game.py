@@ -662,7 +662,7 @@ def _container_bodies(pinned, seed_sections):
     return bodies
 
 
-def _container_operation(code_sections, address, bodies):
+def _exact_operation(code_sections, address, bodies):
     start = _section_at(code_sections, address, 4)
     if start is not None:
         prefix, = struct.unpack_from('<I', start)
@@ -670,6 +670,138 @@ def _container_operation(code_sections, address, bodies):
             if _section_at(code_sections, address, len(body)) == body:
                 return role
     return None
+
+
+def _surrender_heap_bodies(sr):
+    heap = sr.get('?srHeap@@3V0@A')
+    free = sr.get('?free@srHeap@@QAEXPAX@Z')
+    allocate = sr.get('?allocate@srHeap@@QAEPAXK@Z')
+    bodies = {}
+
+    def add(body, name):
+        prefix, = struct.unpack_from('<I', body)
+        bodies.setdefault(prefix, []).append((body, name))
+
+    if heap and free:
+        release = b'\x8b\x0d' + heap + b'\x50\xff\x15' + free
+        add(b'\x8b\x44\x24\x04' + release + b'\xc3', 'Free a pointer on the SurRender heap')
+        # A null pointer skips only free; both fields are still cleared.
+        add(b'\x56\x8b\xf1\x8b\x06\x85\xc0\x74\x0d' + release +
+            b'\xc7\x06\0\0\0\0\xc7\x46\x04\0\0\0\0\x5e\xc3',
+            'Release a SurRender buffer and clear its pointer and count')
+    if heap and allocate:
+        load_heap = b'\x8b\x0d' + heap
+        # Scaled LEA, or a shift after optionally tripling the count.
+        for stride, size in ((4, b'\x8d\x0c\x85\0\0\0\0\x51' + load_heap),
+                             (8, b'\x8d\x0c\xc5\0\0\0\0\x51' + load_heap),
+                             (12, load_heap + b'\x8d\x04\x40\xc1\xe0\x02\x50'),
+                             (16, load_heap + b'\xc1\xe0\x04\x50')):
+            add(b'\x8b\x44\x24\x04' + size + b'\xff\x15' + allocate + b'\xc2\x04\0',
+                f'Allocate SurRender storage for {stride}-byte entries')
+    return bodies
+
+
+def _matches_parts(code_sections, address, *parts):
+    # Missing imports must never act as wildcards.
+    for part in parts:
+        if part is None or _section_at(code_sections, address, len(part)) != part:
+            return False
+        address += len(part)
+    return True
+
+
+# Registered class ID, immediate parent, parent ID. The engine's own
+# subclasses can return a base name but register a different class number.
+_SR_CLASSES = {
+    'srScene': (0x1010, 'srNode', 0x1000),
+    'srModelInstance': (0x1100, 'srNode', 0x1000),
+    'srCamera': (0x1400, 'srNode', 0x1000),
+    'srTextureMap': (0x2111, 'srTexture', 0x2110),
+    'srTextureFile': (0x2112, 'srTexture', 0x2110),
+    'srMaterial': (0x2210, 'srMaterialIFace', 0x2200),
+    'srColorSurface': (0x3110, 'srColorSurfaceIFace', 0x3100),
+}
+
+
+def _surrender_registration(code, data, sr, owner, methods):
+    number, parent, parent_number = _SR_CLASSES[owner]
+    child_id = struct.pack('<I', number)
+    parent_id = struct.pack('<I', parent_number)
+    if not _matches_parts(code, methods[4], b'\xb8', child_id, b'\xc3'):
+        return False
+    # Slot +0c either returns the exact registration string or forwards
+    # directly to the same imported class-name getter used below.
+    name = _section_at(code, methods[3], 6)
+    local = parent in ('srNode', 'srTexture')
+    if local:
+        if name is None or name[0] != 0xb8 or name[5] != 0xc3:
+            return False
+        text = owner.encode('ascii') + b'\0'
+        if _section_at(data, int.from_bytes(name[1:5], 'little'), len(text)) != text:
+            return False
+    else:
+        getter = sr.get(f'?sGetClassName@{owner}@@SAPBDXZ')
+        if not _matches_parts(code, methods[3], b'\xff\x25', getter):
+            return False
+
+    core = sr.get('?srCore@@3V0@A')
+    lookup = sr.get('?getClassNode@srRegistry@@QAEPAVClassNode@1@K@Z')
+    register = sr.get('?registerClass@srRegistry@@QAEPAVClassNode@1@PBDPAV21@KH@Z')
+    root = sr.get('?sGetClassNode@srClass@@SAPAVClassNode@srRegistry@@XZ')
+    parent_name = sr.get(f'?sGetClassName@{parent}@@SAPBDXZ')
+    if parent == 'srTexture':
+        # These two also ensure that the texture interface (2100h)
+        # exists before installing the texture node and its concrete child.
+        interface = _section_at(code, methods[5] + 101, 4)
+        if interface is None or _section_at(data, int.from_bytes(interface, 'little'), 15) != b'srTextureIFace\0':
+            return False
+        return _matches_parts(
+            code, methods[5], b'\x51\xa1', core, b'\x56\x8b\x35', lookup, b'\x57\x8b\x78\x2c\x68', child_id,
+            b'\x8b\xcf\x89\x7c\x24\x0c\xff\xd6\x85\xc0\x75\x75\x8b\x0d', core, b'\x53\x8b\x59\x2c\x55\x68',
+            parent_id, b'\x8b\xcb\xff\xd6\x85\xc0\x8b\x2d', register, b'\x75\x44\x8b\x15', core,
+            b'\x8b\x7a\x2c\x68\0\x21\0\0\x8b\xcf\xff\xd6\x85\xc0\x75\x17\x6a\x01\x68\0\x21\0\0\xff\x15',
+            root, b'\x50\x68', interface, b'\x8b\xcf\xff\xd5\x6a\0\x68', parent_id, b'\x50\xff\x15',
+            parent_name, b'\x50\x8b\xcb\xff\xd5\x8b\x7c\x24\x10\x6a\0\x68', child_id, b'\x50\x68',
+            name[1:5], b'\x8b\xcf\xff\xd5\x5d\x5b\x5f\x5e\x59\xc3')
+
+    # Lookup child, ensure its parent exists with flag one, then register
+    # the child with flag zero. The skip distance depends on the getter.
+    return _matches_parts(
+        code, methods[5], b'\xa1', core, b'\x53\x8b\x1d', lookup, b'\x57\x8b\x78\x2c\x68', child_id,
+        b'\x8b\xcf\xff\xd3\x85\xc0\x75', b'\x48' if local else b'\x4a', b'\x8b\x0d', core,
+        b'\x56\x8b\x71\x2c\x68', parent_id, b'\x8b\xce\xff\xd3\x85\xc0\x8b\x1d', register,
+        b'\x75\x19\x6a\x01\x68', parent_id, b'\xff\x15', root, b'\x50\xff\x15', parent_name,
+        b'\x50\x8b\xce\xff\xd3\x6a\0\x68', child_id, b'\x50\x68' if local else b'\x50\xff\x15',
+        name[1:5] if local else getter, b'' if local else b'\x50', b'\x8b\xcf\xff\xd3\x5e\x5f\x5b\xc3')
+
+
+def _surrender_methods(code, data, sr, tables, slots):
+    roles = {}
+    for (owner, base, _, _), _, methods in tables:
+        if base or owner not in _SR_CLASSES or len(methods) < 10:
+            continue
+        # Require the virtual factory and the exact matching assignment.
+        # Local overrides with more work after assignment are not copies.
+        if not _matches_parts(code, methods[8], b'\xff\x25', sr.get(f'?vInstance@{owner}@@UAEPAVsrClass@@XZ')):
+            continue
+        if not _matches_parts(code, methods[9], b'\x56\x8b\xf1\x8b\x06\x57\xff\x50\x20\x8b\xf8\x56\x8b\xcf\xff\x15',
+                              sr.get(f'??4{owner}@@QAEAAV0@ABV0@@Z'), b'\x8b\xc7\x5f\x5e\xc3'):
+            continue
+        if all(use.endswith(' slot +24') for use in slots[methods[9]].split('; ')):
+            roles[methods[9]] = f'Create a virtual instance and copy the {owner} state into it'
+        if ';' not in slots[methods[0]] and any(_matches_parts(
+                code, methods[0], b'\x56\x8b\xf1\xff\x15', sr.get(f'??1{owner}@@{access}AE@XZ'),
+                b'\xf6\x44\x24\x08\x01\x74\x0d\x8b\x0d', sr.get('?srHeap@@3V0@A'),
+                b'\x56\xff\x15', sr.get('?free@srHeap@@QAEXPAX@Z'), b'\x8b\xc6\x5e\xc2\x04\0')
+                for access in ('M', 'U')):
+            roles[methods[0]] = f'Destroy {owner} and optionally free its storage on the SurRender heap'
+        if _surrender_registration(code, data, sr, owner, methods):
+            parent = _SR_CLASSES[owner][1]
+            if parent in ('srNode', 'srTexture'):
+                roles[methods[3]] = f'Return the {owner} class name'
+            roles[methods[4]] = f'Return the {owner} class identifier'
+            roles[methods[5]] = f'Register {owner} under {parent} on demand'
+    return roles
 
 
 def _forwarded_entries(code_sections, table_targets, records, new_origins):
@@ -765,7 +897,11 @@ def scan_image(path, image_base, code_sections, data_sections):
     annotations['runtime'] = stream_initializers(imports, code_sections, registrars)
     annotations['startup'] = _startup_roles(imports, code_sections, data_sections, registrars,
                                             annotations['runtime'], scene_roles)
-    return table_targets, aligned_starts, annotations, import_jumps
+    sr = {symbol: struct.pack('<I', slot) for slot, (library, symbol) in imports.items()
+          if library.lower() == 'sr.dll'}
+    annotations['surrender'] = _surrender_methods(code_sections, data_sections, sr, tables,
+                                                  annotations['class_slot']) if sr else {}
+    return table_targets, aligned_starts, annotations, import_jumps, _surrender_heap_bodies(sr)
 
 
 def decompile_entry(store, digest, address):
@@ -795,9 +931,10 @@ def analyze_image(directory, digest, path, workers, reviewed_starts, refresh, se
         sweep, records = sweep_image(store, digest, path, workers)
         radare2_candidates = radare2_starts(path)
         radare2_count = len(radare2_candidates)
-    table_targets, aligned_starts, annotations, import_jumps = scan_image(path, *sections)
-    ghidra_starts = {address for address, (_, is_handler) in independent_results(directory, digest).items()
-                     if not is_handler}
+    table_targets, aligned_starts, annotations, import_jumps, heap_bodies = scan_image(path, *sections)
+    symbols = {}
+    independent = independent_results(directory, digest, symbols=symbols)
+    ghidra_starts = {address for address, (_, is_handler) in independent.items() if not is_handler}
     new_origins = {}
     for origin, addresses in [('additional', radare2_candidates), ('table', table_targets),
                               ('alignment', aligned_starts), ('manual', reviewed_starts), ('ghidra', ghidra_starts),
@@ -814,8 +951,24 @@ def analyze_image(directory, digest, path, workers, reviewed_starts, refresh, se
     # Exact copies can name existing starts but never supply discovery evidence.
     annotations['container'] = {
         address: role for starts in (records, new_origins) for address in starts
-        if (role := _container_operation(sections[1], address, container_bodies))
+        if (role := _exact_operation(sections[1], address, container_bodies))
     }
+    # Never use these matches to discover starts or displace a reviewed
+    # behavior, independent symbol, or previously identified operation.
+    surrender = annotations['surrender']
+    if heap_bodies:
+        for starts in (records, new_origins):
+            for address in starts:
+                if role := _exact_operation(sections[1], address, heap_bodies):
+                    surrender[address] = role
+    if surrender:
+        annotations['surrender'] = {
+            address: role for address, role in surrender.items()
+            if address not in reviewed_starts and address not in symbols
+            and not any(address in annotations[key] for key in
+                        ('runtime', 'lifetime', 'receiver', 'scene_hook', 'startup', 'course_context', 'container'))
+            and annotations['scene'].get(address, 'method: ').startswith('method: ')
+        }
     if not new_origins and inventory_path.exists() and not refresh:
         if all(row.get(key) == roles.get(address) for key, roles in annotations.items()
                for address, row in records.items()):

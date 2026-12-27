@@ -2,6 +2,7 @@
 #include "fence_layout.hpp"
 #include "career.hpp"
 #include "model_axes.hpp"
+#include "placement_mask.hpp"
 #include "ride_forces.hpp"
 #include "ride_legs.hpp"
 #include "surrender/hx.hpp"
@@ -761,6 +762,11 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
     std::size_t fence_faces = 0;
     std::vector<vec3> melted;
     const auto directory = course_content_directory(resource_key(course_config));
+    PlacementMask mask;
+    mask.configure(shared);
+    mask.configure(selected);
+    const auto level = game.files().find(resource_key(directory + std::string(weather) + "/level_data.txt"));
+    if (level != game.files().end()) mask.configure(read_settings(level->second));
     std::size_t record = 0;
     auto append = [&](RideObject object) {
         object.placement = record;
@@ -781,6 +787,7 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
     for (const auto& placement : read_settings(game.require(directory + "object_data.txt"))) {
         ++record;
         const auto name = folded(placement.name);
+        if (!mask.includes(name, placement.children)) continue;
         if (name == "fence") {
             if (number(placement.children, "safety_spline", 0) != 0) continue;
             FenceLayout layout(placement.children, terrain, object_offset);

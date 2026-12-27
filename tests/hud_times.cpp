@@ -53,19 +53,87 @@ void splits() {
     char buffer[32];
     const auto at = hud_times(time_attack, 12, {9, 0, 0}, 2, false, targets);
     const auto past = hud_times(time_attack, 12.01f, {9, 0, 0}, 2, false, targets);
-    if (!at.holding || at.current.value().text(buffer) != "00:09:00" ||
+    if (!at.holding || at.current ||
         at.target.value().text(buffer) != "00:20:00" || at.countdown != 8 ||
         at.gap.value().text(buffer) != "-00:01:00" || past.holding ||
         past.current.value().text(buffer) != "00:12:01" || !past.gap)
-        throw std::runtime_error("Held split must not stall the next target or expire the lead");
-    const auto finish = hud_times(field, 61, {9, 18, 61}, 2, true, targets);
+        throw std::runtime_error("A blank held clock must not stall the next target or expire the lead");
+    const auto finish = hud_times(field, 61, {9, 18, 61}, 2, true, targets, 6);
     const auto short_race = hud_times(first_checkpoint, 9, {9, 0, 0}, 2, true, targets);
     const auto no_split = hud_times(time_attack, 11, {11, 0, 0}, 0, true, targets);
-    if (finish.gap.value().text(buffer) != "+00:01:00" || !finish.show_place ||
+    if (finish.gap.value().text(buffer) != "+00:01:00" || finish.place != 6 ||
         !finish.show_record_name || finish.countdown || short_race.holding ||
         short_race.target.value().seconds != 10 || short_race.gap.value().sign != '-' ||
-        !short_race.show_place || no_split.gap)
+        short_race.place != 1 || no_split.gap)
         throw std::runtime_error("Wrong finish comparison or short-course target");
+}
+
+void practice_targets() {
+    constexpr std::array empty_book{120.f, 240.f, 360.f};
+    const auto read = [](std::array<float, 3> results, const std::array<float, 3>& book) {
+        return hud_times(practice, 90, results, 2, false, book);
+    };
+    const auto start = read({}, empty_book);
+    const auto first = read({25, 0, 0}, empty_book);
+    const auto second = read({25, 89, 0}, empty_book);
+    if (start.target.value().minutes != 2 || first.target.value().minutes != 4 ||
+        second.target.value().minutes != 6 || second.current || second.gap ||
+        second.holding || second.show_record_name || second.place)
+        throw std::runtime_error("Practice must advance the target alone, including during a split hold");
+}
+
+void course_lengths() {
+    const auto direct = hud_times(time_attack, 6, {}, 0, false, targets);
+    const auto one = hud_times(time_attack, 10, {9, 0, 0}, 1, false, targets);
+    const auto finish = hud_times(time_attack, 21, {9, 21, 0}, 1, true, targets);
+    if (direct.target.value().seconds != 10 || direct.countdown != 4 ||
+        one.target.value().seconds != 20 || one.countdown != 10 || !one.holding ||
+        finish.target.value().seconds != 20 || !finish.overdue ||
+        finish.gap.value().seconds != 1 || finish.gap.value().sign != '+')
+        throw std::runtime_error("Short courses must not right-align targets or count the finish as a split");
+
+    const auto missing = hud_times(field, 22, {0, 21, 0}, 2, false, targets);
+    if (missing.target.value().seconds != 10 || missing.gap || missing.holding)
+        throw std::runtime_error("An unrecorded first gate must stop the split count");
+}
+
+void qualification_and_hold() {
+    const auto short_race = hud_times(first_checkpoint, 11, {11, 0, 0}, 1, true, targets);
+    const auto judged = hud_times(timed_tricks, 22, {11, 19, 0}, 2, false, targets);
+    if (short_race.holding || short_race.current.value().seconds != 11 ||
+        short_race.target.value().seconds != 10 || short_race.gap.value().seconds != 1 ||
+        short_race.gap.value().sign != '+' || !judged.holding || judged.current ||
+        judged.gap.value().sign != '-' || judged.gap.value().seconds != 1 ||
+        !judged.show_score || judged.target || !judged.show_record_name)
+        throw std::runtime_error("Timed and judged qualifications use different target and hold rules");
+
+    // The exact sum is below the next float it rounds to. The original
+    // compares before rounding; a float addition would hold one sample longer.
+    const auto released = hud_times(training, 17.000004f, {14.000003f, 0, 0}, 2, false, targets);
+    if (released.holding || released.current.value().seconds != 17 || released.place ||
+        released.target.value().seconds != 20 || !released.gap)
+        throw std::runtime_error("Career practice must release its clock just beyond the exact hold boundary");
+}
+
+void displayed_clock() {
+    char buffer[32];
+    const auto first_draw = hud_times(time_attack, 9, {9, 0, 0}, 2, false, targets);
+    if (!first_draw.holding || first_draw.current || first_draw.countdown != 12 ||
+        first_draw.gap.value().text(buffer) != "-00:01:00" || first_draw.target.value().seconds != 20)
+        throw std::runtime_error("First draw at a gate must leave the reset clock blank and advance comparisons");
+
+    const auto previous = HudClock::time(8.75f);
+    const auto read = [&](float elapsed) {
+        return hud_times(time_attack, elapsed, {9, 0, 0}, 2, false, targets, 0, &previous);
+    };
+    const auto crossing = read(9);
+    const auto boundary = read(12);
+    const auto later = read(12.25f);
+    if (!crossing.holding || crossing.current.value().text(buffer) != "00:08:75" ||
+        !boundary.holding || boundary.current.value().text(buffer) != "00:08:75" ||
+        boundary.gap.value().text(buffer) != "-00:01:00" || boundary.countdown != 8 ||
+        later.holding || later.current.value().text(buffer) != "00:12:25")
+        throw std::runtime_error("Holding must preserve the displayed digits, not the sampled gate time");
 }
 
 void countdown() {
@@ -73,19 +141,28 @@ void countdown() {
     if (read(7).countdown != 4 || read(8).countdown != 2 || read(9).countdown != 2 ||
         read(10).countdown != 0 || read(10).overdue || read(10.01f).countdown != 0 ||
         !read(10.01f).overdue || read(11).countdown != 0 || read(12).countdown != -2 ||
-        read(7).show_place || read(7).gap)
+        read(7).place || read(7).gap)
         throw std::runtime_error("Countdown ties or unrounded red threshold changed");
 }
 
 void modes() {
-    const auto read = [](boarder::HudTimeMode mode) { return hud_times(mode, 10, {9, 0, 0}, 2, false, targets); };
+    const auto read = [](boarder::HudTimeMode mode) { return hud_times(mode, 13, {9, 0, 0}, 2, false, targets, 2); };
     const auto peer = read(network), free = read(practice), scored = read(tricks), qualifier = read(timed_tricks);
-    if (!peer.current || !peer.show_place || peer.target || peer.show_record_name || peer.gap || peer.countdown ||
+    if (peer.place != 2 || read(field).place != 2 || read(first_checkpoint).place != 1 ||
+        free.place || scored.place || read(solo).place || read(training).place || read(time_attack).place)
+        throw std::runtime_error("Only opponents in field and network events can change the displayed rank");
+    if (!peer.current || peer.target || peer.show_record_name || peer.gap || peer.countdown ||
         free.current || free.show_record_name || free.gap || !free.target ||
         !scored.show_score || !scored.show_record_name || scored.target || scored.current || scored.gap ||
-        !qualifier.show_score || !qualifier.current || !qualifier.gap || qualifier.target || qualifier.show_place ||
+        !qualifier.show_score || !qualifier.current || !qualifier.gap || qualifier.target || qualifier.place ||
         !read(solo).current || read(solo).target || read(solo).gap)
         throw std::runtime_error("Record, clock and position gates must be independent");
+
+    const auto held_peer = hud_times(network, 10, {9, 0, 0}, 2, false, targets, 2);
+    const auto held_solo = hud_times(solo, 10, {9, 0, 0}, 2, false, targets);
+    if (!held_peer.holding || held_peer.current || held_peer.place != 2 ||
+        held_solo.current.value().seconds != 9)
+        throw std::runtime_error("Only the native solo clock reconstructs an unseen split");
 }
 } // namespace
 
@@ -93,6 +170,10 @@ int main() try {
     digits();
     special_values();
     splits();
+    practice_targets();
+    course_lengths();
+    qualification_and_hold();
+    displayed_clock();
     countdown();
     modes();
 } catch (const std::exception& error) {

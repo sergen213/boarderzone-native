@@ -30,7 +30,7 @@ public:
                    const LiveRide& ride, bool paused, std::span<const TrialClock> ghosts,
                    std::span<const RideMap::Rider> markers, unsigned place, std::string_view status,
                    bool playback, bool replay_results, bool menu_open, unsigned replay_ticks,
-                   bool replay_captions, bool runout) const;
+                   bool replay_captions, bool runout);
     ReplayHud(const CourseSource& source, const Trajectory& primary, const Trajectory* comparison);
     void draw(render::IRenderer& renderer, int width, int height, float scale, std::size_t sample) const;
 private:
@@ -50,6 +50,7 @@ private:
     std::optional<RideMap> map_;
     std::optional<RideMeters> meters_;
     std::array<float, 3> target_{};
+    std::optional<HudClock> last_clock_;
     // Pos, Name, then either Time/Date/Daytime or up to five judges' columns.
     using Row = std::array<std::string, 7>;
     Row headings_;

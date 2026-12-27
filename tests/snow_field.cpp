@@ -1,4 +1,5 @@
 #include "snow_field.hpp"
+#include "texture_color.hpp"
 
 #include <array>
 #include <bit>
@@ -14,6 +15,16 @@ void require(bool condition, const char* reason) {
 }
 
 void detail() {
+    const auto packed = [](const char* source, bool reduce) {
+        const SnowfallTexture texture(parse_settings("level", source));
+        std::array<std::uint8_t, 4> color{0x1e, 0x2d, 0xb3, 0x72};
+        reduce_color(color.data(), source_precision(texture_precision(texture.format, reduce), 32));
+        return color;
+    };
+    require(packed("texture_name=\"flake.tga\";", false) == std::array<std::uint8_t, 4>{0x11, 0x22, 0xbb, 0x77},
+            "Missing flake format inherited true color instead of the registered RGBA4444");
+    require(packed("texture_format=\"565\";", true) == std::array<std::uint8_t, 4>{0x18, 0x2c, 0xb5, 0xff},
+            "Authored RGB565 flake was quantized as the default alpha texture");
     require(snowfall_count(10, .7f, 0) == 6 && snowfall_count(1, .5f, 0) == 0, "Detail rounded before truncation");
     require(snowfall_count(256, .5f, 0) == 128 && snowfall_count(256, .5f, 150) == 384,
             "Explicit density compounded the installed quality");

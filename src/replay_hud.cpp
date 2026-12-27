@@ -279,6 +279,7 @@ void ReplayHud::draw(render::IRenderer& renderer, int width, int height, float s
 }
 
 void ReplayHud::clear_results() {
+    last_clock_.reset();
     results_.clear();
     // B 425613–4256cc: snapshot the record before the finish can publish
     // a new first row. A restart refreshes it; replay keeps its own score.
@@ -422,7 +423,7 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
                           const LiveRide& ride, bool paused, std::span<const TrialClock> ghosts,
                           std::span<const RideMap::Rider> markers, unsigned place, std::string_view status,
                           bool playback, bool replay_results, bool menu_open, unsigned replay_ticks,
-                          bool replay_captions, bool runout) const {
+                          bool replay_captions, bool runout) {
     if (playback) {
         const Canvas canvas(renderer, width, height, std::min({scale, 1.f, width * .75f / height}), 768);
         map_->draw(renderer, width, height, canvas.pixels_per_unit, 144, markers);
@@ -466,7 +467,9 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
     const bool complete = frame.phase == RacePhase::finished;
     const bool failed = frame.phase == RacePhase::missed_checkpoint;
     if (!failed) {
-        const auto times = hud_times(mode_, frame.elapsed, frame.results, frame.checkpoints, complete, target_);
+        const auto times = hud_times(mode_, frame.elapsed, frame.results, frame.checkpoints, complete,
+                                     target_, place, last_clock_ ? &*last_clock_ : nullptr);
+        last_clock_ = times.current;
         char digits[32];
         readout(canvas, left_name_, times.current ? times.current->text(digits) : std::string_view{}, false);
         if (mode_ != HudTimeMode::solo) {
@@ -479,11 +482,11 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
                 label(canvas, times.gap->text(digits), layout_.gap.x, layout_.gap.y - layout_.baseline,
                       Align::left, 166, 1, hud_ink, layout_.clock_pitch());
         }
-        if (times.show_place && place) {
+        if (times.place) {
             // G 10046545–100465a7: suffix chosen solely from the last digit.
             constexpr std::string_view suffixes[] = {"th", "st", "nd", "rd"};
-            const unsigned digit = place % 10;
-            const auto end = std::format_to(digits, "{}{}", place, suffixes[digit < 4 ? digit : 0]);
+            const unsigned digit = times.place % 10;
+            const auto end = std::format_to(digits, "{}{}", times.place, suffixes[digit < 4 ? digit : 0]);
             const std::string_view rank(digits, end);
             const float size = std::min(layout_.place_scale, (canvas.x - 400) / text_width(rank));
             label(canvas, rank, canvas.x / 2 + layout_.place.x - 512, layout_.place.y - size * layout_.baseline / 2,

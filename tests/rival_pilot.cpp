@@ -112,6 +112,28 @@ void optional_tuning() {
           "Sparse steering file lost either the override or the default six-meter passing response");
     tuned.frame.speed = 20;
     check(near(tuned.tick().brake, 4.8f), "Sparse steering file changed learned speed compensation");
+
+    std::ofstream(file) << R"(
+        ai_squat_max_path_bend=0.005; ai_squat_max_path_bend=0.09;
+        AI_SQUAT_MAX_PATH_BEND=0;
+        ai_speed_fudge_factor=0; ai_speed_fudge_factor=0.5;
+        small_deviation_compensation=0.25; small_deviation_compensation=0.0025;
+        SMALL_DEVIATION_COMPENSATION=0.5;
+    )";
+    const Installation game(fixture.root);
+    Run bend(game, 6);
+    bend.frame.position.x = 0;
+    bend.frame.speed = 8;
+    check(bend.tick().keys.push, "Bend anticipation ignored the last exact squat threshold");
+
+    Run straight(game);
+    straight.frame.position.x = 9;
+    straight.frame.speed = 8;
+    straight.tick(); // Learn 12 at A and 16 at B.
+    straight.frame.speed = 20;
+    const auto braking = straight.tick();
+    check(braking.brake == 4 && near(braking.keys.steering, std::atan(.25f) + .0025f),
+          "Repeated tuning changed the learned limit or forced a turn below the brake override threshold");
 }
 
 void steering_and_speed(const Installation& game) {

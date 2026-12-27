@@ -177,6 +177,22 @@ void installed(const Installation& game) {
             throw std::logic_error("Arcade routes or lane reports did not follow the selected field");
     }
 
+    for (int heat = 0; heat < 2; ++heat) {
+        if (heat) field.restart();
+        for (int tick = 0; tick <= 301; ++tick) {
+            if (tick) field.step({}, false);
+            const auto& local = human.frame();
+            if (local.released != (tick == 301))
+                throw std::logic_error("Arcade player released outside the Village countdown boundary");
+            for (std::size_t lane = 1; lane < field.size(); ++lane) {
+                const auto& rival = field.rider(lane).frame();
+                if (rival.released != local.released || rival.seconds_to_release != local.seconds_to_release ||
+                    rival.ready != local.ready || rival.go != local.go)
+                    throw std::logic_error("Arcade rivals inherited the Championship start stagger");
+            }
+        }
+    }
+
     const auto medium = arcade_race(game, "data/levels/alpine/tracks/medium/resource_config.txt",
                                     "data/characters/vincent/plrcnf.txt", board, 1);
     expect(medium.opponents.at(2), "Karl", "Karl", "Board_4", .5f);

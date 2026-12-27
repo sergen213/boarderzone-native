@@ -1,6 +1,7 @@
 #include "snow_field.hpp"
 #include "career.hpp"
 #include "ride_surface.hpp"
+#include "world_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,12 @@ double squared_length(glm::dvec3 delta) {
     return delta.z * delta.z + delta.y * delta.y + delta.x * delta.x;
 }
 } // namespace
+
+// G 10040792, 10040988: the flake texture has an explicit format even
+// when the level omits it, independent of the global texture depth.
+SnowfallTexture::SnowfallTexture(const Settings& settings)
+    : name(text(settings, "texture_name", "testdata/alpha.tga")),
+      format(text(settings, "texture_format", "4444")) {}
 
 unsigned snowfall_count(float authored, float detail, int percent) {
     constexpr unsigned limit = 16384; // Native particle budget, also enforced by Studio.

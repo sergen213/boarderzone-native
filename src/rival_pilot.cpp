@@ -50,19 +50,26 @@ void RivalPath::restart() {
     published.reset();
 }
 
-RivalPilot::RivalPilot(const Installation& game, RivalPath& path) : path_(path) {
-    // G 1012a9a0 / EU 1012a900 registers defaults before opening the
-    // optional tweak file. Only supplied fields replace those values.
+RivalPilot::RivalPilot(const Installation& game, RivalPath& path)
+    : path_(path), evasion_{175, 1.75f, .0125f, .1f, .02f}, speed_fudge_(.3f), max_bend_(.005f),
+      small_deviation_(0), large_deviation_(.25f), slant_(.2f) {
+    // G 1012a9a0 / EU 1012a900 registers defaults first. HTL 10001950
+    // writes each exact match into the same float, in encounter order.
     const auto file = game.files().find("data/characters/ai_steering_tweak_config.txt");
-    const auto settings = file == game.files().end() ? Settings{} : read_settings(file->second);
-    evasion_ = {number(settings, "ai_evasion_range_sq", 175), number(settings, "ai_evasion_short_sq", 1.75f),
-                number(settings, "ai_evasion_too_short_sq", .0125f), number(settings, "ai_evasion_curve_modifier", .1f),
-                number(settings, "ai_evasion_factor", .02f)};
-    speed_fudge_ = number(settings, "ai_speed_fudge_factor", .3f);
-    max_bend_ = number(settings, "ai_squat_max_path_bend", .005f);
-    small_deviation_ = number(settings, "small_deviation_compensation", 0);
-    large_deviation_ = number(settings, "large_deviation_compensation", .25f);
-    slant_ = number(settings, "surface_slant_compensation", .2f);
+    if (file != game.files().end()) {
+        for (const auto& field : read_settings(file->second)) {
+            if (field.name == "ai_evasion_range_sq") evasion_.range_sq = number(field);
+            else if (field.name == "ai_evasion_short_sq") evasion_.short_sq = number(field);
+            else if (field.name == "ai_evasion_too_short_sq") evasion_.too_short_sq = number(field);
+            else if (field.name == "ai_evasion_curve_modifier") evasion_.curve_modifier = number(field);
+            else if (field.name == "ai_evasion_factor") evasion_.factor = number(field);
+            else if (field.name == "ai_speed_fudge_factor") speed_fudge_ = number(field);
+            else if (field.name == "ai_squat_max_path_bend") max_bend_ = number(field);
+            else if (field.name == "small_deviation_compensation") small_deviation_ = number(field);
+            else if (field.name == "large_deviation_compensation") large_deviation_ = number(field);
+            else if (field.name == "surface_slant_compensation") slant_ = number(field);
+        }
+    }
     jump_init_ = initial_jump_fraction(read_settings(game.require("Data/Characters/plrgencnf.txt")));
     if (jump_init_ == 1) throw std::runtime_error("Invalid AI jump magnitude range");
     restart();

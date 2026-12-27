@@ -65,9 +65,10 @@ void Snowfall::load(const CourseSource& source, CourseScene& scene, const Course
     size_ = number(settings, "flake_scale", .15f);
     if (size_ <= 0) throw std::runtime_error("Invalid flake scale");
     field_.emplace(source.grid, vector3(settings, "box_size", {50, 40, 50}), number(settings, "speed", .03f), flakes);
-    const auto texture = text(settings, "texture_name", "testdata/alpha.tga");
-    if (quality.enable_texturing)
-        snow_.material.baseTexture = source.textures.texture(texture, text(settings, "texture_format", ""));
+    if (quality.enable_texturing) {
+        const SnowfallTexture texture(settings);
+        snow_.material.baseTexture = source.textures.texture(texture.name, texture.format);
+    }
     // G 100411fd: ONE + ONE, no distance fog or depth writes.
     snow_.material.blend = render::BlendMode::Sum;
     snow_.material.fog = render::FogMode::None;

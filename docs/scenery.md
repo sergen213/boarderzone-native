@@ -2,6 +2,8 @@
 
 The course viewer uses the selected installation’s `Object_Data.txt`, not a list of hand-placed landmarks. It reads `Data/General/Object_Classes.txt` and the chosen weather’s `Object_Classes.txt`. A weather block replaces shared blocks of the same name. Repeated blocks in the selected file are parts, not alternatives: for example, `Valo_Tolppa_Big` has three night meshes. Neither race markers nor editor crosses, cameras or safety splines are scenery.
 
+Ordinary scenery appears only when the level and placement inclusion masks share at least one set bit. An omitted mask allows every bit; a zero mask selects none. An excluded placement contributes no model, lights or collision body. This filter does not move the starting grid or change checkpoint numbering.
+
 ## Evidence from Village Easy
 
 The supplied Boarder Zone data contains 402 `Tree_Fir_2`, 192 `Tree_Fir_1`, 14 `Tree_Fir_Cross_2`, 15 `House_1`, 119 `Streetlight_3` and 60 `Fence` records. Fourteen fences are marked `safety_spline`. These are source counts, **not** counts of visible draws or evidence of Windows picture parity.

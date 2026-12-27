@@ -132,8 +132,14 @@ void configuration() {
     std::ofstream(player) << "mass=10;fluid_friction_coeff=bad;fluid_friction_coeff=2;";
     reject(1);
     std::ofstream(player) << "uniform_scale=0.01;FLUID_FRICTION_COEFF=0;";
-    std::ofstream(directory / "plrgencnf.txt") << "canting_damping_end_speed=35;canting_damping_end_speed=17;";
-    reject(1);
+    std::ofstream(directory / "plrgencnf.txt") <<
+        "canting_damping_start_speed=17;canting_damping_end_speed=35;canting_damping_end_speed=17;"
+        "max_canting_damping=0.5;board_friction_scale=2;board_friction_coeff=1;";
+    const auto coincident = inspect_ride_forces(game, "player.txt", 1);
+    check(coincident.at("canting_damping") == .5 && coincident.at("ground").at("direction_x") == -70,
+          "Coincident damping speeds must apply the lower bound to board grip");
+    const CantingDamping rising(0, 0, 2);
+    check(rising(0) == 1 && rising(1) == 1, "Coincident speeds selected the final factor instead of the lower bound");
     std::ofstream(directory / "plrgencnf.txt") << "air_fluid_friction_coeff=0;AIR_FLUID_FRICTION_COEFF_FALL=0;";
     const auto sparse = inspect_ride_forces(game, "player.txt", 8);
     check(sparse.at("mass") == 70 && sparse.at("fluid_friction_coeff") == 3 &&

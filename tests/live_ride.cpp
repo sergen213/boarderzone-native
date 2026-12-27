@@ -275,15 +275,22 @@ void rider_contacts(const char* directory) {
         "Player_Start_Location { loc={731,0,225}; };"
         "Start_Point { loc={731,0,230}; }; Finish_Point { loc={731,0,250}; };";
     const Installation game(directory, {overlay.root});
-    auto race = arcade_race(game, "data/levels/village/tracks/easy/resource_config.txt",
-                            "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", 17);
-    race.opponents.resize(1);
-    LiveRide human(game, race.course, career_character(race.human), career_board(race.human), "night");
+    Championship race;
+    race.seed = 17;
+    race.career.completed[0] = 2; // Village Easy
+    race.career.human = {"Akiko", "Akiko", "Board_1"};
+    race.career.opponents.push_back({"Keith", "Keith", "Board_2"});
+    race.qualifier = Qualifier::Time;
+    race.grid.order = {1, 0}; // Human qualified first, rival starts a second later.
+    const auto& player = race.career.human;
+    LiveRide human(game, race.course(), career_character(player), career_board(player), "night");
     RaceField field(game, race, human);
     const auto& rival = field.rider(1);
     glm::vec3 after{};
     for (int repeat = 0; repeat < 2; ++repeat) {
         if (repeat) field.restart();
+        require(rival.frame().seconds_to_release == human.frame().seconds_to_release + 1.f,
+                "Championship rival lost the per-row start delay");
         const auto launch = rival.frame().velocity;
         for (int tick = 0; tick < 500 && !rival.frame().released; ++tick) {
             require(rival.frame().velocity == launch, "Contact before the opponent's release");

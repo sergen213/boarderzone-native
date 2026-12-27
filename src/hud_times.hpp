@@ -53,23 +53,29 @@ struct HudTimes {
     std::optional<HudClock> current, target, gap;
     std::optional<int> countdown;
     bool holding = false, overdue = false;
-    bool show_record_name = false, show_score = false, show_place = false;
+    bool show_record_name = false, show_score = false;
+    unsigned place = 0;
 };
 
 // Live HUD only. The solo clock and selected ghost comparisons are native
 // additions; none of the original record fields depend on ghost playback.
 inline HudTimes hud_times(HudTimeMode mode, float elapsed, const std::array<float, 3>& results,
-                          unsigned checkpoints, bool finished, const std::array<float, 3>& targets) {
+                          unsigned checkpoints, bool finished, const std::array<float, 3>& targets,
+                          unsigned field_place = 0, const HudClock* previous_clock = nullptr) {
     using enum HudTimeMode;
     HudTimes out;
-    out.show_place = mode == first_checkpoint || mode == field || mode == network;
+    // G 10094ae9–10094c14 starts at one and counts opponents ahead.
+    // Mode 5 runs alone but still draws the rank (1004651a–10046545).
+    if (mode == first_checkpoint) out.place = 1;
+    else if (mode == field || mode == network) out.place = field_place;
     out.show_record_name = mode != network && mode != practice && mode != solo;
     out.show_score = mode == tricks || mode == timed_tricks;
     if (mode == tricks) return out;
 
     // B 41dc94 / 437141: career practice shows times but no placing.
-    // G 1007f910 stops before the finish slot. G 10045e07 forces the
-    // short race's target to the first gate even after crossing it.
+    // G 1007f910 counts consecutive splits up to 10051890's slot count
+    // minus one. G 1007f780 indexes targets directly: even a finish-only
+    // course starts on slot zero. Mode 5 keeps that slot (10045e07).
     unsigned passed = 0;
     // The x87 C3 test at 1007f928 stops on zero or unordered.
     while (passed < checkpoints && std::abs(results[passed]) > 0) ++passed;
@@ -78,10 +84,12 @@ inline HudTimes hud_times(HudTimeMode mode, float elapsed, const std::array<floa
         out.target = HudClock::time(targets[next]);
     if (mode == practice) return out;
 
-    // G 10046006..35 leaves the previous label untouched through +3 s.
-    // Use the gate sample to reconstruct that label without render history.
+    // G 10046006..35 skips the +38 label through split +3 s. If reset
+    // (10046a59) was its last update, the label is still blank.
     out.holding = next && elapsed <= double(results[next - 1]) + 3;
-    out.current = HudClock::time(out.holding ? results[next - 1] : elapsed);
+    if (!out.holding) out.current = HudClock::time(elapsed);
+    else if (previous_clock) out.current = *previous_clock;
+    else if (mode == solo) out.current = HudClock::time(results[next - 1]);
     if (mode == network || mode == solo) return out;
 
     // G 1004610b..69 requires an actual split even on the final update.
