@@ -10,7 +10,7 @@ import re
 import struct
 import subprocess
 
-from native_coverage import images, links
+from native_coverage import images, independent, links, reviewed_rows
 
 
 # These are supplied system redistributables and an uninstaller, not game logic.
@@ -80,6 +80,60 @@ def additional_entries(path):
     return {row['addr'] for row in functions if row['type'] == 'fcn' and row['ninstrs'] > 0}
 
 
+def import_slots(path, base):
+    # GNU objdump prints PE32 import slots as RVAs. An ordinal identifies a
+    # slot in one DLL, not a symbol name. Do not guess names from other images.
+    headers = subprocess.check_output(['objdump', '-p', path.resolve()], env=dict(os.environ, LC_ALL='C'))
+    imports = {}
+    library = None
+    for line in headers.decode('ascii', errors='replace').splitlines():
+        fields = line.split()
+        if fields[:2] == ['DLL', 'Name:'] and len(fields) == 3:
+            library = fields[2]
+        elif library and len(fields) == 4 and re.fullmatch('[0-9a-f]{8}', fields[0]):
+            rva, ordinal, hint, symbol = fields
+            if ordinal == '<none>' and symbol != '<none>':
+                imports[base + int(rva, 16)] = (library, symbol)
+            elif ordinal.isdecimal() and hint == symbol == '<none>':
+                imports[base + int(rva, 16)] = (library, '#' + ordinal)
+    return imports
+
+
+def stream_initializers(imports, blocks):
+    """Recognize complete MSVC narrow/wide stream lifetime groups, not arbitrary thunks."""
+    groups = {}
+    # call constructor; tail-jump to registration. Both object methods load
+    # the same this pointer and jump through complementary named imports.
+    pattern = re.compile(rb'\xe8\x0b\0\0\0\xe9\x16\0\0\0.{6}'
+                         rb'\xb9(.{4})\xff\x25(.{4}).{5}'
+                         rb'\x68(.{4})\xe8(.{4})\x59\xc3.{4}'
+                         rb'\xb9\1\xff\x25(.{4})', re.S)
+    for start, block in blocks:
+        for match in pattern.finditer(block):
+            entry = start + match.start()
+            obj, ctor, callback, distance, dtor = struct.unpack('<IIIiI', b''.join(match.groups()))
+            if callback != entry + 48:
+                continue
+            library, kind = imports.get(ctor, ('', ''))
+            if kind not in ('??0Init@ios_base@std@@QAE@XZ', '??0_Winit@std@@QAE@XZ'):
+                continue
+            if imports.get(dtor) != (library, '??1' + kind[3:]):
+                continue
+            # Require the CRT registration wrapper and its _onexit import.
+            target = match.start() + 42 + distance
+            if target < 44 or target + 9 > len(block) or block[target:target+5] != b'\xff\x74\x24\x04\xe8':
+                continue
+            if struct.unpack_from('<i', block, target + 5)[0] != -53 or block[target-31:target-29] != b'\xff\x15':
+                continue
+            slot, = struct.unpack_from('<I', block, target - 29)
+            if imports.get(slot, ('', ''))[1] != '_onexit':
+                continue
+            stream = 'wide' if '_Winit' in kind else 'narrow'
+            for i, role in enumerate(('initialize', 'construct', 'register destruction', 'destroy')):
+                groups[entry + i * 16] = f'{role} {stream} stream guard {obj:#010x}'
+    return groups
+
+
 def dispatch_and_padding(path):
     # Only called for the pinned PE32 originals. A run of code pointers picks
     # up indirect calls (notably the speech vtable) and CRT initializers.
@@ -91,6 +145,7 @@ def dispatch_and_padding(path):
     base, = struct.unpack_from('<I', image, pe + 24 + 28)
     sections = pe + 24 + optional
     code = []
+    blocks = []
     data = []
     aligned = set()
     for i in range(count):
@@ -99,6 +154,7 @@ def dispatch_and_padding(path):
         if flags & 0x20000000:
             start = base + rva
             code.append((start, start + len(block)))
+            blocks.append((start, block))
             for match in re.finditer(rb'(?:\xc3|\xc2.\x00)(?:\x90{2,}|\xcc{2,})(?=[^\x90\xcc\x00])', block, re.S):
                 address = start + match.end()
                 if address % 16 == 0:
@@ -115,7 +171,17 @@ def dispatch_and_padding(path):
             if previous is not None:
                 tables.update((previous, pointer))
             previous = pointer
-    return tables, aligned
+    imports = import_slots(path, base)
+    forwarders = {}
+    for start, block in blocks:
+        # Only classify an existing candidate whose very first instruction
+        # transfers to an actual import. Never discover starts by opcode alone.
+        for match in re.finditer(rb'\xff\x25(.{4})', block, re.S):
+            slot = int.from_bytes(match[1], 'little')
+            if slot in imports:
+                library, symbol = imports[slot]
+                forwarders[start + match.start()] = f'forward to {library}!{symbol} via {slot:#010x}'
+    return tables, aligned, stream_initializers(imports, blocks), forwarders
 
 
 def decompile_entry(store, digest, address):
@@ -139,26 +205,35 @@ def analyze(out, digest, path, workers, reviewed, refresh):
         if plan['binary_id'] != digest or not store.is_dir():
             raise ValueError(f'{path.name}: invalid cached analysis; refresh required')
         records = {int(a, 16): row for a, row in saved['functions'].items()}
-        independent = saved['independent_candidates']
+        r2_count = saved['independent_candidates']
         other = set()
     else:
         plan, records = sweep_image(store, digest, path, workers)
         other = additional_entries(path)
-        independent = len(other)
-    tables, aligned = dispatch_and_padding(path)
+        r2_count = len(other)
+    tables, aligned, guards, forwarders = dispatch_and_padding(path)
+    recovered = {a for a, (_, handler) in independent(out, digest).items() if not handler}
     origins = {}
-    for kind, addresses in [('additional', other), ('table', tables), ('alignment', aligned), ('manual', reviewed)]:
+    for kind, addresses in [('additional', other), ('table', tables), ('alignment', aligned),
+                            ('manual', reviewed), ('ghidra', recovered), ('runtime', guards.keys())]:
         for address in addresses - records.keys():
             origins.setdefault(address, kind)
+    roles = guards | {a: role for a, role in forwarders.items() if a in records or a in origins}
     if not origins and target.exists() and not refresh:
-        return
+        if roles == {a: row['runtime'] for a, row in records.items() if 'runtime' in row}:
+            return
     print(f'{path.name}: {len(records)} indexed, {len(origins)} new starts', flush=True)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for address, entry in pool.map(lambda a: decompile_entry(store, digest, a), sorted(origins)):
             records[address] = dict(origin=origins[address], **entry)
+    for address, row in records.items():
+        if address in roles:
+            row['runtime'] = roles[address]
+        else:
+            row.pop('runtime', None)
     pending = target.with_suffix('.tmp')
     with pending.open('w') as f:
-        json.dump(dict(sweep=plan, independent_candidates=independent,
+        json.dump(dict(sweep=plan, independent_candidates=r2_count,
                        functions={hex(k): v for k, v in sorted(records.items())}), f)
     pending.replace(target)
 
@@ -182,7 +257,7 @@ def main():
     pinned = images()
     if {(ed, p.name): h for ed, p, h in inputs} != pinned:
         parser.error('Missing, extra or changed game module: expected the pinned US and EU media')
-    reviewed = links(pinned)
+    reviewed = links(pinned).keys() | reviewed_rows(pinned, 'original_rules.tsv').keys()
     index = [{'edition': ed, 'module': p.name, 'sha256': h} for ed, p, h in inputs]
     manifest = out / 'images.json'
     if manifest.exists() and json.loads(manifest.read_text()) != index:

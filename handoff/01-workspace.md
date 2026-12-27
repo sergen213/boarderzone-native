@@ -28,24 +28,34 @@ These are machine-local paths. If a root is missing, locate the private data or 
 
 ## Whole-image inventory
 
-The build does not use this analysis. `python3 tools/native_coverage.py` checks the tracked module identities and source/test links without any game data. To reproduce the private report, use the exact [pinned originals](../tools/native_modules.tsv), Python 3.11+, the Zword CLI with `sweep-*` and `decompile-at`, and radare2. The EU `setup` tree contains the DLLs, **not** the host on the disc. Keep the private store under `.local/`, not inside an installation.
+The build does not use this analysis. `python3 tools/native_coverage.py` checks the tracked module identities, [original rules](../tools/original_rules.tsv) and [native links](../tools/native_functions.tsv) without any game data. To reproduce both views, use the exact [pinned originals](../tools/native_modules.tsv), Python 3.11+, the Zword CLI with `sweep-*` and `decompile-at`, radare2, GNU objdump and Ghidra (tested with 12.2). The EU `setup` tree contains the DLLs, **not** the host on the disc. Keep all outputs under `.local/`, outside the installations. Omit both `independent_decomp.py` commands for a Zword-only workspace. Use `--launcher /path/to/analyzeHeadless` if the launcher is not named `ghidra-analyzeHeadless`.
 
 ```bash
 analysis="$PWD/.local/native-decomp"
 reference="$PWD/.local/DiscEvidence"
 systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 2400 \
+  env PYTHONDONTWRITEBYTECODE=1 python3 tools/independent_decomp.py "$US" "$reference/setup" \
+    "$reference/disc/data/Supreme.exe" "$analysis" --workers 3
+systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 2400 \
   env PYTHONDONTWRITEBYTECODE=1 python3 tools/decompile_game.py "$US" "$reference/setup" \
     "$reference/disc/data/Supreme.exe" "$analysis" --workers 3
+systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 2400 \
+  env PYTHONDONTWRITEBYTECODE=1 python3 tools/independent_decomp.py "$US" "$reference/setup" \
+    "$reference/disc/data/Supreme.exe" "$analysis" --workers 3 --seeded
 systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 1800 \
   python3 tools/native_coverage.py "$analysis" --verify 3
 ```
 
-Rerun the first command to resume interrupted modules. `--refresh` rechecks the sweep and rebuilds module reports, reusing the private Zword artifacts. Omit `--verify 3` on the second command for a quick count without reading every saved artifact. `coverage.tsv` in the private directory lists the module, edition, preferred address, discovery source, decompiler status, native status, source/test paths, artifact ID and image hash. Use the last two with the address to inspect a saved result:
+Each pass resumes by image hash. Run independent discovery first, then Zword, then the targeted pass. `decompile_game.py --refresh` rechecks the sweep and rebuilds reports using saved artifacts. When the set of starts changes, move the affected image’s `.starts`, `.tsv` and `.txt` files from `seeded/` to a private backup before regenerating them. Omit `--verify 3` for a quick count without reading back every Zword artifact.
+
+`independent/` holds Ghidra's own entries, including exception handlers. `seeded/` uses a fresh import without auto-analysis for Zword starts outside those bodies. Each per-image `.tsv` indexes a private `.txt` by byte offset and size. `rendered` means the decompiler produced text without a reported warning, not that its inferred types, targets or control flow are correct. `warning` retains the diagnostic, and `failed` is not a decompilation. Where multiple starts share a body, `coverage.tsv` names its pass and owning entry in `containing_body`. Do not count that as a separate rendering. A named import jump or stream lifetime helper in `runtime_role` is not a Linux rewrite.
+
+`coverage.tsv` retains the original Zword status and native status separately. Use its last two fields with the preferred address to inspect a pinned result:
 
 ```bash
 zword read-decompilation --store "$analysis/store" "$image_hash" "$address" "$artifact_id" --limit 64
 ```
 
-Prioritize `unmapped` gameplay functions and partial links in the relevant subsystem. Check actual boundaries, callers and dispatch slots; an aligned address can be a branch target rather than a function. Record each reviewed function once per distinct image in [native_functions.tsv](../tools/native_functions.tsv). Use `BOTH` only for a byte-identical module. Keep limitations in the evidence column; mark a slice of a larger routine `partial`. A test path is a place to exercise native behavior, not an assertion that the entire original function has been compared.
+Prioritize `unmapped` gameplay functions and partial links. Check boundaries, callers and dispatch slots; an aligned address can be a branch target. Record original semantics separately in `original_rules.tsv`, with `-` in `remaining` only when the named rule has no known open question. Add a native link only for behavior present in the source. Use one row per distinct image and start in each ledger, `BOTH` only for byte-identical modules. A slice or deliberate difference is `partial`. A test path identifies where to exercise native behavior, not an original-versus-native comparison.
 
 [Next: race HUD](02-race-hud.md) · [Handoff index](README.md)

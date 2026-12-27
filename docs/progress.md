@@ -21,19 +21,25 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 
 | Original image | Candidate starts | Zword complete | Zword partial | Native rule rewritten | Native slice only |
 |---|---:|---:|---:|---:|---:|
-| US BoarderZ.exe | 1,438 | 447 | 991 | 9 | 17 |
-| EU Supreme.exe | 1,573 | 296 | 1,277 | 8 | 17 |
-| US Supreme_Game.dll | 9,937 | 2,362 | 7,575 | 296 | 310 |
-| EU Supreme_Game.dll | 9,935 | 2,360 | 7,575 | 296 | 310 |
-| All 60 distinct images, including the four above | 45,230 | 12,083 | 33,147 | 628 | 682 |
+| US BoarderZ.exe | 1,485 | 457 | 1,028 | 18 | 85 |
+| EU Supreme.exe | 1,618 | 303 | 1,315 | 14 | 85 |
+| US Supreme_Game.dll | 10,476 | 2,872 | 7,604 | 318 | 435 |
+| EU Supreme_Game.dll | 10,474 | 2,870 | 7,604 | 318 | 435 |
+| All 60 distinct images, including the four above | 47,098 | 13,683 | 33,415 | 741 | 1,282 |
 
-**How the counts were obtained.** The Zword sweep found 14,645 candidates. An independent radare2 scan added 19,159 starts. Adjacent code pointers in data tables added 5,492, and aligned code after padded returns added 5,930. Manual review added the replay contact accessor at `1009f1b0` in each gameplay DLL and the two announcer queue updates. The latter are tail jumps from US `100e3853` to `1010c8d0` and EU `100e37b3` to `1010c830`. Each result is keyed by image hash, address and artifact ID. Reading it back checks retrieval, not correctness.
+**How the counts were obtained.** The Zword sweep found 14,645 candidates. A radare2 scan added 19,159 starts, adjacent code pointers in data tables added 5,492, and aligned code after padded returns added 5,930. Another 27 starts came from manual review and 1,845 from independent Ghidra discovery. Each Zword result is keyed by image hash, address and artifact ID. Reading it back checks retrieval, not correctness.
+
+**Second decompiler.** Across the 47,098 candidates, independent discovery and a separate pass seeded from uncovered starts produced text for 46,920 non-handler entries (36,757 without reported warnings, 10,163 with warnings). This includes 24,330 Zword partials with warning-free alternate output. The other 178 candidates are 161 starts inside another body, 12 exception entries, four failed decompilations in `Supreme.exe` and one EU host address outside any recovered body (`00462046`). The independent scan also retains compiler exception handlers separately: 28,627 entries including 36 failures. These are not extra game routines. No raw status has been promoted based on another tool's output.
+
+A single body can include two genuine entry points. For example the announcer jumps from US `100e3853` to `1010c8d0` and EU `100e37b3` to `1010c830`; the second pass associates each queue update with its caller. Conversely, a table can point into a shared audio loop. The [private report](../handoff/01-workspace.md#whole-image-inventory) links each covered interior address to its containing body.
 
 All 60 Zword discovery indexes remain partial. An indirect target can be missed; a pointer, thunk or aligned branch target can look like a distinct function. “Complete” is the tool's status, not proof of the original signature or semantics. Even within the initial sweep, 2,126 of its 4,813 complete results used assumptions. Neither the candidate count nor code size is a valid denominator for percentage of the game ported.
 
-**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 1,310 entries to specific behavior across 80 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. The 43,920 unmatched entries are unclassified, not necessarily missing features. The ledger is incomplete even for existing native code. A test path is not a differential comparison.
+**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 2,023 entries to specific behavior across 112 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. A test path is not a differential comparison. Of the 45,075 entries without a native link, 499 have [original behavior notes](../tools/original_rules.tsv), 2,174 are direct jumps through import slots and 3,784 are matched stream lifetime helpers. The remaining 38,618 are unclassified. This is not a count of missing features.
 
-Of the rewritten rules, 409 have partial Zword output. For example, the pilot reset overrides the initial route cursor, the Halfpipe marker count keeps complete pairs within the low 16 bits, and the trick judge clears the caption even without a spoken verdict. The [time-trial restart](physics.md#live-downhill) follows the original distinction between replacing the last recording and pushing it out of the table. The Windows network transport and device clocks remain separate from the recovered pose and timing calculations.
+The original ledger records 553 rules, 54 of which also have native links. It keeps open questions on 186 rules. For example, the original solo rival selector first looks for an unused path with a recorded time of at least 600 seconds. The network server awards 10, 6, 4, 3, 2 and 1 points in finish-report order; native races currently sort by elapsed time and award 10, 6, 4, 2 and 1. The original empty replay contact query returns `0x38`; native playback rejects empty recordings.
+
+Of the rewritten rules, 467 have partial Zword output. For example, the pilot reset overrides the initial route cursor, the Halfpipe marker count keeps complete pairs within the low 16 bits, and the trick judge clears the caption even without a spoken verdict. The [time-trial restart](physics.md#live-downhill) follows the original distinction between replacing the last recording and pushing it out of the table. The Windows network transport and device clocks remain separate from the recovered pose and timing calculations.
 
 **Manual resolution.** The rider controller's eleven-way dispatch table starts at G `10096c48` in both editions. Its helpers return byte decisions or x87 values that the decompiler can leave unknown. The instructions distinguish inclusive stance time from strict reverse speed, tie-breaking toward X on impact, and snapping at the last animation step (US `100d2eb0`, EU `100d2e10`). The ledger records these rules without changing the raw Zword status. Other recovered decisions include [shared route speeds and edition-specific Halfpipe judging](physics.md#exhibition-series), landing names and secondary ghost selection. Original device feedback, replay camera restarts and route statistics are not covered by those rules.
 
