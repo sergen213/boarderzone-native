@@ -38,13 +38,14 @@ void appendSpriteQuad(std::vector<SpriteVertex>& out, const Sprite& s, glm::vec2
 }
 
 std::vector<std::vector<std::uint8_t>> buildMipChain(std::uint32_t width, std::uint32_t height,
-                                                     std::span<const std::uint8_t> rgba)
+                                                    std::span<const std::uint8_t> rgba, MipRounding rounding)
 {
     std::vector<std::vector<std::uint8_t>> levels;
     std::span<const std::uint8_t> src = rgba;
     std::uint32_t w = width, h = height;
     while (w > 1 || h > 1) {
         const std::uint32_t dw = std::max(1u, w / 2), dh = std::max(1u, h / 2);
+        const unsigned bias = rounding == MipRounding::UpForExactHalves && w == 2 * dw && h == 2 * dh ? 3 : 2;
         std::vector<std::uint8_t> dst(std::size_t(dw) * dh * 4);
         for (std::uint32_t y = 0; y < dh; ++y)
             for (std::uint32_t x = 0; x < dw; ++x) {
@@ -53,7 +54,7 @@ std::vector<std::vector<std::uint8_t>> buildMipChain(std::uint32_t width, std::u
                 for (int c = 0; c < 4; ++c) {
                     auto at = [&](std::uint32_t xx, std::uint32_t yy) { return unsigned(src[(std::size_t(yy) * w + xx) * 4 + c]); };
                     dst[(std::size_t(y) * dw + x) * 4 + c] =
-                        std::uint8_t((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4);
+                        std::uint8_t((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + bias) >> 2);
                 }
             }
         levels.push_back(std::move(dst));

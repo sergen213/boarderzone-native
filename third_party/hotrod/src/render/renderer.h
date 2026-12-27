@@ -27,6 +27,7 @@ using MeshHandle = std::uint32_t;
 enum class TextureFormat : std::uint8_t { RGBA8 };
 enum class Filter : std::uint8_t { Nearest, Linear, Trilinear };
 enum class Wrap : std::uint8_t { Repeat, Clamp, Mirror };
+enum class MipRounding : std::uint8_t { Nearest, UpForExactHalves };
 
 struct TextureDesc {
     std::uint32_t width = 0;
@@ -36,6 +37,7 @@ struct TextureDesc {
     Wrap wrapU = Wrap::Repeat;
     Wrap wrapV = Wrap::Repeat;
     bool generateMips = true;
+    MipRounding mipRounding = MipRounding::Nearest; // CPU generation, independent of sampling
     std::span<const std::uint8_t> pixels; // tightly packed RGBA8, top row first
     std::string debugName;
 };

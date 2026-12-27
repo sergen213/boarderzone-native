@@ -117,6 +117,7 @@ struct Texture {
     VkSampler sampler = VK_NULL_HANDLE;
     VkSampler isoSampler = VK_NULL_HANDLE; // same filtering without anisotropy (sprites, !Material::anisotropic)
     std::uint32_t width = 0, height = 0, mips = 1;
+    MipRounding mipRounding = MipRounding::Nearest;
     std::uint64_t serial = 0;
 };
 
@@ -1116,7 +1117,7 @@ bool VkRendererImpl::uploadTexture(Texture& t, std::span<const std::uint8_t> rgb
 {
     std::vector<std::vector<std::uint8_t>> chain;
     if (mips)
-        chain = buildMipChain(t.width, t.height, rgba);
+        chain = buildMipChain(t.width, t.height, rgba, t.mipRounding);
     VkDeviceSize total = rgba.size();
     for (const auto& c : chain)
         total += c.size();
@@ -1163,6 +1164,7 @@ TextureHandle VkRendererImpl::createTexture(const TextureDesc& desc)
     Texture t;
     t.width = desc.width;
     t.height = desc.height;
+    t.mipRounding = desc.mipRounding;
     t.mips = desc.generateMips ? std::uint32_t(std::bit_width(std::max(desc.width, desc.height))) : 1;
     if (!createImage(t.width, t.height, t.mips, kColorFormat,
                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SAMPLE_COUNT_1_BIT,

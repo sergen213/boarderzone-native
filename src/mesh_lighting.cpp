@@ -14,15 +14,19 @@ float directional_dot(glm::vec3 direction, glm::vec3 normal) {
 }
 
 float vertex_weight(glm::vec3 delta, glm::vec3 normal) {
-    // +200 stores Y²+Z²+X², while +218 independently normalizes using
-    // X²+Z²+Y². The square root sees the unrounded sum.
+    // sr.dll Generic +200 stores Y²+Z²+X² as float. +218 independently
+    // normalizes from the unrounded X²+Z²+Y² sum.
     const glm::dvec3 offset(delta);
     const auto square = offset * offset;
     const float distance2 = float(square.y + square.z + square.x);
-    if (distance2 == 0) return 0;
-    const glm::vec3 direction(offset * (1.0 / std::sqrt(square.x + square.z + square.y)));
+    const double length2 = square.x + square.z + square.y;
+    if (length2 == 0) return 0;
+    const glm::vec3 direction(offset * (1.0 / std::sqrt(length2)));
     const float incidence = float(double(direction.y) * normal.y + double(direction.z) * normal.z +
                                   double(direction.x) * normal.x);
+    // If only the stored square underflows, +158 still divides by zero.
+    // +16c maps positive infinity to one and negative infinity or NaN to zero.
+    if (distance2 == 0) return incidence > 0 ? 1.f : 0.f;
     return std::clamp(incidence / distance2, 0.f, 1.f);
 }
 } // namespace

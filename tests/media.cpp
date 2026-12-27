@@ -1,4 +1,5 @@
 #include "media.hpp"
+#include "render/canvas.h"
 
 #include <array>
 #include <bit>
@@ -10,6 +11,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 namespace fs = std::filesystem;
@@ -138,6 +141,47 @@ void textures(const Fixture& fixture) {
     fixture.reject("map.tga", empty + "ma", "truncated");
 }
 
+void texture_mips() {
+    using hr::render::buildMipChain;
+    using hr::render::MipRounding;
+    using Levels = std::vector<std::vector<std::uint8_t>>;
+
+    const std::array<std::uint8_t, 4 * 4 * 4> rgba{
+        1, 255, 0, 1,  0, 255, 0, 0,  252, 0, 253, 255,  255, 0, 255, 255,
+        0, 255, 0, 0,  0, 255, 0, 0,  255, 0, 255, 255,  255, 0, 255, 255,
+        0,   0, 0, 0,  0,   0, 0, 0,    0, 1,   0,   1,    0, 1,   0,   1,
+        0,   0, 0, 0,  0,   0, 0, 0,    0, 1,   0,   1,    0, 1,   0,   1,
+    };
+    const auto round_up = MipRounding::UpForExactHalves;
+    check(buildMipChain(4, 4, rgba, round_up) == Levels{
+              {1, 255, 0, 1, 255, 0, 255, 255, 0, 0, 0, 0, 0, 1, 0, 1},
+              {64, 64, 64, 65}},
+          "exact-half mips must round all four byte lanes up at every level");
+    check(buildMipChain(4, 4, rgba, MipRounding::Nearest) == Levels{
+              {0, 255, 0, 0, 254, 0, 255, 255, 0, 0, 0, 0, 0, 1, 0, 1},
+              {64, 64, 64, 64}},
+          "nearest-rounded textures must retain their previous mip bytes");
+
+    for (const auto& [width, height] : std::array{std::pair{5u, 4u}, std::pair{4u, 5u}}) {
+        std::array<std::uint8_t, 5 * 4 * 4> odd{};
+        odd[0] = 1;
+        odd[2 * 4] = 2;
+        odd[(width == 5 ? 4 : 4 * width) * 4] = 255;
+        check(buildMipChain(width, height, odd, round_up) == Levels{
+                  {0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+                  {1, 0, 0, 0}},
+              "an odd dimension must preserve old rounding and footprint for that level only");
+    }
+
+    const std::array<std::uint8_t, 4 * 4> thin{
+        0, 255, 1, 0, 1, 254, 0, 1, 254, 1, 255, 254, 255, 0, 254, 255,
+    };
+    const Levels thin_mips{{1, 255, 1, 1, 255, 1, 255, 255}, {128, 128, 128, 128}};
+    check(buildMipChain(1, 4, thin, round_up) == thin_mips &&
+          buildMipChain(4, 1, thin, round_up) == thin_mips,
+          "one-dimensional mips must still duplicate the edge on the short axis");
+}
+
 void headers(const Fixture& fixture) {
     const auto photo = "\xff\xd8\xff\xe1\0\x06\xff\xc0\xff\xd9"s +
         "\xff\xc0\0\x0b\x08\0\x07\0\x05\x01\x01\x11\0\xff\xda\0\x08\x01\x01\0\0\x3f\0\x34\xff\xd9"s;
@@ -219,6 +263,7 @@ void characters(const Fixture& fixture) {
 int main() try {
     const Fixture fixture;
     textures(fixture);
+    texture_mips();
     headers(fixture);
     sound(fixture);
     characters(fixture);

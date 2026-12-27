@@ -54,6 +54,7 @@ struct GlTexture {
     GLuint id = 0;
     std::uint32_t w = 0, h = 0, levels = 1;
     GLuint iso = 0; // sampler object with the same filtering minus anisotropy; 0 = the texture is isotropic
+    MipRounding mipRounding = MipRounding::Nearest;
 };
 
 struct GlMesh {
@@ -406,7 +407,8 @@ TextureHandle GlRenderer::createTexture(const TextureDesc& d)
     GlTexture t;
     t.w = d.width;
     t.h = d.height;
-    const auto mips = d.generateMips ? buildMipChain(d.width, d.height, d.pixels)
+    t.mipRounding = d.mipRounding;
+    const auto mips = d.generateMips ? buildMipChain(t.w, t.h, d.pixels, t.mipRounding)
                                      : std::vector<std::vector<std::uint8_t>>{};
     t.levels = std::uint32_t(mips.size()) + 1;
     glCreateTextures(GL_TEXTURE_2D, 1, &t.id);
@@ -453,7 +455,7 @@ void GlRenderer::updateTexture(TextureHandle h, std::span<const std::uint8_t> rg
     GlTexture& t = textures_[h - 1];
     if (rgba.size() < std::size_t(t.w) * t.h * 4)
         return;
-    const auto mips = t.levels > 1 ? buildMipChain(t.w, t.h, rgba)
+    const auto mips = t.levels > 1 ? buildMipChain(t.w, t.h, rgba, t.mipRounding)
                                    : std::vector<std::vector<std::uint8_t>>{};
     uploadTexture(t, rgba, mips);
 }

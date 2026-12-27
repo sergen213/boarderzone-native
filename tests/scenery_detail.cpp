@@ -267,9 +267,15 @@ void snow_clipping() {
     view[2] = {1, 0, 0, 0};
     view[3] = {0, -2, 10, 1};
     const SnowClipPlanes turned(projection, view);
-    require(turned.visible({14, 5.99f, -7.99f}) && !turned.visible({14, 6.01f, 0}) &&
-            !turned.visible({14, 2, -8.01f}) && !turned.visible({6, 2, 0}),
-            "snow clipping lost camera pose or aspect");
+    require(turned.visible({14, 5.99f, -7.99f}), "snow clipping lost camera pose or aspect");
+    require(turned.visible({14, 6, -8}) && turned.visible({14, -2, 8}),
+            "snow on transformed clip corners");
+    require(!turned.visible({14, std::nextafter(6.f, 7.f), 0}) &&
+            !turned.visible({14, std::nextafter(-2.f, -3.f), 0}) &&
+            !turned.visible({14, 2, std::nextafter(-8.f, -9.f)}) &&
+            !turned.visible({14, 2, std::nextafter(8.f, 9.f)}),
+            "snow one float outside a transformed side plane");
+    require(!turned.visible({6, 2, 0}), "snow behind camera escaped clipping");
 }
 
 void trimesh_slots() {

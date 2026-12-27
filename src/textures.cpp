@@ -65,6 +65,8 @@ render::TextureHandle TextureLibrary::texture(std::string_view game_path, std::s
     desc.width = static_cast<std::uint32_t>(pixels.width());
     desc.height = static_cast<std::uint32_t>(pixels.height());
     desc.pixels = {pixels.constBits(), static_cast<std::size_t>(pixels.sizeInBytes())};
+    // SurRender's texture copy uses minify for successive exact half sizes.
+    desc.mipRounding = render::MipRounding::UpForExactHalves;
     if (name.contains("/bgr/")) {
         // The supplied environment materials disable mipmaps. Never filter
         // across the opposite edge of one of the separate panorama panels.

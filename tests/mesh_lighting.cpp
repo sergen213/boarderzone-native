@@ -104,6 +104,15 @@ void lamp_precision() {
     const vec3 normal(std::sqrt(1 - incidence * incidence), -incidence, 0);
     if (vertex_color(light.sample({}, normal)) != 0xff808080u)
         throw std::runtime_error("lamp contribution rounded before adding ambient");
+
+    light.reset(Path::Static, {}, black, up, black, {}, 0);
+    light.add_lamp({}, white, 1, .5f);
+    // The displacement is nonzero, but its square rounds to zero in the attenuation buffer.
+    const auto near_lamp = -up * 0x1p-76f;
+    if (vertex_color(light.sample(near_lamp, up)) != 0xff7f7f7fu ||
+        vertex_color(light.sample(near_lamp, -up)) != 0xff000000u ||
+        vertex_color(light.sample(near_lamp, {1,0,0})) != 0xff000000u)
+        throw std::runtime_error("lamp did not saturate the quotient of an underflowed squared distance");
 }
 
 void signed_lamps() {

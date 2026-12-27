@@ -41,22 +41,22 @@ SnowClipPlanes::SnowClipPlanes(const glm::mat4& projection, const glm::mat4& vie
     // srGERD 10025440 builds camera planes first. G 10131690 (EU 101315f0)
     // then expresses them in world space. Comparing projected Z to W instead
     // loses the distance to the far plane when both round to the same float.
-    const auto rows = glm::transpose(projection);
-    const auto to_world = glm::transpose(view);
+    // Only the side matters; normalization is unnecessary. Keep the plane
+    // transform and evaluation in double so translation doesn't erase a
+    // small distance to a side plane or push an on-plane point outside.
+    const auto rows = glm::transpose(glm::dmat4(projection));
+    const auto to_world = glm::transpose(glm::dmat4(view));
     for (int axis = 0; axis < 3; ++axis) {
-        planes_[2 * axis] = rows[3] + rows[axis];
-        planes_[2 * axis + 1] = rows[3] - rows[axis];
-    }
-    for (auto& plane : planes_) {
-        plane /= glm::length(glm::vec3(plane));
-        plane = to_world * plane;
+        planes_[2 * axis] = to_world * (rows[3] + rows[axis]);
+        planes_[2 * axis + 1] = to_world * (rows[3] - rows[axis]);
     }
 }
 
 bool SnowClipPlanes::visible(glm::vec3 anchor) const {
     // G 10131f10 (EU 10131e70) ORs the signs of all six distances.
+    const glm::dvec3 point(anchor);
     for (const auto& plane : planes_)
-        if (std::signbit(glm::dot(glm::vec3(plane), anchor) + plane.w)) return false;
+        if (std::signbit(glm::dot(glm::dvec3(plane), point) + plane.w)) return false;
     return true;
 }
 

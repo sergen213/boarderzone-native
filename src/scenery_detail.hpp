@@ -53,7 +53,7 @@ public:
     bool visible(glm::vec3 anchor) const;
 
 private:
-    std::array<glm::vec4, 6> planes_;
+    std::array<glm::dvec4, 6> planes_;
 };
 
 struct CourseQuality {

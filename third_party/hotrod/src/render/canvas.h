@@ -28,9 +28,9 @@ struct SpriteVertex {
 void appendSpriteQuad(std::vector<SpriteVertex>& out, const Sprite& s, glm::vec2 canvasSize,
                       const Rect& windowRect);
 
-// Full mip chain below level 0 (2x2 box filter, rounded, edge texels clamped for odd sizes).
-// Both backends upload these instead of using GPU mip generation so mip contents match exactly.
+// Full mip chain below level 0, using a 2x2 box filter. UpForExactHalves rounds up only
+// when both dimensions halve exactly. Both backends upload these same CPU-generated levels.
 std::vector<std::vector<std::uint8_t>> buildMipChain(std::uint32_t width, std::uint32_t height,
-                                                     std::span<const std::uint8_t> rgba);
+                                                    std::span<const std::uint8_t> rgba, MipRounding rounding);
 
 } // namespace hr::render
