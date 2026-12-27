@@ -67,7 +67,9 @@ For `Supreme_Game.dll`, `scene_role` links the startup table, name binding, exit
 
 `class_slot` lists primary and secondary virtual tables and offsets, including shared methods. `lifetime_role` distinguishes destruction from optional storage release. `receiver_role` identifies a call through a base interface when the code adjusts the object pointer by exactly the offset in the class hierarchy. Its target is in the same image. `scene_role` gives scene registrations independently. `scene_hook` identifies the load and cleanup callbacks of scene initializers, including callbacks that return immediately. A slot alone does not name a method. Names are not unique; never match editions by name alone.
 
-`coverage.tsv` retains the original Zword status and native status separately. Use its last two fields with the preferred address to inspect a pinned result:
+**Before assigning work**, check the edition, module and start in both tracked ledgers and the current `coverage.tsv`. Read the existing implementation, callers and tests, including local changes. An `unmapped` row can still have working C++ under another entry. A partial decompiler result does not by itself justify revisiting a rewritten rule. Assign only a missing behavior, a specific open question or a demonstrated discrepancy. Keep existing evidence and distinguish corrections from newly discovered starts.
+
+`coverage.tsv` retains the original Zword status and native status separately. Reuse the stored result before asking for new analysis. Use its last two fields with the preferred address to inspect a pinned result:
 
 ```bash
 zword read-decompilation --store "$analysis/store" "$image_hash" "$address" "$artifact_id" --limit 64

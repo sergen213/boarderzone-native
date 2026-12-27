@@ -21,17 +21,65 @@ void GroundVisibility::Polygon::add(glm::vec2 point) {
     vertices[count++] = {snap_vertex(point.x), snap_vertex(point.y)};
 }
 
+// G 100b77d0, 100b71e0, 100b6ff0. Points on the line count on the
+// same side as smaller Z (smaller X for a vertical edge).
+bool GroundVisibility::Polygon::supports_edge(unsigned a, unsigned b) const {
+    const auto start = vertices[a], end = vertices[b];
+    const bool vertical = start.x == end.x;
+    const double slope = vertical ? 0 : double(start.y - end.y) / (start.x - end.x);
+    const float intercept = float(end.y - slope * end.x);
+    unsigned below = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (i == a || i == b) continue;
+        const auto p = vertices[i];
+        if (vertical ? p.x <= start.x : p.y <= double(float(slope)) * p.x + intercept) ++below;
+    }
+    return below == 0 || below == count - 2;
+}
+
+bool GroundVisibility::Polygon::straight_vertex(unsigned index) const {
+    // G 100b75b0 tests two supporting edges before removing a vertex.
+    // With |sin(angle)| < .01 the squared unit-vector sum is <= 1
+    // exactly on the obtuse branch. Avoid normalizing every candidate.
+    constexpr double tolerance = .01f;
+    const auto point = vertices[index];
+    for (unsigned a = 0; a < count; ++a) {
+        if (a == index) continue;
+        const auto u = vertices[a] - point;
+        for (unsigned b = a + 1; b < count; ++b) {
+            if (b == index) continue;
+            const auto v = vertices[b] - point;
+            const double dot = double(u.x) * v.x + double(u.y) * v.y;
+            if (dot >= 0) continue;
+            const double cross = turn(point, vertices[a], vertices[b]);
+            if (cross * cross >= tolerance * tolerance * (dot * dot + cross * cross)) continue;
+            if (supports_edge(index, a) && supports_edge(index, b)) return true;
+        }
+    }
+    return false;
+}
+
 // G 100b73b0, 100b7150: keep the boundary edges, not a quadrilateral
 // through the four far corners. Rebuild after each cut since snapping can
 // collapse vertices or move an intersection off its source edge.
 void GroundVisibility::Polygon::hull() {
+    // G 100b7540, 100b75b0: filter the snapped points before discarding
+    // interior vertices. Removing a shallow corner can expose another one.
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = i + 1; j < count;) {
+            if (vertices[j] == vertices[i]) vertices[j] = vertices[--count];
+            else ++j;
+        }
+    }
+    for (unsigned i = 0; i < count && count >= 3;) {
+        if (straight_vertex(i)) vertices[i] = vertices[--count];
+        else ++i;
+    }
     if (count < 3) return;
     auto begin = vertices.begin(), end = begin + count;
     std::sort(begin, end, [](glm::vec2 a, glm::vec2 b) {
         return a.x < b.x || (a.x == b.x && a.y < b.y);
     });
-    count = unsigned(std::unique(begin, end) - begin);
-    if (count < 3) return;
     right_edge = vertices[count - 1].x;
     std::array<glm::vec2, 2 * capacity> boundary;
     unsigned size = 0;
@@ -86,7 +134,7 @@ void GroundVisibility::Polygon::split(glm::vec2 point, glm::vec2 normal,
     if (back) back->hull();
 }
 
-bool GroundVisibility::Polygon::overlaps(glm::vec2 low, glm::vec2 high) const {
+bool GroundVisibility::Polygon::overlaps(glm::vec2 low, glm::vec2 high, unsigned stride) const {
     if (count < 3 || high.x <= vertices[0].x || low.x >= right_edge ||
         high.y <= first_row + grid || low.y >= last_row + grid) return false;
     // G 100b78d0 initializes both ends at a single point. Subsequent
@@ -95,7 +143,7 @@ bool GroundVisibility::Polygon::overlaps(glm::vec2 low, glm::vec2 high) const {
     const float start = std::max(first_row + grid, std::floor(low.y / grid) * grid);
     for (double row = start; row <= last_row && row < high.y; row += grid) {
         const float z = float(row);
-        float left = high.x, right = low.x;
+        float left = std::max(0.f, right_edge), right = 0;
         auto a = vertices[count - 1];
         for (unsigned i = 0; i < count; ++i) {
             const auto b = vertices[i];
@@ -108,6 +156,9 @@ bool GroundVisibility::Polygon::overlaps(glm::vec2 low, glm::vec2 high) const {
             }
             a = b;
         }
+        // G 100b0f7f..0fab: count both endpoints of the entire row,
+        // not just the span touching this chunk. Rejected rows still advance.
+        if (right - left > 399 * stride) continue;
         if (left < right && left < high.x && right > low.x) return true;
     }
     return false;
@@ -157,7 +208,7 @@ std::optional<unsigned> GroundVisibility::select(glm::vec3 center, glm::vec2 hal
     const float z = std::max(0.f, std::abs(position.y - eye_.y) - half_span.y);
     if (x * x + z * z > limit_squared_) return std::nullopt;
     for (unsigned level = 0; level < outer_level_; ++level)
-        if (bands_[level].overlaps(position - half_span, position + half_span)) return level;
+        if (bands_[level].overlaps(position - half_span, position + half_span, 2u << level)) return level;
     // Do not punch holes at the edge of the original scan, especially on
     // wide displays. Keep the radial safety margin at the outermost LOD.
     return outer_level_;

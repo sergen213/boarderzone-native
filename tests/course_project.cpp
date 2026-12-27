@@ -180,6 +180,52 @@ void project_test() {
     expect(fs::is_symlink(objects) && read(objects) == original, "Replaced or followed overlay link");
 }
 
+ void placement_defaults() {
+     Scratch scratch;
+     const auto root = scratch.path / "game", project = scratch.path / "work";
+     const std::string config = "data/levels/test/resource_config.txt";
+     const std::string objects = "data/levels/test/object_data.txt";
+     const std::string original =
+         "Tree {loc={1,2,3};Extra {tag=42;};};\n"
+         "Fence {Width_Random_Multiplier=-7.45058e-008;height_random_multiplier=0;"
+         "depth_random_multiplier=2;width=2;};\n"
+         "Camera {loc={0,0,0};};\nCheck_Point_1 {loc={0,0,0};};\n"
+         "Tree {loc={0,0,0};quat {};};\n";
+     write(root / config, "height_map_pixel_size=4;");
+     write(root / objects, original);
+     write(root / "data/levels/test/day/level_data.txt", "Light_Class {ambient_intensity=1;};");
+     CourseProject work(root, config, project);
+     for (std::size_t i = 2; i < work.documents().front().records.size(); ++i)
+         rejects([&] { work.clone(i, "{4,5,6}"); });
+     for (const auto* invalid : {"nan", "1e20", "0;width=9"})
+         rejects([&] { work.edit(0, 1, 0, invalid); });
+     rejects([&] { work.edit(0, 1, 3, "-1"); });
+     expect(!work.dirty() && !work.can_undo(), "Rejected placement edits entered history");
+ 
+     work.clone(0, "{4,5,6}");
+     work.edit(0, 1, 0, "-0.5");
+     work.edit(0, 1, 1, "0.3");
+     work.edit(0, 1, 2, "-2");
+     work.autosave();
+     CourseProject restored(root, config, project);
+     restored.restore_recovery();
+     const auto& records = restored.documents().front().records;
+     expect(records.size() == 6 && vector3(records.back().children, "loc") == glm::vec3(4, 5, 6) &&
+            !find_setting(records.back().children, "quat") && rotation(records.back().children).w == 1 &&
+            number(block(records.back().children, "Extra"), "tag") == 42,
+            "Clone lost implicit rotation or authored data");
+     const auto& fence = records[1].children;
+     expect(number(fence, "width_random_multiplier") == -0.5f && number(fence, "height_random_multiplier") == 0.3f &&
+            number(fence, "depth_random_multiplier") == -2, "Signed fence variation lost in recovery");
+     restored.save();
+     for (int i = 0; i < 4; ++i) restored.undo();
+     expect(restored.dirty() && restored.documents().front().contents == original,
+            "Undo did not recover the original rotation and variation spelling");
+     for (int i = 0; i < 4; ++i) restored.redo();
+     expect(!restored.dirty() && read(project / objects) == restored.documents().front().contents &&
+            read(root / objects) == original, "Placement redo or overlay isolation failed");
+ }
+ 
 void fence_placement() {
     Scratch scratch;
     const auto root = scratch.path / "game", project = scratch.path / "work";
@@ -545,8 +591,9 @@ void private_course(const fs::path& root, std::string_view config) {
 int main(int argc, char** argv) {
     try {
         fog_fields();
-        project_test();
-        fence_placement();
+         project_test();
+         placement_defaults();
+         fence_placement();
         track_variant();
         recovery_test();
         asset_recovery();

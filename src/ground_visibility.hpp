@@ -23,9 +23,11 @@ private:
         float first_row = 0, last_row = 0, right_edge = 0;
 
         void add(glm::vec2 point);
+        bool supports_edge(unsigned a, unsigned b) const;
+        bool straight_vertex(unsigned index) const;
         void hull();
         void split(glm::vec2 point, glm::vec2 normal, Polygon& front, Polygon* back) const;
-        bool overlaps(glm::vec2 low, glm::vec2 high) const;
+        bool overlaps(glm::vec2 low, glm::vec2 high, unsigned stride) const;
     };
 
     glm::vec2 eye_;

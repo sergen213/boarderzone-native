@@ -12,7 +12,7 @@
 namespace boarder {
 namespace {
 bool solid(MaterialBlend blend, unsigned id) {
-    return blend.first == id && blend.second == id && blend.first_weight == 255 && blend.second_weight == 0;
+    return blend.first == id && blend.first_weight == 255 && blend.second_weight == 0;
 }
 
 void unambiguous(const Settings& settings, std::string_view field) {
@@ -89,6 +89,7 @@ MaterialBrush::MaterialBrush(const CourseProject& course, const Installation& ga
     if (map_.columns() != inputs_.columns || map_.rows() != inputs_.rows)
         throw std::runtime_error("Material map dimensions do not match terrain: " + key());
     paint_.resize(map_.columns() * map_.rows(), original);
+    tiles_.resize(paint_.size() / 256);
 }
 
 std::uint32_t MaterialBrush::index(int x, int z) const {
@@ -98,9 +99,60 @@ std::uint32_t MaterialBrush::index(int x, int z) const {
     return tile * 256 + z % 16 * 16 + x % 16;
 }
 
+MaterialBrush::Tile MaterialBrush::choose_tile(unsigned start) const {
+    const auto begin = paint_.begin() + start;
+    const auto painted = std::find_if(begin, begin + 256, [](auto id) { return id != original; });
+    if (painted == begin + 256) return {Packing::untouched};
+
+    const auto id = *painted;
+    unsigned i = start;
+    for (; i < start + 256; ++i) {
+        if (paint_[i] == id) continue;
+        if (paint_[i] != original) break;
+        const auto pixel = map_.sample(i);
+        if (!solid(pixel, id) || pixel.second != 0) break;
+    }
+    if (i == start + 256) return {Packing::uniform, id};
+
+    // Tag 2 reverses the IDs when its stored weight is zero. A mixed
+    // authored sample therefore fixes the order; a solid permits either.
+    // Never discard a dormant ID or normalize independent weights to fit.
+    std::uint8_t other = original, primary = original;
+    for (i = start; i < start + 256; ++i) {
+        auto candidate = paint_[i];
+        if (candidate == id) continue;
+        if (candidate == original) {
+            const auto pixel = map_.sample(i);
+            if (pixel.first == pixel.second || (pixel.first != id && pixel.second != id) ||
+                !pixel.first_weight || pixel.first_weight + pixel.second_weight != 255)
+                return {Packing::individual};
+            candidate = static_cast<std::uint8_t>(pixel.first == id ? pixel.second : pixel.first);
+            if (pixel.second_weight) {
+                if (primary != original && primary != pixel.first) return {Packing::individual};
+                primary = static_cast<std::uint8_t>(pixel.first);
+            }
+        }
+        if (other != original && other != candidate) return {Packing::individual};
+        other = candidate;
+    }
+    if (primary == original) primary = std::min(id, other);
+    return {Packing::shared, primary, primary == id ? other : id};
+}
+
+MaterialBrush::Tile MaterialBrush::tile(unsigned number) const {
+    auto& result = tiles_[number];
+    if (result.packing == Packing::pending) result = choose_tile(number * 256);
+    return result;
+}
+
 MaterialBlend MaterialBrush::blend(std::uint32_t i) const {
     const auto id = paint_[i];
-    return id == original ? map_.sample(i) : MaterialBlend{id, id, 255, 0};
+    if (id == original) return map_.sample(i);
+    const auto layout = tile(i / 256);
+    if (layout.packing == Packing::uniform) return {id, 0, 255, 0};
+    if (layout.packing == Packing::shared)
+        return {id, layout.first == id ? layout.second : layout.first, 255, 0};
+    return {id, id, 255, 0};
 }
 
 MaterialBlend MaterialBrush::sample(int x, int z) const {
@@ -111,6 +163,7 @@ void MaterialBrush::set(std::uint32_t i, std::uint8_t value) {
     const auto saved = saved_.empty() ? original : saved_[i];
     if (paint_[i] != saved) --changed_;
     paint_[i] = value;
+    tiles_[i / 256].packing = Packing::pending;
     if (value != saved) ++changed_;
 }
 
@@ -183,14 +236,27 @@ std::string MaterialBrush::encode() const {
     std::string bytes(map_.bytes(), 0, 8);
     bytes.reserve(map_.bytes().size());
     for (unsigned start = 0; start < paint_.size(); start += 256) {
-        const auto id = paint_[start];
-        const auto first = paint_.begin() + start;
-        if (std::all_of(first + 1, first + 256, [id](auto value) { return value == id; })) {
-            if (id == original) bytes.append(map_.tile(start / 256));
-            else if (id == 0) bytes.append(4, '\0');
+        const auto layout = tile(start / 256);
+        if (layout.packing == Packing::untouched) {
+            bytes.append(map_.tile(start / 256));
+            continue;
+        }
+        if (layout.packing == Packing::uniform) {
+            if (layout.first == 0) bytes.append(4, '\0');
             else {
                 bytes.append("\1\0\0\0\xff\0", 6);
-                bytes.append(2, static_cast<char>(id));
+                bytes += static_cast<char>(layout.first);
+                bytes += '\0';
+            }
+            continue;
+        }
+        if (layout.packing == Packing::shared) {
+            bytes.append("\2\0\0\0", 4);
+            bytes += static_cast<char>(layout.first);
+            bytes += static_cast<char>(layout.second);
+            for (unsigned k = 0; k < 256; ++k) {
+                const auto pixel = blend(start + k);
+                bytes += static_cast<char>(pixel.first == layout.first ? pixel.first_weight : pixel.second_weight);
             }
             continue;
         }

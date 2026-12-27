@@ -41,6 +41,13 @@ private:
     static Inputs read_inputs(const CourseProject& course, const Installation& game);
     MaterialBrush(const CourseProject& course, const Installation& game);
     std::uint32_t index(int x, int z) const;
+    enum class Packing { pending, untouched, uniform, shared, individual };
+    struct Tile {
+        Packing packing = Packing::pending;
+        std::uint8_t first = 0, second = 0;
+    };
+    Tile choose_tile(unsigned start) const;
+    Tile tile(unsigned number) const;
     MaterialBlend blend(std::uint32_t i) const;
     void set(std::uint32_t i, std::uint8_t value);
     void dab(int x, int z);
@@ -55,6 +62,8 @@ private:
     // exact original four fields, even after a save or a history eviction.
     static constexpr std::uint8_t original = 0xff;
     std::vector<std::uint8_t> paint_, saved_;
+    // A shared pair determines even the zero-weight ID shown by sample().
+    mutable std::vector<Tile> tiles_;
     std::string published_;
     std::size_t changed_ = 0;
     int radius_ = 0, last_x_ = 0, last_z_ = 0;

@@ -67,8 +67,9 @@ TerrainBrush::TerrainBrush(const CourseProject& course) : course_(course) {
     if (!key_.starts_with("data/levels/") || !key_.ends_with(".bin"))
         throw std::runtime_error("Landscape requires a binary delta under Data/Levels");
     shared_ = dependencies(game, course.course(), key_);
-    // Use the same base (binary or TGA), scale and validation as the viewer.
-    field_ = read_terrain(game, course.course());
+    // Keep the scaled base in grid units. Reconstructing it from the world
+    // heights would lose bits at both the delta and spacing operations.
+    field_ = read_terrain_base(game, course.course());
     const auto& path = game.require(key_);
     std::ifstream input(path, std::ios::binary);
     original_.resize(8 + 4 * field_.heights.size());
@@ -77,7 +78,7 @@ TerrainBrush::TerrainBrush(const CourseProject& course) : course_(course) {
         word(original_.data() + 4) != field_.rows)
         throw std::runtime_error("Terrain delta does not match the loaded grid: " + key_);
     for (std::uint32_t i = 0; i < field_.heights.size(); ++i)
-        if (!std::isfinite(sample(original_, i))) throw std::runtime_error("Non-finite terrain delta: " + key_);
+        if (!valid_delta(i, sample(original_, i))) throw std::runtime_error("Non-finite terrain height: " + key_);
     edited_ = original_;
     touched_.resize(field_.heights.size());
 }
@@ -89,13 +90,11 @@ std::uint32_t TerrainBrush::index(int x, int z) const {
 }
 
 double TerrainBrush::control(std::uint32_t i, float delta) const {
-    // Original Y points down. Anchor the preview to the loaded control to avoid
-    // round-tripping authored floats through a reconstructed base on each edit.
-    return field_.heights[i] - (double(delta) - sample(original_, i)) * spacing();
+    return (field_.heights[i] - delta) * spacing();
 }
 
 bool TerrainBrush::valid_delta(std::uint32_t i, float delta) const {
-    return std::isfinite(delta) && std::abs(control(i, delta)) <= std::numeric_limits<float>::max();
+    return std::isfinite(delta) && std::isfinite(control(i, delta));
 }
 
 double TerrainBrush::height(int x, int z) const {
@@ -108,18 +107,20 @@ float TerrainBrush::before(std::uint32_t i) const {
 }
 
 double TerrainBrush::smoothing(int x, int z, double y) const {
-    // Limit each neighbour's influence, not just the final average: a single
-    // extreme original control must not pull a whole patch towards it.
-    double sum = 0;
-    int count = 0;
-    for (int row = std::max(0, z - 1); row <= std::min(rows() - 1, z + 1); ++row) {
-        for (int col = std::max(0, x - 1); col <= std::min(columns() - 1, x + 1); ++col) {
+    // The filter replicates edge controls, including corners. Accumulate
+    // differences so flat patches stay flat and cap each outlier as in Studio.
+    float sum = 0;
+    for (int dz = -filter_radius; dz <= filter_radius; ++dz) {
+        const int row = std::clamp(z + dz, 0, rows() - 1);
+        for (int dx = -filter_radius; dx <= filter_radius; ++dx) {
+            const int col = std::clamp(x + dx, 0, columns() - 1);
             const auto i = index(col, row);
-            sum += std::clamp(y - control(i, before(i)), -strength_, strength_);
-            ++count;
+            const double difference = std::clamp(y - control(i, before(i)), -strength_, strength_);
+            const float weight = weights_[dz + filter_radius][dx + filter_radius];
+            sum = static_cast<float>(sum + weight * difference);
         }
     }
-    return sum / count;
+    return double(sum) / weight_sum_;
 }
 
 void TerrainBrush::dab(int x, int z) {
@@ -131,12 +132,28 @@ void TerrainBrush::dab(int x, int z) {
             const auto i = index(col, row);
             if (touched_[i] && stroke_[touched_[i] - 1].distance2 <= d2) continue;
             const double falloff = 1.0 - double(d2) / r2;
+            const float mask = static_cast<float>(falloff * falloff);
             const float old = before(i);
-            const double amount = tool_ == TerrainTool::smooth ? smoothing(col, row, control(i, old)) :
-                                  tool_ == TerrainTool::raise ? strength_ : -strength_;
-            const double target = old + amount * falloff * falloff / spacing();
+            const float base = field_.heights[i];
+            const float active = base - old;
+            double target;
+            if (tool_ == TerrainTool::smooth) {
+                const double y = active * spacing();
+                const float filtered = static_cast<float>(y - mask * smoothing(col, row, y));
+                if (filtered == y) continue;
+                target = double(filtered) / spacing();
+            } else {
+                // Y points down. The command rounds the world displacement
+                // before dividing by spacing and adding to the grid control.
+                const float shift = static_cast<float>(strength_) * mask;
+                target = active + (tool_ == TerrainTool::raise ? -double(shift) : double(shift)) / spacing();
+            }
             if (std::abs(target) > std::numeric_limits<float>::max()) continue;
-            const float value = static_cast<float>(target);
+            const float updated = static_cast<float>(target);
+            if (updated == active) continue;
+            // Serialize base minus the rounded control, not old delta plus
+            // shift. Leave all untouched floats (even subnormals) verbatim.
+            const float value = base - updated;
             if (value == old || !valid_delta(i, value)) continue;
             // Keep the strongest coverage in a stroke. Holding still, backtracking
             // or receiving more mouse events cannot pile up accidental spikes.
@@ -160,6 +177,17 @@ void TerrainBrush::begin(int x, int z, TerrainTool tool, int radius, double stre
     tool_ = tool;
     radius_ = radius;
     strength_ = strength;
+    if (tool == TerrainTool::smooth) {
+        const float spread = std::max(static_cast<float>(strength), 1e-5f);
+        weight_sum_ = 0;
+        for (int dz = -filter_radius; dz <= filter_radius; ++dz) {
+            for (int dx = -filter_radius; dx <= filter_radius; ++dx) {
+                const float weight = static_cast<float>(std::exp(-double(dx * dx + dz * dz) / spread));
+                weights_[dz + filter_radius][dx + filter_radius] = weight;
+                weight_sum_ += weight;
+            }
+        }
+    }
     last_x_ = x;
     last_z_ = z;
     dab(x, z);

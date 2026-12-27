@@ -128,6 +128,35 @@ void round_trip() {
            read(f.root / f.course) == f.config && !fs::exists(f.project / f.base), "Published outside delta overlay");
 }
 
+void control_precision() {
+    Fixture f;
+    write(f.root / f.course, R"(binary_map_file="data/levels/mountain/base.bin";
+        binary_map_scale=0.25; height_map_pixel_size=3;
+        height_map_delta_file="data/levels/mountain/edits.bin";)");
+    auto base = grid(32);
+    control(base, 1, 0, 134217728.0f);
+    write(f.root / f.base, base);
+    auto original = grid(0);
+    put(original, 12, 1);
+    write(f.root / f.delta, original);
+    CourseProject course(f.root, f.course, f.project);
+    TerrainBrush brush(course);
+    brush.begin(1, 0, TerrainTool::raise, 1, 1);
+    brush.end();
+    expect(!brush.dirty() && !brush.can_undo(), "Sub-ULP displacement replaced the authored delta");
+    brush.begin(0, 0, TerrainTool::raise, 1, 1);
+    brush.end();
+    brush.save();
+    auto expected = original;
+    // 8 - 1/3 rounds to 7.666666507720947 before subtraction from the base.
+    control(expected, 0, 0, 0.333333492279052734375f);
+    expect(read(f.project / f.delta) == expected, "Saved the world shift instead of the rounded control difference");
+    course.reload();
+    TerrainBrush reopened(course);
+    expect(reopened.height(0, 0) == 23 && brush.height(0, 0) == reopened.height(0, 0),
+           "Control preview diverged from the reopened delta");
+}
+
 void recover_terrain() {
     Fixture f;
     auto original = grid(0);
@@ -209,19 +238,46 @@ void smoothing() {
     write(f.root / f.delta, data);
     CourseProject course(f.root, f.course, f.project);
     TerrainBrush brush(course);
-    brush.begin(1, 1, TerrainTool::smooth, 1, 12);
-    brush.drag(3, 1);
+    brush.begin(0, 1, TerrainTool::smooth, 1, 12);
+    brush.drag(4, 1);
     brush.end();
-    expect(brush.height(1, 1) == 31 && brush.height(2, 1) == 31 && brush.height(3, 1) == 31,
-           "Smoothing did not sample the pre-stroke surface symmetrically");
+    // A single interior impulse has a separable response, even at the edges.
+    double axis = 1;
+    for (int d = 1; d <= 5; ++d) axis += 2 * std::exp(-d * d / 12.0);
+    for (int x = 0; x < 5; ++x) {
+        const int dx = x - 2;
+        const double expected = 32 - 9 * std::exp(-dx * dx / 12.0) / (axis * axis);
+        expect(std::abs(brush.height(x, 1) - expected) < 1e-5,
+               "Gaussian filter missed distant controls or sampled an earlier dab");
+    }
     brush.undo();
-    brush.begin(0, 3, TerrainTool::smooth, 1, 1);
+    brush.begin(0, 3, TerrainTool::smooth, 1, 1e-6);
     brush.end();
-    expect(!brush.dirty() && brush.can_redo(), "A flat brush dab discarded redo history");
+    expect(!brush.dirty() && brush.can_redo(), "An unchanged filter dab discarded redo history");
     brush.redo();
     write(f.root / f.shared, "height_map_delta_file=\"data/levels/mountain/another.bin\";");
     rejects([&] { brush.save(); });
     expect(!fs::exists(f.project), "Published after sharing changed");
+}
+
+void smoothing_corner() {
+    Fixture f;
+    auto data = grid(0);
+    control(data, 0, 0, 2.25f);
+    write(f.root / f.delta, data);
+    CourseProject course(f.root, f.course, f.project);
+    TerrainBrush brush(course);
+    brush.begin(0, 0, TerrainTool::smooth, 1, 1);
+    brush.end();
+    // Every tap in the nonpositive quadrant repeats the corner. The other
+    // taps pull by at most one world unit, not the full nine-unit difference.
+    double side = 0;
+    for (int d = 1; d <= 5; ++d) side += std::exp(-d * d);
+    const double corner = (1 + side) / (1 + 2 * side);
+    expect(std::abs(brush.height(0, 0) - (24 - corner * corner)) < 1e-5,
+           "Smoothing truncated edge taps or lost the per-neighbour safety cap");
+    brush.undo();
+    expect(!brush.dirty() && brush.height(0, 0) == 23, "Filter undo lost the pre-stroke corner");
 }
 
 void malformed() {
@@ -248,6 +304,9 @@ void malformed() {
     control(data, 4, 3, std::numeric_limits<float>::infinity());
     write(f.root / f.delta, data);
     reject_load();
+    control(data, 4, 3, std::numeric_limits<float>::max());
+    write(f.root / f.delta, data);
+    reject_load();
     write(f.root / f.delta, grid(0));
     write(f.root / f.course, f.config.substr(0, f.config.rfind("height_map_delta_file")));
     reject_load();
@@ -262,9 +321,11 @@ void malformed() {
 
 int main() try {
     round_trip();
+    control_precision();
     recover_terrain();
     damaged_recovery();
     smoothing();
+    smoothing_corner();
     malformed();
     return 0;
 } catch (const std::exception& error) {

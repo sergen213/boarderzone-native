@@ -54,6 +54,27 @@ std::string route(float x, float z, std::uint32_t tag = 2, std::uint32_t paramet
                   tag, std::bit_cast<std::uint32_t>(x), std::bit_cast<std::uint32_t>(z), parameter,
                   3, 0x80000000, 0x40a00000, 0x001100ff});
 }
+void route_order_tests(const CourseProject& course, const fs::path& root, const std::string& directory) {
+    const auto routes = directory + "ai_paths/";
+    const auto& overlay = course.project();
+    std::vector<std::string> expected;
+    for (int i = 0; i <= 10; ++i) {
+        expected.push_back(routes + "ai_path_" + std::to_string(i) + ".dat");
+        write((i == 5 ? overlay : root) / expected.back(), route(float(i), 1));
+    }
+    for (const auto* extra : {"a.dat", "ai_path_01.dat", "ai_path_12.dat"})
+        write(root / routes / extra, route(0, 1));
+    expected.insert(expected.end(), {routes + "a.dat", routes + "ai_path_01.dat", routes + "ai_path_12.dat",
+                                     routes + "route.dat"});
+    const Installation indexed(root, {overlay});
+    expect(course_routes(course, indexed) == expected, "Route choices lost numeric slots, overlay or gap boundary");
+    fs::remove(overlay / expected[5]);
+    const std::vector<std::string> remaining{
+        expected[0], expected[1], expected[2], expected[3], expected[4], routes + "a.dat", routes + "ai_path_01.dat",
+        expected[10], routes + "ai_path_12.dat", expected[6], expected[7], expected[8], expected[9], routes + "route.dat"};
+    expect(course_routes(course, indexed) == remaining, "A vanished route did not terminate the active pool");
+}
+
 void recovery_tests(const CourseProject& course, const Installation& game, const std::string& key,
                     const std::string& other_key) {
     const auto file = course.project() / key;
@@ -155,6 +176,7 @@ void run() {
     edit.save();
     expect(read(input) == original && read(project / key) == route(4, 32.75f), "Second save missed the overlay");
 
+    route_order_tests(course, root, directory);
     const auto other_key = directory + "ai_paths/other.dat";
     write(input.parent_path() / "other.dat", read(project / key));
     CourseProject reopened(root, config, project);

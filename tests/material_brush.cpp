@@ -124,7 +124,8 @@ void round_trip() {
            "Tag 2 zero swap confused with tag 3 zero");
     for (int z = 0; z < 32; ++z) {
         for (int x = 0; x < 48; ++x) {
-            const auto expected = z == 2 && x >= 1 ? MaterialBlend{2, 2, 255, 0} : before.sample(x, z);
+            const unsigned second = x >= 16 && x < 32 ? 1 : 2;
+            const auto expected = z == 2 && x >= 1 ? MaterialBlend{2, second, 255, 0} : before.sample(x, z);
             expect(same(brush.sample(x, z), expected) && same(after.sample(x, z), expected),
                    "Paint skipped a seam, changed another sample, or lost a dormant ID");
         }
@@ -137,7 +138,7 @@ void round_trip() {
     brush.save();
     expect(read(f.project / f.map) == changed, "Redo changed encoding");
     MaterialBrush reopened(course);
-    expect(same(reopened.sample(26, 2), {2, 2, 255, 0}), "Reopen ignored published overlay");
+    expect(same(reopened.sample(26, 2), {2, 1, 255, 0}), "Reopen ignored published overlay");
     reopened.begin(0, 31, 1, 3);
     reopened.end();
     reopened.save();
@@ -153,6 +154,37 @@ void round_trip() {
     expect(brush.dirty() && read(f.project / f.map) == concurrent, "Overwrote a concurrent publication");
     expect(read(f.root / f.map) == original && read(f.root / (f.map + "1")) == "lower resolution" &&
            Installation(f.project).files().size() == 1, "Published outside the existing level-zero map");
+}
+
+void shared_pair() {
+    Fixture f;
+    auto data = tiles();
+    // The mixed samples require ID 2 first, even though ID 1 sorts lower.
+    data.replace(16, 2, "\2\1");
+    write(f.root / f.map, data);
+    CourseProject course(f.root, f.course, f.project);
+    MaterialBrush brush(course);
+    brush.begin(16, 0, 1, 1);
+    brush.end();
+    expect(!brush.dirty(), "Painting an existing reversed solid changed its dormant ID");
+    brush.begin(17, 0, 1, 1);
+    brush.end();
+    expect(same(brush.sample(17, 0), {1, 2, 255, 0}), "Preview missed the shared-pair zero swap");
+    brush.save();
+    data[19] = 0;
+    expect(read(f.project / f.map) == data, "Shared-pair edit did not preserve the other 255 weights and IDs");
+    brush.begin(18, 0, 0, 1);
+    brush.end();
+    brush.save();
+    const MaterialTiles expanded(f.project / f.map, 3);
+    expect(expanded.tile(1).front() == 3 && same(expanded.sample(256), {1, 2, 255, 0}) &&
+           same(expanded.sample(259), {2, 1, 3, 252}), "A third layer damaged the shared-pair samples");
+    brush.undo();
+    expect(same(brush.sample(17, 0), {1, 2, 255, 0}), "Undo failed to restore shared-pair preview");
+    MaterialBrush recovered(course);
+    recovered.restore_recovery(brush.recovery_data());
+    recovered.save();
+    expect(read(f.project / f.map) == data, "Recovery did not repack a restored shared pair");
 }
 
 void independent_weights() {
@@ -177,13 +209,14 @@ void independent_weights() {
     const MaterialMap after(f.project / f.map);
     for (unsigned z = 16; z < 32; ++z)
         for (unsigned x = 16; x < 32; ++x)
-            expect(same(after.sample(x, z), {1, 1, 255, 0}), "Complete repaint left an unpainted sample");
+            expect(same(after.sample(x, z), {1, 0, 255, 0}) && same(brush.sample(x, z), after.sample(x, z)),
+                   "A uniform nonzero tile did not clear its secondary ID");
     brush.undo();
     MaterialBrush recovered(course);
     recovered.restore_recovery(brush.recovery_data());
     expect(same(recovered.sample(17, 17), {0, 1, 53, 17}), "Recovery normalized independent weights");
     recovered.undo();
-    expect(!recovered.dirty() && same(recovered.sample(17, 17), {1, 1, 255, 0}), "Lost saved tile on undo");
+    expect(!recovered.dirty() && same(recovered.sample(17, 17), {1, 0, 255, 0}), "Lost saved tile on undo");
     recovered.redo();
     recovered.save();
     expect(read(f.project / f.map) == tiles(), "Recovery changed the authored stream");
@@ -229,7 +262,7 @@ void recover_paint() {
     rejects([&] { reopened.restore_recovery(data); });
     reopened.undo();
     expect(!reopened.dirty() && !reopened.can_undo() && reopened.can_redo() &&
-           same(reopened.sample(16, 0), {1, 1, 255, 0}) && same(reopened.sample(1, 1), {0, 0, 255, 0}),
+           same(reopened.sample(16, 0), {1, 2, 255, 0}) && same(reopened.sample(1, 1), {0, 0, 255, 0}),
            "Recovery did not undo to the saved overlay as one stroke");
     reopened.redo();
     MaterialBrush again(course);
@@ -319,6 +352,7 @@ void installed(const fs::path& root) {
 
 int main(int argc, char** argv) try {
     round_trip();
+    shared_pair();
     independent_weights();
     recover_paint();
     stale_palette();

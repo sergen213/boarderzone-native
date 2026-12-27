@@ -2,6 +2,7 @@
 
 Open a course in [Boarder Zone Studio](studio.md), save any pending course edits, then choose **AI routes**. The editor looks for `.dat` files directly in that course's `AI_Paths` folder, beside `Object_Data.txt`. Halfpipe and ramp use the `Easy` subfolder. A course without routes gets a message, not a path borrowed from another track. An existing project version takes precedence over the game file.
 
+- Numbered routes appear first in the order rivals load them, starting at zero and stopping at the first missing or unreadable file. Studio lists other files, including routes after a gap, separately at the end.
 - Pick a route by filename. The cyan polyline connects samples in file order over a shaded map of the terrain grid. X increases right, Z down, in game units. Green squares mark start, checkpoint and finish placements when present. They indicate centers, not crossing tests.
 - The selected sample has a yellow ring. Click a dot or enter its zero-based **Sample** index; the index also lets you select overlapping dots. The center color shows the current tag.
 - Zoom with the wheel, pan with the right button and use **Fit** to show the course and entire route. Left-drag a sample, or edit **X** or **Z** and press Enter. Coordinates use the game's single-precision format. Studio accepts positions from −100,000 to 100,000 per axis, including points outside the terrain.

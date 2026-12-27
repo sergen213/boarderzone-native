@@ -51,6 +51,8 @@ struct HeightField {
     float spacing;
     std::vector<float> heights;
 };
+// Editor controls before displacement, unscaled by the retained cell spacing.
+HeightField read_terrain_base(const Installation& installation, std::string_view resource_config);
 HeightField read_terrain(const Installation& installation, std::string_view resource_config);
 
 int show_launcher(const fs::path& destination, int argc, char** argv);

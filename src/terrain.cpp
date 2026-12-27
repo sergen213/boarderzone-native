@@ -158,20 +158,45 @@ Image read_image(const fs::path& path) {
     Input input(path);
     std::uint8_t header[18];
     input.read(header, sizeof(header));
-    if (header[1] != 0 || header[2] != 2 || header[16] != 24 || (header[17] & ~0x20) != 0)
-        invalid(path, "expected a left-origin, uncompressed 24-bit terrain TGA");
+    const bool rle = header[2] == 10;
+    if (header[1] != 0 || (header[2] != 2 && !rle) || header[16] != 24 || (header[17] & ~0x20) != 0)
+        invalid(path, "expected a left-origin, type 2 or 10 24-bit terrain TGA");
     const auto columns = std::uint32_t(header[12] | (header[13] << 8));
     const auto rows = std::uint32_t(header[14] | (header[15] << 8));
     const auto count = sample_count(path, columns, rows);
-    if (fs::file_size(path) < sizeof(header) + header[0] + count * 3) invalid(path, "truncated terrain TGA");
+    const auto minimum_bytes = rle ? ((count + 127) / 128) * 4 : count * 3;
+    if (fs::file_size(path) < sizeof(header) + header[0] + minimum_bytes) invalid(path, "truncated terrain TGA");
     input.stream.ignore(header[0]);
     Image image{columns, rows, std::vector<std::uint8_t>(count)};
-    std::vector<std::uint8_t> scanline(columns * 3);
+    std::vector<std::uint8_t> pixels((rle ? std::min(columns, 128u) : columns) * 3);
+    // G 101205c0 / EU 10120520 counts packets over the whole image, not per row.
+    std::uint32_t remaining = 0;
+    bool repeat = false;
     for (std::uint32_t row = 0; row < rows; ++row) {
-        input.read(scanline.data(), scanline.size());
         const auto destination = (header[17] & 0x20) ? row : rows - 1 - row;
-        for (std::uint32_t column = 0; column < columns; ++column)
-            image.intensity[destination * columns + column] = scanline[column * 3];
+        auto* output = image.intensity.data() + destination * columns;
+        for (std::uint32_t column = 0; column < columns;) {
+            if (!rle) {
+                remaining = columns;
+            } else if (!remaining) {
+                std::uint8_t packet;
+                input.read(&packet, 1);
+                remaining = (packet & 127u) + 1;
+                if (remaining > count - (row * columns + column))
+                    invalid(path, "terrain TGA packet exceeds image dimensions");
+                repeat = (packet & 128u) != 0;
+                if (repeat) input.read(pixels.data(), 3);
+            }
+            const auto length = std::min(remaining, columns - column);
+            if (repeat) {
+                std::fill_n(output + column, length, pixels[0]);
+            } else {
+                input.read(pixels.data(), length * 3);
+                for (std::uint32_t i = 0; i < length; ++i) output[column + i] = pixels[i * 3];
+            }
+            column += length;
+            remaining -= length;
+        }
     }
     return image;
 }
@@ -198,7 +223,8 @@ void read_images(HeightField& field, const Installation& installation, const Ter
     const auto profile_range = config.range("profile_map_range");
     const auto detail_range = config.range("height_map_range");
     const auto profile = read_image(installation.require(config.filename("profile_map_file")));
-    const auto detail = read_image(installation.require(config.filename("height_map_file")));
+    const auto& detail_path = installation.require(config.filename("height_map_file"));
+    const auto detail = read_image(detail_path);
     field.columns = detail.columns;
     field.rows = detail.rows;
     field.heights.resize(detail.intensity.size());
@@ -223,6 +249,7 @@ void read_images(HeightField& field, const Installation& installation, const Ter
             const auto index = row * detail.columns + column;
             field.heights[index] = float(double(detail.intensity[index]) * detail_range.scale
                                          + base + detail_range.black);
+            if (!std::isfinite(field.heights[index])) invalid(detail_path, "non-finite base terrain height");
         }
     }
 }
@@ -244,11 +271,7 @@ void apply_delta(HeightField& field, const fs::path& path) {
     }
 }
 
-} // namespace
-
-HeightField read_terrain(const Installation& installation, std::string_view resource_config) {
-    const auto& path = installation.require(resource_config);
-    const TerrainConfig config(path);
+HeightField read_terrain_base(const Installation& installation, const TerrainConfig& config, const fs::path& path) {
     HeightField field{};
     field.spacing = config.scalar("height_map_pixel_size");
     if (field.spacing <= 0) invalid(path, "height_map_pixel_size must be positive");
@@ -262,9 +285,33 @@ HeightField read_terrain(const Installation& installation, std::string_view reso
         field.rows = base.rows;
         field.heights.resize(base.count);
         base.read(field.heights.data(), base.count);
-        for (auto& height : field.heights) height *= scale;
+        for (auto& height : field.heights) {
+            height *= scale;
+            if (!std::isfinite(height)) invalid(base.input.path, "non-finite base terrain height");
+        }
     }
-    apply_delta(field, installation.require(config.filename("height_map_delta_file")));
+    return field;
+}
+} // namespace
+
+HeightField read_terrain_base(const Installation& installation, std::string_view resource_config) {
+    const auto& path = installation.require(resource_config);
+    return read_terrain_base(installation, TerrainConfig(path), path);
+}
+
+HeightField read_terrain(const Installation& installation, std::string_view resource_config) {
+    const auto& path = installation.require(resource_config);
+    const TerrainConfig config(path);
+    auto field = read_terrain_base(installation, config, path);
+    const auto delta = config.filename("height_map_delta_file");
+    if (!delta.empty()) {
+        apply_delta(field, installation.require(delta));
+    } else {
+        for (auto& height : field.heights) {
+            height *= field.spacing;
+            if (!std::isfinite(height)) invalid(path, "non-finite combined terrain height");
+        }
+    }
     return field;
 }
 

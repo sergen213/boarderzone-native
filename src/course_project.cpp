@@ -229,6 +229,7 @@ CourseProperty property(std::string_view key) {
         "sun_direction", "sun_shadow_color", "background_color", "fog_color", "shadow_color", "box_size",
         "view_angle", "view_distance", "view_roll", "camera_target", "camera_shake", "camera_speed"};
     constexpr std::string_view numbers[]{"uniform_scale", "melt_height", "height", "width", "depth",
+         "height_random_multiplier", "width_random_multiplier", "depth_random_multiplier",
         "transparent", "safety_spline", "ambient_intensity", "sun_intensity", "attenuation_limit",
         "fog_start", "fog_end", "shadow_intensity", "shadow_height", "flake_scale", "speed",
         "num_of_snowflakes", "camera_range_start", "camera_range_end", "timeout", "time", "zoom_percent"};
@@ -258,8 +259,13 @@ void check_field(const Settings& fields, const Setting& field) {
         break;
     }
     case scalar: {
-        const auto value = number(fields, key);
-        require(value >= 0 && value <= 100000);
+         const auto value = number(fields, key);
+         // Fence variation is a signed additive range, not a panel dimension.
+         if (key.ends_with("_random_multiplier")) {
+             require(std::abs(value) <= 100);
+             break;
+         }
+         require(value >= 0 && value <= 100000);
         if (key == "uniform_scale" || key == "width" || key == "height" || key == "depth" || key == "flake_scale")
             require(value >= 0.01f && value <= 100);
         if (key == "transparent" || key == "safety_spline") require(value == 0 || value == 1);
@@ -489,8 +495,9 @@ const Setting* CourseProject::clone_target(std::size_t object) const {
     } else {
         if (key == "player_start_location" || key == "start_point" || key == "finish_point" ||
             key == "fixplane_point" || key.starts_with("check_point_") || key == "camera") return nullptr;
-        const auto* orientation = find_setting(fields, "quat");
-        if (!orientation || orientation->value.empty()) return nullptr;
+         // Basic object creation supplies loc alone; an omitted quat means identity.
+         const auto* orientation = find_setting(fields, "quat");
+         if (orientation && orientation->value.empty()) return nullptr;
     }
     const auto* target = find_setting(fields, key == "fence" ? "location_offset" : "loc");
     return target && !target->value.empty() ? target : nullptr;

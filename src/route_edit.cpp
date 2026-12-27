@@ -1,8 +1,10 @@
 #include "route_edit.hpp"
 #include "overlay_file.hpp"
+#include "path_summary.hpp"
 #include "recovery_codec.hpp"
 
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -39,8 +41,35 @@ void check_tag(std::size_t sample, unsigned tag) {
 std::vector<std::string> course_routes(const CourseProject& course, const Installation& game) {
     const auto directory = route_directory(course);
     std::vector<std::string> keys;
-    for (auto it = game.files().lower_bound(directory); it != game.files().end() && it->first.starts_with(directory); ++it) {
-        if (route_key(it->first, directory)) keys.push_back(it->first);
+    const auto& files = game.files();
+    // The editor lists manager slots in order (US 100f7190 / EU 100f70f0).
+    // As in rival_routes, the first failed open ends the numbered pool.
+    auto unavailable = files.end();
+    for (;;) {
+        auto key = directory + "ai_path_" + std::to_string(keys.size()) + ".dat";
+        const auto found = files.find(key);
+        if (found == files.end()) break;
+        const auto status = fs::symlink_status(found->second);
+        if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status))
+            throw std::runtime_error("Not a regular AI route: " + found->second.string());
+        if (status.type() == fs::file_type::not_found || !std::ifstream(found->second, std::ios::binary)) {
+            unavailable = found;
+            break;
+        }
+        keys.push_back(std::move(key));
+    }
+
+    // Keep custom files and routes beyond gaps editable after the active slots.
+    const auto active = keys.size();
+    for (auto it = files.lower_bound(directory); it != files.end() && it->first.starts_with(directory); ++it) {
+        if (it == unavailable || !route_key(it->first, directory)) continue;
+        const auto digits = ai_path_digits(std::string_view(it->first).substr(directory.size()));
+        if (!digits.empty()) {
+            std::size_t number;
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), number);
+            if (parsed.ec == std::errc{} && number < active) continue;
+        }
+        keys.push_back(it->first);
     }
     return keys;
 }

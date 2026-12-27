@@ -51,6 +51,16 @@ void tga(const fs::path& path, char side, std::initializer_list<int> bottom_firs
     }
 }
 
+void rle_tga(const fs::path& path, bool top_first, std::initializer_list<int> payload) {
+    std::ofstream output(path, std::ios::binary);
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    const char header[18] = {2, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 3, 0, 24,
+                             static_cast<char>(top_first ? 32 : 0)};
+    output.write(header, sizeof(header));
+    output.write("ID", 2);
+    for (int byte : payload) output.put(static_cast<char>(byte));
+}
+
 void expect_rejected(const boarder::Installation& installation, std::string_view config,
                      std::string_view expected_error) {
     try {
@@ -96,6 +106,9 @@ void binary_cases(const fs::path& root) {
     binary(root / "Shared/base.bin", 3, 2, {8, 2, 0, -8, -2, 3});
     binary(delta, 3, 2, {1, -1, 0, 2, -5, 0.5f});
     const boarder::Installation installation(root);
+    const auto base = boarder::read_terrain_base(installation, "track.txt");
+    if (base.spacing != 4 || base.heights != std::vector<float>{4, 1, 0, -4, -1, 1.5f})
+        throw std::runtime_error("Editor base must include binary scale but not spacing or delta");
     const auto field = boarder::read_terrain(installation, "track.txt");
     if (field.columns != 3 || field.rows != 2 || field.spacing != 4 ||
         field.heights != std::vector<float>{12, 8, 0, -24, 16, 4})
@@ -109,6 +122,13 @@ void binary_cases(const fs::path& root) {
     expect_rejected(installation, "track.txt", "non-finite");
     binary(delta, 0x80000000u, 0x80000000u, {});
     expect_rejected(installation, "track.txt", "oversized");
+
+    std::ofstream(root / "Track.txt") << R"(
+        binary_map_file = "shared/base.bin"; binary_map_scale = 0.5;
+        height_map_pixel_size = 4; height_map_delta_file = "";
+    )";
+    if (boarder::read_terrain(installation, "track.txt").heights != std::vector<float>{16, 4, 0, -16, -4, 6})
+        throw std::runtime_error("Empty displacement filename must skip subtraction but retain spacing");
 }
 
 void image_cases(const fs::path& root) {
@@ -142,6 +162,27 @@ void image_cases(const fs::path& root) {
         precise.heights[4] != 29.4999847412109375f)
         throw std::runtime_error("Profile coordinate or detail range rounded at the wrong stage");
 
+    // Both literal and repeat packets straddle row boundaries. Non-blue bytes
+    // differ deliberately; a top-first detail map uses the same sampling order.
+    rle_tga(root / "profile.tga", false, {0x88, 0, 33, 44});
+    rle_tga(root / "detail.tga", true, {3, 1, 20, 30, 2, 20, 30, 3, 20, 30, 4, 20, 30,
+                                        0x83, 5, 20, 30, 0, 6, 20, 30});
+    const auto controls = boarder::read_terrain_base(installation, "images.txt");
+    if (controls.heights != std::vector<float>{14, 13, 12, 11, 10, 10, 10, 10, 9})
+        throw std::runtime_error("Incorrect RLE packet continuation or terrain channel");
+    rle_tga(root / "detail.tga", false, {0, 6, 20, 30, 0x83, 5, 20, 30,
+                                         3, 4, 20, 30, 1, 20, 30, 2, 20, 30, 3, 20, 30});
+    const auto flipped = boarder::read_terrain(installation, "images.txt");
+    if (flipped.heights != std::vector<float>{28, 26, 24, 20, 19.5f, 22, 18, 20, 20})
+        throw std::runtime_error("Incorrect bottom-first RLE row order or displacement");
+    rle_tga(root / "detail.tga", false, {0x87, 5, 0, 0, 0x81, 1, 0, 0});
+    expect_rejected(installation, "images.txt", "exceeds image dimensions");
+    rle_tga(root / "detail.tga", false, {0x87, 5, 0, 0, 0x80, 1, 0});
+    expect_rejected(installation, "images.txt", "short read");
+    rle_tga(root / "detail.tga", false, {0x86, 5, 0, 0, 1, 1, 0, 0});
+    expect_rejected(installation, "images.txt", "short read");
+
+    tga(root / "detail.tga", 3, {0, 0, 0, 0, 0, 0, 0, 0, 0});
     tga(root / "profile.tga", 2, {60, 126, 0});
     expect_rejected(installation, "images.txt", "truncated");
 }

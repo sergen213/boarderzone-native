@@ -51,6 +51,9 @@ private:
     TerrainTool tool_{};
     int radius_ = 0, last_x_ = 0, last_z_ = 0;
     double strength_ = 0;
+    static constexpr int filter_radius = 5;
+    float weights_[2 * filter_radius + 1][2 * filter_radius + 1];
+    float weight_sum_ = 0;
     Stroke stroke_;
     std::vector<std::uint32_t> touched_;
     std::deque<Stroke> history_;
