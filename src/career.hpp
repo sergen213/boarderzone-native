@@ -49,6 +49,14 @@ std::vector<std::size_t> race_grid(const Career& career, Discipline discipline =
 // table contains all rider IDs in club order, retaining the previous order on ties.
 struct StandingOrder {
     std::array<std::vector<std::size_t>, 3> disciplines;
+    // Only clubs with repeated names can diverge from their saved rider totals.
+    // Such a series keeps its table points by roster ID until the table closes.
+    std::array<std::vector<int>, 3> live_points;
+    int points(const Career& career, std::size_t column, std::size_t id) const;
+    void clear(std::size_t column) {
+        disciplines[column].clear();
+        live_points[column].clear();
+    }
     bool operator==(const StandingOrder&) const = default;
 };
 std::vector<std::size_t> club_ranking(const Career& career, Discipline discipline, const StandingOrder& standings);

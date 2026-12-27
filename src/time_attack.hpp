@@ -6,6 +6,9 @@
 #include <span>
 
 namespace boarder {
+// Applies when loading either high-time format, not after posting a finish.
+inline constexpr std::size_t loaded_time_limit = 100;
+
 struct TimeAttackRecord {
     std::array<float, 3> times; // saved splits and finish, already scored
     bool has_replay;

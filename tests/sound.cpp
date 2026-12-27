@@ -236,6 +236,29 @@ void library(const Fixture& fixture) {
     check(std::ranges::equal(pipe.pipes, std::array{&race[1], &race[3], &race[0], &race[2]}) &&
           std::ranges::equal(pipe.tracks, std::array{&race[5], &race[1], &race[2], &race[3], &race[4]}) &&
           slope.tracks == pipe.tracks, "Ride shuffle changed membership, draw order or stable removal");
+
+    RideMusicCounters next;
+    check(ride_music_enabled(game), "Missing game sound configuration disabled ride music");
+    const auto config = "data/Sound_Config.txt";
+    fixture.write(config, "enable_sound_system = 1; enable_music = 0;");
+    const Installation configured(fixture.root);
+    const bool enabled = ride_music_enabled(configured);
+    check(!enabled && !select_ride_song(pipe.pipes, next.halfpipe, 1, enabled) &&
+          !select_ride_song(pipe.tracks, next.tracks, 1, enabled) && next.halfpipe == 1 && next.tracks == 1,
+          "Disabled music started a song or froze the independent playlist positions");
+    fixture.write(config, "enable_sound_system = 0; mix_rate = 11025;");
+    check(ride_music_enabled(configured), "Mixer options replaced the omitted music switch");
+    // UINT32_MAX % 5 is zero, not the last slot of the slope list.
+    check(select_ride_song(slope.tracks, next.tracks, -1, true) == &race[5] && next.tracks == 0 &&
+          select_ride_song(slope.tracks, next.tracks, -1, true) == &race[4] &&
+          select_ride_song(slope.tracks, next.tracks, 1, true) == &race[5] && next.tracks == 0,
+          "Previous song wrapped by playlist length instead of the unsigned cursor");
+    check(!select_ride_song(slope.pipes, next.halfpipe, -1, true) && next.halfpipe == 1 &&
+          select_ride_song(pipe.pipes, next.halfpipe, 1, true) == &race[3] && next.halfpipe == 2,
+          "An empty playlist moved the cursor or an unresolved slot was skipped");
+    fixture.write(config, "enable_music = 2;");
+    reject([&] { ride_music_enabled(configured); }, "Invalid music flag");
+
     fixture.write(music, R"(Music { filename = ""; };)");
     reject([&] { music_playlist(game, PlaylistUse::race); }, "Invalid game path");
     fixture.write(music, R"(Music { is_16_bit = 2; };)");

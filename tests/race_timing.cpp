@@ -112,6 +112,13 @@ void splits() {
         missed.elapsed_seconds() != 0.02f || missed.after_finish_seconds() != 0.01f)
         throw std::runtime_error("Incomplete finish did not clear results and stop the timer");
 
+    // An earlier finish placement clears a split; later planes in that
+    // same sweep can repopulate it, but cannot change the failed result.
+    missed.step(std::array{RaceGate::checkpoint_one, RaceGate::checkpoint_two, RaceGate::finish});
+    if (missed.phase() != RacePhase::missed_checkpoint || missed.results()[0] != .02f ||
+        missed.results()[1] != .02f || missed.results()[2] != 0 || missed.elapsed_seconds() != .02f)
+        throw std::runtime_error("Runout split writes restarted or repaired a missed finish");
+
     RaceTiming trailing({0, 0, 0, 0, 0}, 2);
     trailing.step(std::array{RaceGate::start});
     trailing.step(std::array{RaceGate::checkpoint_one});
@@ -273,8 +280,20 @@ void ghost() {
     reject("Accepted a finish with a missed checkpoint");
     replay.points[4].x = replay.points[5].x = 1;
 
-    // Finish overwrites the last marker even when it belongs to the start.
     const auto objects = fixture.root / fixture.track / "Object_Data.txt";
+    // A second placement of the highest checkpoint crosses at sample 9,
+    // while the finish plane still intersects. Its repeated callback is
+    // suppressed, but the checkpoint rewrites the shared marker slot.
+    std::ofstream(objects, std::ios::app) <<
+        "Safe_Plane { loc={1,0,3}; }; Collision_Plane { loc={1,0,5}; };"
+        "Check_Point_2 { loc={1,0,7.5}; };";
+    reject("Accepted a stale finish marker after another checkpoint crossing");
+    replay.markers.back() = 9;
+    const auto repeated = measure();
+    if (repeated.finish_tick != 8 || repeated.results != timing.results)
+        throw std::runtime_error("A repeated checkpoint changed the actual finish or the split clock");
+
+    // Finish overwrites the last marker even when it belongs to the start.
     const char* endpoints = "Start_Point { loc={1,0,1.5}; }; Finish_Point { loc={1,0,6.25}; };";
     std::ofstream(objects) << endpoints << "Check_Point_1 { loc={1,0,2.75}; };";
     replay.markers = {3, 8};
@@ -287,6 +306,15 @@ void ghost() {
     const auto none = measure();
     if (none.checkpoints != 0 || none.results[0] != one.results[1] || none.finish_tick != 8)
         throw std::runtime_error("Ghost finish was lost on a course without checkpoints");
+    // A release at sample one already has a primed two-position history.
+    std::ofstream(objects) << "Start_Point { loc={1,0,0.5}; }; Finish_Point { loc={1,0,6.25}; };";
+    replay.points[1].z = 1;
+    const auto gates = boarder::read_course_gates(objects, grid);
+    const auto early = boarder::ghost_timing(gates, {}, replay);
+    if (early.start_tick != 1 || early.finish_tick != 8 || early.results[0] <= none.results[0])
+        throw std::runtime_error("The first released movement was ignored until two recording samples had elapsed");
+    replay.points[1].z = 0;
+    std::ofstream(objects) << endpoints;
     replay.points.resize(8);
     reject("Accepted a ghost that stopped before the finish");
 }

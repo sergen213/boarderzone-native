@@ -127,7 +127,12 @@ void safety_fences() {
     check(recover(read_recovery_paths(game, "course.txt"), 12, 8).body.position.x == 3,
           "Missing scale expanded a zero-width safety strip");
 
-    std::ofstream(classes) << "Safety_Spline_Class { scale = 12; };";
+    std::ofstream(classes) << "Player { };";
+    check(recover(read_recovery_paths(game, "course.txt"), 12, 8).body.position.x == 3,
+          "An absent safety class did not retain the initial zero search margin");
+
+    std::ofstream(classes) << "Safety_Spline_Class { scale = 2; };"
+                              "Safety_Spline_Class { scale = 12; };";
     const auto paths = read_recovery_paths(game, "course.txt");
     const auto ride = recover(paths, 12, 2);
     // Both curves reach (12,8) at parameter -3. The earlier curve faces

@@ -1,4 +1,5 @@
 #include "ride_music.hpp"
+#include "music.hpp"
 
 #include <QSettings>
 
@@ -29,6 +30,7 @@ RideMusic::RideMusic(const Installation& game, bool halfpipe, float gain, RideMu
     : game_(game), custom_(custom_music()), counters_(custom_ ? custom_counters_ : counters), master_(gain) {
     try {
         songs_ = custom_ ? custom_->playlist() : music_playlist(game, PlaylistUse::race);
+        if (!custom_) enabled_ = ride_music_enabled(game);
     } catch (const std::runtime_error& error) {
         std::cerr << "Cannot load race music: " << error.what() << '\n';
         return;
@@ -39,18 +41,15 @@ RideMusic::RideMusic(const Installation& game, bool halfpipe, float gain, RideMu
     tracks_.swap(order.tracks);
     has_tracks_ = std::ranges::any_of(tracks_, [](const auto* song) { return !song->key.empty(); });
     if (halfpipe) {
-        if (!order.pipes.empty()) play(*order.pipes[counters_.halfpipe++ % order.pipes.size()]);
+        if (const auto* song = select_ride_song(order.pipes, counters_.halfpipe, 1, enabled_)) play(*song);
     } else {
         change(1);
     }
 }
 
 void RideMusic::change(int direction) {
-    // Both buttons use slopes, even in the pipe. G 10108040 subtracts two
-    // from the next index with 32-bit wrap *before* taking the remainder.
-    if (tracks_.empty() || !direction) return;
-    if (direction < 0) counters_.tracks -= 2;
-    play(*tracks_[counters_.tracks++ % tracks_.size()]);
+    // Both buttons use slopes, even in the pipe.
+    if (const auto* song = select_ride_song(tracks_, counters_.tracks, direction, enabled_)) play(*song);
 }
 
 void RideMusic::play(const SoundEntry& entry) {
@@ -72,7 +71,7 @@ void RideMusic::play(const SoundEntry& entry) {
 void RideMusic::update() {
     if (!playback_) return;
     try {
-        // G 10107fd0 opens a looping stream, not an auto-advancing playlist.
+        // G 10107fa0 requests a looping stream, not an auto-advancing playlist.
         if (playback_->update(volume_, true)) return;
     } catch (const std::runtime_error& error) {
         std::cerr << "Cannot stream " << current_ << ": " << error.what() << '\n';

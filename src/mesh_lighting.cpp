@@ -1,10 +1,32 @@
 #include "mesh_lighting.hpp"
 #include "ground_shadows.hpp"
+#include "ride_forces.hpp"
 
 #include <algorithm>
 #include <cmath>
 
 namespace boarder {
+namespace {
+// srVP_Generic +204 (10002fe0): a single direction against many normals.
+// The x87 products and sums stay wide until the per-vertex weight is stored.
+float directional_dot(glm::vec3 direction, glm::vec3 normal) {
+    return float(double(direction.x) * normal.x + double(direction.z) * normal.z + double(direction.y) * normal.y);
+}
+
+float vertex_weight(glm::vec3 delta, glm::vec3 normal) {
+    // +200 stores Y²+Z²+X², while +218 independently normalizes using
+    // X²+Z²+Y². The square root sees the unrounded sum.
+    const glm::dvec3 offset(delta);
+    const auto square = offset * offset;
+    const float distance2 = float(square.y + square.z + square.x);
+    if (distance2 == 0) return 0;
+    const glm::vec3 direction(offset * (1.0 / std::sqrt(square.x + square.z + square.y)));
+    const float incidence = float(double(direction.y) * normal.y + double(direction.z) * normal.z +
+                                  double(direction.x) * normal.x);
+    return std::clamp(incidence / distance2, 0.f, 1.f);
+}
+} // namespace
+
 MeshCoefficients mesh_coefficients(const Settings& settings, unsigned lod) {
     // M 1000dae0, 10013f20, 100120b4. The suffix is the authored slot,
     // even if an intermediate mesh is missing.
@@ -68,11 +90,18 @@ void MeshLighting::reset(Path path, const MeshCoefficients& coefficients, glm::v
 void MeshLighting::add_lamp(glm::vec3 position, glm::vec3 color, float range, float intensity) {
     // G 1000c830 tests the whole model sphere, not each vertex or the camera.
     const auto delta = position - origin_;
-    const float distance2 = glm::dot(delta, delta);
-    if (distance2 > (radius_ + range) * (radius_ + range)) return;
+    // G 1000c885: only Y² and Z² spill before the range comparison.
+    const double x2 = double(delta.x) * delta.x;
+    const float y2 = delta.y * delta.y, z2 = delta.z * delta.z;
+    const double distance2 = x2 + y2 + z2;
+    const double reach = double(radius_) + range;
+    if (distance2 > reach * reach) return;
     if (path_ == Path::Rider) {
-        // G 1008e09e/1008e100: one incoming direction and intensity per model.
-        if (distance2 > 0) points_.push_back({delta / std::sqrt(distance2), color * (intensity / distance2)});
+        // G 1000c91e/1000c964: attenuate before rounding the root argument.
+        if (distance2 == 0) return;
+        const double inverse = ride_inverse_root(float((double(y2) + z2) + x2));
+        points_.push_back({glm::vec3(glm::dvec3(delta) * inverse),
+                           glm::vec3(glm::dvec3(color) * (intensity / distance2))});
     } else {
         points_.push_back({position, color * intensity});
     }
@@ -80,19 +109,13 @@ void MeshLighting::add_lamp(glm::vec3 position, glm::vec3 color, float range, fl
 
 glm::vec3 MeshLighting::sample(glm::vec3 position, glm::vec3 normal, float visibility) const {
     // G 10049711..10049812: the volume attenuates base and sun, not ambient or lamps.
-    auto rgb = (glm::max(sun_.color * glm::dot(sun_.vector, normal), glm::vec3(0)) + base_) * visibility + ambient_;
+    const auto sun = sun_.color * directional_dot(sun_.vector, normal);
+    auto rgb = (glm::max(sun, glm::vec3(0)) + base_) * visibility + ambient_;
     for (const auto& point : points_) {
-        if (path_ == Path::Rider) {
-            rgb += point.color * std::max(0.f, glm::dot(point.vector, normal));
-        } else {
-            // G 1000cab5–1000cb6f: clamp the scalar before multiplying by lamp RGB and intensity.
-            const auto delta = point.vector - position;
-            const float distance2 = glm::dot(delta, delta);
-            if (distance2 > 0) {
-                const float incidence = glm::dot(delta / std::sqrt(distance2), normal);
-                rgb += point.color * std::clamp(incidence / distance2, 0.f, 1.f);
-            }
-        }
+        const float weight = path_ == Path::Rider ? std::max(0.f, directional_dot(point.vector, normal))
+                                                  : vertex_weight(point.vector - position, normal);
+        // srVP_Generic +1a4 (10004300) rounds once per lamp, after the add.
+        rgb = glm::vec3(glm::dvec3(rgb) + glm::dvec3(point.color) * double(weight));
     }
     return rgb;
 }

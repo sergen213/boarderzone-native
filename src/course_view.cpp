@@ -1576,7 +1576,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
 
     SimulationClock clock;
     bool paused = options.paused, quit = false, replay_results = false, replay_captions = false;
-    float runout_seconds = 0;
+    FinishRunout runout;
     const auto running_out = [&] {
         return automatic_replay && !playback && !offer_ghost && ride.frame().phase == RacePhase::finished;
     };
@@ -1628,7 +1628,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         } else {
             playback.reset();
             start_sample = 0;
-            runout_seconds = 0;
+            runout = {};
             spectator = replay_results = replay_captions = false;
             if (hud) hud->clear_results();
             completed.reset();
@@ -1804,32 +1804,31 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 if (network) {
                     due = started ? std::min(due + batch.dispatches, SimulationClock::dispatch_limit) : 0;
                     due -= pump_network(due, controls, audio ? &*audio : nullptr);
-                } else if (running_out()) {
-                    // B 425dfa..425e34 and 426674..4266b2: the finish clock
-                    // stops, but the rider keeps moving for just over 3 s.
-                    // Lock the report and output files at the crossing.
-                    if (!completed) completed = finish();
+                } else {
                     for (int i = 0; i < batch.dispatches; ++i) {
-                        ride.ride_out(keys);
-                        if (board_snow) board_snow->step(ride);
-                        if (audio) audio->step(camera, true);
-                        camera.follow(ride);
-                        pose_dirty = true;
-                        runout_seconds += .01f;
-                        if (runout_seconds > 3.f) {
+                        if (running_out()) {
+                            // Snapshot the crossing before the first unrecorded step.
+                            if (!completed) completed = finish();
+                            ride.ride_out(keys);
+                            if (board_snow) board_snow->step(ride);
+                            if (audio) audio->step(camera, true);
+                            camera.follow(ride);
+                            pose_dirty = true;
+                            if (!runout.replay_due()) continue;
+                            restart(true);
+                            break;
+                        }
+                        if (ride.frame().terminal()) break;
+                        step(keys, audio ? &*audio : nullptr);
+                        if (announcer && !playback) announcer->submit(ride.speech(), ride.frame().tick);
+                        if (offer_ghost) menu->offer_ghost();
+                        if (audio && ride.frame().terminal() && !automatic_replay) audio->sound.stop_motion();
+                        if (automatic_replay && playback && ride.frame().terminal()) {
                             restart(true);
                             break;
                         }
                     }
-                } else for (int i = 0; i < batch.dispatches && !ride.frame().terminal(); ++i) {
-                    step(keys, audio ? &*audio : nullptr);
-                    if (announcer && !playback) announcer->submit(ride.speech(), ride.frame().tick);
-                    if (offer_ghost) menu->offer_ghost();
-                    if (audio && ride.frame().terminal() && !automatic_replay) audio->sound.stop_motion();
-                    if (automatic_replay && playback && ride.frame().terminal()) {
-                        restart(true);
-                        break;
-                    }
+                    if (running_out()) runout.painted(batch);
                 }
             }
             previous = now;

@@ -137,6 +137,32 @@ void round_trip(const fs::path& folder) {
     rejects([&] { inspect_trajectory(retry, true); }, "Replay verification approved an unplayable recording");
 }
 
+void recording_growth(const fs::path& folder) {
+    RideReplay replay;
+    LiveFrame frame;
+    for (frame.tick = 1; frame.tick <= 6000; ++frame.tick) {
+        frame.position.x = static_cast<float>(frame.tick);
+        replay.append(frame, pose, .125f);
+    }
+    auto next = pose;
+    next.pose.first.first.phase = std::numeric_limits<float>::quiet_NaN();
+    rejects([&] { replay.append(frame, next, .25f); }, "Committed a corrupt pose at the growth boundary");
+    next.pose.first.first.phase = .875f;
+    frame.position.x = 6001;
+    frame.airborne = true;
+    replay.append(frame, next, .25f);
+    const auto file = folder / "extended.dat";
+    replay.save(file, "Long", std::array{0u, 5999u, 6000u});
+    std::vector<ReplayAnimation> animations;
+    const auto route = read_replay_motion(file, true, &animations);
+    require(route.points.size() == 6001 && route.points.front().x == 1 &&
+            route.points.at(5999).x == 6000 && route.points.back().x == 6001 &&
+            route.cant_angles.at(5999) == .125f && route.cant_angles.back() == .25f &&
+            animations.at(5999).pose.first.first.phase == .125f &&
+            animations.at(6000).pose.first.first.phase == .875f && route.no_contact.back(),
+            "Growing a recording corrupted a sample or played the spare slot");
+}
+
 void unnamed_rider(const fs::path& file) {
     RideReplay replay;
     LiveFrame frame;
@@ -239,6 +265,7 @@ void invalid(const fs::path& file) {
 int main() try {
     const Fixture fixture;
     round_trip(fixture.folder);
+    recording_growth(fixture.folder);
     unnamed_rider(fixture.folder / "unnamed.dat");
     replay_headers(fixture.folder / "header.dat");
     invalid(fixture.folder / "invalid.dat");

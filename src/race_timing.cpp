@@ -77,7 +77,7 @@ bool RaceTiming::cross(RaceGate gate) {
         phase_ = RacePhase::running;
         return true;
     }
-    if (race_ended(phase_) || !player_released()) return false;
+    if (phase_ == RacePhase::timed_out || !player_released()) return false;
     if (gate == RaceGate::finish) {
         if (phase_ != RacePhase::running) return false;
         // G 1007f9d0: even a failed finish stops the clock. The result
@@ -91,8 +91,9 @@ bool RaceTiming::cross(RaceGate gate) {
         }
         return true;
     }
-    // Unlike the finish, G 1007f950 checks only the split slots, not the
-    // start flag. A zero split leaves the slot available for another hit.
+    // G 1007f950 tests neither start nor stop. Even after a failed finish
+    // clears the splits, later gates in the same pass can refill them.
+    // This does not restart the clock or change the failed finish.
     const unsigned index = gate == RaceGate::checkpoint_one ? 0 : 1;
     if (index >= checkpoints_ || results_[index] != 0 || (index && results_[0] == 0)) return false;
     results_[index] = elapsed_;
@@ -149,7 +150,7 @@ json score_reference(const Installation& game, std::string_view directory, std::
 }
 
 struct GateEvents {
-    int accepted = -1, last = -1, score_centiseconds = -1;
+    int accepted = -1, score_centiseconds = -1;
     unsigned hits = 0;
 };
 using Events = std::array<GateEvents, course_gate_names.size()>;
@@ -158,6 +159,7 @@ struct TimingRun {
     unsigned checkpoints;
     RaceTiming timer;
     Events events{};
+    std::array<int, 3> markers{-1, -1, -1};
     int release = -1;
 };
 
@@ -179,6 +181,9 @@ TimingRun run_timing(std::span<const CourseGate> gates, RaceCountdown countdown,
         const auto point = replay.points[index];
         return glm::dvec3(point.x, point.y, point.z);
     };
+    // G 1008453f/55 seeds both positions from the same physics pose.
+    // The first sample is our spawn estimate until movement is released.
+    auto older = position(0), previous = older;
     for (std::size_t tick = 0; tick < replay.points.size(); ++tick) {
         const auto current = position(tick);
         if (stats) {
@@ -188,27 +193,36 @@ TimingRun run_timing(std::span<const CourseGate> gates, RaceCountdown countdown,
         }
         if (timing.player_released()) {
             if (run.release < 0) run.release = int(tick);
-            // G 10084ae6 tests +104 against physics +3b4 before shifting
-            // +f8 into +104 and the current position into +f8 (10084b41).
-            if (tick >= 2) {
-                const auto older = position(tick - 2);
-                for (const auto& gate : gates) {
-                    if (!crosses_race_gate(gate, older, current)) continue;
-                    auto& event = run.events[gate.stage];
-                    ++event.hits;
-                    event.last = int(tick);
-                    const auto stage = static_cast<RaceGate>(gate.stage);
-                    const bool accepted = timing.cross(stage);
-                    if (accepted) event.accepted = int(tick);
-                    // G 10052866/10052c77 refresh the score entry even on
-                    // duplicate checkpoint callbacks, unlike the timer. Player
-                    // +50 (1008540a) writes the finish once. _ftol truncates
-                    // the unrounded product, not a float-rounded hundredths value.
-                    if (stage == RaceGate::checkpoint_one || stage == RaceGate::checkpoint_two ||
-                        (stage == RaceGate::finish && accepted))
-                        event.score_centiseconds = centiseconds(timing.elapsed_seconds());
+            for (const auto& gate : gates) {
+                if (!crosses_race_gate(gate, older, current)) continue;
+                auto& event = run.events[gate.stage];
+                ++event.hits;
+                const auto stage = static_cast<RaceGate>(gate.stage);
+                const bool finished = race_ended(timing.phase());
+                const bool accepted = timing.cross(stage);
+                if (accepted) event.accepted = int(tick);
+
+                // G 1005290f/10052d20 always write the indexed marker.
+                // Finish writes the same slot as the highest checkpoint
+                // (or start) until the finish latch suppresses callbacks.
+                // G 10084b39 keeps visiting gates in placement order.
+                if (stage == RaceGate::finish) {
+                    if (!finished) run.markers[checkpoints] = int(tick);
+                } else if (stage != RaceGate::start || accepted) {
+                    run.markers[gate.stage] = int(tick);
                 }
+
+                // G 10052866/10052c77 refresh the score entry even on
+                // duplicate checkpoint callbacks, unlike the timer. Player
+                // +50 (1008540a) writes the finish once. _ftol truncates
+                // the unrounded product, not a float-rounded hundredths value.
+                if (stage == RaceGate::checkpoint_one || stage == RaceGate::checkpoint_two ||
+                    (stage == RaceGate::finish && accepted))
+                    event.score_centiseconds = centiseconds(timing.elapsed_seconds());
             }
+            // G 10084b41 shifts the two saved positions only after movement.
+            older = previous;
+            previous = current;
         }
         timing.step();
     }
@@ -228,27 +242,21 @@ json timer_estimate(const TimingRun& run, const CountdownStats& stats) {
             {"result_seconds", timing.results()}};
 }
 
-// G 1009eda1 allocates highest checkpoint + 1 markers. Start is latched
-// once; checkpoints rewrite their marker on every callback (1005290f,
-// 10052d20). Finish replaces the final marker (1009e790).
-int predicted_marker(const Events& events, unsigned index, unsigned checkpoints) {
-    if (index == checkpoints) return events.back().accepted;
-    return index == 0 ? events.front().accepted : events[index].last;
-}
-
-json compare(const Trajectory& replay, const Events& events, unsigned checkpoints, const json& score) {
+json compare(const Trajectory& replay, const TimingRun& run, const json& score) {
     json comparisons = json::object();
-    const bool standard = checkpoints == 2 && replay.markers.size() == 3;
+    const auto& events = run.events;
+    const auto checkpoints = run.checkpoints;
+    const bool matching_slots = replay.markers.size() == checkpoints + 1;
     for (unsigned index = 0; index < events.size(); ++index) {
         const auto& event = events[index];
         auto& row = comparisons[course_gate_names[index]];
         row["plane_hits"] = event.hits;
         if (event.accepted >= 0) row["accepted_tick"] = event.accepted;
-        const bool marker = standard && index != 2 && (index != 3 || event.accepted >= 0);
+        const bool marker = matching_slots && (index < checkpoints || (index == 3 && event.accepted >= 0));
         const unsigned slot = index == 3 ? checkpoints : index;
         const int boundary = marker ? int(replay.markers[slot]) : 0;
         if (marker) {
-            const int predicted = predicted_marker(events, slot, checkpoints);
+            const int predicted = run.markers[slot];
             if (predicted >= 0) row["marker_minus_prediction"] = boundary - predicted;
             if (event.accepted >= 0) row["marker_minus_tick"] = boundary - event.accepted;
         }
@@ -256,14 +264,14 @@ json compare(const Trajectory& replay, const Events& events, unsigned checkpoint
         const bool timed = event.accepted >= 0 && events.front().accepted >= 0;
         const int elapsed = event.accepted - events.front().accepted;
         if (timed) row["elapsed_ticks"] = elapsed;
-        if (marker) row["marker_elapsed_ticks"] = boundary - int(replay.markers[0]);
+        if (marker && checkpoints) row["marker_elapsed_ticks"] = boundary - int(replay.markers[0]);
         if (event.score_centiseconds >= 0) row["predicted_score_centiseconds"] = event.score_centiseconds;
         if (score.is_null()) continue;
         const auto seconds = score.at("seconds").at(index - 1).get<double>();
         if (event.score_centiseconds >= 0)
             row["prediction_matches_score"] = event.score_centiseconds / 100.0 == seconds;
         if (timed) row["ticks_match_score"] = elapsed / 100.0 == seconds;
-        if (marker) row["markers_match_score"] = (boundary - int(replay.markers[0])) / 100.0 == seconds;
+        if (marker && checkpoints) row["markers_match_score"] = (boundary - int(replay.markers[0])) / 100.0 == seconds;
     }
     return comparisons;
 }
@@ -280,7 +288,7 @@ GhostTiming ghost_timing(std::span<const CourseGate> gates, RaceCountdown countd
     if (replay.markers.size() != run.checkpoints + 1)
         throw std::runtime_error("Ghost marker count does not match the course gates");
     for (unsigned index = 0; index <= run.checkpoints; ++index)
-        if (replay.markers[index] != unsigned(predicted_marker(run.events, index, run.checkpoints)))
+        if (replay.markers[index] != unsigned(run.markers[index]))
             throw std::runtime_error("Ghost markers do not match the course gate crossings");
 
     GhostTiming ghost;
@@ -305,7 +313,7 @@ json inspect_race_timing(const Installation& game, std::string_view course_confi
     const auto run = run_timing(gates, read_race_countdown(game), replay, &stats);
     auto estimate = timer_estimate(run, stats);
     auto score = score_reference(game, directory, std::string_view(file).substr(prefix.size()), replay.rider);
-    auto comparisons = compare(replay, run.events, run.checkpoints, score);
+    auto comparisons = compare(replay, run, score);
     return {{"config", config}, {"recording", file}, {"sample_hz", 100}, {"samples", replay.points.size()},
             {"basis", "Downhill timing applied to v5 positions as physics samples. Assumes a single-rider "
                       "start and active score entry, not a live race or an official result."},

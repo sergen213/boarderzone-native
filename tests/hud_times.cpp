@@ -1,5 +1,6 @@
 #include "hud_times.hpp"
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -20,6 +21,32 @@ void digits() {
     // reached one minute but the seconds and hundredths have not rolled.
     if (HudClock::difference(61.f, 1.000001f).text(buffer) != "+01:59:99")
         throw std::runtime_error("Lead fields incorrectly derived from integer ticks");
+}
+
+void special_values() {
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    char buffer[32];
+    if (HudClock::time(-61.25f).text(buffer) != "-01:15:71" ||
+        HudClock::time(infinity).text(buffer) != "00:00:00" ||
+        HudClock::difference(nan, 12).text(buffer) != "-00:00:00")
+        throw std::runtime_error("Clock conversion lost the unsigned remainders or unordered sign");
+
+    // A mode 5 crossing at time zero still ends the run, but the split
+    // counter cannot distinguish that result from a missing checkpoint.
+    const auto instant = hud_times(first_checkpoint, 0, {}, 2, true, targets);
+    if (instant.gap || instant.holding || instant.target.value().seconds != 10 ||
+        instant.current.value().text(buffer) != "00:00:00" || instant.place != 1)
+        throw std::runtime_error("A zero-time qualifier must not invent a gap or advance the record");
+
+    const auto missing = hud_times(time_attack, 12, {nan, 11, 0}, 2, false, targets);
+    if (missing.target.value().seconds != 10 || missing.holding || missing.gap || missing.countdown != -2)
+        throw std::runtime_error("An unordered checkpoint must stop the split prefix");
+    const auto invalid = hud_times(time_attack, 9, {}, 2, false, {nan, 20, 60});
+    const auto late = hud_times(time_attack, infinity, {}, 2, false, targets);
+    if (invalid.countdown != std::numeric_limits<int>::min() || invalid.overdue ||
+        late.countdown != std::numeric_limits<int>::min() || !late.overdue)
+        throw std::runtime_error("Invalid countdown conversion must not decide the overdue flag");
 }
 
 void splits() {
@@ -64,6 +91,7 @@ void modes() {
 
 int main() try {
     digits();
+    special_values();
     splits();
     countdown();
     modes();

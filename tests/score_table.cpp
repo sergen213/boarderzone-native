@@ -73,8 +73,18 @@ void synthetic(const fs::path& root) {
         inspected_flags.at(0).at("flag") != 1 || inspected_flags.at(1).at("flag") != 1 ||
         encode_times(flagged) != "{\r\n\t\"A\",1,2,3,\"\",\"\",1,\r\n\t\"B\",1,2,4,\"\",\"\",1 \r\n}\r\n")
         throw std::logic_error("Nonzero integer replay flags were not normalized");
+    std::ofstream(times) << "{\"A\",1,2,3,\"\",\"2000/1/1\", \n \"0\",1,2,4,\"Night\",\"\"}";
+    const auto legacy = read_times(times);
+    const auto legacy_report = inspect_scores(times).at("records");
+    if (legacy.size() != 2 || !legacy[0].has_replay || !legacy[1].has_replay || legacy[1].rider != "0" ||
+        legacy_report.at(0).at("flag") != 1 || legacy_report.at(1).at("flag") != 1 ||
+        encode_times(legacy) != "{\r\n\t\"A\",1,2,3,\"\",\"2000/1/1\",1,\r\n\t\"0\",1,2,4,\"Night\",\"\",1 \r\n}\r\n")
+        throw std::logic_error("Legacy high times did not acquire replay flags on conversion");
     for (auto invalid : {"{\"A\",1,2,3,\"\",\"\",0.5}", "{\"A\",1,2,3,\"\",\"\",2147483648}",
                          "{\"A\",1,2,3,\"\",\"\",-2147483649}", "{\"A\",1,2,3,\"\",\"\",true}",
+                         "{\"A\",1,2,3,\"\",\"\",0,\"B\",1,2,4,\"\",\"\"}",
+                         "{\"A\",1,2,3,\"\",\"\",\"B\",1,2,4,\"\",\"\",0}",
+                         "{\"A\",1,2,3,\"\",\"\",}", "{\"A\",1,2,3,\"\",\"\",\"1\"}",
                          "{\"A\",1,2,1e99,\"\",\"\",0}", "{}junk"}) {
         std::ofstream(times) << invalid;
         reject([&] { read_times(times); });

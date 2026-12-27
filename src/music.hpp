@@ -8,6 +8,11 @@
 #include <span>
 
 namespace boarder {
+class Installation;
+
+// Data/Sound_Config.txt controls ride music, not the menu or sound browser.
+bool ride_music_enabled(const Installation& game);
+
 class MusicTrack {
 public:
     explicit MusicTrack(const std::filesystem::path& path, int rate_override = 0);

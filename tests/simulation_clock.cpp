@@ -54,6 +54,26 @@ void large_gap() {
           "Large elapsed count truncated or replayed");
 }
 
+void finish_runout() {
+    SimulationClock clock;
+    FinishRunout stalled;
+    const auto crossing = clock.advance(3s);
+    stalled.painted(crossing);
+    check(!stalled.replay_due(), "Replay started at exactly three seconds");
+    const auto next = clock.advance(10ms);
+    check(!stalled.replay_due(), "An unpainted cycle changed the finish clock");
+    stalled.painted(next);
+    check(stalled.replay_due(), "Dropped simulation ticks delayed the replay");
+
+    FinishRunout batched;
+    for (int frame = 0; frame < 30; ++frame) batched.painted(clock.advance(100ms));
+    check(!batched.replay_due(), "Batched finish time crossed the strict boundary early");
+    batched.painted(clock.advance(10ms));
+    check(batched.replay_due(), "Multi-tick paints charged only one tick per frame");
+    batched = {};
+    check(!batched.replay_due(), "Restart retained the previous finish time");
+}
+
 void cycle_gate() {
     SimulationClock clock;
     SimulationCycleGate gate;
@@ -88,6 +108,6 @@ void schedules() {
 } // namespace
 
 int main() {
-    try { boundaries(); consecutive_stalls(); large_gap(); cycle_gate(); schedules(); }
+    try { boundaries(); consecutive_stalls(); large_gap(); finish_runout(); cycle_gate(); schedules(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -93,7 +93,7 @@ def independent_results(directory, digest, body_ranges=None, symbols=None):
     return results
 
 
-def targeted_results(pass_directory, digest, expected_starts):
+def targeted_results(pass_directory, digest, expected_starts, symbols=None):
     if not pass_directory.exists():
         return {}, {}
     starts = {int(line, 16) for line in (pass_directory / f'{digest}.starts').read_text().splitlines()}
@@ -102,7 +102,7 @@ def targeted_results(pass_directory, digest, expected_starts):
     if not starts:
         return {}, {}
     body_ranges = []
-    results = ghidra_results(pass_directory, digest, body_ranges)
+    results = ghidra_results(pass_directory, digest, body_ranges, symbols)
     if results.keys() - starts:
         raise ValueError(f'Inconsistent targeted analysis for {digest}')
     owners = body_owners(body_ranges, starts - results.keys())
@@ -150,7 +150,39 @@ def verify_artifact(store, digest, address, artifact_id):
         raise ValueError(f'Wrong decompilation artifact: {digest} {address:#x}')
 
 
-def _function_name(rule, link, record, symbol):
+# Only the WSOCK32 ordinals imported by srEXT_HTTP. The i386 Wine export
+# table and radare2's wsock32 database agree; these are not WS2_32 lookups.
+_WSOCK32_IMPORTS = {
+    '#3': 'closesocket', '#4': 'connect', '#9': 'htons', '#10': 'inet_addr',
+    '#16': 'recv', '#19': 'send', '#21': 'setsockopt', '#23': 'socket',
+    '#52': 'gethostbyname', '#55': 'getservbyname', '#115': 'WSAStartup', '#116': 'WSACleanup',
+}
+
+
+def _msvc_import_name(decorated):
+    """Decode only recognized scopes; keep the signature in runtime_role."""
+    method = re.match(r'\?(\?[01])?([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@', decorated)
+    if method:
+        parts = method[2].split('@')
+        name = '::'.join(reversed(parts))
+        if method[1]:
+            name += ('::~' if method[1] == '?1' else '::') + parts[0]
+        return name
+
+    # VC6 encodes unsigned short as G, not as a distinct wchar_t. Require
+    # matching character types on the stream buffer and its traits.
+    facet = re.match(r'\?([A-Za-z_]\w*)@\?\$ctype@([DG])@std@@', decorated)
+    if facet:
+        char = 'char' if facet[2] == 'D' else 'unsigned short'
+        return f'std::ctype<{char}>::{facet[1]}'
+    stream = re.match(r'\?([A-Za-z_]\w*)@\?\$basic_streambuf@([DG])U\?\$char_traits@\2@std@@@std@@', decorated)
+    if stream:
+        char = 'char' if stream[2] == 'D' else 'unsigned short'
+        return f'std::basic_streambuf<{char}, std::char_traits<{char}>>::{stream[1]}'
+    return ''
+
+
+def _function_name(rule, link, record, symbol, seeded_symbol=None):
     """Prefer reviewed behavior. A symbol or a structural role is not a rewrite."""
     if rule:
         return rule['behavior'], 'original_rule'
@@ -167,17 +199,23 @@ def _function_name(rule, link, record, symbol):
     if role := record.get('runtime'):
         if role.startswith('forward to '):
             library, _, imported = role.split(' via ', 1)[0].partition('!')
-            # Decode only ordinary MSVC scope components, not signatures.
-            # Preserve the complete decorated symbol in runtime_role.
-            method = re.match(r'\?([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@', imported)
-            if method:
-                imported = '::'.join(reversed(method[1].split('@')))
-            if imported and not imported.startswith(('?', '#')):
+            if imported.startswith('?'):
+                imported = _msvc_import_name(imported)
+            elif imported.startswith('#'):
+                # The seeded Ghidra pass resolves MFC42 exports at these exact
+                # thunk addresses. Do not transfer names between images or DLLs.
+                if library.lower() == 'forward to mfc42.dll' and seeded_symbol:
+                    if name := _msvc_import_name(seeded_symbol):
+                        return name, 'ghidra'
+                imported = _WSOCK32_IMPORTS.get(imported) if library.lower() == 'forward to wsock32.dll' else None
+            if imported:
                 return f'{library}!{imported}', 'import'
         else:
             return role.rsplit(' 0x', 1)[0], 'stream'
     if role := record.get('startup'):
         return role.rsplit(' via startup slot ', 1)[0], 'startup'
+    if role := record.get('course_context'):
+        return role.rsplit(' at ', 1)[0], 'course_context'
     if role := record.get('scene'):
         # A dispatch slot alone is not evidence for a method name.
         if not role.startswith('method: '):
@@ -192,7 +230,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
         raise ValueError('Analysis is not for the reviewed US and EU images')
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
               'test', 'independent', 'seeded', 'containing_body', 'interior', 'original_rule', 'runtime_role', 'scene_role',
-              'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'startup_role', 'function_name', 'name_source',
+              'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'startup_role', 'course_context_role',
+              'function_name', 'name_source',
               'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
@@ -210,7 +249,9 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
         discovered = independent_results(directory, digest, body_ranges, symbols)
         unmatched = functions.keys() - discovered.keys()
         independent_owners = body_owners(body_ranges, unmatched)
-        seeded, seeded_owners = targeted_results(directory / 'seeded', digest, unmatched - independent_owners.keys())
+        seeded_symbols = {}
+        seeded, seeded_owners = targeted_results(directory / 'seeded', digest, unmatched - independent_owners.keys(),
+                                                 seeded_symbols)
         interior, _ = targeted_results(directory / 'interior', digest, independent_owners.keys() | seeded_owners.keys())
         summary['inside_independent'] += len(independent_owners)
         summary['inside_seeded'] += len(seeded_owners)
@@ -288,6 +329,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                 summary['class_method'] += 1
             if record.get('lifetime'):
                 summary['class_lifetime'] += 1
+                if record['lifetime'].endswith('and optionally free storage'):
+                    summary['inline_destruction'] += 1
                 if record['status'] == 'partial':
                     summary['class_lifetime_partial'] += 1
             if record.get('scene_hook'):
@@ -307,6 +350,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                     summary['scene_hook_only'] += 1
                 elif record.get('startup'):
                     summary['startup_only'] += 1
+                elif record.get('course_context'):
+                    summary['course_context_only'] += 1
                 else:
                     summary['unclassified'] += 1
             containing_body = ''
@@ -314,7 +359,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                 containing_body = f'independent:0x{independent_owners[address]:08x}'
             elif address in seeded_owners:
                 containing_body = f'seeded:0x{seeded_owners[address]:08x}'
-            function_name, name_source = _function_name(rule, link, record, symbols.get(address))
+            function_name, name_source = _function_name(rule, link, record, symbols.get(address),
+                                                        seeded_symbols.get(address) if record.get('runtime') else None)
             if name_source:
                 summary['named_' + name_source] += 1
             writer.writerow([module, editions, f'0x{address:08x}', record['origin'],
@@ -324,7 +370,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                              rule['behavior'] if rule else '', record.get('runtime'),
                              record.get('scene'), record.get('class_slot'), record.get('lifetime'),
                              record.get('receiver'), record.get('scene_hook'), record.get('startup'),
-                             function_name, name_source,
+                             record.get('course_context'), function_name, name_source,
                              record.get('artifact'), digest])
         total.update(summary)
         print(module, editions, *(summary[column] for column in SUMMARY_COLUMNS))

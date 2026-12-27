@@ -363,13 +363,51 @@ def _startup_roles(imports, code_sections, data_sections, registrars, streams, s
     return roles
 
 
+_RTTI_PATH = rb'[A-Za-z_]\w*(?:@[A-Za-z_]\w*)*'
+_RTTI_CLASS = re.compile(rb'[VU](' + _RTTI_PATH + rb')@@')
+_RTTI_TEMPLATE = re.compile(rb'[VU]\?\$([A-Za-z_]\w*)@')
+_RTTI_OUTER_SCOPE = re.compile(rb'@(?:(' + _RTTI_PATH + rb')@)?@')
+_RTTI_SCALARS = {b'_N': 'bool', b'H': 'int', b'I': 'unsigned int', b'K': 'unsigned long', b'M': 'float'}
+
+
+def _rtti_path(encoded):
+    return '::'.join(reversed(encoded.decode('ascii').split('@')))
+
+
 def _class_name(data_sections, type_info):
     for start, section in data_sections:
-        if start <= type_info and type_info + 8 < start + len(section):
-            # Do not guess the meaning of encoded templates or backreferences.
-            name = re.match(rb'\.\?A[VU]([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@\0', section[type_info + 8 - start:])
-            if name:
-                return '::'.join(reversed(name[1].decode('ascii').split('@')))
+        pos = type_info + 8 - start
+        if type_info < start or section[pos:pos + 3] != b'.?A':
+            continue
+        pos += 3
+        # Only unary templates with an explicit type argument. A nested
+        # argument has its own scope, independent of the enclosing template.
+        templates = []
+        while template := _RTTI_TEMPLATE.match(section, pos):
+            templates.append(template[1])
+            pos = template.end()
+        if leaf := _RTTI_CLASS.match(section, pos):
+            name = _rtti_path(leaf[1])
+            pos = leaf.end()
+        elif templates:
+            size = 2 if section[pos:pos + 1] == b'_' else 1
+            name = _RTTI_SCALARS.get(bytes(section[pos:pos + size]))
+            if not name:
+                return None
+            pos += size
+        else:
+            return None
+        for template in reversed(templates):
+            # Require the argument terminator and the entire outer scope.
+            # Never silently drop extra arguments or name backreferences.
+            scope = _RTTI_OUTER_SCOPE.match(section, pos)
+            if not scope:
+                return None
+            name = f'{template.decode("ascii")}<{name}>'
+            if scope[1]:
+                name = f'{_rtti_path(scope[1])}::{name}'
+            pos = scope.end()
+        return name if section[pos:pos + 1] == b'\0' else None
     return None
 
 
@@ -430,24 +468,52 @@ def _receiver_target(code_sections, address, offset):
     return None
 
 
-def _deletion_target(code_sections, imports, address):
-    # The scalar deleting destructor preserves this in ESI, calls the body,
-    # tests flags & 1, skips exactly the free path if clear and returns this.
-    code = _section_at(code_sections, address, 30)
-    if code is None or not re.match(
-            rb'\x56\x8b\xf1\xe8....\xf6\x44\x24\x08\x01\x74'
-            rb'(?:\x09\x56\xe8....\x83\xc4\x04|\x07\x56\xe8....\x59)\x8b\xc6\x5e\xc2\x04\x00', code, re.S):
-        return None
-    release = address + 21 + struct.unpack_from('<i', code, 17)[0]
+def _crt_deallocation(code_sections, imports, release):
     adapter = _section_at(code_sections, release, 11)
     if adapter is not None and re.fullmatch(rb'\xff\x74\x24\x04\xe8....\x59\xc3', adapter, re.S):
         release += 9 + struct.unpack_from('<i', adapter, 5)[0]
     jump = _section_at(code_sections, release, 6)
     if jump is None or jump[:2] != b'\xff\x25':
-        return None
+        return False
     library, symbol = imports.get(int.from_bytes(jump[2:], 'little'), ('', ''))
-    if library.lower() != 'msvcrt.dll' or symbol not in ('free', '??3@YAXPAX@Z'):
+    return library.lower() == 'msvcrt.dll' and symbol in ('free', '??3@YAXPAX@Z')
+
+
+def _deletion_target(code_sections, imports, address, table):
+    # A trivial body just restores its own primary table. In this form the
+    # flag test precedes the save of ESI; the intervening moves preserve ZF.
+    code = _section_at(code_sections, address, 31)
+    if code is not None and re.fullmatch(
+            rb'\xf6\x44\x24\x04\x01\x56\x8b\xf1\xc7\x06....\x74\x09\x56\xe8....'
+            rb'\x83\xc4\x04\x8b\xc6\x5e\xc2\x04\x00', code, re.S):
+        release = address + 22 + struct.unpack_from('<i', code, 18)[0]
+        if struct.unpack_from('<I', code, 10)[0] == table and _crt_deallocation(code_sections, imports, release):
+            return address
         return None
+
+    # Otherwise save this in ESI, call the body, test flags & 1, skip
+    # exactly the free path if clear, and return this.
+    code = _section_at(code_sections, address, 30)
+    if code is None or code[:4] != b'\x56\x8b\xf1\xe8' or code[8:14] != b'\xf6\x44\x24\x08\x01\x74':
+        return None
+    if code[14] == 13:
+        # SurRender objects use the imported heap as the receiver of free.
+        code = _section_at(code_sections, address, 34)
+        if code is None or not re.fullmatch(
+                rb'\x8b\x0d....\x56\xff\x15....\x8b\xc6\x5e\xc2\x04\x00', code[15:], re.S):
+            return None
+        for offset, expected in ((17, '?srHeap@@3V0@A'), (24, '?free@srHeap@@QAEXPAX@Z')):
+            slot, = struct.unpack_from('<I', code, offset)
+            library, symbol = imports.get(slot, ('', ''))
+            if library.lower() != 'sr.dll' or symbol != expected:
+                return None
+    else:
+        if not re.match(rb'(?:\x09\x56\xe8....\x83\xc4\x04|\x07\x56\xe8....\x59)\x8b\xc6\x5e\xc2\x04\x00',
+                        code[14:], re.S):
+            return None
+        release = address + 21 + struct.unpack_from('<i', code, 17)[0]
+        if not _crt_deallocation(code_sections, imports, release):
+            return None
     body = address + 8 + struct.unpack_from('<i', code, 4)[0]
     if _section_at(code_sections, body, 1) is not None:
         return body
@@ -488,16 +554,18 @@ def _class_methods(code_sections, data_sections, imports, tables):
                 if target is not None:
                     receivers.setdefault(address, set()).add((owner, base, target))
                 continue
-            body = _deletion_target(code_sections, imports, address)
+            body = _deletion_target(code_sections, imports, address, table)
             if body is not None:
                 wrappers.setdefault(address, set()).add((owner, body))
-                bodies.setdefault(body, set()).add(owner)
+                if body != address:
+                    bodies.setdefault(body, set()).add(owner)
     # Shared code cannot safely be named after just one concrete type.
     lifetimes = {}
     for address, targets in wrappers.items():
         if len(targets) == 1:
             owner, body = next(iter(targets))
-            lifetimes[address] = f'Destroy {owner} and optionally free storage via body {body:#010x}'
+            via = '' if body == address else f' via body {body:#010x}'
+            lifetimes[address] = f'Destroy {owner} and optionally free storage{via}'
     for address, owners in bodies.items():
         if len(owners) == 1 and address not in slots:
             lifetimes[address] = f'Destroy {next(iter(owners))}'
@@ -525,6 +593,31 @@ def _class_methods(code_sections, data_sections, imports, tables):
         scene_hooks[address] = f'{action} the {label} scene {phase} hook'
     return {'class_slot': {address: '; '.join(roles) for address, roles in slots.items()},
             'lifetime': lifetimes, 'receiver': adjustments, 'scene_hook': scene_hooks}
+
+
+def _course_context_readers(code_sections):
+    # Supreme::Set_Game_Mode reads the basic-controller override, then the
+    # eleven-way event selector. Both reads must use the same getter.
+    selectors = set()
+    for start, code in code_sections:
+        for match in re.finditer(rb'\xe8(....)\x8b\x40\x34\x8a\x48\x6c\x84\xc9\x74\x09'
+                                 rb'\x8b\x56\x14\x52\xe9....\xe8(....)\x8b\x40\x34\x8b\x00'
+                                 rb'\x83\xf8\x0a\x0f\x87....\xff\x24\x85....', code, re.S):
+            first = start + match.end(1) + int.from_bytes(match[1], 'little', signed=True)
+            second = start + match.end(2) + int.from_bytes(match[2], 'little', signed=True)
+            if first == second:
+                selectors.add(first)
+    if len(selectors) != 1:
+        return {}
+    # The getter and setter adjacent to the session constructor must agree
+    # on the pointer. Other identical getters are separate compiler copies.
+    pair = _section_at(code_sections, selectors.pop(), 26)
+    if pair is None or not re.fullmatch(rb'\xa1(....)\xc3\x90{10}\x8b\x44\x24\x04\xa3\1\xc3', pair, re.S):
+        return {}
+    getter = re.escape(bytes(pair[:6]))
+    slot = int.from_bytes(pair[1:5], 'little')
+    return {start + match.start(): f'Read the shared course context at {slot:#010x}'
+            for start, code in code_sections for match in re.finditer(getter, code)}
 
 
 def scan_image(path):
@@ -591,6 +684,7 @@ def scan_image(path):
     # and self descriptor provide the missing evidence.
     table_targets.update(annotations['class_slot'])
     annotations['scene'] = scene_roles
+    annotations['course_context'] = _course_context_readers(code_sections) if path.name == 'Supreme_Game.dll' else {}
     registrars = _exit_registrars(imports, code_sections)
     annotations['runtime'] = stream_initializers(imports, code_sections, registrars)
     annotations['startup'] = _startup_roles(imports, code_sections, data_sections, registrars,

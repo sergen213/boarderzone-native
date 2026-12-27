@@ -57,6 +57,34 @@ void handicap() {
         throw std::runtime_error("Distant goal lost the nearest-distance limit or clamped custom slowdown");
 }
 
+void missing_summary() {
+    Fixture files;
+    for (unsigned i = 0; i < 3; ++i) files.path(i);
+    std::ofstream(files.summary) << "0 100 0\n1 200 0\n2 300 0\n";
+    const Installation indexed(files.root);
+    fs::remove(files.summary);
+
+    // A grid does not claim the first unused 600-second slot as solo play
+    // does. Target 56 misses: reject 0, draw 2. Target 5 ranks at zero and
+    // can select that same path again (19169 % 3).
+    constexpr std::array ratings{0.5f, 1.f};
+    std::uint32_t seed = 1;
+    if (rival_routes(indexed, course, ratings, seed) != std::vector<RivalRoute>{{2, 0}, {2, 0}} ||
+        seed != 3403800452u)
+        throw std::runtime_error("Vanished race summary lost the default pool or changed the draw source");
+
+    // A dangling link is still an unsafe file, not a missing summary.
+    fs::create_symlink("missing.lst", files.summary);
+    seed = 1;
+    try {
+        rival_routes(indexed, course, ratings, seed);
+    } catch (const std::runtime_error&) {
+        if (seed != 1) throw std::runtime_error("Unsafe summary consumed route draws");
+        return;
+    }
+    throw std::runtime_error("Accepted a symlink in place of the indexed race summary");
+}
+
 void synthetic() {
     Fixture files;
     files.path(0);
@@ -120,10 +148,21 @@ void synthetic() {
     if (rival_routes(Installation(files.root), course, fastest, seed) != std::vector<RivalRoute>{{2, 0}})
         throw std::runtime_error("Path grouping compared the full-width quotient");
 
+    // The last float below 598 can set the scale. Exactly 598 cannot,
+    // even though both times are below the solo selector's 600 seconds.
+    constexpr std::array slowest{0.f};
+    std::ofstream(files.summary) << "0 100 0\n1 200 0\n2 597.99994 0\n";
+    seed = 1;
+    if (rival_routes(Installation(files.root), course, slowest, seed) != std::vector<RivalRoute>{{2, 100}})
+        throw std::runtime_error("Excluded a finish below the race time cutoff");
+    std::ofstream(files.summary) << "0 100 0\n1 200 0\n2 598 0\n";
+    seed = 1;
+    if (rival_routes(Installation(files.root), course, slowest, seed) != std::vector<RivalRoute>{{1, 100}})
+        throw std::runtime_error("A 598-second route set the race time scale");
+
     // The unrecorded third time (600) scales to 100.60, still in bucket 100.
     std::ofstream(files.summary) << "0 100 0\n1 597 0\n";
     seed = 1;
-    constexpr std::array slowest{0.f};
     if (rival_routes(Installation(files.root), course, slowest, seed) != std::vector<RivalRoute>{{2, 100}})
         throw std::runtime_error("Trailing default time omitted before truncation");
     std::ofstream(files.summary) << "0 100 0\n1 100 0\n2 200 0\n";
@@ -198,6 +237,7 @@ void installed(const fs::path& root) {
 
 int main(int argc, char** argv) try {
     handicap();
+    missing_summary();
     synthetic();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 } catch (const std::exception& error) {

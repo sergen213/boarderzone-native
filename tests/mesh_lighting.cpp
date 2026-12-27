@@ -1,5 +1,6 @@
 #include "mesh_lighting.hpp"
 
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -38,6 +39,32 @@ void levels() {
     expect(light.sample({}, up), black, "moving model zero-channel branch");
 }
 
+void lamp_precision() {
+    MeshLighting light;
+    light.reset(Path::Moving, {}, black, up, black, {}, 0);
+    light.add_lamp({1, -0x1p-13f, 0}, white, 1, 1);
+    expect(light.sample({}, {1,0,0}), black, "rounding the sphere distance admitted a lamp outside its reach");
+    light.add_lamp({.4f, -.1f, 0}, white, .41231057f, 1);
+    expect(light.sample({}, up), white, "rounding the sphere distance discarded a lamp inside its reach");
+
+    light.reset(Path::Rider, {}, black, up, black, {}, 0);
+    light.add_lamp({.3f, -.4f, 0}, white, 1, .25f);
+    if (vertex_color(light.sample({}, up)) != 0xffcbcbcbu)
+        throw std::runtime_error("rider attenuation used a rounded squared distance");
+
+    light.reset(Path::Static, {}, vec3(.1f), up, black, {}, 0);
+    light.add_lamp({.7f, -2.2f, .5f}, white, 3, 4.1f);
+    if (vertex_color(light.sample({}, up)) != 0xffc7c7c7u)
+        throw std::runtime_error("vertex attenuation lost the independent normalization step");
+
+    light.reset(Path::Static, {}, vec3(.1f), up, black, {}, 0);
+    light.add_lamp(up, white, 1, .9f);
+    constexpr float incidence = 115.f / 255.f;
+    const vec3 normal(std::sqrt(1 - incidence * incidence), -incidence, 0);
+    if (vertex_color(light.sample({}, normal)) != 0xff808080u)
+        throw std::runtime_error("lamp contribution rounded before adding ambient");
+}
+
 void lamps() {
     MeshLighting light;
     light.reset(Path::Static, {}, black, up, black, {}, 1);
@@ -64,6 +91,6 @@ void lamps() {
 } // namespace
 
 int main() {
-    try { levels(); lamps(); }
+    try { levels(); lamps(); lamp_precision(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

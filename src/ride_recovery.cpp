@@ -39,15 +39,24 @@ bool RecoveryPath::contains(glm::vec3 p) const {
 }
 
 std::vector<RecoveryPath> read_recovery_paths(const Installation& game, std::string_view course) {
-    const auto classes = read_settings(game.require("Data/General/Object_Classes.txt"));
-    // G 100e14d0 / 100e1610: scale is a zero-initialized integer.
-    const float scale = std::trunc(number(block(classes, "Safety_Spline_Class"), "scale", 0));
+    const auto named = [](const Setting& object, std::string_view lowercase) {
+        return std::ranges::equal(object.name, lowercase, [](char c, char lower) {
+            return (c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) == lower;
+        });
+    };
+    // Each class block runs its own initializer (US 100d8b73/100d8e1f).
+    // G 10054630 replaces the shared margin; only editor indices append.
+    float scale = 0;
+    for (const auto& object : read_settings(game.require("Data/General/Object_Classes.txt"))) {
+        if (!named(object, "safety_spline_class")) continue;
+        if (!object.value.empty()) throw std::runtime_error("Expected a scene block: " + object.name);
+        scale = std::trunc(number(object.children, "scale", 0));
+    }
     const auto file = course_content_directory(resource_key(course)) + "object_data.txt";
     const auto offset = object_location_offset(game);
     std::vector<RecoveryPath> paths;
-    for (auto& object : read_settings(game.require(file))) {
-        for (char& c : object.name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (object.name != "fence") continue;
+    for (const auto& object : read_settings(game.require(file))) {
+        if (!named(object, "fence")) continue;
         const auto& fields = object.children;
         if (number(fields, "safety_spline", 0) == 0 || !find_setting(fields, "control_points")) continue;
         auto points = vector3_array(fields, "control_points");

@@ -33,6 +33,15 @@ void grid_edges() {
     expect(grid, 2.01f, 31, {});
 }
 
+void rounded_last_cell() {
+    // 10 - 2^-20 is representable, but adding 10 rounds up to 20.
+    // The last lamp touches the extra cell starting at that rounded edge.
+    constexpr float first = 1.f - 0x1p-20f;
+    const LampGrid grid(std::array{Lamp{first,first,1}, Lamp{19,first,1}, Lamp{first,19,1}});
+    expect(grid, 20, 1, {1});
+    expect(grid, 1, 20, {2});
+}
+
 void trimmed() {
     // Global x starts at -10. The lower row's first kept cell is [20,30]
     // but x lookup starts at the left edge of its first lamp, 26.
@@ -56,6 +65,6 @@ void oversized() {
 } // namespace
 
 int main() {
-    try { grid_edges(); trimmed(); oversized(); }
+    try { grid_edges(); rounded_last_cell(); trimmed(); oversized(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

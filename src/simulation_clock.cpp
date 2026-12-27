@@ -30,6 +30,12 @@ SimulationFrame SimulationClock::advance(nanoseconds elapsed) {
     return frame;
 }
 
+void FinishRunout::painted(const SimulationFrame& frame) {
+    // B 425e24–425e34: multiply by the stored float tick duration and round
+    // once on storing the sum, not after every dispatched physics step.
+    seconds_ = static_cast<float>(seconds_ + static_cast<long double>(frame.due_ticks) * .01f);
+}
+
 void SimulationCycleGate::painted() {
     // Supreme_Game 10140544–10140568: the initial paint enables Cycle and
     // returns. Only later paints reach the single credit at 10140597.

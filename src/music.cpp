@@ -1,4 +1,6 @@
 #include "music.hpp"
+#include "installation.hpp"
+#include "world_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -64,6 +66,15 @@ int sample_rate(const std::filesystem::path& path) {
 }
 
 } // namespace
+
+bool ride_music_enabled(const Installation& game) {
+    const auto config = game.files().find("data/sound_config.txt");
+    if (config == game.files().end()) return true;
+    // G 10107750 binds enable_music separately from enable_sound_system.
+    const auto enabled = number(read_settings(config->second), "enable_music", 1);
+    if (enabled != 0 && enabled != 1) throw std::runtime_error("Invalid music flag: enable_music");
+    return enabled == 1;
+}
 
 MusicTrack::MusicTrack(const std::filesystem::path& path, int rate_override)
     : rate(rate_override ? rate_override : sample_rate(path)),

@@ -41,15 +41,16 @@ void validate_standings(const Championship& session) {
             throw std::runtime_error("Invalid championship standings");
         active = true;
         std::vector<bool> seen(count);
-        const ClubStanding* previous = nullptr;
+        int previous_club = 0, previous_points = 0;
         for (const auto id : order) {
             if (id >= count || seen[id]) throw std::runtime_error("Invalid championship rider order");
             seen[id] = true;
             const auto& current = session.player(id).standings[column];
-            if (previous && (previous->club > current.club ||
-                             (previous->club == current.club && previous->points < current.points)))
+            const auto points = session.standings.points(session.career, column, id);
+            if (previous_club > current.club || (previous_club == current.club && previous_points < points))
                 throw std::runtime_error("Championship standings disagree with the save");
-            previous = &current;
+            previous_club = current.club;
+            previous_points = points;
         }
     }
 }
@@ -80,7 +81,14 @@ void validate(const Championship& session) {
 json session_data(const Championship& session) {
     json data{{"version", 3}, {"seed", session.seed}, {"lighting", session.lighting},
               {"highest_club", session.highest_club}, {"has_unlocks", session.unlocks.has_value()},
-              {"standing_order", session.standings.disciplines}};
+              {"standing_order", json::array()}};
+    // A live name-keyed table cannot be reconstructed from its order alone.
+    // Reopen those series from the saved roster as the original menu does.
+    auto& orders = data["standing_order"];
+    for (std::size_t i = 0; i < session.standings.disciplines.size(); ++i) {
+        if (session.standings.live_points[i].empty()) orders.push_back(session.standings.disciplines[i]);
+        else orders.push_back(json::array());
+    }
     if (session.qualifier) {
         data["qualifier"] = qualifier_name(*session.qualifier);
         if (!session.grid.defaulted_file.empty()) data["defaulted_file"] = session.grid.defaulted_file;
@@ -121,7 +129,7 @@ void Championship::enter_series(Discipline discipline) {
     // The original menu entry rebuilds its table (B 405a9e, 40da47).
     // Consecutive rounds of one series retain the previous tie order.
     for (std::size_t i = 0; i < standings.disciplines.size(); ++i)
-        if (i != std::size_t(discipline)) standings.disciplines[i].clear();
+        if (i != std::size_t(discipline)) standings.clear(i);
 }
 
 std::string Championship::course() const {
@@ -211,7 +219,7 @@ json Championship::summary() const {
         for (const auto id : club_ranking(career, discipline, standings)) {
             const auto& rider = player(id);
             table.push_back({{"name", rider.name}, {"human", &rider == &human},
-                             {"points", rider.standings[index].points}});
+                             {"points", standings.points(career, index, id)}});
         }
     }
     const auto entrants = race_grid(career);

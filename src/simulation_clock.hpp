@@ -33,6 +33,17 @@ private:
     std::int64_t state_tick_ = 0;
 };
 
+// The host tests the previous paint's runout clock inside each race cycle.
+// The crossing paint counts the whole frame, even ticks above the dispatch cap.
+class FinishRunout {
+public:
+    void painted(const SimulationFrame& frame);
+    bool replay_due() const { return seconds_ > 3.f; }
+
+private:
+    float seconds_ = 0;
+};
+
 // Supreme::Cycle entry gate, separate from the host scheduler. The optional
 // paint limit is not a general-purpose pause or a normal play speed setting.
 class SimulationCycleGate {

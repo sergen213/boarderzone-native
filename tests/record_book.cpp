@@ -21,6 +21,33 @@ void reject(auto work) {
     throw std::logic_error("Invalid record publication or slot accepted");
 }
 
+void legacy_tables() {
+    Workspace scratch(fs::temp_directory_path() / "legacy-record-book");
+    std::string data = "{\"Late\",1,2,200,\"Day\",\"\",\"Invalid\",2,2,5,\"Day\",\"\","
+                       "\"First\",1,2,9,\"Day\",\"\",\"Second\",1,2,9,\"Night\",\"\"";
+    for (unsigned i = 10; i < 110; ++i)
+        data += ",\"Next\",1,2," + std::to_string(i) + ",\"Night\",\"\"";
+    data += '}';
+    for (const auto edition : {"Boarder Zone", "Supreme Snowboarding"}) {
+        const auto installed = scratch.root / edition;
+        fs::create_directories((installed / downhill).parent_path());
+        fs::create_directories(installed / "saved_data");
+        write_new(installed / downhill, "");
+        write_new(installed / "boarderzone-edition.txt", std::string(edition) + '\n');
+        write_new(installed / "saved_data" / table, data);
+        const Installation game(installed);
+        const RecordBook book(game, downhill, scratch.root / "records");
+        const auto rows = book.times();
+        const auto clocks = book.clocks();
+        require(rows.size() == 100 && rows.front().rider == "First" && rows[1].rider == "Second" &&
+                rows.back().times[2] == 107 && time_attack_row(clocks, 99) == 99 &&
+                !time_attack_placement(clocks, 12.f).replay_eligible(),
+                "Legacy flags, invalid splits, tied order or load cap lost");
+        require(!book.has_ghost(game, 0) && !fs::exists(scratch.root / "records"),
+                "An old replay flag manufactured a recording or a private save");
+    }
+}
+
 void tables() {
     Workspace scratch(fs::temp_directory_path() / "record-book");
     const auto installed = scratch.root / "installed", records = scratch.root / "records";
@@ -119,8 +146,13 @@ void tables() {
             "Promotion did not preserve the original slot");
     const auto recording = folder / "round-1/Player.dat";
     fs::remove(recording);
+    require(!promoted.has_ghost(game, 0) && promoted.has_ghost(game, 1),
+            "Missing private recording still offered or hid an unrelated slot");
     fs::create_symlink(replays / "replay_0.dat", recording);
+    require(!promoted.has_ghost(game, 0), "Replay probe followed a private symlink");
     reject([&] { promoted.ghost(game, 0); });
+    fs::remove(replays / "replay_0.dat");
+    require(!promoted.has_ghost(game, 1), "Stale installation index offered a missing replay");
     fs::remove(installed / "boarderzone-edition.txt");
     write_new(installed / "boarderzone-edition.txt", "Supreme Snowboarding\n");
     require(RecordBook(game, downhill, records).summary().at("revision") == 0, "Editions shared a leaderboard");
@@ -136,6 +168,7 @@ void tables() {
 } // namespace
 
 int main() try {
+    legacy_tables();
     tables();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

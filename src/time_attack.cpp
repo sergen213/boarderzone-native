@@ -17,7 +17,7 @@ bool valid(const TimeAttackRecord& record) {
 // US 45ed8c / EU 45ec5c: stable finish order, then keep the fastest 100.
 // Merge runs of source indices so the menu can still identify the recording.
 struct HighTimes {
-    std::array<std::size_t, 100> rows;
+    std::array<std::size_t, loaded_time_limit> rows;
     unsigned count = 0;
 
     explicit HighTimes(std::span<const TimeAttackRecord> records) {

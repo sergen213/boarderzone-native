@@ -108,7 +108,7 @@ MenuResults::MenuResults(const MenuStrings& strings, MenuFont& font, const MenuS
     for (auto id : club_ranking(profile.career, discipline, profile.standings)) {
         const auto& rider = profile.player(id);
         if (&rider == &profile.career.human) human_row_ = rows_.size();
-        add_rider(rider.name, rider.standings.at(std::size_t(discipline)).points);
+        add_rider(rider.name, profile.standings.points(profile.career, std::size_t(discipline), id));
     }
     measure(font, control);
 }

@@ -41,6 +41,13 @@ void parse_table(const fs::path& file, auto consume) {
         delimiter(',');
         if (!(input >> value) || !std::isfinite(value)) throw std::runtime_error("Invalid score number");
     };
+    auto take_comma = [&] {
+        if ((input >> std::ws).peek() != ',') return false;
+        input.get();
+        return true;
+    };
+    enum class TimeFormat { unknown, legacy, flagged };
+    auto format = TimeFormat::unknown;
     delimiter('{');
     while ((input >> std::ws).peek() != '}') {
         Row row;
@@ -55,17 +62,28 @@ void parse_table(const fs::path& file, auto consume) {
         row.light = read_text(input);
         delimiter(',');
         row.date = read_text(input);
+        bool more = take_comma();
         if constexpr (requires { row.has_replay; }) {
-            delimiter(',');
-            int flag;
-            // B 45eb6b reads a signed int; 45eb9c–45ebb1 stores its truth
-            // value, never a slot or a filename supplied by the table.
-            if (!(input >> flag)) throw std::runtime_error("Invalid score flag");
-            row.has_replay = flag != 0;
+            // US 45ed75 / EU 45ec45 retry the entire file without flags.
+            // A quoted next rider or the closing brace distinguishes that
+            // format without swallowing a malformed integer or mixing rows.
+            const auto row_format = !more || (input >> std::ws).peek() == '"'
+                ? TimeFormat::legacy : TimeFormat::flagged;
+            if (format != TimeFormat::unknown && format != row_format)
+                throw std::runtime_error("Mixed high time formats");
+            format = row_format;
+            if (format == TimeFormat::legacy) {
+                row.has_replay = true;
+            } else {
+                // B 45eb6b reads a signed int, not a slot or a filename.
+                int flag;
+                if (!(input >> flag)) throw std::runtime_error("Invalid score flag");
+                row.has_replay = flag != 0;
+                more = take_comma();
+            }
         }
         consume(std::move(row));
-        if ((input >> std::ws).peek() != ',') break;
-        input.get();
+        if (!more) break;
     }
     delimiter('}');
     if (!(input >> std::ws).eof()) throw std::runtime_error("Trailing score data");

@@ -99,7 +99,7 @@ RecordBook::RecordBook(const Installation& game, std::string_view config, const 
             return !(row.times[0] < row.times[1] && row.times[1] < row.times[2]);
         });
         std::ranges::stable_sort(times_, {}, [](const TimeRow& row) { return row.times[2]; });
-        if (times_.size() > 100) times_.resize(100);
+        if (times_.size() > loaded_time_limit) times_.resize(loaded_time_limit);
     } else {
         scores_ = read_scores(file);
         std::ranges::stable_sort(scores_, std::greater{}, &TrickRow::total);
@@ -107,8 +107,19 @@ RecordBook::RecordBook(const Installation& game, std::string_view config, const 
 }
 
 bool RecordBook::has_ghost(const Installation& game, unsigned slot) const {
+    // A numbered entry need not have a readable DAT (419f15 / 41a2da).
+    // Don't launch a comparison solely on the strength of a saved index.
+    std::error_code error;
+    const auto readable = [&](const fs::path& file) {
+        return fs::is_regular_file(fs::symlink_status(file, error)) && std::ifstream(file, std::ios::binary).good();
+    };
     const auto source = slots_.at(slot);
-    return source > 0 || game.files().contains(replay_key(directory_, source));
+    if (source <= 0) {
+        const auto original = game.files().find(replay_key(directory_, source));
+        return original != game.files().end() && readable(original->second);
+    }
+    const auto generation = snapshot_directory(folder_, source);
+    return fs::is_directory(fs::symlink_status(generation, error)) && readable(generation / "Player.dat");
 }
 
 fs::path RecordBook::ghost(const Installation& game, unsigned slot) const {

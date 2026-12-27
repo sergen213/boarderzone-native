@@ -35,6 +35,16 @@ struct RideMusicOrder {
     }
 };
 
+// G 10108040 wraps the previous-song subtraction before division. All
+// three selectors advance the cursor before 10107fa0 checks enable_music.
+inline const SoundEntry* select_ride_song(std::span<const SoundEntry* const> list,
+                                         std::uint32_t& next, int direction, bool enabled) {
+    if (list.empty() || !direction) return nullptr;
+    if (direction < 0) next -= 2;
+    const auto position = next++;
+    return enabled ? list[position % list.size()] : nullptr;
+}
+
 // Keep the installation and session counters alive for the whole ride.
 class RideMusic {
 public:
@@ -50,7 +60,7 @@ private:
     RideMusicCounters& counters_;
     std::vector<SoundEntry> songs_;
     std::vector<const SoundEntry*> tracks_;
-    bool has_tracks_ = false;
+    bool enabled_ = true, has_tracks_ = false;
     float master_, volume_ = 0;
     std::string_view current_;
     std::optional<SoundPlayback> playback_;

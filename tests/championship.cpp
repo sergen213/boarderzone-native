@@ -246,6 +246,27 @@ void storage() {
     reject([&] { load_championship(path); });
 }
 
+void repeated_name_snapshot() {
+    Workspace parent(fs::temp_directory_path() / "boarder-repeated-name");
+    const auto path = parent.root / "profile";
+    Championship session;
+    session.career.human = {"Alex", "Alex", "Board_1"};
+    session.career.opponents.push_back({"Rival", "Alex", "Board_2"});
+    session.career.opponents.push_back({"Rival", "Alex", "Board_1"});
+    const std::array<std::size_t, 3> order{0, 1, 2};
+    award_race(session.career, order, session.seed, session.standings, Discipline::BigAir);
+    save_championship(path, session);
+    const auto live = session.summary().at("exhibitions").at("air").at("standings");
+    const auto restored = load_championship(path);
+    const auto saved = restored.summary().at("exhibitions").at("air").at("standings");
+    require(live[0].at("points") == 16 && live[1].at("human") == true &&
+            saved[0].at("human") == true && saved[1].at("points") == 0 && saved[2].at("points") == 0,
+            "Saving must preserve live standings while reopening from the last name-matched totals");
+    session.enter_series(Discipline::Halfpipe);
+    require(session.summary().at("exhibitions").at("air").at("standings") == saved,
+            "Switching series must discard live duplicate-name totals");
+}
+
 void standings_round_trip() {
     Workspace parent(fs::temp_directory_path() / "boarder-standings");
     const auto path = parent.root / "profile";
@@ -362,6 +383,7 @@ void installed(const char* root) {
 int main(int argc, char** argv) try {
     lighting();
     standings_round_trip();
+    repeated_name_snapshot();
     storage();
     copy_profile();
     windows_export();

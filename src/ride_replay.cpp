@@ -14,6 +14,7 @@ namespace {
 static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
 using Header = std::array<std::uint32_t, 6>;
 constexpr std::size_t max_bytes = 16 * 1024 * 1024; // trajectory.cpp reader limit
+constexpr std::size_t initial_samples = 6000; // G 1009e351, 1009edfa: one minute at 100 Hz
 
 void check_rotation(const glm::mat3& rotation) {
     const auto products = glm::transpose(rotation) * rotation;
@@ -29,7 +30,8 @@ void RideReplay::append(const LiveFrame& frame, const ReplayAnimation& display, 
     static_assert(sizeof(Sample) == 109 && sizeof(Header) == 24);
     if (frame.tick != size() + 1) throw std::runtime_error("Ride replay requires consecutive ticks from 1");
     // Leave space for the name terminator, one marker and the unused final slot.
-    if ((size() + 2) * sizeof(Sample) + sizeof(Header) + 1 + 4 > max_bytes)
+    constexpr auto max_samples = (max_bytes - sizeof(Header) - 1 - 4) / sizeof(Sample) - 1;
+    if (size() >= max_samples)
         throw std::runtime_error("Ride replay exceeds the trajectory size limit");
     check_rotation(frame.rotation);
     const auto position = frame.display_position();
@@ -67,6 +69,10 @@ void RideReplay::append(const LiveFrame& frame, const ReplayAnimation& display, 
     put(104, cant_angle); // G 10096ae7..10096af7, getter 10096cf0
     sample[108] = frame.airborne;
     decode_replay_animation(sample); // Validate inactive clips too, before committing the tick.
+    // G 1009ed90 and 1009e995: retain the buffer across restarts and double
+    // it only when full. Reserve packed slots, not 112-byte working copies.
+    if (size() == samples_.capacity())
+        samples_.reserve(size() ? std::min(2 * size(), max_samples) : initial_samples);
     samples_.push_back(sample);
 }
 
@@ -89,7 +95,7 @@ void RideReplay::save(const std::filesystem::path& file, std::string_view rider,
     // sample from 1009f4b0 (identity basis). Never expose old samples,
     // uninitialized padding or spare storage after the buffer grows.
     Sample tail{};
-    if (size() < 6000) {
+    if (size() < initial_samples) {
         constexpr float one = 1;
         for (const auto offset : {56, 72, 88}) std::memcpy(tail.data() + offset, &one, sizeof(one));
     }

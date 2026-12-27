@@ -78,17 +78,22 @@ bool numeric(std::string_view field, T& value) {
 } // namespace
 
 std::vector<PathStatistics> read_path_summary(const fs::path& file, std::size_t path_count, PathSummaryUse use) {
-    if (!fs::is_regular_file(fs::symlink_status(file)))
+    // US 101268e9 / EU 10126849: failed open leaves all race slots at
+    // their defaults. An indexed summary can disappear before the grid reload.
+    const bool race = use == PathSummaryUse::Race;
+    const auto status = fs::symlink_status(file);
+    if (race && status.type() == fs::file_type::not_found) return {};
+    if (!fs::is_regular_file(status))
         throw std::runtime_error("Not a regular AI path summary: " + file.string());
     const auto bytes = fs::file_size(file);
     if (bytes > max_summary_bytes) throw std::runtime_error("AI path summary too large: " + file.string());
     std::ifstream input(file, std::ios::binary);
+    if (race && !input.is_open()) return {};
     std::string text(bytes, '\0');
     if (!input.read(text.data(), bytes)) throw std::runtime_error("Cannot read AI path summary: " + file.string());
 
     // G 10126996..10126a26 extracts int/float/int from the stream, replacing
     // the first int with the ordinal. Only the inspector requires numbered lines.
-    const bool race = use == PathSummaryUse::Race;
     const std::string_view whitespace = race ? " \t\r\n\v\f" : " \t\r";
     std::string_view remaining(text);
     std::vector<PathStatistics> records;

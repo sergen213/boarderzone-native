@@ -2,6 +2,7 @@
 #include "replay_readout.hpp"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -43,6 +44,12 @@ void load_strips() {
     check(underflow.jump == 1 && underflow.spin_left == 1 && underflow.flip_up == 1 &&
               !underflow.spin_right && !underflow.flip_down,
           "test visibility before storing half-load, but choose direction after the store");
+
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto unordered = ride_meter_offsets(nan, nan, nan);
+    check(!unordered.jump && !unordered.spin_left && !unordered.spin_right &&
+              !unordered.flip_up && !unordered.flip_down,
+          "unordered half-loads must clear both directions rather than scrolling an invalid UV");
 }
 
 void placement() {

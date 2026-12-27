@@ -15,6 +15,8 @@ Use the spelling on disk. The Boarder Zone installation examined here has `Data/
 
 For a configured song, omitted `tracks` and `halfpipe` flags both mean enabled. The default is stereo at 44,100 Hz, volume 0.065, with empty author and track labels. A missing filename keeps its place in the race shuffle but adds no playable browser entry. An explicitly listed `menu.adp` follows its entry; the 22,050 Hz menu convention applies to the unlisted file. The Halfpipe shuffle draws first, then the downhill shuffle. Exact Windows song order has not been verified.
 
+The installed `Data/Sound_Config.txt` can disable race music with `enable_music`. Music defaults to on if the file or setting is absent. Selecting a song while disabled still advances the playlist without opening a stream.
+
 ## Choose your own ride music
 
 In **Sounds and music**, use **Choose folder…** to select a directory. **Custom ride music** lists the playable files in filename order (case-sensitive, by UTF-8 bytes). Use **Play** to preview a song, or **Play next song** to listen through the list. The **Music** slider applies to both previews and rides. The other collections still list the installed audio.

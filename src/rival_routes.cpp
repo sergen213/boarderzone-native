@@ -24,33 +24,39 @@ std::uint32_t bucket_index(float seconds, float fastest, float range) {
 }
 
 Buckets group_paths(std::span<const PathStatistics> records, unsigned count) {
-    // G 101261ca, 10126441..10126458 inserts a default row for every path
-    // before 10126996..10126a26 overwrites the recorded prefix.
-    const auto seconds = [&](unsigned i) {
-        return i < records.size() ? records[i].seconds : PathStatistics{}.seconds;
-    };
-    float fastest = 1500, slowest = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        const float time = seconds(i);
-        fastest = std::min(fastest, time);
-        if (time < 598) slowest = std::max(slowest, time);
+    // Only a prefix is overwritten by Summary.lst. Every remaining slot
+    // contributes the same 600-second time, even when the file didn't open.
+    constexpr float default_time = PathStatistics{}.seconds;
+    const auto missing = count - static_cast<unsigned>(records.size());
+    float fastest = missing ? default_time : 1500.f, slowest = 0;
+    for (const auto& row : records) {
+        fastest = std::min(fastest, row.seconds);
+        // US 10128171 / EU 101280d1: only the upper end of the scale
+        // excludes times >= 598. This is not the solo 600-second test.
+        if (row.seconds < 598) slowest = std::max(slowest, row.seconds);
     }
     Buckets buckets;
     const float range = slowest - fastest;
     // G 101282e0..10128347 increments the stored path number only on
     // insertion. Reject negative indices rather than indexing before the pool.
     unsigned number = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto bucket = bucket_index(seconds(i), fastest, range);
-        if (bucket < buckets.size()) buckets[bucket].push_back(number++);
-    }
+    const auto append = [&](float seconds, unsigned copies) {
+        const auto bucket = bucket_index(seconds, fastest, range);
+        if (bucket >= buckets.size()) return;
+        auto& choices = buckets[bucket];
+        if (copies > 1) choices.reserve(choices.size() + copies);
+        for (unsigned i = 0; i < copies; ++i) choices.push_back(number++);
+    };
+    for (const auto& row : records) append(row.seconds, 1);
+    if (missing) append(default_time, missing);
     return buckets;
 }
 
 int nearest(const Buckets& buckets, int target) {
     // G 10127b16 tests the higher bucket first and checks distance >20
     // after both probes. Never follow the original's unchecked negative index.
-    for (int distance = 0; distance <= 21; ++distance) {
+    if (!buckets[target].empty()) return target;
+    for (int distance = 1; distance <= 21; ++distance) {
         const int higher = target + distance, lower = target - distance;
         if (higher <= 100 && !buckets[higher].empty()) return higher;
         if (lower >= 0 && !buckets[lower].empty()) return lower;

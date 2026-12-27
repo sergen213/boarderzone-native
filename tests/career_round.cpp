@@ -1,5 +1,6 @@
 #include "career.hpp"
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -37,6 +38,38 @@ void scores_and_draws() {
         require(career.opponents[i].standings[0].points == scores[i],
                 "Nonparticipants draw from independent club pools in roster order");
     require(seed == 2503793637u, "Empty pools must not consume random draws");
+}
+
+void repeated_names() {
+    for (auto discipline : {Discipline::Downhill, Discipline::BigAir, Discipline::Halfpipe}) {
+        const auto column = std::size_t(discipline);
+        auto career = field(1, 8);
+        career.human.name = "Human";
+        career.opponents[0].name = career.opponents[1].name = career.opponents[6].name = "Nora";
+        career.opponents[7].name = "nora";
+        for (int i : {5, 6, 7}) career.opponents[i].standings[column].club = 2;
+        // One simulated club has two identical names distinct from the starters.
+        career.opponents[5].name = "nora";
+        std::uint32_t seed = 3;
+        StandingOrder standings;
+        const auto order = race_grid(career, discipline);
+        const auto first = award_race(career, order, seed, standings, discipline);
+        require(first.standing == 6 && standings.points(career, column, 0) == 16 &&
+                standings.points(career, column, 1) == 0 && career.opponents[0].standings[column].points == 0 &&
+                career.opponents[1].standings[column].points == 0,
+                "Both prizes go to the first named row but the last row is saved for both starters");
+        require(career.opponents[5].standings[column].points == 10 &&
+                career.opponents[6].standings[column].points == 0 && seed == 471647893u &&
+                career.opponents[7].standings[column].points == 2 && standings.points(career, column, 5) == 2 &&
+                standings.points(career, column, 7) == 0,
+                "Simulation skips exact starter names across clubs and replaces rather than adds duplicate totals");
+        award_race(career, order, seed, standings, discipline);
+        const auto third = award_race(career, order, seed, standings, discipline);
+        require(third.ceremony && third.ranking.front().points == 48 && third.ranking[4].points == 0 &&
+                career.opponents[0].standings[column].club == 2 && career.opponents[1].standings[column].club == 2 &&
+                standings == StandingOrder{},
+                "Duplicate standings accumulate until the ceremony and transfer at the first matching rank");
+    }
 }
 
 void ceremony() {
@@ -188,6 +221,23 @@ void boundaries() {
             "A short grid has no phantom racers and a club of three has no relegation");
 }
 
+void combined_award_overflow() {
+    auto career = field(1, 2);
+    career.opponents[1].name = career.opponents[0].name;
+    career.opponents[0].standings[0].points = std::numeric_limits<int>::max() - 10;
+    const auto before = career;
+    std::uint32_t seed = 3;
+    StandingOrder standings;
+    try {
+        award_race(career, race_grid(career), seed, standings);
+    } catch (const std::invalid_argument&) {
+        require(career == before && seed == 3 && standings == StandingOrder{},
+                "Combined award overflow modified the standings");
+        return;
+    }
+    throw std::runtime_error("Combined awards overflowed a single named row");
+}
+
 void malformed() {
     auto career = field(1, 7);
     career.opponents[1].standings[0].club = 2;
@@ -211,6 +261,8 @@ void malformed() {
 
 int main() try {
     scores_and_draws();
+    repeated_names();
+    combined_award_overflow();
     ceremony();
     independent_series();
     podium_tie();

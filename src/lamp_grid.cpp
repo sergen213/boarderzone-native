@@ -9,16 +9,17 @@ namespace boarder {
 namespace {
 constexpr unsigned max_entries = 4 * 1024 * 1024;
 
-// G 10049f76, 1004a039, 1004a11c advance each boundary in single precision.
 std::vector<float> boundaries(float low, float high) {
     std::vector<float> result{low};
-    while (low < high) {
-        const auto next = low + 10.f;
-        if (!(next > low) || result.size() > 65536) throw std::runtime_error("Lamp grid extent too large");
-        result.push_back(next);
-        low = next;
+    for (;;) {
+        // G 1004a04e/1004a131: store a float edge for the next cell,
+        // but compare the unrounded sum to decide whether it exists.
+        const double next = double(low) + 10;
+        if (!(float(next) > low) || result.size() > 65536) throw std::runtime_error("Lamp grid extent too large");
+        low = float(next);
+        result.push_back(low);
+        if (next >= high) return result;
     }
-    return result;
 }
 
 struct Interval { unsigned begin, end; };
