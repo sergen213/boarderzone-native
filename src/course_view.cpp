@@ -542,8 +542,9 @@ struct CoursePresentation {
         // Updating a dynamic GL mesh flushes queued draws. Finish all
         // uploads before submitting the sky and shadow casters.
         renderer.setScene(lighting);
+        const auto sky_origin = glm::translate(glm::mat4(1), scene.sky_perspective.center(pose.eye));
         for (auto draw : scene.sky) {
-            draw.model = glm::translate(glm::mat4(1), pose.eye) * draw.model;
+            draw.model = sky_origin * draw.model;
             renderer.draw(draw);
         }
         if (benchmark) benchmark->mark(CourseBenchmark::acquire_sky);
@@ -1869,11 +1870,16 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 const auto lanes = players ? players->size() : field->size();
                 for (unsigned lane = 0; lane < lanes; ++lane) {
                     if (players ? players->disconnected(lane) : !field->active(lane)) continue;
-                    const auto& state = (players ? players->rider(lane) : field->rider(lane)).frame();
-                    markers[count++] = {lane, state.position, state.velocity};
+                    const auto& racer = players ? players->rider(lane) : field->rider(lane);
+                    if (players && lane != players->lobby().local_lane) {
+                        const auto& remote = racer.frame();
+                        markers[count++] = {lane, remote.position, remote.velocity};
+                    } else {
+                        markers[count++] = RideMap::Rider::live(lane, racer);
+                    }
                 }
             } else {
-                markers[count++] = {0, frame.position, frame.velocity};
+                markers[count++] = RideMap::Rider::live(0, ride);
                 // The map retains a ghost's last segment after its mesh disappears.
                 unsigned slot = 1;
                 for (const auto& ghost : trials) markers[count++] = ghost.marker(slot++, frame);

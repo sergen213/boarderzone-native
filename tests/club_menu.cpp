@@ -1,5 +1,6 @@
 #include "club_menu.hpp"
 #include "club_session.hpp"
+#include "menu_model.hpp"
 #include "profile_menu.hpp"
 #include "race_menu.hpp"
 #include <QApplication>
@@ -35,6 +36,63 @@ int target(const auto& menu, std::string_view id) {
     if (bounds.isEmpty() || menu.hit(bounds.center()) != index)
         throw std::logic_error("Cannot select: " + std::string(id));
     return index;
+}
+
+void check_rider_preview(const Installation& game, const MenuStrings& strings) {
+    const auto page = menu_selection_page(game, strings, "ID_CHOOSE_CHARACTER");
+    const auto preview = std::ranges::find(page.controls, std::string_view("Character_Shower"), &MenuSelectionControl::kind);
+    require(preview != page.controls.end(), "Missing character preview");
+    constexpr auto rider = "data/characters/akiko/plrcnf.txt";
+    const auto paint = [](MenuModel& model, double seconds, bool frozen = false) {
+        QImage image(1024, 768, QImage::Format_ARGB32);
+        image.fill(Qt::transparent);
+        {
+            QPainter painter(&image);
+            model.draw(painter, seconds, frozen);
+        }
+        return image;
+    };
+    const auto same_outline = [](const QImage& a, const QImage& b) {
+        for (int y = 0; y < a.height(); ++y) {
+            const auto* left = reinterpret_cast<const QRgb*>(a.constScanLine(y));
+            const auto* right = reinterpret_cast<const QRgb*>(b.constScanLine(y));
+            for (int x = 0; x < a.width(); ++x)
+                if ((left[x] >> 24) != (right[x] >> 24)) return false;
+        }
+        return true;
+    };
+
+    MenuModel first(game, *preview, rider);
+    const auto initial = paint(first, 12);
+    const auto middle = paint(first, 12.125);
+    require(paint(first, 12.125) == middle, "Duplicate repaint advanced the rider");
+    MenuModel second(game, *preview, rider);
+    require(paint(second, 8) == initial, "New selector inherited an earlier rider clock");
+    const auto stepped = paint(first, 12.25);
+    const auto direct = paint(second, 8.25);
+    require(!same_outline(stepped, direct), "Rider Z ignored the preceding display time");
+    require(paint(first, 3) == initial && paint(first, 3.25) == direct, "Rider did not restart with the clock");
+    const auto still = paint(first, 4, true);
+    require(still != initial && paint(first, 5, true) == still && paint(first, 6) == initial,
+            "Frozen rider depended on prior animation or leaked its phase");
+
+    // Match clip phase 3/16 exactly: 1.25 s at the zero-Z fallback rate,
+    // or 1 s at 0.375 half-turns/s. Only X can move the first interval's
+    // silhouette; both other axes must already change its illumination.
+    const auto interval = [&](glm::vec3 spin, double seconds) {
+        auto control = *preview;
+        control.rot_speed = spin;
+        MenuModel model(game, control, rider);
+        paint(model, 0);
+        return paint(model, seconds);
+    };
+    const auto resting = interval({0, 0, 0}, 1.25);
+    const auto around_y = interval({0, .375f, 0}, 1.25);
+    const auto around_z = interval({0, 0, .375f}, 1);
+    require(same_outline(resting, around_y) && same_outline(resting, around_z),
+            "Rider used the new Y or Z angle too soon");
+    require(resting != around_y && resting != around_z, "Rider lighting lagged behind the current angles");
+    require(!same_outline(resting, interval({.375f, 0, 0}, 1.25)), "Rider X angle lagged a display");
 }
 
 void check_club(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
@@ -138,9 +196,31 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     MenuSprites sprites;
     MenuFont font(game, {});
     const auto strings = menu_strings(game);
+    check_rider_preview(game, strings);
     const PlayerProfiles profiles(game, root);
     auto profile = new_championship(game, root, 26, "Probe", "data/characters/akiko/plrcnf.txt",
                                     "data/boards/board_1/boardcnf.txt");
+    {
+        // Even an enabled Back button is not a qualifying method.
+        QSettings("boarderzone-native", "viewer").setValue("originalMenu/qualificationMode", "ID_BACK");
+        ClubMenu methods(game, font, sprites, strings, profile, Discipline::Downhill);
+        methods.qualification();
+        require(methods.initial_focus() == target(methods, "ID_QUALIFICATION_METHOD_HALF_PIPE"),
+                "Invalid saved method focused Back instead of falling back to Half Pipe");
+        methods.choose(target(methods, "ID_QUALIFICATION_METHOD_TIME_RACE"));
+        methods.choose(target(methods, "ID_BACK"));
+
+        ClubMenu next(game, font, sprites, strings, profile, Discipline::Downhill);
+        next.choose(target(next, "ID_CHAMPIONSHIP_RACE_SEQUENCE"));
+        require(next.initial_focus() == target(next, "ID_QUALIFICATION_METHOD_TIME_RACE"),
+                "Back or rebuilding the club lost the preferred qualifying ride");
+        next.choose(target(next, "ID_QUALIFICATION_SKIP"));
+
+        ClubMenu following(game, font, sprites, strings, profile, Discipline::Downhill);
+        following.qualification();
+        require(following.initial_focus() == target(following, "ID_QUALIFICATION_SKIP"),
+                "Next Race ignored the most recent choice to skip qualifying");
+    }
     constexpr std::array disciplines{Discipline::Downhill, Discipline::BigAir, Discipline::Halfpipe};
     for (auto discipline : disciplines) {
         auto player = profile;

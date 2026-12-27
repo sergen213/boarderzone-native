@@ -145,8 +145,26 @@ MeshSurface mesh_surface(TextureLibrary& textures, const Settings* settings, boo
     return surface;
 }
 
+void SkyPerspective::read(const std::vector<Setting>& environment) {
+    // G US 100dbb90 / EU 100dbaf0: signed scale, zero when omitted.
+    distance_ = 0;
+    for (const auto& field : environment)
+        if (field.name == "persp_scale") distance_ = 200.f * number(field);
+}
+
+glm::vec3 SkyPerspective::center(glm::vec3 eye) const {
+    if (distance_ == 0) return eye;
+    // G 1004dfc0 (both): fixed world coordinates, not course dimensions.
+    // Z rounds before scaling, Y and Z round after scaling; X stays wide.
+    const double x = (double(eye.x) - 550) * (1.f / 300);
+    const double y = (double(eye.y) - 1250) * (1.f / 2500);
+    const float z = float((double(eye.z) - 650) * (1.f / 1300));
+    return {float(eye.x - x * distance_), eye.y - float(y * distance_), eye.z - z * distance_};
+}
+
 void build_sky(const CourseSource& source, CourseScene& scene) {
     const auto& environment = block(source.level, "Environment_Cube");
+    scene.sky_perspective.read(environment);
     const auto cube = read_settings(source.game.require(text(environment, "env_cube_file")));
     const auto materials = read_settings(source.game.require(text(environment, "env_cube_mat")));
     const auto database = surrender::load_hx(source.game.require(text(cube, "hx_file")));

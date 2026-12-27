@@ -1,4 +1,5 @@
 #include "ride_map.hpp"
+#include "live_ride.hpp"
 #include "replay_transform.hpp"
 #include "ride_forces.hpp"
 #include "trajectory.hpp"
@@ -9,6 +10,12 @@
 #include <string>
 
 namespace boarder {
+RideMap::Rider RideMap::Rider::live(unsigned slot, const LiveRide& ride) {
+    // G 10087fde/10087fe5: local and AI Physics +08 read the published
+    // velocity, not launch momentum or the result of this tick's contacts.
+    return {slot, ride.frame().position, ride.published_velocity()};
+}
+
 std::size_t RideMap::Rider::ghost_end(std::span<const TrackPoint> points) {
     // At unit speed with the reference nearest-even mode, G 1009ebb8
     // converts tick - .5 to 0, 0, 2, 2, ... . Only those segment starts

@@ -1,5 +1,6 @@
 #include "menu_model.hpp"
 #include "board_config.hpp"
+#include "bone_math.hpp"
 #include "media.hpp"
 #include "menu_data.hpp"
 #include "mesh_materials.hpp"
@@ -248,7 +249,8 @@ struct MenuModel::Data {
     glm::dvec2 pivot;
     Lighting lighting;
     Surface surface;
-    double cycles_per_second, last_seconds = -1;
+    double cycles_per_second, first_seconds = 0, last_seconds = -1;
+    bool frozen = false;
 
     Data(const Installation& game, const MenuSelectionControl& control)
         : orientation(control.orientation), spin(control.rot_speed),
@@ -256,7 +258,8 @@ struct MenuModel::Data {
           pivot(unproject(control)), lighting(game, control.kind == "Character_Shower", vec3(offset + dvec3(pivot, 0))),
           cycles_per_second((spin.z == 0 ? 0.3 : spin.z) * 0.5) {}
 
-    void pose(double seconds) {
+    std::optional<glm::mat3> pose(double seconds, double previous) {
+        std::optional<glm::mat3> light_rotation;
         std::span<const dvec3> points = geometry.board;
         constexpr double pi = std::numbers::pi;
         glm::dquat rotation;
@@ -269,7 +272,16 @@ struct MenuModel::Data {
                 return glm::angleAxis(a.x, dvec3(1, 0, 0)) * glm::angleAxis(a.y, dvec3(0, 1, 0)) *
                        glm::angleAxis(a.z, dvec3(0, 0, 1));
             };
-            rotation = xyz(orientation) * xyz(spin * (pi * seconds));
+            // Both Main_Menu editions, 1001034f..36f: the mesh takes the
+            // newly advanced X but the Y and Z saved before this update.
+            const auto base = xyz(orientation);
+            const auto angles = spin * (pi * seconds);
+            const auto prior = spin * (pi * previous);
+            rotation = base * xyz({angles.x, prior.y, prior.z});
+            // 1001040f..44d uses the new angles for lighting. Move only
+            // the shading normals to that pose, not the reflective surface.
+            if (prior.y != angles.y || prior.z != angles.z)
+                light_rotation = bone::basis(glm::quat(base * xyz(angles) * glm::conjugate(rotation)));
         } else {
             // 10010d8f..10010e4c: the selected board spins on its long axis.
             // The ring speed describes slot changes, not the board's own spin.
@@ -283,6 +295,7 @@ struct MenuModel::Data {
                 throw std::runtime_error("Selector vertex outside model space");
             geometry.vertices[i] = {vec3(p), vec3(0)};
         }
+        return light_rotation;
     }
 
     void project() {
@@ -308,9 +321,18 @@ struct MenuModel::Data {
         }
     }
 
-    void render(double seconds) {
-        if (seconds == last_seconds) return;
-        pose(seconds);
+    void render(double seconds, bool reduce_motion) {
+        if (seconds == last_seconds && frozen == reduce_motion) return;
+        double elapsed = seconds, previous = seconds;
+        if (sampler && !reduce_motion) {
+            // The page clock can predate this rider. Selection resets both
+            // phase and angles (10010650..688); a restarted clock does too.
+            const bool restart = frozen || last_seconds < 0 || seconds < last_seconds;
+            if (restart) first_seconds = seconds;
+            elapsed = seconds - first_seconds;
+            previous = restart ? 0 : last_seconds - first_seconds;
+        }
+        const auto light_rotation = pose(elapsed, previous);
         auto& vertices = geometry.vertices;
         const auto& triangles = geometry.triangles;
         surface.clear();
@@ -335,7 +357,7 @@ struct MenuModel::Data {
                 const auto r = d - 2.f * glm::dot(d, n) * n;
                 vertex.reflection = glm::vec2(.5f) + glm::vec2(r) / std::max(2.f * glm::length(r + vec3(0, 0, 1)), 1e-6f);
             }
-            vertex.light = lighting.shade(vertex.light);
+            vertex.light = lighting.shade(light_rotation ? *light_rotation * vertex.light : vertex.light);
         }
         project();
         for (std::size_t i = 0; i < triangles.size(); ++i) {
@@ -344,6 +366,7 @@ struct MenuModel::Data {
                              geometry.textures[geometry.materials[i]]);
         }
         last_seconds = seconds;
+        frozen = reduce_motion;
     }
 };
 
@@ -381,7 +404,7 @@ void MenuModel::draw(QPainter& painter, double seconds, bool reduce_motion) {
     // Freeze half a turn later so the rider and top graphic remain visible.
     if (reduce_motion)
         seconds = data_->sampler ? .5 / std::abs(data_->cycles_per_second) : 1.0 / .75;
-    data_->render(seconds);
+    data_->render(seconds, reduce_motion);
     painter.drawImage(QPointF(left_edge, top_edge), data_->surface.image);
 }
 } // namespace boarder

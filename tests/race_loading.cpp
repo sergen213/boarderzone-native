@@ -2,8 +2,10 @@
 #include "race_menu.hpp"
 #include <QApplication>
 #include <QFile>
+#include <QKeyEvent>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -48,14 +50,30 @@ void installed(const fs::path& root, const fs::path& work, const char* capture) 
     const auto strings = menu_captions(game);
     MenuFont font(game, {});
     MenuSprites sprites;
+    QSettings prefs("boarderzone-native", "viewer");
     for (const auto& [action, event] : {std::pair{"ID_ARCADE_RACE_SEQUENCE", "TEXT_ID_RACE"},
                                        {"ID_ARCADE_TIME_ATTACK_SEQUENCE", "TEXT_ID_TIME_ATTACK"},
                                        {"ID_ARCADE_HALF_PIPE_SEQUENCE", "TEXT_ID_HALF_PIPE"},
                                        {"ID_ARCADE_STADIUM_RAMP_SEQUENCE", "TEXT_ID_RAMP"}}) {
-        const RaceMenu menu(game, root, font, sprites, strings, action, false);
+        prefs.setValue("originalMenu/name", "A");
+        RaceMenu menu(game, root, font, sprites, strings, action, false);
         const auto page = menu.loading();
         require(page.event == strings.at("TEXT_ID_GET_READY_FOR") + " " + strings.at(event) &&
                 page.location != strings.at("TEXT_ID_LOADING") + " ", "Arcade event lost its selected event or course");
+        const bool clear = std::string_view(action) == "ID_ARCADE_RACE_SEQUENCE";
+        if (clear) {
+            require(menu.choose(menu.initial_focus()) == RaceMenu::Action::page, "Missing Arcade rider page");
+            const auto& controls = menu.page().controls;
+            const auto field = std::ranges::find(controls, std::string_view("ID_ARCADE_PLAYER_NAME"), &MenuSelectionControl::id);
+            require(field != controls.end(), "Missing Arcade name field");
+            menu.choose(int(field - controls.begin()));
+            QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+            require(menu.edit(erase) == RaceMenu::KeyAction::typed, "Arcade name could not be cleared");
+        }
+        const auto args = menu.arguments();
+        const auto expected = clear ? "Your Name" : "A";
+        require(args.value(args.indexOf("--name") + 1) == expected &&
+                prefs.value("originalMenu/name").toString() == expected, "Arcade name lost on save or launch");
     }
     RaceMenu practice(game, root, font, sprites, strings, "ID_PRACTISE_MENU_SEQUENCE", false);
     const auto launch = practice.loading();

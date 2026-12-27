@@ -1,12 +1,28 @@
 #include "club_menu.hpp"
 #include "menu_keys.hpp"
 #include "player_info.hpp"
+#include <QSettings>
 #include <algorithm>
 #include <stdexcept>
 
 namespace boarder {
 namespace {
 QPointF position(const MenuSelectionControl& c) { return {c.position.x, c.position.y}; }
+
+constexpr auto method_key = "originalMenu/qualificationMode";
+
+std::string preferred_method(const Installation& game) {
+    const auto saved = QSettings("boarderzone-native", "viewer").value(method_key);
+    if (saved.isValid()) return saved.toString().toStdString();
+
+    // B 449f69 / E 449f59: Half Pipe is registered before Defaults.txt is read.
+    std::string id;
+    const auto file = game.files().find("saved_data/defaults.txt");
+    if (file != game.files().end())
+        for (const auto& field : read_settings(file->second))
+            if (field.name == "qualification_mode") id = text(field);
+    return id;
+}
 } // namespace
 
 void ClubMenu::Panel::bind(std::string_view id, Action action, Screen target, bool enabled) {
@@ -77,6 +93,16 @@ ClubMenu::ClubMenu(const Installation& game, MenuFont& font, MenuSprites& sprite
             chooser.bind("ID_QUALIFICATION_METHOD_TIME_RACE", Action::qualify_time);
             chooser.bind("ID_QUALIFICATION_SKIP", Action::skip);
             chooser.bind("ID_BACK", Action::page);
+
+            // 404bc0 restores the action ID, not the ride name. Main_Menu 10016bde
+            // searches the default buttons for an enabled child to focus.
+            const auto& controls = chooser.layout.controls;
+            const auto preferred = std::ranges::find(controls, preferred_method(game), &MenuSelectionControl::id);
+            if (preferred != controls.end()) {
+                const int index = int(preferred - controls.begin());
+                if (chooser.choices[index].enabled && chooser.choices[index].action != Action::page)
+                    chooser.focus = index;
+            }
         }
     } else {
         if (race.size() != 1 || race.front() != "ID_OEE_RACE")
@@ -152,6 +178,10 @@ ClubMenu::Action ClubMenu::choose(int index) {
     if (index < 0 || index >= int(choices.size()) || !choices[index].enabled) return Action::page;
     const auto& choice = choices[index];
     if (choice.action == Action::page) screen_ = choice.target;
+    else if (screen_ == methods) {
+        panels_[methods].focus = index;
+        QSettings("boarderzone-native", "viewer").setValue(method_key, QString::fromStdString(page().controls[index].id));
+    }
     return choice.action;
 }
 

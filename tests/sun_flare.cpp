@@ -24,6 +24,25 @@ render::SceneParams camera(float horizontal = 1) {
     return result;
 }
 
+void sky_perspective() {
+    SkyPerspective sky;
+    const glm::vec3 eye(4, 38, 19);
+    sky.read(parse_settings("Environment_Cube", "persp_scale=.35;"));
+    // The three coordinates separate the different float rounding points.
+    require(sky.center(eye) == glm::vec3(131.40001f, 71.936005f, 52.97692f),
+            "sky displacement rounded at the wrong stage");
+    const glm::vec3 pivot(550, 1250, 650);
+    require(sky.center(pivot) == pivot, "sky moved at the world reference point");
+
+    sky.read(parse_settings("Environment_Cube", "persp_scale=1; persp_scale=-.25;"));
+    require(sky.center({850, -1250, 1950}) == glm::vec3(900, -1300, 2000),
+            "last signed perspective scale did not move the cube away from its reference");
+    sky.read({});
+    require(sky.center(eye) == eye, "omitted perspective scale retained another course's offset");
+    sky.read(parse_settings("Environment_Cube", "persp_scale=0;"));
+    require(sky.center(eye) == eye, "stock cube did not follow the camera");
+}
+
 void images() {
     SunFlareOptics optics;
     optics.read(parse_settings("light", R"(
@@ -146,6 +165,6 @@ void invalid_settings() {
 } // namespace
 
 int main() {
-    try { images(); projection_boundaries(); visibility(); invalid_settings(); }
+    try { sky_perspective(); images(); projection_boundaries(); visibility(); invalid_settings(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

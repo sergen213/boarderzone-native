@@ -86,6 +86,15 @@ struct GroundLayer {
     unsigned material;
 };
 
+class SkyPerspective {
+public:
+    void read(const std::vector<Setting>& environment);
+    glm::vec3 center(glm::vec3 eye) const;
+
+private:
+    float distance_ = 0;
+};
+
 struct CourseScene {
     std::vector<GroundLayer> terrain;
     std::vector<GroundRegion> regions;
@@ -96,7 +105,8 @@ struct CourseScene {
     std::vector<SceneryInstance> instances;
     std::vector<SceneryDetail> details;
     SceneryMotion motion;
-    std::vector<render::DrawItem> sky; // Model transforms are relative to the camera.
+    SkyPerspective sky_perspective;
+    std::vector<render::DrawItem> sky; // Relative to the environment cube center.
     std::vector<CourseLamp> lamps;
     std::vector<LampCarrier> lamp_carriers;
     LightOcclusion occlusion;

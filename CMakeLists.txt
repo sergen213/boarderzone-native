@@ -58,7 +58,7 @@ set_source_files_properties(src/movement.cpp src/jump_charge.cpp src/ride_forces
     src/scenery_detail.cpp src/mesh_normals.cpp src/mesh_lighting.cpp src/lamp_grid.cpp src/scenery.cpp
     src/ground.cpp src/ground_shadows.cpp src/course_view.cpp src/snow_field.cpp src/snow.cpp src/snow_contact.cpp
     src/shadow_projection.cpp src/rider_shadow.cpp src/rider_detail.cpp src/rider_model.cpp
-    src/ground_visibility.cpp src/sun_flare.cpp src/light_occlusion.cpp src/dazzle.cpp src/lamp_halos.cpp
+    src/ground_visibility.cpp src/textures.cpp src/sun_flare.cpp src/light_occlusion.cpp src/dazzle.cpp src/lamp_halos.cpp
     src/shadow_rays.cpp src/shadow_edges.cpp
     src/board_dust.cpp src/dust_launch.cpp src/dust_probe.cpp src/stream_column.cpp src/snow_stream.cpp src/board_trail.cpp
     src/ride_balance.cpp src/ride_dispatch.cpp src/ride_animation.cpp src/ride_recovery.cpp src/live_ride.cpp src/ride_legs.cpp

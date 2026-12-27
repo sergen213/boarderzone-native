@@ -7,6 +7,7 @@
 #include <span>
 
 namespace boarder {
+class LiveRide;
 struct TrackPoint;
 
 class RideMap {
@@ -16,6 +17,7 @@ public:
         glm::vec3 position;
         glm::vec3 velocity;
 
+        static Rider live(unsigned slot, const LiveRide& ride);
         // A nonempty comparison or guide DAT, independent of mesh visibility.
         static std::size_t ghost_end(std::span<const TrackPoint> points);
         static Rider ghost(unsigned slot, std::span<const TrackPoint> points, std::size_t sample, std::size_t end);

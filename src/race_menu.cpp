@@ -548,10 +548,15 @@ QStringList RaceMenu::arguments() const {
     save_choices(prefs);
     prefs.setValue("ghosts", choices_.ghosts);
     prefs.setValue("guide", choices_.guide);
-    prefs.setValue("name", QString::fromStdString(name_));
     QStringList args{"--play-course", QString::fromStdString(config), "--rider", QString::fromStdString(player()),
                      QString::fromStdString(boards_[board_]), "--weather", QString::fromStdString(choices_.weather)};
-    if (event_ != practice) args << "--name" << QString::fromStdString(name_.empty() ? std::string(playable_riders[character_]) : name_);
+    if (event_ != practice) {
+        // US 447c30 / EU 447c20: keep the editor empty, but supply a
+        // nonempty Arcade setting before the race reads it (41887e).
+        const auto name = name_.empty() ? QStringLiteral("Your Name") : QString::fromStdString(name_);
+        prefs.setValue("name", name);
+        args << "--name" << name;
+    }
     if (!records_.empty()) args << "--record-book" << QFile::decodeName(records_.c_str());
     if (choices_.goofy) args << "--goofy";
     if (event_ == race) args << "--arcade";

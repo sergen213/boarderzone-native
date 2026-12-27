@@ -1,6 +1,10 @@
 #include "ride_map.hpp"
+#include "arcade.hpp"
+#include "race_field.hpp"
 #include "trajectory.hpp"
+#include "workspace.hpp"
 #include <cmath>
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -75,6 +79,39 @@ void ghost_markers() {
           "A zero at an odd index ended playback or an even last index was consumed");
 }
 
+void live_markers(const char* directory) {
+    using namespace boarder;
+    Workspace overlay(std::filesystem::temp_directory_path() / "map-grid");
+    const auto folder = overlay.root / "data/levels/village/tracks/easy";
+    std::filesystem::create_directories(folder);
+    // Angled starts give each rider lateral launch velocity. The small
+    // X separation forces a sideways impulse as soon as contacts open.
+    std::ofstream(folder / "object_data.txt") <<
+        "Player_Start_Location { loc={731.125,0,225}; quat={1,{0,0.5,0}}; };"
+        "Player_Start_Location { loc={731,0,225}; quat={1,{0,0.5,0}}; };"
+        "Start_Point { loc={731,0,230}; }; Finish_Point { loc={731,0,250}; };";
+    const Installation game(directory, {overlay.root});
+    auto race = arcade_race(game, "data/levels/village/tracks/easy/resource_config.txt",
+                            "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", 17);
+    race.opponents.resize(1);
+    LiveRide human(game, race.course, career_character(race.human), career_board(race.human), "night");
+    RaceField field(game, race, human);
+    const auto& rival = field.rider(1);
+    const auto map = RideMap::Layout::make({1024, 1024}, 1, {.875f, .75f}, .75f, .0625f);
+    const auto heading = [&](unsigned lane) {
+        return map.marker(RideMap::Rider::live(lane, field.rider(lane))).down;
+    };
+    const float launch = rival.frame().velocity.x;
+    check(launch > 0 && near(heading(0), {0, 32}) && near(heading(1), {0, 32}),
+          "Countdown markers followed unpublished launch velocities");
+    for (int tick = 0; tick < 500 && !rival.frame().released; ++tick) field.step({}, false);
+    check(rival.frame().released && rival.frame().velocity.x != launch &&
+          near(heading(0), {0, 32}) && near(heading(1), {0, 32}),
+          "The release contact rotated a marker before movement published its velocity");
+    field.step({}, false);
+    check(heading(0).x < 0 && heading(1).x < 0, "Moving markers did not turn with the riders");
+}
+
 void fit() {
     const auto map = RideMap::Layout::make({128, 128}, 1, {.95f, .95f}, .75f, .05f);
     check(map.fit(1920, 768, 1, 144) == 1, "Wide screen changed map proportions");
@@ -89,9 +126,10 @@ void fit() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     projection();
     threshold();
     ghost_markers();
     fit();
+    for (int i = 1; i < argc; ++i) live_markers(argv[i]);
 }
