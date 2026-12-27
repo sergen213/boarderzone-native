@@ -149,7 +149,8 @@ def report(directory, index, reviewed, rules, output, verify):
             {(r['edition'], r['module']): r['sha256'] for r in inputs} != index):
         raise ValueError('Analysis is not for the reviewed US and EU images')
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
-              'test', 'independent', 'seeded', 'containing_body', 'original_rule', 'runtime_role', 'artifact', 'sha256']
+              'test', 'independent', 'seeded', 'containing_body', 'original_rule', 'runtime_role', 'scene_role',
+              'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
     total = Counter()
@@ -185,8 +186,8 @@ def report(directory, index, reviewed, rules, output, verify):
                     summary['zword_partial_' + status] += 1
         for address, info in functions.items():
             origin, status = info['origin'], info['status']
-            if origin not in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime') or status not in (
-                    'complete', 'partial', 'failed', 'unsupported'):
+            if (origin not in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer')
+                    or status not in ('complete', 'partial', 'failed', 'unsupported')):
                 raise ValueError(f'Unrecognized analysis: {module} {address:#x} {info}')
             if status in ('complete', 'partial') and not info['artifact']:
                 raise ValueError(f'Missing artifact ID: {module} {address:#x}')
@@ -221,6 +222,18 @@ def report(directory, index, reviewed, rules, output, verify):
                 summary[kind] += 1
                 if info['status'] == 'partial':
                     summary[kind + '_partial'] += 1
+            if info.get('scene'):
+                if info['scene'].startswith('factory for '):
+                    kind = 'scene_factory'
+                elif info['scene'].startswith('method: '):
+                    kind = 'scene_method'
+                else:
+                    kind = 'scene_lifetime'
+                summary[kind] += 1
+                if info['status'] == 'partial':
+                    summary[kind + '_partial'] += 1
+            if native == 'unmapped' and not rule and not info.get('runtime') and not info.get('scene'):
+                summary['unclassified'] += 1
             owner = ''
             if address in owners:
                 owner = f'independent:0x{owners[address]:08x}'
@@ -230,9 +243,9 @@ def report(directory, index, reviewed, rules, output, verify):
                              info['status'], native, row.get('behavior'), row.get('source'),
                              row.get('test'), 'exception_' + other if handler else other,
                              seeded.get(address), owner, rule['behavior'] if rule else '', info.get('runtime'),
-                             info.get('artifact'), digest])
+                             info.get('scene'), info.get('artifact'), digest])
         total.update(summary)
-        print(module, edition, *(summary[k] for k in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'complete',
+        print(module, edition, *(summary[k] for k in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer', 'complete',
                                                       'partial', 'failed', 'unsupported', 'rewritten', 'partial_native')))
     return total
 

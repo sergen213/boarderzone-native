@@ -50,6 +50,8 @@ Each pass resumes by image hash. Run independent discovery first, then Zword, th
 
 `independent/` holds Ghidra's own entries, including exception handlers. `seeded/` uses a fresh import without auto-analysis for Zword starts outside those bodies. Each per-image `.tsv` indexes a private `.txt` by byte offset and size. `rendered` means the decompiler produced text without a reported warning, not that its inferred types, targets or control flow are correct. `warning` retains the diagnostic, and `failed` is not a decompilation. Where multiple starts share a body, `coverage.tsv` names its pass and owning entry in `containing_body`. Do not count that as a separate rendering. A named import jump or stream lifetime helper in `runtime_role` is not a Linux rewrite.
 
+For `Supreme_Game.dll`, `scene_role` links the startup table, name binding, exit registration and guarded destructor to the same object. The shared destructor (US `100d9e90`, EU `100d9df0`) calls itself to destroy a removed list head. The alternate decompiler can misread that call as a position-independent branch in each exit callback. The private index preserves the warning. A factory may have several registered names; a method may have several owning tables. Only the compact constructors with verified base calls, table stores and deleting destructors supply method identities. Use `original_rule` to distinguish a reviewed behavior from a recovered name or slot.
+
 `coverage.tsv` retains the original Zword status and native status separately. Use its last two fields with the preferred address to inspect a pinned result:
 
 ```bash
