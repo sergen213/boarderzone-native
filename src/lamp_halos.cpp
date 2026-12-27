@@ -20,10 +20,9 @@ void LampHalos::load(const CourseSource& source, CourseScene& scene) {
     selection_.load(limit, scene.lamp_carriers.size());
     centres_.reserve(limit);
     bias_ = number(settings, "dazzle_z_bias", .3f);
-    glow_ = source.textures.texture(text(settings, "dazzle_texture_name"), text(settings, "dazzle_texture_format", ""));
-    const auto centre = text(settings, "dazzle_centre_texture_name", "");
-    // G 1003e4f3–1003e551 reuses the glow if the centre has no texture name.
-    centre_ = centre.empty() ? glow_ : source.textures.texture(centre, text(settings, "dazzle_centre_texture_format", ""));
+    const auto textures = dazzle_textures(settings);
+    glow_ = source.textures.texture(textures.glow, textures.glow_format);
+    centre_ = textures.centre.empty() ? glow_ : source.textures.texture(textures.centre, textures.centre_format);
 
     // Share one immutable quad. Updating a dynamic mesh would flush the GL scene queue.
     std::array<render::Vertex, 4> vertices;

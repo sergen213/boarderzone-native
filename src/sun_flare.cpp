@@ -1,5 +1,6 @@
 #include "sun_flare.hpp"
 #include "dazzle.hpp"
+#include "ride_forces.hpp"
 #include "world_config.hpp"
 
 #include <algorithm>
@@ -21,8 +22,13 @@ void SunFlareOptics::read(const std::vector<Setting>& light) {
                       vector3(light, "sun_flare_gradient_" + suffix, glm::vec3(1))};
     }
     direction_ = vector3(light, "sun_flare_direction", {0, 0, 1});
-    const float length = glm::length(direction_);
-    if (length > 0) direction_ /= length;
+    // G 1003c9bb–1003ca12 uses HTL Inv_Sqrt. Y consumes the result
+    // directly; X and Z use its stored single-precision value.
+    if (direction_ != glm::vec3(0)) {
+        const glm::dvec3 d(direction_);
+        const double inverse = ride_inverse_root(float((d.z * d.z + d.y * d.y) + d.x * d.x));
+        direction_ = {direction_.x * float(inverse), float(d.y * inverse), direction_.z * float(inverse)};
+    }
     sample_radius_ = number(light, "sun_flare_sample_area", 0) * .5f;
     bias_ = number(light, "dazzle_z_bias", .3f);
     white_out_ = number(light, "sun_flare_white_out", .3f);
@@ -40,12 +46,12 @@ SunFlareOptics::Projection SunFlareOptics::project(const render::SceneParams& ca
     Projection sun{};
     // G 1003c933–1003cad3: use the flare's own direction and 90% of the
     // scenery cube width, independent of the sun light and the camera far plane.
-    const glm::mat3 view(camera.view);
-    const auto eye = view * (direction_ * (.9f * visibility_width));
-    const auto clip = camera.projection * glm::vec4(eye, 1);
+    const auto position = camera.cameraPosition + direction_ * (.9f * visibility_width);
+    const auto eye = camera.view * glm::vec4(position, 1);
+    const auto clip = camera.projection * eye;
     if (std::abs(clip.z) >= clip.w) return sun;
     sun.depth = -eye.z;
-    sun.basis = glm::transpose(view);
+    sun.basis = glm::transpose(glm::mat3(camera.view));
     sun.axis = camera.cameraPosition + sun.basis[2] * eye.z;
     sun.offset = sun.basis[0] * eye.x + sun.basis[1] * eye.y;
     // G 1003d680: half extents size/640 and size/480 in clip space. Keep
@@ -57,18 +63,23 @@ SunFlareOptics::Projection SunFlareOptics::project(const render::SceneParams& ca
 
     // G 1003cb0f–1003cdfc: centre, four cardinal offsets, four .7 diagonals.
     // Test each anchor independently: some may survive beyond the screen edge.
-    constexpr glm::vec2 offsets[] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1},
-                                    {.7f, .7f}, {-.7f, .7f}, {-.7f, -.7f}, {.7f, -.7f}};
+    // G 1003f500 multiplies by a double and stores the offset as float.
+    const float radius = sample_radius_, diagonal = float(.7 * radius);
+    const glm::vec2 offsets[] = {{-radius, 0}, {radius, 0}, {0, -radius}, {0, radius},
+                                 {diagonal, diagonal}, {-diagonal, diagonal},
+                                 {-diagonal, -diagonal}, {diagonal, -diagonal}};
     // G 1003ce01 appends the nine probes to the lamp list. The one
     // depth bias loaded at 1003bd50 applies to every entry in that list.
     const auto inverse_projection = glm::inverse(camera.projection);
-    for (const auto offset : offsets) {
-        auto marker = clip;
-        marker.x += camera.projection[0][0] * offset.x * sample_radius_;
-        marker.y += camera.projection[1][1] * offset.y * sample_radius_;
+    const auto probe = [&](glm::vec4 marker) {
         if (const auto sample = dazzle_sample(marker, bias_, {0, 0, width, height}, inverse_projection))
             sun.samples[sun.on_screen++] = camera.cameraPosition + sun.basis * *sample;
-    }
+    };
+    probe(clip);
+    // Form each anchor in eye space before projection. Adding separately
+    // projected offsets can move an exact clip-plane hit one float inside.
+    for (const auto offset : offsets)
+        probe(camera.projection * (eye + glm::vec4(offset, 0, 0)));
     return sun;
 }
 

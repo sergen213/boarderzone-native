@@ -34,7 +34,7 @@ The original six perspective scenes share a plane at distance 1 with horizontal 
 
 First person hides only the followed rider and board. The eye follows the animated head, with upper-spine lean, shoulder direction in flight and terrain clearance. Chase distance and enhanced chase smoothing do not apply. The native camera samples the hidden rig every ten ticks without changing board contact or the physics clock. In a DAT, the camera uses the recorded contact bit; it does not infer falls.
 
-`--speed RATE` accepts 0.125–8. The minus and equals keys change playback speed. `--wind SPEED` adds horizontal particle drift from −30 to 30 units per second.
+`--speed RATE` accepts 0.125–8. Press minus repeatedly to slow playback, stop and rewind. Equals steps back toward forward playback. At zero speed, Space resumes normal forward playback. `--wind SPEED` adds horizontal particle drift from −30 to 30 units per second.
  
 On **Tracks**, select a timed recording, not Terrain only or an AI path. Choose the rider and board on **Characters**. The checkbox on Tracks shows the current selection. Compare adds a ghost from the same course. **R** hides or shows the loaded models. The recorded name is not a rig identifier: both the primary and comparison riders wear the selected model and board.
 
@@ -159,6 +159,8 @@ Inspect each `report.json`, then open `scene-diff/index.html` for the pairs and 
 The comparison also requests ray shadows on OpenGL and checks that the fallback image matches the shadow map. On a lavapipe build with ray-query support, set `BOARDERZONE_TEST_RAY_QUERIES=1` to require visible static shadows on Vulkan.
  
 ## Original game menus
+
+When you start a solo event, the menu shows the course and event names over the installed loading picture until the race returns control. A course can replace any of `Load0.tga` through `Load11.tga` in its content folder. Tiles run left to right across three rows of four. Missing tiles use `Data/General/Loading` individually.
  
 Choose **Tools → Original game menus** or pass `--menu`. Use the mouse or arrow keys and Enter, Ctrl or Space. The forward arrow is selected by default on setup pages. Outside text entry, Esc or Backspace goes back. At the main menu, Quit or Esc asks for confirmation. Choose No or press Esc to stay. Arcade Race, Time Attack, Halfpipe, Big Air and Practice follow the installed page sequences. Click the name field, type a name and press Enter; an empty field uses the character name. The board page offers only unlocked equipment. Time Attack has five independent ghost checkboxes and a separate guide. Results are stored outside the installation; overlays disable local records.
 

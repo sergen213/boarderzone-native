@@ -149,6 +149,35 @@ void steering_and_speed(const Installation& game) {
           "Duplicate segment did not skip exactly one input tick");
 }
 
+void unordered_turns(const Installation& game) {
+    Run run(game);
+    run.frame.speed = 8;
+    // At t == 1 the duplicate outgoing point puts the target on the rider.
+    // An accepted pass to the left must not pull the turn off the low stop.
+    run.path.track.points[2] = run.path.track.points[1];
+    run.frame.position.z = -4;
+    auto other = run.frame;
+    other.position += glm::vec3(-1, 0, 2);
+    const auto passing = run.pilot.drive(flat, run.frame, {&other, 1}, {}, run.seed);
+    check(passing.keys.steering == -1 && !passing.keys.crouch && !run.tick().simplify,
+          "Coincident sight target lost the passing clamp or skipped contact restoration");
+
+    // The stored right axis dotted with (3,0,4) times Inv_Sqrt(25)
+    // gives 1.0000000233. Clipping before asin would turn right instead.
+    Run rounded(game);
+    rounded.frame.position.x = 7;
+    rounded.frame.right = {.6f, 0, .8f};
+    rounded.frame.speed = 8;
+    rounded.path.parameters[1] = 10;
+    const auto braking = rounded.tick();
+    check(braking.brake == 4 && braking.keys.steering == -.99f && !braking.keys.crouch,
+          "Out-of-domain sight angle did not reach the lower stop before braking");
+    std::array<RivalFrame, 15> crowd{};
+    const auto crowded = rounded.pilot.drive(flat, rounded.frame, crowd, {}, rounded.seed);
+    check(crowded.brake == 4 && crowded.keys.steering == -1 && crowded.keys.crouch && crowded.keys.push,
+          "Crowded pilot clamped an unordered turn before the push, squat and brake gates");
+}
+
 void shared_limits(const Installation& game) {
     Run leader(game);
     RivalPilot follower(game, leader.path);
@@ -337,6 +366,19 @@ void recovery(const Installation& game) {
         for (int i = 0; i < 200; ++i) rival.tick();
         return rival.tick().teleport;
     };
+    Run crossing(game);
+    check(!stall(crossing, 15, {10, 0, 56}), "Stalled pilot recovered before point 16");
+    crossing.frame.position.z = 57;
+    crossing.tick();
+    crossing.frame.position.z = 60;
+    for (int i = 0; i < 200; ++i)
+        check(!crossing.tick().teleport, "Crossing retained the previous span's stall count");
+    crossing.frame.state = 6;
+    const auto seed = crossing.seed;
+    const auto rescued = crossing.tick();
+    check(rescued.teleport && crossing.seed == seed && !rescued.keys.horizontal,
+          "Stall at the exact endpoint chose an aerial trick instead of recovering");
+
     Run behind(game);
     const auto lagging = stall(behind, 16, {10, 0, 48});
     check(lagging && lagging->position.z == 60 && lagging->direction.z == -4,
@@ -423,6 +465,7 @@ int main(int argc, char** argv) {
         const Installation game(fixture.root);
         optional_tuning();
         steering_and_speed(game);
+        unordered_turns(game);
         shared_limits(game);
         projection_and_limits(game);
         jump_and_trick(game);

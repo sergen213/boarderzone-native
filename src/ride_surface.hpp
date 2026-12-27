@@ -8,6 +8,8 @@ struct Setting;
 // The original combined and normal-only queries round different polynomial
 // intermediates. Contact response uses both, not the render mesh normals.
 double ride_surface_height(const HeightField& grid, float x, float z);
+// For probes that already run in grid cells. Both inputs and result are in cells.
+double ride_surface_cell_height(const HeightField& grid, float x, float z);
 SurfacePoint ride_surface_point(const HeightField& grid, float x, float z);
 glm::vec3 ride_surface_normal(const HeightField& grid, float x, float z);
 unsigned material_index(double position, float reciprocal, unsigned samples);

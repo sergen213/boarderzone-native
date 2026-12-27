@@ -7,6 +7,7 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <stdexcept>
 
@@ -85,11 +86,51 @@ void check_player_draft(const Installation& game, const fs::path& root, const Pl
     require(draft.choose(forward) == RaceMenu::Action::page && draft.back() == RaceMenu::Action::page &&
             draft.new_player().name == "ProbE", "Case-distinct draft was rejected or lost on Back");
 
+    auto other = new_championship(game, root, 27, "Second", "data/characters/akiko/plrcnf.txt",
+                                  "data/boards/board_1/boardcnf.txt");
+    const auto second = folder.parent_path() / "Second";
+    save_championship(second, other);
+    require(profiles.remember(second), "Could not add another player");
+    chooser.reload();
+    require(chooser.open(nullptr)->player().career.human.name == "Probe",
+            "Refreshing the list replaced the selected player with a more recent folder");
+
     require(profiles.forget(folder), "Could not remove the test player from the list");
     chooser.reload();
+    require(chooser.open(nullptr)->player().career.human.name == "Second",
+            "Removing the selected player did not activate the first remaining player");
+    require(profiles.forget(second), "Could not remove the second player");
     require(!std::ranges::contains(chooser.names(), std::string_view{"Probe"}) &&
             profiles.read(folder).career.human.name == "Probe",
             "Forgetting a player kept the name reserved or removed the saved career");
+}
+
+void check_loading(const ClubSession& session, const MenuStrings& strings) {
+    const auto& player = session.player();
+    const auto revision = player.revision;
+    const auto seed = player.seed;
+    const auto completed = player.career.completed;
+    const auto check = [&](std::string_view action, std::string_view course, const char* title) {
+        const auto loading = session.loading(strings, action);
+        require(loading.course == course, "Loading preview chose a different venue from the ride");
+        require(loading.event == strings.at("TEXT_ID_GET_READY_FOR") + " " + strings.at(title),
+                "Loading preview announced the wrong event");
+    };
+    if (session.discipline() == Discipline::Downhill) {
+        constexpr auto slope = "data/levels/forest/tracks/easy/resource_config.txt";
+        check("practice", slope, "TEXT_ID_PRACTISE");
+        check("time", slope, "TEXT_ID_QUALIFICATION");
+        check("air", "data/levels/forest/ramp/resource_config.txt", "TEXT_ID_QUALIFICATION");
+        check("pipe", "data/levels/forest/halfpipe/resource_config.txt", "TEXT_ID_QUALIFICATION");
+        check("race", slope, "TEXT_ID_RACE");
+    } else {
+        const auto venue = session.discipline() == Discipline::BigAir
+            ? "data/levels/alpine/ramp/resource_config.txt" : "data/levels/village/halfpipe/resource_config.txt";
+        check("practice", venue, "TEXT_ID_PRACTISE");
+        check("event", venue, "TEXT_ID_EVENT");
+    }
+    require(player.seed == seed && player.revision == revision && player.career.completed == completed &&
+            !player.qualifier, "Previewing a ride advanced the club session");
 }
 
 void check_installation(const fs::path& root, const fs::path& folder) {
@@ -100,9 +141,8 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     const PlayerProfiles profiles(game, root);
     auto profile = new_championship(game, root, 26, "Probe", "data/characters/akiko/plrcnf.txt",
                                     "data/boards/board_1/boardcnf.txt");
-    save_championship(folder, profile);
-    check_player_draft(game, root, profiles, folder, font, sprites, strings);
-    for (auto discipline : {Discipline::Downhill, Discipline::BigAir, Discipline::Halfpipe}) {
+    constexpr std::array disciplines{Discipline::Downhill, Discipline::BigAir, Discipline::Halfpipe};
+    for (auto discipline : disciplines) {
         auto player = profile;
         for (int club = 1; club <= 3; ++club) {
             require(player.career.human.standings.at(std::size_t(discipline)).club == club, "Wrong club fixture");
@@ -114,7 +154,16 @@ void check_installation(const fs::path& root, const fs::path& folder) {
                 award_race(player.career, order, player.seed, player.standings, discipline);
             }
         }
+    }
+
+    // Forest downhill qualifiers must not follow the independent Exhibition clubs.
+    profile.career.completed[0] = 1;
+    profile.career.human.standings[2].club = 3;
+    save_championship(folder, profile);
+    check_player_draft(game, root, profiles, folder, font, sprites, strings);
+    for (auto discipline : disciplines) {
         ClubSession session(game, root, profiles, folder, discipline);
+        check_loading(session, strings);
         const auto fitted = career_board(session.player().career.human);
         RaceMenu equipment(game, font, sprites, strings, session.player(), discipline);
         require(equipment.new_player().board == fitted, "Wrong initial board");

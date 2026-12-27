@@ -42,6 +42,7 @@ public:
     Action choose(int index);
     Action back();
     QStringList arguments() const;
+    RaceLoading loading() const;
     void network_choices(NetworkOptions& options) const;
     NewPlayer new_player() const;
     void draw(QPainter& painter, int focus, double seconds, bool reduce_motion) const;

@@ -55,12 +55,11 @@ double combine(const Weights& w, const std::array<float, 4>& samples) {
 enum class CollisionQuery { height, normal, point };
 
 template<CollisionQuery Query>
-auto collision_surface(const HeightField& grid, float x, float z) {
+auto sample_cells(const HeightField& grid, float x, float z, float reciprocal) {
     constexpr bool NormalOnly = Query == CollisionQuery::normal;
     constexpr bool HeightOnly = Query == CollisionQuery::height;
-    const float reciprocal = 1.f / grid.spacing;
-    const auto across = contact_axis<NormalOnly>(x * reciprocal, grid.columns);
-    const auto downhill = contact_axis<NormalOnly>(z * reciprocal, grid.rows);
+    const auto across = contact_axis<NormalOnly>(x, grid.columns);
+    const auto downhill = contact_axis<NormalOnly>(z, grid.rows);
     std::array<float, 4> values, slopes;
     for (unsigned i = 0; i < 4; ++i) {
         const auto row = downhill.index[i] * grid.columns;
@@ -71,7 +70,7 @@ auto collision_surface(const HeightField& grid, float x, float z) {
     }
     if constexpr (HeightOnly) {
         // G 100c9047–100c9067 leaves the last sum in ST(0).
-        return combine(downhill.value, values) * grid.spacing;
+        return combine(downhill.value, values);
     } else {
         const double dx = float(combine(downhill.value, slopes)), dz = float(combine(downhill.slope, values));
         const double inv = ride_inverse_root(float(dx * dx + dz * dz + 1));
@@ -81,10 +80,19 @@ auto collision_surface(const HeightField& grid, float x, float z) {
     }
 }
 
+template<CollisionQuery Query>
+auto collision_surface(const HeightField& grid, float x, float z) {
+    const float reciprocal = 1.f / grid.spacing;
+    return sample_cells<Query>(grid, x * reciprocal, z * reciprocal, reciprocal);
+}
 } // namespace
 
+double ride_surface_cell_height(const HeightField& grid, float x, float z) {
+    return sample_cells<CollisionQuery::height>(grid, x, z, 1.f / grid.spacing);
+}
+
 double ride_surface_height(const HeightField& grid, float x, float z) {
-    return collision_surface<CollisionQuery::height>(grid, x, z);
+    return collision_surface<CollisionQuery::height>(grid, x, z) * grid.spacing;
 }
 
 SurfacePoint ride_surface_point(const HeightField& grid, float x, float z) {

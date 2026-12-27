@@ -60,6 +60,84 @@ void preferences() {
     expect_saved();
 }
 
+void timed_edges() {
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", 1),
+          "Cannot set keyboard fixture");
+    boarder::RideKeyboard keyboard;
+    const auto edge = [&](std::uint64_t time, SDL_Scancode code, bool down, bool repeat = false) {
+        SDL_KeyboardEvent event{};
+        event.timestamp = time;
+        event.scancode = code;
+        event.down = down;
+        event.repeat = repeat;
+        keyboard.enqueue(event);
+    };
+
+    edge(10, SDL_SCANCODE_LCTRL, true);
+    edge(10, SDL_SCANCODE_LCTRL, true, true);
+    edge(10, SDL_SCANCODE_LCTRL, false);
+    edge(10, SDL_SCANCODE_LEFT, true);
+    edge(30, SDL_SCANCODE_LEFT, false);
+    check(keyboard.actions(9) == boarder::RideActions{}, "A future key affected an earlier dispatch");
+    const auto tap = keyboard.actions(10);
+    check(tap.jump && tap.left, "Same-tick release swallowed a tap or blocked another key");
+    const auto held = keyboard.actions(20);
+    check(!held.jump && held.left, "Repeat postponed release or a future edge arrived early");
+    check(keyboard.actions(30) == boarder::RideActions{}, "Release missed its exact deadline");
+
+    edge(40, SDL_SCANCODE_RCTRL, true);
+    edge(40, SDL_SCANCODE_RCTRL, false);
+    edge(40, SDL_SCANCODE_LCTRL, true);
+    check(keyboard.actions(40).jump && keyboard.actions(50).jump, "Modifier sides shared an edge budget");
+    edge(60, SDL_SCANCODE_LCTRL, false);
+    edge(60, SDL_SCANCODE_RCTRL, true);
+    check(keyboard.actions(60).jump, "Switching modifier sides interrupted a hold");
+    edge(70, SDL_SCANCODE_LCTRL, true);
+    keyboard.reset();
+    check(!keyboard.actions(70).jump, "Restart retained a held or queued jump");
+    edge(70, SDL_SCANCODE_LCTRL, true);
+    check(keyboard.actions(70).jump, "Restart prevented a fresh press");
+    edge(80, SDL_SCANCODE_UP, true);
+    keyboard.synchronize();
+    check(keyboard.actions(100) == boarder::RideActions{}, "Paused input survived resynchronization");
+
+    edge(150, SDL_SCANCODE_LEFT, true);
+    edge(120, SDL_SCANCODE_RIGHT, true);
+    check(!keyboard.actions(140).right, "Input overtook a future queue head");
+    const auto both = keyboard.actions(150);
+    check(both.left && both.right, "Queue lost an edge after a timestamp reversal");
+    keyboard.synchronize();
+    for (int i = 0; i < 128; ++i) edge(160, SDL_SCANCODE_UP, i % 2 == 0);
+    edge(160, SDL_SCANCODE_DOWN, true);
+    for (int i = 0; i < 128; ++i) {
+        const auto sample = keyboard.actions(160 + i);
+        check(sample.forward == (i % 2 == 0) && !sample.backward, "Overflow displaced an accepted edge");
+    }
+    unsetenv("BZ_KEYBOARD");
+}
+
+void function_keys() {
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,F5", 1),
+          "Cannot set shortcut fixture");
+    SDL_KeyboardEvent event{};
+    event.scancode = SDL_SCANCODE_F5;
+    event.key = SDLK_F5;
+    event.down = true;
+    check(boarder::RideKeyboard{}.shortcut(event) == SDLK_R, "Menu binding suppressed the live F5 restart");
+    check(!setenv("BZ_KEYBOARD", "F5,F5,F9,LEFT,RIGHT,UP,DOWN,CONTROL", 1),
+          "Cannot set function key bindings");
+    boarder::RideKeyboard keyboard;
+    check(keyboard.shortcut(event) == SDLK_UNKNOWN, "Restart stole a bound F5");
+    keyboard.enqueue(event);
+    event.scancode = SDL_SCANCODE_F9;
+    event.key = SDLK_F9;
+    check(keyboard.shortcut(event) == SDLK_UNKNOWN, "Shortcut stole a bound F9");
+    keyboard.enqueue(event);
+    const auto sample = keyboard.actions(0);
+    check(sample.jump && sample.cant && sample.trick, "Shared function key did not drive all bound controls");
+    unsetenv("BZ_KEYBOARD");
+}
+
 void malformed_preferences() {
     QSettings settings("boarderzone-native", "viewer");
     for (const auto* table : {"A,B,C,D,E,F,G", "A,B,C,D,E,F,G,H,I", "A,B,C,,E,F,G,H", "A,B,C,D,E,F,G,INVALID"}) {
@@ -88,6 +166,8 @@ int main(int argc, char** argv) try {
         unsetenv("BZ_KEYBOARD")) throw std::runtime_error("Cannot isolate keyboard preferences");
     preferences();
     malformed_preferences();
+    timed_edges();
+    function_keys();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

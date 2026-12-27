@@ -46,6 +46,10 @@ struct MenuSelectionPage {
 };
 using MenuStrings = std::map<std::string, std::string>;
 using MenuFrame = std::map<std::string, glm::vec2>;
+struct RaceLoading {
+    std::string course, location, event;
+};
+RaceLoading race_loading(const MenuStrings& strings, std::string course, std::string_view event_id);
 MenuStrings menu_strings(const Installation& game);
 MenuPage menu_page(const Installation& game, const MenuStrings& strings, std::string_view id);
 MenuSelectionPage menu_selection_page(const Installation& game, const MenuStrings& strings, std::string_view id);

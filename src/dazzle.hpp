@@ -4,8 +4,15 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 
 namespace boarder {
+struct DazzleTextures {
+    std::string glow, glow_format;
+    std::string centre, centre_format; // Empty centre reuses the loaded glow.
+};
+DazzleTextures dazzle_textures(const std::vector<Setting>& light);
+
 // Only a change to the observer cube re-registers lamps. Rotation,
 // animation and changes in occlusion do not release a slot.
 class DazzleSelection {

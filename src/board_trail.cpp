@@ -7,22 +7,30 @@
 
 namespace boarder {
 TrailSettings TrailSettings::load(const Settings& settings) {
-    const auto parameter = [&](const char* key, float low, float high) {
-        const float value = number(settings, key);
-        if (!(value >= low && value <= high)) throw std::runtime_error(std::string("Invalid board trail ") + key);
-        return value;
-    };
-    const auto count = [&](const char* key, unsigned low, unsigned high) {
-        const float value = parameter(key, low, high);
-        if (std::trunc(value) != value) throw std::runtime_error(std::string("Noninteger board trail ") + key);
-        return unsigned(value);
-    };
-    TrailSettings result{
-        parameter("snow_trail_lenght", .001f, 10000), parameter("snow_trail_width", 0, 10),
-        parameter("snow_trail_depth", 0, 100), parameter("snow_trail_alpha", 0, 1),
-        parameter("snow_trail_yoff", 0, 1), parameter("snow_trail_impact", 0, 100),
-        count("snow_trail_polycount", 1, 4096), count("snow_trail_tile", 0, 65535),
-        unsigned(parameter("snow_trail_lifetime", 0, 1024))};
+    // G 1008649c constructs a fresh set of defaults, then 1004e8f0
+    // assigns every registered occurrence in stream order.
+    TrailSettings result{20, 1, .3f, .8f, .15f, 1, 15, 10, 10};
+    for (const auto& field : settings) {
+        const auto parameter = [&](float low, float high) {
+            const float value = number(field);
+            if (!(value >= low && value <= high)) throw std::runtime_error("Invalid board trail " + field.name);
+            return value;
+        };
+        const auto count = [&](unsigned low, unsigned high) {
+            const float value = parameter(low, high);
+            if (std::trunc(value) != value) throw std::runtime_error("Noninteger board trail " + field.name);
+            return unsigned(value);
+        };
+        if (field.name == "snow_trail_lenght") result.length = parameter(.001f, 10000);
+        else if (field.name == "snow_trail_width") result.width = parameter(0, 10);
+        else if (field.name == "snow_trail_depth") result.depth = parameter(0, 100);
+        else if (field.name == "snow_trail_alpha") result.alpha = parameter(0, 1);
+        else if (field.name == "snow_trail_yoff") result.lift = parameter(0, 1);
+        else if (field.name == "snow_trail_impact") result.impact = parameter(0, 100);
+        else if (field.name == "snow_trail_polycount") result.segments = count(1, 4096);
+        else if (field.name == "snow_trail_tile") result.tiles = count(0, 65535);
+        else if (field.name == "snow_trail_lifetime") result.retained = unsigned(parameter(0, 1024));
+    }
     if ((result.segments + 1) * (result.retained + 1) > 65536)
         throw std::runtime_error("Too many board trail rows");
     return result;

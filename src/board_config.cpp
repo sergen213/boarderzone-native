@@ -1,6 +1,7 @@
 #include "board_config.hpp"
 #include "installation.hpp"
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace boarder {
@@ -20,10 +21,18 @@ BoardConfig::BoardConfig(const Installation& game, std::string_view file) : path
 }
 
 BoardSlot first_board_mesh(const Settings& triangle) {
-    // 3DE 10013ba9, 10011997 and 100120e3: a mesh fills earlier empty
-    // slots. Index zero therefore selects the first authored visual mesh.
-    for (unsigned i = 0; i < 8; ++i) {
-        auto name = text(triangle, "hx_mesh_name_lod" + std::to_string(i), "not_defined");
+    // 3DE 1000dae0 registers eight distinct names. Finish assigning them
+    // before filling empty lower slots from the first available mesh.
+    constexpr std::string_view prefix = "hx_mesh_name_lod";
+    std::array<const Setting*, 8> levels{};
+    for (const auto& field : triangle) {
+        if (field.name.size() != prefix.size() + 1 || !field.name.starts_with(prefix)) continue;
+        const unsigned index = field.name.back() - '0';
+        if (index < levels.size()) levels[index] = &field;
+    }
+    for (unsigned i = 0; i < levels.size(); ++i) {
+        if (!levels[i]) continue;
+        auto name = text(*levels[i]);
         if (name != "not_defined") return {i, std::move(name)};
     }
     throw std::runtime_error("Missing board mesh: expected hx_mesh_name_lod0 through lod7");

@@ -1,6 +1,8 @@
 #pragma once
-#include <SDL3/SDL_keycode.h>
+#include "movement.hpp"
+#include <SDL3/SDL_events.h>
 #include <array>
+#include <bitset>
 #include <string_view>
 
 namespace boarder {
@@ -22,5 +24,28 @@ private:
     bool decode(std::string_view remaining);
     std::array<const Key*, count> keys_;
     bool session_only_ = false;
+};
+
+class RideKeyboard {
+public:
+    RideKeyboard() { resolve(); }
+    void resolve();
+    void reset();
+    void synchronize();
+    void enqueue(const SDL_KeyboardEvent& key);
+    RideActions actions(std::uint64_t deadline);
+    SDL_Keycode shortcut(const SDL_KeyboardEvent& key) const;
+
+private:
+    using Bindings = KeyboardBindings;
+    struct Codes { SDL_Scancode primary, alternate; };
+    struct Edge { std::uint64_t time; SDL_Scancode code; bool down; };
+
+    const Bindings bindings_;
+    std::array<Codes, Bindings::menu> codes_;
+    std::bitset<SDL_SCANCODE_COUNT> held_;
+    std::array<Edge, 128> pending_;
+    std::size_t count_ = 0;
+    bool overflow_ = false;
 };
 } // namespace boarder

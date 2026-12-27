@@ -47,6 +47,7 @@ private:
     std::vector<Entry> entries_;
     std::vector<std::string> names_, labels_;
     QString warning_;
+    void load_entries(const fs::path& selected);
     void select(int index);
     int button(std::string_view id) const;
     bool enabled(int index) const;

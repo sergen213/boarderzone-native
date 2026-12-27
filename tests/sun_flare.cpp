@@ -78,6 +78,21 @@ void visibility() {
     optics.reset();
     require(optics.exposure(0) == 0, "old course leaked into a new exposure");
 
+    // Eye X = -81, depth = 108. The left probe at -84 projects exactly
+    // onto -W; projecting -81 and -3 separately rounds just inside.
+    optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={-3,0,-4};"
+                                       "sun_flare_sample_area=6; sun_flare_filter=1;"));
+    const auto grazing = optics.project(camera(9.f / 7), 640, 480, 150);
+    require(grazing.on_screen == 8 && near(optics.exposure(grazing.on_screen), 8.f / 9),
+            "left clip-plane probe leaked into sun exposure");
+
+    // 0.7 * 36 projects to exactly 90 here. A float coefficient would
+    // pull the two left diagonals inside; only the vertical column survives.
+    optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={0,0,-1};"
+                                       "sun_flare_sample_area=72;"));
+    require(optics.project(camera(25.f / 7), 640, 480, 100).on_screen == 3,
+            "sun diagonals lost their clip-plane equality");
+
     optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={0,0,-1};"));
     require(optics.project(camera(), 2, 4, 100).on_screen == 0 &&
             optics.project(camera(), 3, 4, 100).on_screen == 9, "marker readback crossed the right edge");

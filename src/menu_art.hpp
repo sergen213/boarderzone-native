@@ -80,4 +80,5 @@ public:
     void draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available,
               bool selected = false) const;
 };
+QImage race_loading_picture(const Installation& game, MenuFont& font, const RaceLoading& loading);
 } // namespace boarder

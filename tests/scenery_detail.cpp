@@ -63,13 +63,53 @@ void placement_settings() {
     require(object_location_offset(Installation(temp.root)) == vec3(32, 0, -2.25f),
             "Missing detail file discarded the installed preset's placement");
 
-    std::ofstream(detail) << "object_location_offset_x = -1.5; object_location_offset_y = 25;";
+    std::ofstream(detail) << "object_location_offset_x = +4; object_location_offset_x = -1.5;"
+                             "Object_location_offset_z = 50; object_location_offset_y = 25;";
     require(object_location_offset(Installation(temp.root)) == vec3(-1.5f, 0, -2.25f),
             "Gameplay detail reload must replace only the named horizontal component");
     std::ofstream(defaults) << "default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_CUSTOM\";";
     std::ofstream(temp.root / "data/medium_config.txt") << "object_location_offset_z = 7;";
     require(object_location_offset(Installation(temp.root)) == vec3(-1.5f, 0, 0),
             "Custom placement inherited a named preset");
+}
+
+void installed_detail() {
+    Directory temp;
+    const auto data = temp.root / "data";
+    fs::create_directories(data);
+    fs::create_directories(temp.root / "saved_data");
+    const auto defaults = temp.root / "saved_data/defaults.txt";
+    std::ofstream(defaults) << "default_graphics_detail = \"ID_GRAPHICS_DETAIL_HIGH\";";
+    auto quality = original_course_quality(Installation(temp.root));
+    require(quality.preset == GameDetail::standard && quality.visibility_width == 300 &&
+            quality.ground_detail == 2 && !quality.enable_fog && quality.enable_texturing &&
+            quality.snowflake_amount == 1 &&
+            quality.textures == TextureChoice{TextureResolution::medium, TextureDepth::indexed},
+            "absent quality key and files did not retain the registered defaults");
+
+    std::ofstream(defaults) << "default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_CUSTOM\";"
+                               "default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_HIGH\";"
+                               "Default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_LOW\";";
+    std::ofstream(data / "detail_config.txt")
+        << "visibility_cube_width = +2.5e2; ground_detail = +3; enable_fog = +1; enable_texturing = 0;"
+           "amount_of_snowflakes = 1.25; player_shadow = 0; ai_trail = 0; ai_particles = 0;"
+           "texture_resolution = \"Very high\"; texture_type = \"24 Bit\";";
+    quality = original_course_quality(Installation(temp.root));
+    require(quality.preset == GameDetail::high && quality.visibility_width == 250 &&
+            quality.ground_detail == 3 && quality.enable_fog && !quality.enable_texturing &&
+            quality.snowflake_amount == 1.25f && !quality.player_shadow && !quality.ai_trail &&
+            !quality.ai_particles && quality.textures == TextureChoice{TextureResolution::high, TextureDepth::true_color},
+            "absent installed preset changed inherited detail or texture fields");
+
+    std::ofstream(data / "high_config.txt")
+        << "player_shadow = 0; player_shadow = 1; Player_shadow = 0;"
+           "ground_detail = 1; ground_detail = 4; texture_type = \"Compressed\"; texture_type = \"\";"
+           "texture_resolution = \"Very high\"; texture_resolution = \"Low\"; ai_particles = 1;";
+    quality = original_course_quality(Installation(temp.root));
+    require(quality.player_shadow && quality.ground_detail == 4 && quality.visibility_width == 250 &&
+            !quality.ai_trail && quality.ai_particles &&
+            quality.textures == TextureChoice{TextureResolution::very_low, TextureDepth::indexed},
+            "preset did not apply exact identifiers in file order");
 }
 
 void graphics_settings() {
@@ -172,12 +212,24 @@ void graphics_settings() {
     require(invalid(), "unquoted texture name accepted");
     std::ofstream(detail) << "player_trail = \"yes\";\n";
     require(invalid(), "malformed detail flag accepted");
+    for (const auto* bad : {"player_trail = 1; player_trail = 2;", "player_shadow = 0.5;",
+                            "ground_detail = 2.0;", "amount_of_snowflakes = nan;",
+                            "visibility_cube_width = +-1;", "visibility_cube_width = 0;"}) {
+        std::ofstream(detail) << bad;
+        require(invalid(), "invalid detail assignment was ignored");
+    }
     std::ofstream(detail) << "player_trail = 1;\n";
-    std::ofstream(defaults) << "default_gfx_quality = 1;\n";
+    std::ofstream(defaults) << "default_gfx_quality = 1; default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_LOW\";";
     require(invalid(), "malformed installed preset accepted");
     fs::remove(defaults);
     fs::remove(data / "medium_config.txt");
-    require(invalid(), "missing named preset silently ignored");
+    options.preset = GameDetail::standard;
+    try {
+        original_course_quality(Installation(temp.root), options);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("missing explicitly selected preset silently ignored");
 }
 
 void cells() {
@@ -276,6 +328,6 @@ void facing() {
 }
 
 int main() {
-    try { shadow_settings(); placement_settings(); graphics_settings(); cells(); snow_clipping(); levels(); attachment_frames(); facing(); }
+    try { shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); levels(); attachment_frames(); facing(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace boarder {
@@ -115,8 +116,15 @@ float RivalPilot::steer(const HeightField& terrain, const RivalFrame& rider, glm
     const auto right = xz(rider.right);
     const auto normal = ride_surface_normal(terrain, rider.position.x, rider.position.z);
     const float length_sq = float(squared(aim));
-    const double sine = length_sq > 0 ? glm::dot(right, glm::dvec3(aim)) * ride_inverse_root(length_sq) : 0;
-    float angle = float(std::asin(std::clamp(sine, -1., 1.)));
+    // G 1012b74f..778 / EU 1012b6af..6d8: no clamp before asin.
+    // A coincident target gives 0 * Inv_Sqrt(0); rounded rider axes
+    // can also put the sine outside the domain. Keep that unordered
+    // turn through the passing corrections, until the axis clamp.
+    float angle = std::numeric_limits<float>::quiet_NaN();
+    if (length_sq > 0) {
+        const double sine = glm::dot(right, glm::dvec3(aim)) * ride_inverse_root(length_sq);
+        if (std::abs(sine) <= 1) angle = float(std::asin(sine));
+    }
     float slope = float(-glm::dot(right, xz(normal)));
     const double lateral = glm::dot(right, glm::dvec3(offset));
     float sign = lateral < 0 ? -1.f : 1.f;
@@ -230,16 +238,17 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
     float steering = steer(terrain, rider, glm::vec3(b + t * bc) - position, glm::vec3(a + t * ab) - position);
     const auto& tags = path_.tags;
     if (tags[i] == 3 || tags[i + 1] == 3 || tags[i + 2] == 3) simplify_next_ = false;
-    if (!others.empty() && !crowded_)
+    if (!crowded_)
         steering = evade_rivals(rider, others, steering, evasion_, simplify_next_);
-    else
-        steering = std::clamp(steering, -1.f, 1.f);
 
     // Input +05 requests a start push; +04 requests a squat. KeyboardState
     // names those bytes crouch and push respectively.
     const float speed = rider.speed, limit = parameters_[i + 1];
-    keys.crouch = speed < 10 && std::abs(steering) < .3;
-    keys.push = std::abs(steering) < .2 && (limit < 10 || limit >= speed) &&
+    // A crowded field skips the early clamp. G 1012ba16 and 1012ba61
+    // accept unordered turns (C0); the brake override at 1012bb34 does not.
+    const float magnitude = std::abs(steering);
+    keys.crouch = speed < 10 && !(magnitude >= .3);
+    keys.push = !(magnitude >= .2) && (limit < 10 || limit >= speed) &&
                 path_bend(ab, bc, ab_squared) < max_bend_;
     if (tags[i] == 1 && !keys.jump) {
         // G 1012ba87: read A/B from before the crossing, but write the
@@ -249,7 +258,7 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
             parameters_[cursor_ + 1] = speed * 2;
         } else if (speed > 5 && speed > parameters_[i]) {
             command_.brake = (speed - parameters_[i]) * .5f;
-            if (std::abs(steering) > .25) steering = std::copysign(.99f, steering);
+            if (magnitude > .25) steering = std::copysign(.99f, steering);
         }
     }
 
@@ -261,6 +270,8 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
         keys.jump = cursor_ < jump_ && float(squared(xz(points[jump_]) - p)) < threshold;
         if (cursor_ > jump_) jump_ = next_jump(jump_ + 1);
     }
+    // G 1012bc54: the low stop also catches unordered values.
+    if (crowded_) steering = std::isnan(steering) ? -1.f : std::clamp(steering, -1.f, 1.f);
     keys.steering = steering;
     return command_;
 }

@@ -29,6 +29,7 @@
 #include "sun_flare.hpp"
 #include "ground_visibility.hpp"
 #include "replay_marks.hpp"
+#include "replay_clock.hpp"
 #include "replay_transform.hpp"
 #include "replay_hud.hpp"
 #include "replay_director.hpp"
@@ -190,11 +191,8 @@ std::vector<CourseCamera> read_cameras(const Installation& game, bool halfpipe, 
     return cameras;
 }
 
-struct Explorer {
-    double sample;
-    bool paused;
+struct Explorer : ReplayPlayback {
     unsigned camera;
-    double speed;
     bool free = false;
     bool show_riders = true;
     bool show_hud = true;
@@ -220,18 +218,15 @@ struct Explorer {
             case SDLK_F2: camera = camera_step(camera, camera_count - has_head, has_head, false); break;
             case SDLK_R: show_riders = !show_riders; break;
             case SDLK_H: show_hud = !show_hud; break;
-            case SDLK_MINUS: speed = std::max(0.125, speed * 0.5); break;
-            case SDLK_EQUALS: speed = std::min(8.0, speed * 2); break;
-            case SDLK_SPACE:
-                if (sample >= last) sample = 0;
-                paused = !paused;
-                break;
-            case SDLK_HOME: sample = 0; break;
-            case SDLK_END: sample = last; paused = true; break;
+            case SDLK_MINUS: change_speed(false); break;
+            case SDLK_EQUALS: change_speed(true); break;
+            case SDLK_SPACE: toggle_pause(last); break;
+            case SDLK_HOME: seek(0); break;
+            case SDLK_END: seek(last); paused = true; break;
             case SDLK_LEFT: case SDLK_RIGHT: {
                 const int jump = !keyboard || (event.key.mod & SDL_KMOD_SHIFT) ? 100 : 1;
                 const bool left = (keyboard ? event.key.key : command) == SDLK_LEFT;
-                sample = std::clamp(std::floor(sample) + (left ? -jump : jump), 0.0, double(last));
+                seek(std::clamp(std::floor(sample) + (left ? -jump : jump), 0.0, double(last)));
                 paused = true;
                 break;
             }
@@ -722,55 +717,6 @@ struct CoursePresentation {
     }
 };
 
-class RideKeyboard {
-    using Bindings = KeyboardBindings;
-    const Bindings bindings_;
-    struct Codes { SDL_Scancode primary, alternate; };
-    // US 4481F0 commits the menu at event start. 40E1F0 polls only the
-    // first seven actions, independently even when two share a key.
-    std::array<Codes, Bindings::menu> codes_;
-public:
-    RideKeyboard() { resolve(); }
-
-    void resolve() {
-        for (int i = 0; i < Bindings::menu; ++i) {
-            const auto& key = bindings_[i];
-            codes_[i] = {SDL_GetScancodeFromKey(key.code, nullptr),
-                         key.alternate ? SDL_GetScancodeFromKey(key.alternate, nullptr) : SDL_SCANCODE_UNKNOWN};
-        }
-    }
-
-    RideActions actions() const {
-        const auto* keys = SDL_GetKeyboardState(nullptr);
-        const auto down = [&](Bindings::Row row) {
-            const auto [primary, alternate] = codes_[row];
-            return (primary && keys[primary]) || (alternate && keys[alternate]);
-        };
-        return {.left = down(Bindings::left), .right = down(Bindings::right),
-                .forward = down(Bindings::forward), .backward = down(Bindings::backward),
-                .cant = down(Bindings::cant), .trick = down(Bindings::trick), .jump = down(Bindings::jump)};
-    }
-
-    SDL_Keycode shortcut(const SDL_KeyboardEvent& key) const {
-        // A binding wins over a live-view shortcut. Offer an alternate only
-        // for a displaced shortcut, and never steal a bound function key.
-        for (const auto& codes : codes_)
-            if (key.scancode && (key.scancode == codes.primary || key.scancode == codes.alternate))
-                return SDLK_UNKNOWN;
-        SDL_Keycode displaced;
-        switch (key.key) {
-        case SDLK_F1: displaced = SDLK_C; break;
-        case SDLK_F2: displaced = SDLK_SPACE; break;
-        case SDLK_F3: displaced = SDLK_BACKSPACE; break;
-        case SDLK_F5: displaced = SDLK_R; break;
-        default: return key.key;
-        }
-        for (int i = 0; i < Bindings::menu; ++i)
-            if (bindings_[i].code == displaced) return displaced;
-        return key.key;
-    }
-};
-
 std::string_view menu_prefix(ViewOptions::CareerEvent event, CourseMode course, bool network) {
     if (network) return "NETWORK";
     using Event = ViewOptions::CareerEvent;
@@ -809,7 +755,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     auto& renderer = *view.display.renderer;
     const auto& route = riders.front().recording.points;
     BoardEffectStats board_stats;
-    Explorer viewer{options.sample, options.paused, unsigned(options.camera - 1), options.speed};
+    Explorer viewer{{options.sample, options.paused, options.speed}, unsigned(options.camera - 1)};
     unsigned drawn_segments = 0;
     const int last = static_cast<int>(route.size()) - 1;
     float roll = 0;
@@ -845,10 +791,9 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
             viewer.events(view.display.window(), last, cameras.size(), has_head, *gamepad);
             if (viewer.quit) break;
             const auto now = Clock::now();
+            viewer.advance(now - previous, last);
             elapsed = std::chrono::duration<double>(now - previous).count();
             previous = now;
-            if (!viewer.paused) viewer.sample = std::min(double(last), viewer.sample + elapsed * 100 * viewer.speed);
-            if (viewer.sample >= last) viewer.paused = true;
         } else if (!options.video.empty()) {
             SDL_Event event;
             while (SDL_PollEvent(&event))
@@ -918,7 +863,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
             video->write(pixels);
         }
         if (frame_limit && view.frames == frame_limit) break;
-        if (viewer.paused && !viewer.free) SDL_WaitEventTimeout(nullptr, 50);
+        if ((viewer.paused || viewer.speed == 0) && !viewer.free) SDL_WaitEventTimeout(nullptr, 50);
     }
     nlohmann::json report{{"route", route_path}, {"sample", viewer.sample}};
     view.finish(report);
@@ -1614,10 +1559,12 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     };
 
     RideMouse mouse(view.display.window());
+    RideKeyboard keyboard;
     // Playback consumes only the recorded changes. It never replaces a
     // result, advances a profile twice or writes another output file.
     const auto restart = [&](bool replay) {
         mouse.capture(false);
+        keyboard.reset();
         if (replay) {
             if (!completed) completed = finish();
             if (!playback) {
@@ -1690,16 +1637,23 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         paused = false;
         if (audio) audio->sound.pause(false);
     };
-    RideKeyboard keyboard;
     std::optional<Gamepad> gamepad;
     if (!view.frame_limit) gamepad.emplace();
     const auto device = view.frame_limit || !commands.empty() ? ControlDevice::keyboard : selected_control_device(game);
-    const auto controls = [&] {
+    const auto other_controls = [&]() -> std::optional<RideActions> {
         if (device == ControlDevice::mouse) return mouse.actions();
         if (menu->visible() || SDL_GetKeyboardFocus() != view.display.window()) return RideActions{};
-        if (device == ControlDevice::joystick)
-            if (const auto actions = gamepad->actions()) return *actions;
-        return keyboard.actions();
+        if (device == ControlDevice::joystick) {
+            if (const auto actions = gamepad->actions()) {
+                keyboard.synchronize();
+                return *actions;
+            }
+        }
+        return std::nullopt;
+    };
+    const auto network_controls = [&] {
+        if (const auto actions = other_controls()) return *actions;
+        return keyboard.actions(SDL_GetTicksNS());
     };
     int due = 0;
     auto previous = Clock::now();
@@ -1714,8 +1668,15 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     break;
                 }
                 if (event.type == SDL_EVENT_KEYMAP_CHANGED) keyboard.resolve();
-                if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) mouse.capture(false);
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                    mouse.capture(false);
+                    keyboard.reset();
+                }
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) keyboard.synchronize();
                 if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat) continue;
+                if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+                    device != ControlDevice::mouse && !playback && !paused && !menu->visible())
+                    keyboard.enqueue(event.key);
                 using Screen = Gamepad::Screen;
                 const auto screen = menu->visible() ? Screen::menu :
                                     ride.frame().terminal() ? Screen::finish : playback ? Screen::replay : Screen::ride;
@@ -1728,7 +1689,9 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 }
                 if (menu->visible()) {
                     scale_pointer(event, view.display.window());
-                    handle_choice(menu->input(event, view.width, view.height));
+                    const auto choice = menu->input(event, view.width, view.height);
+                    if (!choice.empty()) keyboard.synchronize();
+                    handle_choice(choice);
                     if (!network) reset_time = true;
                     continue;
                 }
@@ -1757,6 +1720,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                         break;
                     }
                     paused = !paused;
+                    keyboard.synchronize();
                     if (audio) audio->sound.pause(paused);
                     reset_time = true;
                     break;
@@ -1799,13 +1763,17 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 if (spectator && camera.director.speed() != 1)
                     elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed * double(camera.director.speed()));
                 const auto batch = clock.advance(elapsed);
-                // Don't consume a jump edge on a render frame without a simulation tick.
-                const auto keys = !network && batch.dispatches ? controls() : RideActions{};
                 if (network) {
                     due = started ? std::min(due + batch.dispatches, SimulationClock::dispatch_limit) : 0;
-                    due -= pump_network(due, controls, audio ? &*audio : nullptr);
-                } else {
+                    due -= pump_network(due, network_controls, audio ? &*audio : nullptr);
+                } else if (batch.dispatches) {
+                    const auto other = playback ? RideActions{} : other_controls();
+                    const auto frame_time = other ? 0 : SDL_GetTicksNS();
                     for (int i = 0; i < batch.dispatches; ++i) {
+                        // 425d05 samples at the start of each tick. Use the
+                        // uncapped age so a stall doesn't backdate fresh input.
+                        const auto age = (batch.remainder + SimulationClock::tick * (batch.due_ticks - i)).count();
+                        const auto keys = other ? *other : keyboard.actions(frame_time - std::min<Uint64>(frame_time, age));
                         if (running_out()) {
                             // Snapshot the crossing before the first unrecorded step.
                             if (!completed) completed = finish();

@@ -70,10 +70,17 @@ ProfileMenu::ProfileMenu(const Installation& game, const fs::path& root, MenuFon
 }
 
 void ProfileMenu::reload() {
+    // The original reselects the active player after rebuilding the index.
+    // Native folders and Windows slots can share a name, so keep the path.
+    load_entries(entries_.empty() ? fs::path{} : std::move(entries_[current_].path));
+}
+
+void ProfileMenu::load_entries(const fs::path& selected) {
     entries_.clear();
     labels_.clear();
     names_.clear();
     warning_.clear();
+    int active = 0;
     const auto add = [&](fs::path path, const Championship& profile, bool installed) {
         auto info = player_info(strings_, profile, discipline_);
         for (const auto& control : page_.controls)
@@ -84,6 +91,7 @@ void ProfileMenu::reload() {
         font_.include(label);
         labels_.push_back(std::move(label));
         names_.push_back(name);
+        if (path == selected) active = int(entries_.size());
         entries_.push_back({std::move(path), installed, std::move(info)});
     };
     for (const auto& path : profiles_.folders()) {
@@ -116,7 +124,7 @@ void ProfileMenu::reload() {
             }
         }
     }
-    select(0);
+    select(active);
 }
 
 void ProfileMenu::select(int index) {
@@ -202,9 +210,9 @@ void ProfileMenu::draw(QPainter& painter, int focus) const {
 void ProfileMenu::create(const NewPlayer& player) {
     if (std::ranges::contains(names_, player.name)) throw std::runtime_error("Player name is already saved");
     auto profile = new_championship(game_, root_, std::uint32_t(std::time(nullptr)), player.name, player.character, player.board);
-    profiles_.publish(profile);
+    const auto folder = profiles_.publish(profile);
     QSettings("boarderzone-native", "viewer").setValue("originalMenu/goofy", player.goofy);
-    reload();
+    load_entries(folder);
 }
 
 bool ProfileMenu::select_row(int index) {
@@ -242,6 +250,7 @@ std::unique_ptr<ClubSession> ProfileMenu::open(QWidget* parent) {
         if (!confirm(parent, "Import a native copy of this Windows player? The original save will not change.")) return {};
         auto copy = import_championship(game_, root_, std::uint32_t(std::time(nullptr)), folder);
         folder = profiles_.publish(copy);
+        load_entries(folder);
     }
     return std::make_unique<ClubSession>(game_, root_, profiles_, std::move(folder), discipline_);
 }

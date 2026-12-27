@@ -47,6 +47,24 @@ void ClubSession::skip_qualification() {
     player_ = std::move(next);
 }
 
+RaceLoading ClubSession::loading(const MenuStrings& strings, std::string_view action) const {
+    const bool practice = action == "practice";
+    if (discipline_ != Discipline::Downhill) {
+        if (!practice && action != "event") throw std::runtime_error("Unknown Exhibition ride");
+        return race_loading(strings, event_course(player_.career, discipline_),
+                            practice ? "TEXT_ID_PRACTISE" : "TEXT_ID_EVENT");
+    }
+    if (practice || action == "race")
+        return race_loading(strings, player_.course(), practice ? "TEXT_ID_PRACTISE" : "TEXT_ID_RACE");
+
+    // Both hosts set the title at 41e249 before dispatching the three qualifying modes.
+    const auto type = parse_qualifier(action);
+    if (type == Qualifier::Skip) throw std::runtime_error("Skipping qualification has no ride");
+    auto course = player_.course();
+    if (type != Qualifier::Time) course = qualifier_course(course, type);
+    return race_loading(strings, std::move(course), "TEXT_ID_QUALIFICATION");
+}
+
 QStringList ClubSession::arguments(QString action) const {
     if (discipline_ != Discipline::Downhill) {
         const auto prefix = discipline_ == Discipline::BigAir ? "air-" : "pipe-";

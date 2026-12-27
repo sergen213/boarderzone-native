@@ -40,11 +40,7 @@ std::string_view trim(std::string_view text) {
 }
 
 struct Range {
-    float black, white;
-
-    float map(float intensity) const {
-        return black + (white - black) * (intensity * (1.0f / 255.0f));
-    }
+    float black, scale;
 };
 
 class TerrainConfig {
@@ -113,7 +109,8 @@ public:
         const float black = number(trim(text.substr(0, first)), key);
         const float white = number(trim(text.substr(first + 1, last - first - 1)), key);
         number(trim(text.substr(last + 1)), key);
-        return {black, white};
+        // Both image passes store the scaled difference once, before sampling.
+        return {black, float((double(white) - black) * (1.f / 255.f))};
     }
 };
 
@@ -184,12 +181,16 @@ struct ProfileAxis {
     std::uint32_t low, high;
     float fraction;
 
-    ProfileAxis(std::uint32_t index, std::uint32_t profile_size, std::uint32_t detail_size) {
-        const float position = static_cast<float>(index) * static_cast<float>(profile_size)
-                             / static_cast<float>(detail_size);
-        low = std::min(static_cast<std::uint32_t>(position), profile_size - 1);
-        high = std::min(low + 1, profile_size - 1);
-        fraction = position - static_cast<float>(low);
+    ProfileAxis(double position, std::uint32_t size) {
+        low = static_cast<std::uint32_t>(position);
+        if (low == size - 1) {
+            high = low;
+            if (low != 0) --low;
+            fraction = 1;
+        } else {
+            high = low + 1;
+            fraction = float(position - low);
+        }
     }
 };
 
@@ -201,18 +202,27 @@ void read_images(HeightField& field, const Installation& installation, const Ter
     field.columns = detail.columns;
     field.rows = detail.rows;
     field.heights.resize(detail.intensity.size());
+    const float inverse_width = 1.f / detail.columns;
+    const float inverse_height = 1.f / detail.rows;
+    // G 100bfa00 stores both normalized coordinates. In 10121130 only
+    // the scaled Y is stored before truncation; X retains its low bits.
     for (std::uint32_t row = 0; row < detail.rows; ++row) {
-        const ProfileAxis y(row, profile.rows, detail.rows);
+        const ProfileAxis y(row * inverse_height * profile.rows, profile.rows);
         for (std::uint32_t column = 0; column < detail.columns; ++column) {
-            const ProfileAxis x(column, profile.columns, detail.columns);
+            const ProfileAxis x(double(column * inverse_width) * profile.columns, profile.columns);
             const auto across = [&](std::uint32_t profile_row) {
                 const auto start = profile_row * profile.columns;
-                return std::lerp(float(profile.intensity[start + x.low]),
-                                 float(profile.intensity[start + x.high]), x.fraction);
+                const double left = profile.intensity[start + x.low];
+                return (profile.intensity[start + x.high] - left) * x.fraction + left;
             };
-            const float intensity = std::lerp(across(y.low), across(y.high), y.fraction);
+            const double top = across(y.low);
+            const double intensity = (across(y.high) - top) * y.fraction + top;
+            // The profile pass stores its control before 100bfb30 adds
+            // the scaled detail byte and finally the detail black level.
+            const float base = float(intensity * profile_range.scale + profile_range.black);
             const auto index = row * detail.columns + column;
-            field.heights[index] = profile_range.map(intensity) + detail_range.map(detail.intensity[index]);
+            field.heights[index] = float(double(detail.intensity[index]) * detail_range.scale
+                                         + base + detail_range.black);
         }
     }
 }

@@ -154,6 +154,11 @@ void check_board(boarder::PoseSampler& sampler) {
         hx_mesh_name_lod0 = "not_defined"; hx_mesh_name_lod7 = "last"; hx_mesh_name_lod3 = "active";
     )"));
     check(sparse.index == 3 && sparse.name == "active", "Sparse board used the wrong mesh or lighting slot");
+    const auto revised = boarder::first_board_mesh(boarder::parse_settings("tri.txt", R"(
+        hx_mesh_name_lod0 = "old"; hx_mesh_name_lod2 = "preview"; hx_mesh_name_lod0 = "not_defined";
+        hx_mesh_name_lod2 = "deck"; hx_mesh_name_lod01 = "other"; HX_MESH_NAME_LOD1 = "ignored";
+    )"));
+    check(revised.index == 2 && revised.name == "deck", "Board resolved a mesh before its last assignment");
     reject([] {
         boarder::first_board_mesh(boarder::parse_settings("tri.txt", R"(hx_mesh_name_space_model = "collision";)"));
     }, "Missing board mesh");

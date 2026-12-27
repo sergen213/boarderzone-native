@@ -1,4 +1,6 @@
 #include "dazzle.hpp"
+#include "ride_forces.hpp"
+#include "world_config.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -50,14 +52,24 @@ std::uint64_t first_visit(const SceneryBounds& node, unsigned levels, const Scen
     return first;
 }
 
-float response(const LampHaloLayer& layer, float facing) {
+float response(const LampHaloLayer& layer, double angular_sum) {
     const float width = 1 - layer.area;
-    const float amount = (layer.area + facing) - width;
+    const float amount = float(angular_sum - width);
     if (amount <= 0) return 0;
     if (amount >= width) return 1;
     return std::pow(amount / width, layer.power);
 }
 } // namespace
+
+DazzleTextures dazzle_textures(const std::vector<Setting>& light) {
+    // G 1003a780 binds independent formats even when the centre name
+    // is omitted. G 1003e50a reuses the glow handle in that case.
+    DazzleTextures result{text(light, "dazzle_texture_name", "testdata/flake.tga"),
+                          text(light, "dazzle_texture_format", "565"),
+                          text(light, "dazzle_centre_texture_name", ""), {}};
+    if (!result.centre.empty()) result.centre_format = text(light, "dazzle_centre_texture_format", "565");
+    return result;
+}
 
 void DazzleSelection::load(std::size_t limit, std::size_t carriers) {
     previous_ = {};
@@ -102,17 +114,21 @@ DazzleSizes dazzle_sizes(const LampHalo& halo, glm::vec4 eye) {
     // G 1003c56e–1003c669: the distance ramp includes W but the signed
     // camera-axis cosine normalizes XYZ only. The ramp acts on the centre
     // cosine *before* the cone and power, not on opacity or final size.
-    const float x2 = eye.x * eye.x, y2 = eye.y * eye.y, z2 = eye.z * eye.z;
-    const float length_squared = (z2 + y2) + x2;
+    const double x2 = double(eye.x) * eye.x, y2 = double(eye.y) * eye.y, z2 = double(eye.z) * eye.z;
+    const float length_squared = float((z2 + y2) + x2);
     if (!length_squared) return {};
-    const float facing = -eye.z / std::sqrt(length_squared);
-    const float distance_squared = ((x2 + eye.w * eye.w) + z2) + y2;
+    const float facing = float(-eye.z * ride_inverse_root(length_squared));
+    // Unlike the Inv_Sqrt argument, the fade comparison has no float spill.
+    const double distance_squared = ((x2 + double(eye.w) * eye.w) + z2) + y2;
     float fade = 1;
     if (distance_squared > halo.fade_start_squared) {
         fade = distance_squared >= halo.fade_end_squared ? 0 :
-            (halo.fade_end_squared - distance_squared) / (halo.fade_end_squared - halo.fade_start_squared);
+            float((halo.fade_end_squared - distance_squared) / (double(halo.fade_end_squared) - halo.fade_start_squared));
     }
-    return {response(halo.glow, facing), response(halo.centre, facing * fade)};
+    // G 1003c68d–1003c70e stores the faded centre sum before subtracting
+    // the cone width, but keeps the glow sum until after the subtraction.
+    const float centre_sum = float(halo.centre.area + double(facing) * fade);
+    return {response(halo.glow, double(halo.glow.area) + facing), response(halo.centre, centre_sum)};
 }
 
 std::optional<glm::vec3> dazzle_sample(glm::vec4 clip, float bias, const render::Rect& viewport,
@@ -122,7 +138,7 @@ std::optional<glm::vec3> dazzle_sample(glm::vec4 clip, float bias, const render:
     if (std::abs(clip.x) >= clip.w || std::abs(clip.y) >= clip.w || std::abs(clip.z) >= clip.w) return {};
     const float x = clip.x / clip.w, y = clip.y / clip.w;
     // The marker itself is drawn with all six clip planes (G 1003c01e).
-    const float z = (clip.z - bias) / clip.w;
+    const float z = float((double(clip.z) - bias) / clip.w);
     if (std::abs(z) > 1) return {};
     // G 1003c1ca–1003c254 reads one pixel inside the 2x2 marker extending
     // down and right. The viewport midpoint uses integer division even on

@@ -1,5 +1,6 @@
 #include "keyboard_bindings.hpp"
 #include <QSettings>
+#include <SDL3/SDL_keyboard.h>
 #include <Qt>
 #include <algorithm>
 #include <cstdlib>
@@ -123,5 +124,96 @@ bool KeyboardBindings::assign(int row, int qt_key, bool keypad) {
     }
     keys_[row] = key;
     return true;
+}
+
+void RideKeyboard::resolve() {
+    // Both hosts commit the menu at event start and poll the seven ride
+    // actions independently, even when two rows share a key.
+    for (int i = 0; i < Bindings::menu; ++i) {
+        const auto& key = bindings_[i];
+        codes_[i] = {SDL_GetScancodeFromKey(key.code, nullptr),
+                     key.alternate ? SDL_GetScancodeFromKey(key.alternate, nullptr) : SDL_SCANCODE_UNKNOWN};
+    }
+    synchronize();
+}
+
+void RideKeyboard::reset() {
+    // 40fb70: restarting a race clears pending and held keys together.
+    count_ = 0;
+    overflow_ = false;
+    held_.reset();
+}
+
+void RideKeyboard::synchronize() {
+    reset();
+    const auto* keys = SDL_GetKeyboardState(nullptr);
+    for (const auto [primary, alternate] : codes_) {
+        if (primary) held_[primary] = keys[primary];
+        if (alternate) held_[alternate] = keys[alternate];
+    }
+}
+
+void RideKeyboard::enqueue(const SDL_KeyboardEvent& key) {
+    if (key.repeat || !key.scancode) return;
+    // 40f65b / 410950: a full keyboard buffer rejects the new edge.
+    if (count_ == pending_.size()) {
+        overflow_ = true;
+        return;
+    }
+    pending_[count_++] = {key.timestamp, key.scancode, key.down};
+}
+
+RideActions RideKeyboard::actions(std::uint64_t deadline) {
+    // Recover from a dropped release only after the accepted edges have
+    // been sampled. Ordinary ticks never look ahead at SDL's final state.
+    if (overflow_ && !count_) synchronize();
+    if (count_ && pending_[0].time <= deadline) {
+        // 40f7a0: defer a second edge of the same key, not the other keys
+        // behind it. A future event stops the scan even if timestamps tie
+        // or run backwards later in the queue.
+        std::bitset<SDL_SCANCODE_COUNT> delivered;
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < count_; ++i) {
+            const auto& edge = pending_[i];
+            if (edge.time > deadline) {
+                std::move(pending_.begin() + i, pending_.begin() + count_, pending_.begin() + keep);
+                keep += count_ - i;
+                break;
+            }
+            if (delivered[edge.code]) {
+                pending_[keep++] = edge;
+            } else {
+                delivered.set(edge.code);
+                held_[edge.code] = edge.down;
+            }
+        }
+        count_ = keep;
+    }
+    const auto down = [&](Bindings::Row row) {
+        const auto [primary, alternate] = codes_[row];
+        return held_[primary] || held_[alternate];
+    };
+    return {.left = down(Bindings::left), .right = down(Bindings::right),
+            .forward = down(Bindings::forward), .backward = down(Bindings::backward),
+            .cant = down(Bindings::cant), .trick = down(Bindings::trick), .jump = down(Bindings::jump)};
+}
+
+SDL_Keycode RideKeyboard::shortcut(const SDL_KeyboardEvent& key) const {
+    // A user binding always wins, including a bound F5 (host 426510,
+    // Cetsup 58h). Keep R and the displaced live-view shortcuts.
+    for (const auto& codes : codes_)
+        if (key.scancode && (key.scancode == codes.primary || key.scancode == codes.alternate))
+            return SDLK_UNKNOWN;
+    SDL_Keycode displaced;
+    switch (key.key) {
+    case SDLK_F1: displaced = SDLK_C; break;
+    case SDLK_F2: displaced = SDLK_SPACE; break;
+    case SDLK_F3: displaced = SDLK_BACKSPACE; break;
+    case SDLK_F5: return SDLK_R;
+    default: return key.key;
+    }
+    for (int i = 0; i < Bindings::menu; ++i)
+        if (bindings_[i].code == displaced) return displaced;
+    return key.key;
 }
 } // namespace boarder

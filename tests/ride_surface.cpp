@@ -197,6 +197,15 @@ void synthetic() {
     const auto projected = ride_surface_normal(ridge, 3, 3.51f);
     check(probe.normal.z == -.1191941574215889f && projected.z == -.1191941648721695f,
           "Combined contact and reprojection lost their distinct downhill slopes");
+
+    // The height-only spline returns the live final sum, even when the
+    // combined point query stores the same plateau as exactly one cell.
+    const HeightField plateau{4, 4, 3, std::vector<float>(16, 3.f)};
+    const double cell = ride_surface_cell_height(plateau, 2, 2);
+    check(cell > 1 && float(cell) == 1 && ride_surface_height(plateau, 6, 6) == 3 * cell &&
+          ride_surface_point(plateau, 6, 6).height == 3,
+          "Cell probe rounded its final sum or applied world spacing twice");
+
     Fixture fixture;
     fixture.populate();
     const Installation game(fixture.root);

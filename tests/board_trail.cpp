@@ -130,6 +130,22 @@ void interruptions() {
           "Recovery joined different parts of the course");
 }
 
+void configured_strip() {
+    BoardTrail trail(TrailSettings::load(parse_settings("trail", R"(
+        snow_trail_width=1; snow_trail_polycount=4; snow_trail_width=2;
+        snow_trail_polycount=10; snow_trail_length=1; snow_trail_material_file="marks.txt";
+    )")));
+    move(trail, 8);
+    move(trail, 9);
+    const auto& row = trail.strip(0).back();
+    check(row.lanes[0].surface.x == 7.5f && row.lanes[2].surface.x == 8.5f,
+          "Board mark ignored the revised strip width");
+    check(row.v == .5f, "Partial trail settings lost the original step or texture scale");
+    move(trail, 9.5f, .375f);
+    move(trail, 10);
+    check(trail.strip_count() == 2, "The default contact depth failed to break the strip");
+}
+
 void limits() {
     const auto load = [](const char* sizes) {
         return TrailSettings::load(parse_settings("trail", std::string(
@@ -153,6 +169,7 @@ int main() try {
     rotated_board();
     near_cutoff();
     interruptions();
+    configured_strip();
     limits();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

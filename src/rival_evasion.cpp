@@ -44,7 +44,8 @@ float evade_rivals(const RivalFrame& rider, std::span<const RivalFrame> others, 
         steering = float(add ? steering + correction : steering - correction);
         simplify = false;
     }
-    // G 1012c22c: opposing passes can cancel even beyond full lock.
-    return std::clamp(steering, -1.f, 1.f);
+    // G 1012c22c..254 / EU 1012c18c..1b4: opposing passes can cancel
+    // even beyond full lock. An unordered turn reaches the lower stop.
+    return std::isnan(steering) ? -1.f : std::clamp(steering, -1.f, 1.f);
 }
 } // namespace boarder

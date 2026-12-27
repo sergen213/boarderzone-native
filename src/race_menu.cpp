@@ -29,6 +29,8 @@ constexpr auto hall_button = "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_";
 constexpr auto practice = "ID_PRACTISE_MENU_SEQUENCE";
 constexpr auto attack = "ID_ARCADE_TIME_ATTACK_SEQUENCE";
 constexpr auto race = "ID_ARCADE_RACE_SEQUENCE";
+constexpr auto half_pipe = "ID_ARCADE_HALF_PIPE_SEQUENCE";
+constexpr auto stadium_ramp = "ID_ARCADE_STADIUM_RAMP_SEQUENCE";
 constexpr auto host = "ID_MULTIPLAYER_NETWORK_RACE_START_GAME_SEQUENCE";
 constexpr auto join = "ID_MULTIPLAYER_NETWORK_RACE_JOIN_GAME_SEQUENCE";
 constexpr auto network_name = "ID_NET_PLAYER_NAME";
@@ -270,7 +272,7 @@ std::string RaceMenu::course() const {
     }
     if (event_ == race || event_ == attack || event_ == host) return default_course(choices_);
     return "data/levels/" + choices_.environment +
-           (event_ == "ID_ARCADE_HALF_PIPE_SEQUENCE" ? "/halfpipe/" : "/ramp/") + "resource_config.txt";
+           (event_ == half_pipe ? "/halfpipe/" : "/ramp/") + "resource_config.txt";
 }
 std::string RaceMenu::player() const {
     return resource_key("data/characters/" + std::string(playable_riders[character_]) + "/plrcnf.txt");
@@ -521,6 +523,19 @@ void RaceMenu::network_choices(NetworkOptions& options) const {
     prefs.beginGroup("originalMenu/network");
     save_choices(prefs);
     prefs.setValue(event_ == host ? "hostName" : "guestName", QString::fromStdString(name_));
+}
+
+RaceLoading RaceMenu::loading() const {
+    // Both hosts' game callbacks supply the event at race +c4 before
+    // 4254d0 adds the localized “Get ready for” prefix.
+    std::string_view event_id;
+    if (event_ == practice) event_id = "TEXT_ID_PRACTISE";
+    else if (event_ == race) event_id = "TEXT_ID_RACE";
+    else if (event_ == attack) event_id = "TEXT_ID_TIME_ATTACK";
+    else if (event_ == half_pipe) event_id = "TEXT_ID_HALF_PIPE";
+    else if (event_ == stadium_ramp) event_id = "TEXT_ID_RAMP";
+    else throw std::logic_error("Not a local race selection");
+    return race_loading(strings_, course(), event_id);
 }
 
 QStringList RaceMenu::arguments() const {

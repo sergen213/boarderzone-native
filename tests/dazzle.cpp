@@ -9,6 +9,22 @@
 namespace {
 using namespace boarder;
 
+void lamp_textures() {
+    const auto textures = dazzle_textures({});
+    if (textures.glow != "testdata/flake.tga" || !textures.centre.empty() ||
+        texture_precision(textures.glow_format, false) != TexturePrecision::rgb565)
+        throw std::runtime_error("Missing lamp textures did not share the packed glow");
+    const auto separate = dazzle_textures(parse_settings("light", R"(
+        dazzle_texture_name = "glow.tga";
+        dazzle_texture_format = "4444";
+        dazzle_centre_texture_name = "bulb.tga";
+    )"));
+    if (separate.glow != "glow.tga" || separate.centre != "bulb.tga" ||
+        texture_precision(separate.glow_format, false) != TexturePrecision::rgba4444 ||
+        texture_precision(separate.centre_format, false) != TexturePrecision::rgb565)
+        throw std::runtime_error("Centre texture inherited a glow format override");
+}
+
 void registration() {
     const auto carrier = [](float x, std::size_t first, std::size_t count) {
         return LampCarrier{{{x, 1, 1}, {x + .5f, 2, 2}}, first, count};
@@ -55,6 +71,20 @@ void angular_fade() {
         throw std::runtime_error("Zero-width dazzle fade did not switch beyond its endpoint");
     if (dazzle_sizes(halo, {0, 0, 4, 1}).glow != 0)
         throw std::runtime_error("Dazzle behind the eye turned into a forward light");
+
+    // Half a float step beyond the start, midway through a one-step ramp.
+    // Rounding the squared distance early leaves the centre fully lit.
+    halo.fade_end_squared = std::nextafter(17.f, 18.f);
+    const auto halfway = dazzle_sizes(halo, {1.f / 1024, 0, -4, 1});
+    if (halfway.centre != 0 || halfway.glow != sizes.glow)
+        throw std::runtime_error("Dazzle centre missed its distance cutoff");
+
+    // At this aperture, dividing by a rounded length loses the last
+    // positive step of the cone response and drops the lamp entirely.
+    halo.glow = {{1, 1}, .025658369f, .25f};
+    const auto grazing = dazzle_sizes(halo, {1, 0, -3, 1});
+    if (!(grazing.glow > .015f && grazing.glow < .016f))
+        throw std::runtime_error("Dazzle dropped a grazing light");
 }
 
 void centre_marker() {
@@ -80,6 +110,6 @@ void centre_marker() {
 } // namespace
 
 int main() {
-    try { registration(); angular_fade(); centre_marker(); }
+    try { lamp_textures(); registration(); angular_fade(); centre_marker(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

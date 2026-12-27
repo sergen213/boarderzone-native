@@ -133,6 +133,15 @@ void image_cases(const fs::path& root) {
         if (std::abs(field.heights[i] - expected[i]) > 0.0001f)
             throw std::runtime_error("Incorrect TGA blend at index " + std::to_string(i));
     }
+    // At the center, 3 * float(1/3) retains a 2^-25 fraction along X
+    // but rounds to 1 along Y. The last column and row isolate those taps.
+    tga(root / "profile.tga", 3, {255, 255, 255, 0, 0, 255, 0, 0, 255});
+    tga(root / "detail.tga", 3, {0, 0, 0, 0, 0, 0, 123, 0, 0});
+    const auto precise = boarder::read_terrain(installation, "images.txt");
+    if (precise.heights[0] != -216.f || precise.heights[3] != 30.f ||
+        precise.heights[4] != 29.4999847412109375f)
+        throw std::runtime_error("Profile coordinate or detail range rounded at the wrong stage");
+
     tga(root / "profile.tga", 2, {60, 126, 0});
     expect_rejected(installation, "images.txt", "truncated");
 }

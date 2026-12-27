@@ -1,4 +1,5 @@
 #pragma once
+#include "menu_data.hpp"
 #include "player_profiles.hpp"
 
 namespace boarder {
@@ -16,6 +17,7 @@ public:
     void equip(const NewPlayer& selection);
     void skip_qualification();
     void save();
+    RaceLoading loading(const MenuStrings& strings, std::string_view action) const;
     QStringList arguments(QString action) const;
 private:
     const Installation& game_;

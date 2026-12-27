@@ -3,6 +3,7 @@
 #include "world_config.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <stdexcept>
 
@@ -63,14 +64,21 @@ namespace {
 constexpr auto detail_file = "data/detail_config.txt";
 
 GameDetail installed_preset(const Installation& game) {
+    // G 100cd870 / EU 100cd7f0 registers Standard before reading Defaults.
+    // HTL 10001950 dispatches every exact match, including repeated names.
     const auto saved = game.files().find("saved_data/defaults.txt");
-    if (saved == game.files().end()) return GameDetail::standard;
-    const auto quality = text(read_settings(saved->second), "default_gfx_quality", "");
-    if (quality == "ID_GRAPHICS_QUALITY_SELECTION_LOW") return GameDetail::low;
-    if (quality == "ID_GRAPHICS_QUALITY_SELECTION_HIGH") return GameDetail::high;
-    if (quality == "ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH") return GameDetail::very_high;
-    if (quality == "ID_GRAPHICS_QUALITY_SELECTION_CUSTOM") return GameDetail::custom;
-    return GameDetail::standard;
+    auto preset = GameDetail::standard;
+    if (saved == game.files().end()) return preset;
+    for (const auto& field : read_settings(saved->second)) {
+        if (field.name != "default_gfx_quality") continue;
+        const auto quality = text(field);
+        if (quality == "ID_GRAPHICS_QUALITY_SELECTION_LOW") preset = GameDetail::low;
+        else if (quality == "ID_GRAPHICS_QUALITY_SELECTION_HIGH") preset = GameDetail::high;
+        else if (quality == "ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH") preset = GameDetail::very_high;
+        else if (quality == "ID_GRAPHICS_QUALITY_SELECTION_CUSTOM") preset = GameDetail::custom;
+        else preset = GameDetail::standard;
+    }
+    return preset;
 }
 
 const char* preset_file(GameDetail preset) {
@@ -80,22 +88,70 @@ const char* preset_file(GameDetail preset) {
     return "data/medium_config.txt";
 }
 
-// G 100cec00/100cef60 compare the strings written by 100cec70/100cefe0.
-// Empty or unrecognized names resolve to 256 Colors and High respectively.
-void load_textures(const Settings& settings, TextureChoice& textures) {
-    if (const auto* entry = find_setting(settings, "texture_resolution")) {
-        const auto name = text(*entry);
-        if (name == "Low") textures.resolution = TextureResolution::very_low;
-        else if (name == "Normal") textures.resolution = TextureResolution::low;
-        else if (name == "Very high") textures.resolution = TextureResolution::high;
-        else textures.resolution = TextureResolution::medium;
-    }
-    if (const auto* entry = find_setting(settings, "texture_type")) {
-        const auto name = text(*entry);
-        if (name == "16 Bit") textures.depth = TextureDepth::high_color;
-        else if (name == "24 Bit") textures.depth = TextureDepth::true_color;
-        else if (name == "Compressed") textures.depth = TextureDepth::compressed;
-        else textures.depth = TextureDepth::indexed;
+// The registered readers extract floats, signed integers and numeric bools
+// separately. Like formatted input, allow a leading plus, but not two signs.
+template<class T>
+T detail_number(const Setting& field) {
+    std::string_view value = field.value;
+    if (value.starts_with('+') && !value.starts_with("+-")) value.remove_prefix(1);
+    const auto* end = value.data() + value.size();
+    T result;
+    const auto parsed = std::from_chars(value.data(), end, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(result))
+        throw std::runtime_error("Invalid graphics detail value: " + field.name);
+    return result;
+}
+
+bool detail_switch(const Setting& field) {
+    const int value = detail_number<int>(field);
+    if (value != 0 && value != 1)
+        throw std::runtime_error("Invalid graphics detail switch: " + field.name);
+    return value != 0;
+}
+
+// G 100cec00/100cef60 (EU 100ceb60/100ceec0): unknown or empty names
+// resolve to 256 Colors and High. An omitted name keeps the previous choice.
+TextureResolution texture_resolution(std::string_view name) {
+    if (name == "Low") return TextureResolution::very_low;
+    if (name == "Normal") return TextureResolution::low;
+    if (name == "Very high") return TextureResolution::high;
+    return TextureResolution::medium;
+}
+
+TextureDepth texture_depth(std::string_view name) {
+    if (name == "16 Bit") return TextureDepth::high_color;
+    if (name == "24 Bit") return TextureDepth::true_color;
+    if (name == "Compressed") return TextureDepth::compressed;
+    return TextureDepth::indexed;
+}
+
+void load_quality(const fs::path& file, CourseQuality& quality) {
+    for (const auto& field : read_settings(file)) {
+        const auto& key = field.name;
+        if (key == "texture_resolution") quality.textures.resolution = texture_resolution(text(field));
+        else if (key == "texture_type") quality.textures.depth = texture_depth(text(field));
+        else if (key == "visibility_cube_width") {
+            quality.visibility_width = detail_number<float>(field);
+            if (quality.visibility_width <= 0) throw std::runtime_error(file.string() + ": invalid " + key);
+        } else if (key == "ground_detail") {
+            const int detail = detail_number<int>(field);
+            if (detail < 1 || detail > 4) throw std::runtime_error(file.string() + ": invalid " + key);
+            quality.ground_detail = unsigned(detail);
+        } else if (key == "amount_of_snowflakes") {
+            quality.snowflake_amount = detail_number<float>(field);
+            if (quality.snowflake_amount < 0) throw std::runtime_error(file.string() + ": invalid " + key);
+        } else if (key == "enable_fog") quality.enable_fog = detail_switch(field);
+        else if (key == "enable_texturing") quality.enable_texturing = detail_switch(field);
+        else if (key == "snowflakes_lit") quality.snowflakes_lit = detail_switch(field);
+        else if (key == "volumetric_shadows") quality.volumetric_shadows = detail_switch(field);
+        else if (key == "player_lit") quality.player_lit = detail_switch(field);
+        else if (key == "player_trail") quality.player_trail = detail_switch(field);
+        else if (key == "player_shadow") quality.player_shadow = detail_switch(field);
+        else if (key == "player_snow_particles") quality.player_snow_particles = detail_switch(field);
+        else if (key == "ai_lit") quality.ai_lit = detail_switch(field);
+        else if (key == "ai_trail") quality.ai_trail = detail_switch(field);
+        else if (key == "ai_shadow") quality.ai_shadow = detail_switch(field);
+        else if (key == "ai_particles") quality.ai_particles = detail_switch(field);
     }
 }
 }
@@ -108,9 +164,10 @@ glm::vec3 object_location_offset(const Installation& game) {
     const auto load = [&](const char* path) {
         const auto file = game.files().find(path);
         if (file == game.files().end()) return;
-        const auto settings = read_settings(file->second);
-        offset.x = number(settings, "object_location_offset_x", offset.x);
-        offset.z = number(settings, "object_location_offset_z", offset.z);
+        for (const auto& field : read_settings(file->second)) {
+            if (field.name == "object_location_offset_x") offset.x = detail_number<float>(field);
+            else if (field.name == "object_location_offset_z") offset.z = detail_number<float>(field);
+        }
     };
     const auto preset = installed_preset(game);
     if (preset != GameDetail::custom) load(preset_file(preset));
@@ -123,36 +180,8 @@ CourseQuality original_course_quality(const Installation& game, const OriginalGr
     // 10001950 replaces only the named keys. Custom skips the second file.
     CourseQuality result;
     result.preset = options.preset == GameDetail::installed ? installed_preset(game) : options.preset;
-    const auto load = [&](const char* path) {
-        const auto settings = read_settings(game.require(path));
-        load_textures(settings, result.textures);
-        result.visibility_width = number(settings, "visibility_cube_width", result.visibility_width);
-        if (result.visibility_width <= 0) throw std::runtime_error(std::string(path) + ": invalid visibility_cube_width");
-        const auto detail = number(settings, "ground_detail", result.ground_detail);
-        if (detail < 1 || detail > 4 || detail != std::trunc(detail))
-            throw std::runtime_error(std::string(path) + ": invalid ground_detail");
-        result.ground_detail = unsigned(detail);
-        result.enable_fog = number(settings, "enable_fog", result.enable_fog) != 0;
-        // G 100ccc84: global +34h is initialized through the setting registry.
-        result.enable_texturing = number(settings, "enable_texturing", result.enable_texturing) != 0;
-        result.snowflake_amount = number(settings, "amount_of_snowflakes", result.snowflake_amount);
-        if (result.snowflake_amount < 0)
-            throw std::runtime_error(std::string(path) + ": invalid amount_of_snowflakes");
-        result.snowflakes_lit = number(settings, "snowflakes_lit", result.snowflakes_lit) != 0;
-        result.player_lit = number(settings, "player_lit", result.player_lit) != 0;
-        // G 100cc87c, 100cca44, 100ccab6 register these independently.
-        result.volumetric_shadows = number(settings, "volumetric_shadows", result.volumetric_shadows) != 0;
-        result.player_trail = number(settings, "player_trail", result.player_trail) != 0;
-        result.player_snow_particles = number(settings, "player_snow_particles", result.player_snow_particles) != 0;
-        // G 100cc927..100cc9f3 initializes all three to true. They
-        // suppress features on an AI_Player, not on a Net_Player.
-        result.ai_lit = number(settings, "ai_lit", result.ai_lit) != 0;
-        result.ai_trail = number(settings, "ai_trail", result.ai_trail) != 0;
-        result.ai_particles = number(settings, "ai_particles", result.ai_particles) != 0;
-        result.player_shadow = number(settings, "player_shadow", result.player_shadow) != 0;
-        result.ai_shadow = number(settings, "ai_shadow", result.ai_shadow) != 0;
-    };
-    if (game.files().contains(detail_file)) load(detail_file);
+    if (const auto file = game.files().find(detail_file); file != game.files().end())
+        load_quality(file->second, result);
     if (result.preset == GameDetail::custom) {
         result.textures.resolution = options.resolution.value_or(result.textures.resolution);
         result.textures.depth = options.depth.value_or(result.textures.depth);
@@ -162,12 +191,16 @@ CourseQuality original_course_quality(const Installation& game, const OriginalGr
         result.volumetric_shadows = options.volumetric_shadows.value_or(result.volumetric_shadows);
         result.snowflakes_lit = options.snowflakes_lit.value_or(result.snowflakes_lit);
     } else {
+        // G 100cd7bf / EU 100cd734 skip a missing installed preset without
+        // touching any detail fields. Explicit native requests still require it.
+        const auto path = preset_file(result.preset);
+        if (options.preset == GameDetail::installed && !game.files().contains(path)) return result;
         // B 4434b0 / E 4434a0 set both texture choices before Load_Settings.
         result.textures.depth = TextureDepth::high_color;
         if (result.preset == GameDetail::low) result.textures.resolution = TextureResolution::very_low;
         else if (result.preset == GameDetail::standard) result.textures.resolution = TextureResolution::low;
         else result.textures.resolution = TextureResolution::medium;
-        load(preset_file(result.preset));
+        load_quality(game.require(path), result);
     }
     return result;
 }

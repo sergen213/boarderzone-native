@@ -65,6 +65,16 @@ void terrain() {
     const auto hit = corner(slope, {18, 4, 16}, side);
     position(hit.position, {18, 1.85f, 16});
     check(hit.color == 0xff00004cu, "Signed sun cosine must wrap -180 to byte 76");
+
+    // A vertical ray stays at X=6.36. Reconstructing world coordinates
+    // mid-search moves it one cell-coordinate ULP up this steep slope.
+    slope.spacing = 3;
+    for (unsigned i = 0; i < slope.heights.size(); ++i)
+        slope.heights[i] = (float(i % slope.columns) - 1) * 30;
+    const ShadowLight vertical{{6.36f, -1000, 9}, {0, -1, 0}, {1, 1, 1}, sunlight, 0};
+    const auto steep = corner(slope, {6.36f, 0, 9}, vertical).position;
+    check(steep.x == 6.36f && steep.y == 3.4500036239624023f && steep.z == 9,
+          "Shadow probe left grid space before reaching the receiver");
 }
 
 void lamps() {

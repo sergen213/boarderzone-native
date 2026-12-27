@@ -80,6 +80,7 @@ class MenuViewer final : public QDialog {
     std::unique_ptr<DetailMenu> detail_;
     int return_focus_ = 0;
     QProcess child_;
+    QImage loading_;
     QPointF title_, subtitle_;
     float title_scale_, subtitle_scale_;
     std::optional<MenuEntrance> entrance_;
@@ -175,17 +176,23 @@ class MenuViewer final : public QDialog {
     const MenuBackdrop* background(const std::string& name) {
         return &backgrounds_.try_emplace(name, game_, name, films_, this).first->second;
     }
-    void launch(QStringList args) {
+    void launch(QStringList args, const RaceLoading& loading) {
         for (const auto& overlay : overlays_) args << "--overlay" << QFile::decodeName(overlay.c_str());
+        loading_ = race_loading_picture(game_, font_, loading);
         sound_.reset();
         music_.reset();
         tick_.stop();
         background_->stop();
         setEnabled(false);
+        update();
         child_.start(QCoreApplication::applicationFilePath(),
                      QStringList{"--game-dir", QFile::decodeName(root_.c_str())} + args);
     }
+    void launch_club(const char* action) {
+        launch(session_->arguments(action), session_->loading(strings_, action));
+    }
     void returned(QString error) {
+        loading_ = {};
         setEnabled(true);
         warning_ = error;
         background_->play(!presentation_.reduce_motion);
@@ -260,22 +267,23 @@ class MenuViewer final : public QDialog {
             session_->skip_qualification();
             club_ = club_page(*session_);
             return show_club();
-        case Action::practice: return launch(session_->arguments("practice"));
-        case Action::qualify_time: return launch(session_->arguments("time"));
-        case Action::qualify_pipe: return launch(session_->arguments("pipe"));
-        case Action::qualify_air: return launch(session_->arguments("air"));
-        case Action::race: return launch(session_->arguments("race"));
-        case Action::compete: return launch(session_->arguments("event"));
+        case Action::practice: return launch_club("practice");
+        case Action::qualify_time: return launch_club("time");
+        case Action::qualify_pipe: return launch_club("pipe");
+        case Action::qualify_air: return launch_club("air");
+        case Action::race: return launch_club("race");
+        case Action::compete: return launch_club("event");
         }
     }
     void club_returned(const QByteArray& output) {
+        loading_ = {};
         setEnabled(true);
         const auto result = finish_club_event(this, game_, session_->discipline(), output);
         session_->refresh();
         const auto& next = result.next_action;
         if (next == "ID_IN_GAME_QUALIFICATION_RACE" || next == "ID_IN_GAME_SKIP_QUALIFICATION")
-            return launch(session_->arguments("race"));
-        if (next == "ID_IN_GAME_NEXT_EXHIBITION") return launch(session_->arguments("event"));
+            return launch_club("race");
+        if (next == "ID_IN_GAME_NEXT_EXHIBITION") return launch_club("event");
         returned({});
         if (next == "ID_QUIT_CHAMPIONSHIP" || next == "ID_QUIT_OEE") return show_players();
         club_ = club_page(*session_);
@@ -398,7 +406,7 @@ class MenuViewer final : public QDialog {
                 selection_.reset();
                 return step(action);
             }
-            if (!profiles_) return launch(selection_->arguments() + live_graphics_arguments());
+            if (!profiles_) return launch(selection_->arguments() + live_graphics_arguments(), selection_->loading());
             if (club_) {
                 session_->equip(selection_->new_player());
                 selection_.reset();
@@ -690,8 +698,9 @@ class MenuViewer final : public QDialog {
         painter.fillRect(rect(), QColor(11, 24, 35));
         painter.setWorldTransform(canvas());
         painter.setClipRect(QRectF(0, 0, 1024, 768));
-        painter.fillRect(QRectF(0, 0, 1024, 768), QColor(46, 76, 96));
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        if (!loading_.isNull()) return painter.drawImage(QPointF(), loading_);
+        painter.fillRect(QRectF(0, 0, 1024, 768), QColor(46, 76, 96));
         background_->draw(painter, frame_);
         if (transition_ == Transition::still && has_panel()) {
             active_panel([&](const auto& panel) {

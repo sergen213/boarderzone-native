@@ -1,4 +1,5 @@
 #include "replay_transform.hpp"
+#include "replay_clock.hpp"
 #include "replay_readout.hpp"
 #include "rider_faces.hpp"
 #include <glm/glm.hpp>
@@ -34,6 +35,57 @@ void check_mirrored_skin() {
                   "Stance change turned an outward skin face into a back face");
         }
     }
+}
+void check_interactive_playback() {
+    using namespace std::chrono_literals;
+    ReplayPlayback clock(3, false, 1);
+    clock.change_speed(false);
+    clock.change_speed(false);
+    check(clock.speed == float(2.f / 3.f * (2.f / 3.f)), "Playback skipped an intermediate slow rate");
+    clock.change_speed(false);
+    clock.change_speed(false);
+    clock.advance(100ms, 10);
+    check(clock.sample == 3 && clock.speed == 0, "Playback reversed without stopping");
+    clock.change_speed(false);
+    clock.change_speed(false);
+    check(clock.speed == -.4444f, "Playback missed the special reverse speed");
+    clock.advance(25ms, 10);
+    const TrackPoint path[] = {{0,0,0}, {1,0,0}, {2,0,0}, {3,0,0}};
+    check(std::abs(position_at(path, clock.sample).x - 1.889f) < 1e-6f,
+          "Rewinding skipped the interpolated display position");
+    clock.advance(50ms, 10);
+    check(clock.sample == 0 && clock.speed == 0, "Rewind wrapped at the beginning");
+    clock.change_speed(true);
+    clock.change_speed(true);
+    check(clock.speed == .4444f, "Rewind left a stale reverse speed at the start");
+
+    ReplayPlayback reverse(1, false, -1);
+    reverse.advance(10ms, 10);
+    check(reverse.sample == 0 && reverse.speed == -1, "Rewind stopped before crossing the start");
+    reverse.advance(10ms, 10);
+    reverse.toggle_pause(10);
+    reverse.advance(10ms, 10);
+    check(reverse.sample == 1 && reverse.speed == 1, "Space did not resume after crossing the start");
+    reverse.toggle_pause(10);
+    reverse.advance(30ms, 10);
+    check(reverse.sample == 1, "Paused playback accumulated skipped ticks");
+
+    ReplayPlayback skipped(10000, false, .1);
+    skipped.advance(30ms, 11000);
+    check(skipped.sample == 10000.298828125, "Skipped frames rounded only the final replay clock");
+    skipped.advance(7ms, 11000);
+    skipped.seek(500);
+    skipped.advance(5ms, 11000);
+    check(skipped.sample == 500.05, "A seek retained a fractional tick from the old position");
+
+    ReplayPlayback fast(1, false, 6);
+    fast.change_speed(true);
+    fast.change_speed(true);
+    fast.advance(20ms, 18);
+    check(fast.speed == 9 && fast.sample == 18 && fast.paused, "Forward threshold or last-frame hold changed");
+    fast.toggle_pause(18);
+    fast.advance(10ms, 18);
+    check(fast.sample == 9, "Restart retained the last playback cursor");
 }
 void check_fractional_clock() {
     Trajectory route;
@@ -119,6 +171,6 @@ void check_placement() {
 }
 } // namespace
 int main() {
-    try { check_placement(); check_fractional_clock(); check_mirrored_skin(); }
+    try { check_placement(); check_fractional_clock(); check_interactive_playback(); check_mirrored_skin(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

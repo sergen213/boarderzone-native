@@ -32,7 +32,7 @@ glm::vec3 receiver(const HeightField& grid, glm::vec3 p, glm::vec3 light) {
     double height = 0;
     for (int remaining = 40; remaining > 0; remaining -= 2) {
         p -= step;
-        height = ride_surface_height(grid, p.x * grid.spacing, p.z * grid.spacing) * scale;
+        height = ride_surface_cell_height(grid, p.x, p.z);
         if (height < p.y) {
             if (p.y - height < .02f) break;
             p += step;
@@ -41,7 +41,9 @@ glm::vec3 receiver(const HeightField& grid, glm::vec3 p, glm::vec3 light) {
     }
     // Even an undone final step supplies the last sampled height.
     p.y = float(height);
-    return p * grid.spacing;
+    // G 100cb924 inverts the stored float reciprocal, not the authored spacing.
+    const double world = 1. / scale;
+    return {float(p.x * world), float(p.y * world), float(p.z * world)};
 }
 
 std::uint32_t pack(glm::vec3 rgb) {

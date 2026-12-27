@@ -302,6 +302,32 @@ const QImage& MenuFont::Glyph::selected_image() const {
     }
     return selected;
 }
+QImage race_loading_picture(const Installation& game, MenuFont& font, const RaceLoading& loading) {
+    const auto course = course_content_directory(loading.course);
+    QImage page(1024, 768, QImage::Format_ARGB32);
+    if (page.isNull()) throw std::runtime_error("Cannot allocate the race loading screen");
+    page.fill(Qt::black);
+    QPainter painter(&page);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    // G 100da3e0 and 100dafe0: files run across each row, even though
+    // the original node array stores columns. Each tile has its own fallback.
+    for (int slot = 0; slot < 12; ++slot) {
+        const auto name = "load" + std::to_string(slot) + ".tga";
+        auto key = course + name;
+        if (!game.files().contains(key)) key = "data/general/loading/" + name;
+        if (!game.files().contains(key)) continue;
+        const auto image = menu_texture(game, key, 1024);
+        const double u = image.width() / 256., v = image.height() / 256.;
+        painter.drawImage(QRectF(256 * (slot % 4), 256 * (slot / 4), 256, 256),
+                          image, QRectF(u, v, 254 * u, 254 * v));
+    }
+    font.include(loading.location);
+    font.include(loading.event);
+    font.draw(painter, {200, 250}, loading.location, 1.2f, 824);
+    font.draw(painter, {200, 300}, loading.event, 1.2f, 824);
+    return page;
+}
+
 void MenuFont::draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available,
                     bool selected) const {
     if (text.empty()) return;

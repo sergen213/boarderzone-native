@@ -54,6 +54,37 @@ MenuStrings menu_strings(const Installation& game) {
     return strings;
 }
 
+RaceLoading race_loading(const MenuStrings& strings, std::string course, std::string_view event_id) {
+    // B 447f90 / EU 447f80 use the authored spelling, including the fixed
+    // Easy component for ramps and pipes. The resource index uses lower case.
+    constexpr std::string_view levels = "data/levels/";
+    if (course_mode(course) == CourseMode::Preview) throw std::runtime_error("Not a race course: " + course);
+    const auto directory = course_content_directory(course);
+    std::string key = "TEXT_ID";
+    for (auto start = levels.size(); start < directory.size();) {
+        const auto end = directory.find('/', start);
+        key += '_';
+        const auto initial = directory[start];
+        key += initial >= 'a' && initial <= 'z' ? char(initial - 'a' + 'A') : initial;
+        key.append(directory, start + 1, end - start - 1);
+        start = end + 1;
+    }
+
+    // The loading localizer returns the empty string for missing entries.
+    const auto phrase = [&](const std::string& id) -> std::string_view {
+        const auto it = strings.find(id);
+        return it == strings.end() ? std::string_view{} : std::string_view(it->second);
+    };
+    const auto caption = [&](const std::string& prefix, const std::string& name) {
+        std::string result(phrase(prefix));
+        result += ' ';
+        result += phrase(name);
+        return result;
+    };
+    return {std::move(course), caption("TEXT_ID_LOADING", key),
+            caption("TEXT_ID_GET_READY_FOR", std::string(event_id))};
+}
+
 MenuPage menu_page(const Installation& game, const MenuStrings& strings, std::string_view id) {
     const auto& file = game.require(std::string(directory) + std::string(id) + ".txt");
     auto input = open_menu(file);
