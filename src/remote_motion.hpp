@@ -1,14 +1,17 @@
 #pragma once
 #include <glm/vec3.hpp>
+#include <optional>
 
 namespace boarder {
-// One continuous run of remote samples. Reset with {} on a rider reset.
 class RemoteMotion {
 public:
-    void receive(unsigned tick, glm::vec3 position);
+    enum class Delivery { ignored, accepted, reset };
+    Delivery receive(unsigned tick, glm::vec3 position, unsigned generation = 0);
     void step();
     bool ready() const { return clock_ >= 0; }
     glm::vec3 position() const { return position_; }
+    // Material sounds use the capped sample estimate; impacts use the filtered velocity.
+    glm::vec3 estimated_velocity() const { return estimate_; }
     glm::vec3 velocity() const { return velocity_; }
     // Newer pose's coefficient on the last step. Can extrapolate beyond either pose.
     float weight() const { return weight_; }
@@ -21,6 +24,6 @@ private:
     Sample older_{}, newer_{};
     glm::vec3 position_{}, estimate_{}, velocity_{};
     float clock_ = -1, weight_ = 1;
-    bool sampled_ = false;
+    std::optional<unsigned> generation_;
 };
 } // namespace boarder

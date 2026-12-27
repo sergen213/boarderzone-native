@@ -148,15 +148,7 @@ RideBasis spin_ride_basis(glm::vec3 axis) {
 }
 
 glm::vec3 spin_ride_vector(glm::vec3 axis, glm::vec3 vector) {
-    const auto spin = spin_ride_basis(axis);
-    glm::vec3 result;
-    for (int row = 0; row < 3; ++row) {
-        const double x = double(spin[3 * row]) * vector.x;
-        const double y = double(spin[3 * row + 1]) * vector.y;
-        const double z = double(spin[3 * row + 2]) * vector.z;
-        result[row] = float(row == 0 ? z + y + x : z + x + y);
-    }
-    return result;
+    return ride_world_vector(spin_ride_basis(axis), vector);
 }
 
 bool allows_direction(const GroundControls& controls) {

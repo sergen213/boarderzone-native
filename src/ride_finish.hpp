@@ -32,7 +32,9 @@ struct RideFinish {
     float clearance = 0, previous_clearance = 0; // +398, +39c, at the body origin
     float support_force = 0, acceleration = 0; // +3a0, +3a4
     bool no_contact = true;
-    glm::vec3 published_velocity{}; // +37c, zero on start and recovery (G 10098170)
+    // G 100980b7 / 10098170 clear both snapshots on start and recovery.
+    glm::vec3 published_velocity{}; // +37c
+    glm::vec3 published_angular_velocity{}; // +388, before the next tick's momentum cap takes effect
 };
 
 // G 1009b44e–1009baee, after any scenery separation. Pass the last integrated

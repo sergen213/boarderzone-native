@@ -1,13 +1,13 @@
 #include "ride_device.hpp"
 #include "installation.hpp"
-#include "save_data.hpp"
 #include <QSettings>
 #include <SDL3/SDL_mouse.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
-#include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 
 namespace boarder {
@@ -16,10 +16,10 @@ constexpr auto device_names = std::to_array({"Keyboard", "Joystick", "Mouse"});
 constexpr auto preference = "BZ_CONTROL_DEVICE";
 constexpr auto device_key = "controls/device";
 
-ControlDevice device_named(std::string_view name) {
+std::optional<ControlDevice> device_named(std::string_view name) {
     for (unsigned i = 0; i < device_names.size(); ++i)
         if (device_names[i] == name) return static_cast<ControlDevice>(i);
-    throw std::runtime_error("Expected Keyboard, Joystick or Mouse for the control device, got: " + std::string(name));
+    return {};
 }
 
 // DI 10002790 accumulates signed counts; 10001190 clamps and writes back
@@ -33,7 +33,10 @@ void move_axis(std::uint16_t& counter, float& fraction, float motion) {
 } // namespace
 
 ControlDevice selected_control_device(const Installation& game) {
-    if (const auto* value = std::getenv(preference)) return device_named(value);
+    if (const auto* value = std::getenv(preference)) {
+        if (const auto device = device_named(value)) return *device;
+        throw std::runtime_error("Expected Keyboard, Joystick or Mouse for the control device, got: " + std::string(value));
+    }
     if (const auto* joystick = std::getenv("BZ_JOYSTICK"))
         return std::string_view(joystick) == "1" ? ControlDevice::joystick : ControlDevice::keyboard;
     // US 44a62d/44d414 and EU 44a61d/44d404 read and write the chosen
@@ -44,14 +47,20 @@ ControlDevice selected_control_device(const Installation& game) {
         std::cerr << "Cannot read " << settings.fileName().toStdString() << "; using installed controls.\n";
     } else if (saved.isValid()) {
         const auto name = saved.toString().toStdString();
-        const auto device = std::ranges::find(device_names, name);
-        if (device != device_names.end()) return static_cast<ControlDevice>(device - device_names.begin());
+        if (const auto device = device_named(name)) return *device;
         std::cerr << "Invalid " << device_key << " in " << settings.fileName().toStdString()
                   << "; using installed controls.\n";
     }
     const auto file = game.files().find("saved_data/control_config.txt");
     if (file == game.files().end()) return ControlDevice::keyboard;
-    return device_named(inspect_save_data(file->second).at("device").get_ref<const std::string&>());
+    // Startup reads a single word (US 44a767). Unlike --inspect, it
+    // doesn't validate the rest of the file. An unknown initial name
+    // leaves the active device unset, selecting Keyboard (447f6a / 447f5a).
+    std::ifstream input(file->second);
+    std::string name;
+    input.width(sizeof("Joystick")); // One past the longest name, to reject longer prefixes.
+    input >> name;
+    return device_named(name).value_or(ControlDevice::keyboard);
 }
 
 void select_control_device(ControlDevice device) {

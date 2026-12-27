@@ -4,7 +4,6 @@
 #include "ride_legs.hpp"
 #include "ride_objects.hpp"
 #include <array>
-#include <optional>
 
 namespace boarder {
 class PoseSampler;
@@ -20,6 +19,7 @@ public:
     void observe(unsigned lane, const RecoveryView& view);
     bool ready() const { return motion_.ready(); }
     const RideBody& body() const { return body_; }
+    glm::vec3 estimated_velocity() const { return motion_.estimated_velocity(); }
     glm::vec3 velocity() const { return motion_.velocity(); }
     bool airborne() const { return airborne_; }
     BoardFrame board(unsigned lane) const;
@@ -38,7 +38,6 @@ private:
     glm::vec3 board_offset_{};
     bool reversed_ = false;
     bool airborne_ = false;
-    std::optional<unsigned> generation_;
     unsigned resets_ = 0;
 };
 } // namespace boarder

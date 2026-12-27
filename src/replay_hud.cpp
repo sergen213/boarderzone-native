@@ -524,7 +524,9 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
             }
         }
     }
-    speed(canvas, live_speed_kmh(frame.velocity));
+    // G 10045526..10045530: the motion interface returns the last published
+    // velocity, not launch momentum or a rider impact since the physics step.
+    speed(canvas, live_speed_kmh(ride.published_velocity()));
     const auto trick = hud_tricks(ride.trick_caption());
     if (!trick.caption.empty())
         label(canvas, trick.caption, trick.x, trick.y - layout_.baseline, Align::left, canvas.x - 72, 1,

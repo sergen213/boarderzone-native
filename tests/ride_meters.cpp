@@ -1,4 +1,6 @@
 #include "ride_meters.hpp"
+#include "replay_readout.hpp"
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -6,6 +8,17 @@ namespace {
 using namespace boarder;
 
 void check(bool ok, const char* message) { if (!ok) throw std::logic_error(message); }
+
+void speedometer() {
+    // The stored conversion factor is slightly below 3.6. Truncation
+    // happens before any float store of the product, even at exactly 15 m/s.
+    check(std::floor(live_speed_kmh({0, -15, 0})) == 53,
+          "vertical speed must truncate the unrounded km/h product");
+    // The squared length rounds up to the next float above 225. Taking
+    // the square root directly from the wider sum would still show 053.
+    check(std::floor(live_speed_kmh({12, 3, -8.485282f})) == 54,
+          "round the squared velocity before the speedometer square root");
+}
 
 void load_strips() {
     const auto idle = ride_meter_offsets(0, -0.f, 0);
@@ -25,6 +38,11 @@ void load_strips() {
     const auto first_tick = ride_meter_offsets(0, .01f, -.01f);
     check(!first_tick.jump && first_tick.spin_left == .995f && first_tick.flip_up == .995f,
           "small axis loads are visible before jump charge; no display dead zone");
+
+    const auto underflow = ride_meter_offsets(0x1p-149f, -0x1p-149f, -0x1p-148f);
+    check(underflow.jump == 1 && underflow.spin_left == 1 && underflow.flip_up == 1 &&
+              !underflow.spin_right && !underflow.flip_down,
+          "test visibility before storing half-load, but choose direction after the store");
 }
 
 void placement() {
@@ -37,6 +55,7 @@ void placement() {
 } // namespace
 
 int main() try {
+    speedometer();
     load_strips();
     placement();
     return 0;

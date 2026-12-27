@@ -30,17 +30,6 @@ vec3 column(const RideBasis& basis, int i) {
     return {basis[i], basis[i + 3], basis[i + 6]};
 }
 
-vec3 transform(const RideBasis& basis, vec3 v) {
-    vec3 result;
-    for (int row = 0; row < 3; ++row) {
-        const double x = double(basis[row * 3]) * v.x;
-        const double y = double(basis[row * 3 + 1]) * v.y;
-        const double z = double(basis[row * 3 + 2]) * v.z;
-        result[row] = float(row == 0 ? z + y + x : z + x + y);
-    }
-    return result;
-}
-
 // G 1009c0a0: rotate the old forward vector through the change in board
 // direction. The angle is asin(|cross|), not the angle from a dot product.
 vec3 corrected_forward(vec3 forward, vec3 original, vec3 corrected) {
@@ -114,7 +103,7 @@ void reconstruct_motion(RideBody& body, RideVelocity& velocity, const RideBody& 
     const auto spin = multiply_ride_basis(change, body.rotation, true);
     velocity.angular = {spin[7], spin[2], spin[3]};
     const auto world_inertia = multiply_ride_basis(multiply_ride_basis(body.rotation, inputs.inertia), body.rotation, true);
-    body.angular_momentum = transform(world_inertia, velocity.angular);
+    body.angular_momentum = ride_world_vector(world_inertia, velocity.angular);
 }
 
 // G 1009acbb–1009aff6. Rate only the initial momentum change; the body

@@ -21,17 +21,27 @@ glm::vec3 estimate_velocity(glm::vec3 displacement, unsigned ticks) {
 }
 } // namespace
 
-void RemoteMotion::receive(unsigned tick, glm::vec3 position) {
-    // G 10083210 rejects older samples. Also ignore repeats: no elapsed time.
-    if (sampled_) {
-        if (tick <= newer_.tick) return;
+RemoteMotion::Delivery RemoteMotion::receive(unsigned tick, glm::vec3 position, unsigned generation) {
+    // G 10083227 rejects older ticks before copying any pose or checking
+    // the recovery counter. Native peers also ignore zero-interval repeats.
+    generation &= 3;
+    if (generation_) {
+        if (tick <= newer_.tick) return Delivery::ignored;
+        // G 10083359 -> 10082be0: keep the delivered pose, but neither
+        // timestamp counts towards the next pair. Both velocities reset.
+        if (*generation_ != generation) {
+            *this = {};
+            position_ = position;
+            return Delivery::reset;
+        }
         older_ = newer_;
         if (!ready()) clock_ = float(older_.tick);
         estimate_ = estimate_velocity(position - older_.position, tick - older_.tick);
     }
     newer_ = {tick, position};
     position_ = position;
-    sampled_ = true;
+    generation_ = generation;
+    return Delivery::accepted;
 }
 
 void RemoteMotion::step() {

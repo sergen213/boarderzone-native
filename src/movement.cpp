@@ -99,11 +99,17 @@ RideBasis multiply_ride_basis(const RideBasis& left, const RideBasis& right, boo
 glm::vec3 angular_velocity(const RideBody& body) {
     const auto local = multiply_ride_basis(body.rotation, body.inverse_inertia);
     const auto world = multiply_ride_basis(local, body.rotation, true);
-    const auto momentum = body.angular_momentum;
+    return ride_world_vector(world, body.angular_momentum);
+}
+
+glm::vec3 ride_world_vector(const RideBasis& rotation, glm::vec3 vector) {
+    // HTL 100058f0 sums Z+Y first for X, but Z+X for the other rows.
     glm::vec3 result;
     for (int row = 0; row < 3; ++row) {
-        const auto term = [&](int k) { return double(world[3 * row + k]) * momentum[k]; };
-        result[row] = float(row == 0 ? term(2) + term(1) + term(0) : term(2) + term(0) + term(1));
+        const double x = double(rotation[row * 3]) * vector.x;
+        const double y = double(rotation[row * 3 + 1]) * vector.y;
+        const double z = double(rotation[row * 3 + 2]) * vector.z;
+        result[row] = float(row == 0 ? z + y + x : z + x + y);
     }
     return result;
 }

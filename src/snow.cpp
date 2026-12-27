@@ -42,7 +42,7 @@ namespace {
 glm::vec3 snow_light(const CourseScene& scene, glm::vec3 position, glm::vec3 lighting) {
     for (const auto id : scene.lamp_grid.at(position.x, position.z)) {
         const auto& lamp = scene.lamps[id];
-        lighting += flake_illumination(lamp.light.position - position, lamp.light.color,
+        lighting += flake_illumination(lamp.light.position, position, lamp.light.color,
                                        lamp.intensity, lamp.light.range);
     }
     return glm::clamp(lighting, 0.f, 1.f);

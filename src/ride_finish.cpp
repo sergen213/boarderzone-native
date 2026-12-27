@@ -15,7 +15,8 @@ float magnitude(glm::vec3 v) {
 }
 
 void move_jump(RideBody& body, RideVelocity& velocity, glm::vec3& previous_position,
-               const RideFinishTuning& tuning, RideJump jump, glm::vec3 smoothed_acceleration) {
+               const RideFinishTuning& tuning, RideJump jump, glm::vec3 smoothed_acceleration,
+               const RideEvent& event) {
     const auto& rotation = body.rotation;
     const glm::vec3 down(rotation[1], rotation[4], rotation[7]);
     // G 1009b49e: displace BOTH poses every move tick, even without an
@@ -26,7 +27,9 @@ void move_jump(RideBody& body, RideVelocity& velocity, glm::vec3& previous_posit
     body.position.y += shift.y;
     body.position.z += shift.z;
     previous_position += shift;
-    if (jump.pulse <= 0) return;
+    // G 1009b595: only an ordered, strictly positive pulse transfers
+    // momentum and starts a judged jump. Lift alone does neither.
+    if (!(jump.pulse > 0)) return;
 
     // G 1009770d / 100d2f00 maps projected acceleration 0..8 to 1..0.2.
     const JumpContact load{down, smoothed_acceleration, -.1f, .2f, 1.f, 1.f};
@@ -43,6 +46,13 @@ void move_jump(RideBody& body, RideVelocity& velocity, glm::vec3& previous_posit
         velocity.angular = angular_velocity(body);
     }
     limit_ride_angular_momentum(body, tuning.mass);
+
+    // G 1009b825..9f: the judge sees post-impulse travel and the basis
+    // before orthogonalization. The pipe forecast also runs without a judge.
+    const auto launch = event.pipe ? event.pipe->takeoff(body.position) : PipeLaunch{};
+    if (event.tricks)
+        event.tricks->takeoff(launch.side, event.reversed, rotation, jump.flip,
+                              forward_projection(rotation, velocity.linear), launch.normal);
 }
 } // namespace
 
@@ -61,17 +71,8 @@ RideFinishTuning read_ride_finish_tuning(const RiderConfig& config) {
 void finish_ride(RideBody& body, RideVelocity& velocity, glm::vec3& previous_position, RideFinish& state,
                  const HeightField& terrain, const BoardContact& contact, const RideFinishTuning& tuning,
                  RideJump jump, RideEvent event) {
-    if (jump.moving) {
-        move_jump(body, velocity, previous_position, tuning, jump, state.smoothed_acceleration);
-        // G 1009b825..9f: only the transfer tick starts a judged jump, not
-        // natural loss of contact. The basis has not yet been orthogonalized.
-        if (jump.pulse > 0) {
-            const auto launch = event.pipe ? event.pipe->takeoff(body.position) : PipeLaunch{};
-            if (event.tricks)
-                event.tricks->takeoff(launch.side, event.reversed, body.rotation, jump.flip,
-                                      forward_projection(body.rotation, velocity.linear), launch.normal);
-        }
-    }
+    if (jump.moving)
+        move_jump(body, velocity, previous_position, tuning, jump, state.smoothed_acceleration, event);
     finalize_ride_rotation(body.rotation);
 
     // G 1009b91b: the projected load uses normalized down, rounding the
@@ -84,6 +85,9 @@ void finish_ride(RideBody& body, RideVelocity& velocity, glm::vec3& previous_pos
     state.smoothed_acceleration = glm::vec3(glm::dvec3(state.smoothed_acceleration) * double(keep) +
                                            glm::dvec3(a) * double(1.f - keep));
 
+    // G 1009b99d: 10084f90 exposes this sample, not a reconstruction
+    // from capped angular momentum and the now orthogonal basis.
+    state.published_angular_velocity = velocity.angular;
     state.previous_clearance = state.clearance;
     state.clearance = float(ride_surface_height(terrain, body.position.x, body.position.z) - body.position.y);
     state.speed = magnitude(velocity.linear);
@@ -92,6 +96,6 @@ void finish_ride(RideBody& body, RideVelocity& velocity, glm::vec3& previous_pos
     state.published_velocity = velocity.linear;
     state.no_contact = contact.no_contact;
     if (event.pipe) event.pipe->save_motion(velocity);
-    if (event.tricks) event.tricks->air(state.clearance, body.rotation, event.grabbing, velocity.angular);
+    if (event.tricks) event.tricks->air(state.clearance, body.rotation, event.grabbing, state.published_angular_velocity);
 }
 } // namespace boarder

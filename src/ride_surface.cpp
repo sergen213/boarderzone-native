@@ -20,7 +20,7 @@ struct ContactAxis {
 // G 100ca9f0 (height + gradient) and 100ca690 (gradient only).
 // The register-held fourth coefficient is not stored to binary32.
 template<bool NormalOnly>
-ContactAxis contact_axis(float position, unsigned count, bool horizontal) {
+ContactAxis contact_axis(float position, unsigned count) {
     if (!std::isfinite(position)) throw std::runtime_error("Non-finite collision coordinate");
     // Off-map launch points still contribute their fractional weights.
     // Beyond 2^24 a float has no fraction and all taps are outside the map.
@@ -40,7 +40,9 @@ ContactAxis contact_axis(float position, unsigned count, bool horizontal) {
     axis.value = {float(sixth - t * .5 + rounded * .5 - last),
                   float(2.f / 3 - rounded + cubic),
                   float((rounded + t) * .5 + sixth - cubic), last};
-    const double half = .5 * (NormalOnly || !horizontal ? square : rounded);
+    // G 100caadc and 100cac1f reload t² for both slope axes. The
+    // normal-only path halves the live square at 100ca786 and 100ca990.
+    const double half = .5 * (NormalOnly ? square : rounded);
     const double middle = 1.5 * rounded;
     axis.slope = {float(t - .5 - half), float(middle - 2 * t), float(t + .5 - middle), half};
     return axis;
@@ -57,8 +59,8 @@ auto collision_surface(const HeightField& grid, float x, float z) {
     constexpr bool NormalOnly = Query == CollisionQuery::normal;
     constexpr bool HeightOnly = Query == CollisionQuery::height;
     const float reciprocal = 1.f / grid.spacing;
-    const auto across = contact_axis<NormalOnly>(x * reciprocal, grid.columns, true);
-    const auto downhill = contact_axis<NormalOnly>(z * reciprocal, grid.rows, false);
+    const auto across = contact_axis<NormalOnly>(x * reciprocal, grid.columns);
+    const auto downhill = contact_axis<NormalOnly>(z * reciprocal, grid.rows);
     std::array<float, 4> values, slopes;
     for (unsigned i = 0; i < 4; ++i) {
         const auto row = downhill.index[i] * grid.columns;
@@ -106,10 +108,11 @@ unsigned material_index(double position, float reciprocal, unsigned samples) {
     // G 1009bd30: multiply a float world coordinate by the stored reciprocal
     // extent, then the integer sample count. Round to float before FISTP.
     // Assume nearest-even, without changing or relying on the host's integer rounding mode.
-    if (position <= 0) return 0;
-    const double scaled = double(float(position)) * reciprocal * samples;
-    if (scaled >= samples - 1) return samples - 1;
-    const auto value = float(scaled);
+    const float value = float(double(float(position)) * reciprocal * samples);
+    // A masked 32-bit FISTP overflow produces INT_MIN. The signed lower
+    // clamp at 1009bd4d / 1009bd72 then selects the first sample.
+    if (!(value > 0 && value < 0x1p31f)) return 0;
+    if (value >= samples - 1) return samples - 1;
     const auto lower = unsigned(value);
     const float fraction = value - lower;
     return lower + (fraction > 0.5f || (fraction == 0.5f && (lower & 1)));

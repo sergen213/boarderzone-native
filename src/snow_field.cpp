@@ -8,6 +8,14 @@
 #include <stdexcept>
 
 namespace boarder {
+namespace {
+// HTL 100054a0 and the inline light test at G 1000c770 keep the
+// coordinate differences and the Z, Y, X sum unrounded until comparison.
+double squared_length(glm::dvec3 delta) {
+    return delta.z * delta.z + delta.y * delta.y + delta.x * delta.x;
+}
+} // namespace
+
 unsigned snowfall_count(float authored, float detail, int percent) {
     constexpr unsigned limit = 16384; // Native particle budget, also enforced by Studio.
     if (!(authored >= 0 && authored <= limit) || std::trunc(authored) != authored)
@@ -18,11 +26,12 @@ unsigned snowfall_count(float authored, float detail, int percent) {
     return unsigned(std::min(count, double(limit)));
 }
 
-glm::vec3 flake_illumination(glm::vec3 offset, glm::vec3 color, float intensity, float radius) {
-    // G 1000c770: no surface normal, even at the source itself.
-    const float squared = glm::dot(offset, offset);
-    if (squared > radius * radius) return glm::vec3(0);
-    return glm::clamp(color * (intensity / std::max(squared, .001f)), 0.f, 1.f);
+glm::vec3 flake_illumination(glm::vec3 light, glm::vec3 position, glm::vec3 color, float intensity, float radius) {
+    const double squared = squared_length(glm::dvec3(light) - glm::dvec3(position));
+    if (squared > double(radius) * radius) return glm::vec3(0);
+    // G 1000c7ca: store the scaled channels, not the inverse-square gain.
+    const double gain = intensity / std::max(squared, double(.001f));
+    return glm::clamp(glm::vec3(glm::dvec3(color) * gain), 0.f, 1.f);
 }
 
 SnowField::SnowField(const HeightField& terrain, glm::vec3 size, float speed, unsigned count)
@@ -39,7 +48,9 @@ glm::vec3 SnowField::random_fractions() {
 }
 
 glm::vec3 SnowField::target(glm::vec3 eye, glm::vec3 forward) const {
-    return eye + forward * size_ * glm::vec3(.5f, .33f, .5f);
+    // G 10041b85: the first store follows both multiplies and the eye offset.
+    const auto extent = glm::dvec3(forward) * glm::dvec3(size_);
+    return glm::vec3(glm::dvec3(eye) + extent * glm::dvec3(.5, .33f, .5));
 }
 
 float SnowField::surface(glm::vec3 position) const {
@@ -66,16 +77,19 @@ void SnowField::paint(glm::vec3 eye, glm::vec3 forward, double tick) {
     }
     // G 10140569, 10041ac1: accepted cycles since Paint, not wall time.
     const double fall = (tick - last_tick_) * speed_;
+    const float displacement = float(fall);
     last_tick_ = tick;
     const double total = accumulated_ + (std::abs(fall) <= 1 ? std::abs(fall) : 0);
     bool maintain = total > 1;
     accumulated_ = maintain ? 0.f : float(total);
     const auto next = target(eye, forward);
-    const auto delta = glm::abs(next - center_);
-    // HTL 100054a0 returns a squared norm, not a length.
-    const bool moved = glm::dot(delta, delta) > 16;
-    const bool redraw = moved && (delta.x > size_.x || delta.z > size_.z ||
-                                  delta.y > size_.y || delta.y > size_.y - float(fall));
+    const auto delta = glm::abs(glm::dvec3(next) - glm::dvec3(center_));
+    const bool moved = squared_length(delta) > 16;
+    // G 10041c08: only Y and Z spill before the box tests. The vertical
+    // allowance subtracts the stored fall but is not itself stored.
+    const float shift_y = float(delta.y);
+    const bool redraw = moved && (delta.x > size_.x || float(delta.z) > size_.z ||
+                                  shift_y > size_.y || shift_y > double(size_.y) - displacement);
     if (initial) {
         // Skip terrain sampling for the origin fill when the first camera
         // will immediately replace it, but consume the exact same draws.
@@ -88,8 +102,8 @@ void SnowField::paint(glm::vec3 eye, glm::vec3 forward, double tick) {
         maintain = true;
         if (redraw) fill();
     }
-    if (fall != 0)
-        for (auto& flake : particles_) flake.position.y += float(fall);
+    if (displacement != 0)
+        for (auto& flake : particles_) flake.position.y += displacement;
     if (maintain) recycle();
 }
 

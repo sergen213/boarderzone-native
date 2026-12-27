@@ -15,10 +15,17 @@ void detail() {
     require(snowfall_count(256, .5f, 0) == 128 && snowfall_count(256, .5f, 150) == 384,
             "Explicit density compounded the installed quality");
     require(snowfall_count(0, 1, 200) == 0 && snowfall_count(10000, 1, 200) == 16384, "Density limits");
+    require(snowfall_count(10, 1.25f, 0) == 12 && snowfall_count(10, 1.25f, 50) == 5,
+            "Installed file multiplier clamped or applied to the override");
     const vec3 color(.5f, .25f, 1);
-    require(flake_illumination({3, 0, 4}, color, 12.5f, 5) == color * .5f, "Intensity or inclusive radius lost");
-    require(flake_illumination({3, 0, 4}, color, 12.5f, 4.99f) == vec3(0), "Outside lamp radius");
-    require(flake_illumination(vec3(0), color, 1, 10) == vec3(1), "Source coincidence must saturate");
+    require(flake_illumination({3, 0, 4}, vec3(0), color, 12.5f, 5) == color * .5f, "Intensity or inclusive radius lost");
+    require(flake_illumination({4, 0, 0}, {-0x1p-23f, 0, 0}, color, 1, 4) == vec3(0),
+            "Light displacement rounded back onto the radius");
+    require(flake_illumination(vec3(1), vec3(0), vec3(5.f / 16), 1, 2) == vec3(5.f / 48),
+            "Light gain rounded before tinting");
+    require(flake_illumination(vec3(0), vec3(0), color, 1, 10) == vec3(1), "Source coincidence must saturate");
+    require(flake_illumination(vec3(0), vec3(0), color, .0005f, 10) == color * .5f,
+            "Coincident weak lamp ignored the squared-distance floor");
 }
 
 void motion() {
@@ -43,10 +50,43 @@ void motion() {
     field.paint(eye + forward * 5.f, forward, 0);
     require(field.particles()[0].position == first + forward * 32.f, "Wrapped flake also collided with ground");
     field.paint(eye + vec3(0, 16, 5), forward, 0);
+    // All 257 are now above the box. The next 256 draws go backwards
+    // through the first batch; the last draw belongs to the tail batch.
+    SnowField sequence(flat, box, 0, 514);
+    sequence.paint(eye, forward, 0);
+    const auto replacement = [&](unsigned draw) {
+        const auto seed = sequence.particles()[draw].position;
+        return vec3(seed.x, 4 - .5f * seed.y, seed.z + 5);
+    };
     const auto replaced = field.particles()[256].position;
-    require(replaced.y >= 0 && replaced.y <= 8, "Tail batch did not use the terrain as its vertical limit");
+    require(field.particles()[255].position == replacement(257) && field.particles()[0].position == replacement(512)
+            && replaced == replacement(513), "Batch order or terrain-limited height changed");
     field.paint(eye + vec3(0, 16, 5), forward, 0);
     require(field.particles()[256].position == replaced, "Paused paint spent RNG");
+}
+
+void recenter() {
+    const HeightField flat{4, 4, 1, std::vector<float>(16, 0)};
+    const vec3 box(32, 16, 32), forward(0, 0, 1), eye(0, 0, -16);
+    SnowField edge(flat, box, 0, 1);
+    edge.paint(eye + vec3(4, 0, 1.f / 1024), forward, 0);
+    require(edge.particles()[0].position.y == -8, "Squared movement rounded down to the four-unit threshold");
+
+    SnowField vertical(flat, {32, 50, 32}, 0, 1);
+    vertical.paint({0, -12.5f, 0}, {0, 1, 0}, 0);
+    require(vertical.particles()[0].position.y == -21, "Vertical look-ahead rounded before adding the eye");
+
+    SnowField jump(flat, box, 0, 1), direct(flat, box, 0, 1);
+    jump.paint(eye + vec3(6 - 0x1p-21f, 0, 0), forward, 0);
+    jump.paint(eye + vec3(38, 0, 0), forward, 0);
+    direct.paint(eye + vec3(38, 0, 0), forward, 0);
+    require(jump.particles()[0].position == direct.particles()[0].position,
+            "Horizontal shift just over one box wrapped instead of refilling");
+
+    SnowField falling(flat, box, 0x1p-22f, 1);
+    falling.paint(eye, forward, 0);
+    falling.paint(eye + vec3(0, 16, 0), forward, 1);
+    require(falling.particles()[0].position.y == 8, "Tiny fall lost from vertical refill threshold");
 }
 
 void seek() {
@@ -62,6 +102,6 @@ void seek() {
 } // namespace
 
 int main() {
-    try { detail(); motion(); seek(); }
+    try { detail(); motion(); recenter(); seek(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

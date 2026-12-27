@@ -8,7 +8,7 @@ namespace boarder {
 // Detail files store a float multiplier; the native percentage, when set,
 // replaces it. Neither changes the course's authored count.
 unsigned snowfall_count(float authored, float detail, int percent);
-glm::vec3 flake_illumination(glm::vec3 offset, glm::vec3 color, float intensity, float radius);
+glm::vec3 flake_illumination(glm::vec3 light, glm::vec3 position, glm::vec3 color, float intensity, float radius);
 
 struct SnowParticle {
     glm::vec3 position;

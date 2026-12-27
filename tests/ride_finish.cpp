@@ -1,7 +1,9 @@
 #include "ride_finish.hpp"
+#include "trick_tracker.hpp"
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -25,8 +27,8 @@ struct Step {
     BoardContact contact{};
     RideFinish state{};
 
-    void finish(RideJump jump) {
-        finish_ride(body, velocity, previous, state, terrain, contact, tuning, jump);
+    void finish(RideJump jump, RideEvent event = {}) {
+        finish_ride(body, velocity, previous, state, terrain, contact, tuning, jump, event);
     }
 };
 
@@ -62,6 +64,23 @@ void tap() {
     check(close(s.state.acceleration, 3.5f) && close(s.state.smoothed_acceleration.y, -.07f), "missing impulse feedback");
 }
 
+void transfer_gate() {
+    Step s;
+    TrickTracker judge;
+    const RideEvent event{nullptr, &judge};
+    s.finish({false, 1, 1, 1}, event);
+    for (float pulse : {0.f, -1.f, std::numeric_limits<float>::quiet_NaN()})
+        s.finish({true, pulse, 1, 1}, event);
+    check(close(s.body.position.y, -1.225f) && close(s.previous.y, -1.1f), "lift must precede the pulse test");
+    check(s.body.momentum == glm::vec3(0, 0, 100) && s.body.angular_momentum == glm::vec3(0) &&
+          judge.hits().empty(), "nonpositive or unordered pulse transferred momentum or started a trick");
+
+    s.finish({true, .7f, 0, 0}, event);
+    const auto hits = judge.hits();
+    check(hits.size() == 1 && hits.front().samples == 2 && close(hits.front().height, 1.3f),
+          "the transfer tick must count as the first air sample after lift");
+}
+
 void spin_and_flip() {
     Step s;
     s.body.rotation = {0, -1, 0, 1, 0, 0, 0, 0, 1};
@@ -73,12 +92,20 @@ void spin_and_flip() {
     const auto momentum = s.body.angular_momentum;
     check(close(std::hypot(momentum.x, momentum.y), 100) && close(momentum.x / momentum.y, -.2f),
           "angular momentum must be capped after both impulses");
+    s.velocity.angular = angular_velocity(s.body);
+    check(s.state.published_angular_velocity == glm::vec3(-25, 125, 0),
+          "recomputing capped velocity changed the published launch spin");
+    s.finish({});
+    check(s.state.published_angular_velocity == s.velocity.angular &&
+          close(std::hypot(s.velocity.angular.x, s.velocity.angular.y), 100),
+          "ordinary ticks must replace the published spin");
 }
 } // namespace
 
 int main() try {
     no_jump();
     tap();
+    transfer_gate();
     spin_and_flip();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

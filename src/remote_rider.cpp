@@ -7,20 +7,14 @@
 namespace boarder {
 void RemoteRider::receive(unsigned tick, glm::vec3 origin, const RideBasis& rotation, const ReplayAnimation& animation,
                           unsigned generation, bool airborne, PoseSampler& sampler) {
+    const auto delivery = motion_.receive(tick, origin, generation);
+    if (delivery == RemoteMotion::Delivery::ignored) return;
+    if (delivery == RemoteMotion::Delivery::reset) {
+        observers_ = {};
+        ++resets_;
+    }
     // G 10083070 reads +68 from the last received sample, not a blend.
     airborne_ = airborne;
-    // G 10122119 sends the low two bits of the reset counter. G 10083359
-    // discards BOTH timestamps, including the first sample after a warp.
-    generation &= 3;
-    if (generation_ && *generation_ != generation) {
-        motion_ = {};
-        observers_ = {};
-        generation_.reset();
-        ++resets_;
-    } else {
-        generation_ = generation;
-        motion_.receive(tick, origin);
-    }
     older_ = newer_;
     newer_ = remote_rotation_sample(rotation);
     body_.position = origin;

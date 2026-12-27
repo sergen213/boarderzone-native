@@ -26,14 +26,17 @@ std::uint32_t cell_pattern(int column, int row) {
 
 void SnowDrift::load(const CourseSource& source) {
     const auto mesh = read_settings(source.game.require("data/snow_effect/particles/snow_dust_mesh_config.txt"));
-    if (!number(mesh, "thingie_enabled")) return;
-    // G 10074be2 / 10074ca2: use the dust mesh's budget and sprite. The
-    // wind-driven placement below is independent of the board emitter.
-    const auto limit = number(mesh, "max_items");
+    // G 10074bb0 registers the shared particle mesh, not a wind simulation.
+    // Its base enables it by default; 10074bff and 10074d48 supply the
+    // budget and pixel format when a configuration omits those keys.
+    if (!number(mesh, "thingie_enabled", 1)) return;
+    const auto limit = number(mesh, "max_items", 400);
     if (!(limit >= 1 && limit <= 16384 && std::floor(limit) == limit))
         throw std::runtime_error("Invalid snow dust limit");
     prepare_quads(vertices_, indices_, std::min(diameter * diameter, unsigned(limit)));
-    drift_.material.baseTexture = source.textures.texture(text(mesh, "texture_file"), text(mesh, "texture_format", ""));
+    // G 10070345 skips the texture lookup for an untextured mesh.
+    const auto texture = text(mesh, "texture_file", "");
+    if (!texture.empty()) drift_.material.baseTexture = source.textures.texture(texture, text(mesh, "texture_format", "4444"));
     drift_.material.blend = render::BlendMode::AlphaBlend;
     drift_.material.depthWrite = false;
     drift_.material.cull = render::CullMode::None;

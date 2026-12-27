@@ -58,6 +58,7 @@ struct RideVelocity {
 };
 
 glm::vec3 angular_velocity(const RideBody& body);
+glm::vec3 ride_world_vector(const RideBasis& rotation, glm::vec3 vector);
 glm::vec3 ride_local_vector(const RideBasis& rotation, glm::vec3 vector);
 // G 10016030: world-space impulse at a body-local offset.
 void apply_ride_impulse(RideBody& body, RideVelocity& velocity, glm::vec3 impulse, glm::vec3 local_offset);

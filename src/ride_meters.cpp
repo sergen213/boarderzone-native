@@ -3,6 +3,7 @@
 #include "world_config.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -13,13 +14,21 @@ RideMeterOffsets ride_meter_offsets(float jump, float spin, float flip) {
     // Both editions G 100455fd..100457fb. The player getters at 100850d0,
     // 10085150 and 10085160 expose load (+00), flip (+68), then spin (+64).
     // Neither pending impulse nor elapsed time fades a released load here.
+    // Visibility uses the unrounded half-load. Direction uses the stored
+    // float (100456a8, 1004577f), so even a half-load rounded to -0 is
+    // visible on the positive strip. Unordered comparisons hide the strip.
+    const auto axis = [](float load, float& negative, float& positive) {
+        if (std::abs(load) > 0) {
+            const float scroll = .5f * load;
+            if (scroll < 0) negative = 1 + scroll;
+            else positive = 1 - scroll;
+        }
+    };
     // G 1011d695 (EU 1011d5f5) adds 1 - scroll to the original UVs.
     RideMeterOffsets offsets;
-    if (jump != 0) offsets.jump = 1 - .5f * jump;
-    if (flip < 0) offsets.flip_up = 1 + .5f * flip;
-    if (flip > 0) offsets.flip_down = 1 - .5f * flip;
-    if (spin < 0) offsets.spin_right = 1 + .5f * spin;
-    if (spin > 0) offsets.spin_left = 1 - .5f * spin;
+    if (std::abs(jump) > 0) offsets.jump = 1 - .5f * jump;
+    axis(flip, offsets.flip_up, offsets.flip_down);
+    axis(spin, offsets.spin_right, offsets.spin_left);
     return offsets;
 }
 

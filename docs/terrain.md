@@ -38,6 +38,8 @@ X is across the map; Z increases down the Village run. Y increases **downward**.
 2. For `t = q-floor(q)` use weights `[(1-t)^3/6, 2/3-t²+t³/2, 1/6+(t+t²-t³)/2, t³/6]` in index order. Constants at `0x10163cdc`, `0x10163a68`, `0x1016b380`, `0x1016b384` are 2, 1/2, 2/3, 1/6.
 3. Weight four X samples per row, then weight the four row results along Z. At integer q the effective center is control **q−1**, not q. `0x100cb6d0` is a separate, clamped single-control lookup; it does not describe the continuous surface.
 
+The initial board probe and its normal-only reprojection can give slightly different slopes at the same position. The combined height and gradient query (`100ca9f0`) rounds the squared fraction before halving it for both axes. The gradient-only query (`100ca690`) halves the unrounded square. Averaging these normals or using one query for both steps changes board contact.
+
 For terrain tessellation sample the same world function on shared edges. A pair of triangles through the raw controls will disagree with the spline even at integer coordinates. This does not establish the game's draw tessellation, collision response or exact floating-point rounding.
 
 ### Village Easy reference observations
@@ -61,7 +63,9 @@ Each tile starts with a `u32le` tag. For local sample `k = 16*(row & 15) + (colu
 | 2 | 258 | `idA, idB`, then 256 bytes `w`. Weights `w[k]` and `255-w[k]`; at zero the packed accessor swaps IDs and emits weights 255,0. |
 | 3 | 512 | 256 bytes `w` then 256 bytes `p`; IDs `p[k]&15`, `p[k]>>4`, weights `w[k]`, `255-w[k]`. |
 
-Evidence: `0x100c5e47–0x100c5eb4` header/loop, `0x100c1ca0` tag dispatch, `0x100bfd50`, `0x100c2d50`, `0x100c2e00` payload reads, `0x100c01d0`, `0x100c03c0`, `0x100c28c0`, `0x100c2a90` accessors, `0x100c6bde–0x100c6c18` tile and in-tile addressing. All 56 supplied streams consumed exactly to EOF: 64,186 / 6,718 / 36,878 / 4,249 tiles of tags 0 / 1 / 2 / 3. No nonzero-weight ID exceeded the associated material list. Reject unknown tags and truncated payloads.
+Evidence: `0x100c5e47–0x100c5eb4` header/loop, `0x100c1ca0` tag dispatch, `0x100bfd50`, `0x100c2d50`, `0x100c2e00` payload reads. The rider lookup at `0x1009bd30` calls the packed-word slot at `+0x1c`: `0x100c0240`, `0x100c0430`, `0x100c28c0`, `0x100c2a90` for tags 0–3. The first two differ from the single-weight accessors at `0x100c01d0` and `0x100c03c0`. A coordinate outside the course normally clamps to the nearest edge. If the scaled sample index overflows a signed 32-bit integer it selects the first sample on that axis.
+
+All 56 supplied streams consumed exactly to EOF: 64,186 / 6,718 / 36,878 / 4,249 tiles of tags 0 / 1 / 2 / 3. No nonzero-weight ID exceeded the associated material list. Reject unknown tags and truncated payloads.
 
 Village Easy `Material_Map.bin` SHA-256 `bd58293b10e0ba90fc1233fcfb6eaae316b9cd0de91ebc031209c0b530da0a8e`: 1,174,374 bytes, 56 × 192 tiles, counts 5852 / 892 / 3639 / 369. At **material sample** (448,1536) the tag at file offset 558248 is 2, IDs 0 and 3 with weights 162 and 93. At (384,192), offset 11596 is tag 3, IDs 1 and 0 with weights 135 and 120. These are stream samples, not proof of the runtime world-to-texture filter.
 

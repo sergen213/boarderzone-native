@@ -468,11 +468,12 @@ RideAudioInput LiveRide::audio_input() const {
             data_->cant_angle, frame.airborne, glm::vec3(axes[2], axes[5], axes[8])};
 }
 RideAudioInput LiveRide::remote_audio_input(const RemoteRider& remote, unsigned observer) const {
-    // G 10083050/10083090: position and velocity from the remote pose.
+    // G 100a1668 dispatches through rider+2c. G 10083090 adds ec to
+    // that subobject, reading the estimate at +118, not collision velocity.
     // 10122554 copies the airborne bit; 10122571 sets received cant to zero.
     const auto position = remote.body().position;
     const auto axes = remote.board(observer).rotation;
-    return {data_->surface.sample(position.x, position.z).tile, position, remote.velocity(), 0,
+    return {data_->surface.sample(position.x, position.z).tile, position, remote.estimated_velocity(), 0,
             remote.airborne(), glm::vec3(axes[2], axes[5], axes[8])};
 }
 void LiveRide::restart() { data_->restart(); }

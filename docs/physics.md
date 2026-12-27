@@ -103,7 +103,7 @@ The original selectors start with slots 0–2 on and the guide off unless `Defau
 
 `--goofy` reverses the initial stance. G `100844ba` negates both the direction and the configured launch speed; G `10095e98` stores the controller flag. Returning to track retains the current stance. Restart restores the selected one. For `--verify-ride`, add `--goofy` only if that stance was chosen on the original board page. The independent ride never takes its stance from a recorded pose.
  
- The US Village Easy Goofy observation matched 420 movement steps from keyboard input alone, including a swept impact and the subsequent fall. The live speedometer uses the magnitude of the three-dimensional velocity (G `10045530–1004555e`, `10045d5b`), not the signed speed along the board.
+The US Village Easy Goofy observation matched 420 movement steps from keyboard input alone, including a swept impact and the subsequent fall. The live speedometer uses the magnitude of the last published three-dimensional velocity, not the signed speed along the board. G `10045526–1004555e` reads `10084f80` through the motion interface. Before the first publication the meter reads zero, even when the rider has launch momentum.
  
  The same rider appears as Craig in Boarder Zone and Keith in Supreme Snowboarding. This applies to the selector (B `458eb9`, E `458d97`) and Arcade opponents (B `418ddb`, E `418dda`). The installed character directory is `Keith` on both.
 

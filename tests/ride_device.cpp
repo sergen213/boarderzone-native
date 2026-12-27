@@ -47,8 +47,15 @@ void preferences() {
     const auto saved = root / "Saved_Data";
     fs::create_directory(saved);
     check(selected_control_device(Installation(root)) == ControlDevice::keyboard, "Missing preference changed device");
-    std::ofstream(saved / "Control_Config.txt") << "Mouse\r\n";
+    const auto config = saved / "Control_Config.txt";
+    std::ofstream(config) << " \tJoystick\r\nMouse\r\n";
     const Installation game(root);
+    check(selected_control_device(game) == ControlDevice::joystick, "Did not use just the first installed token");
+    std::ofstream(config) << "Joystick2";
+    check(selected_control_device(game) == ControlDevice::keyboard, "Accepted a device prefix instead of the full name");
+    std::ofstream(config) << " \r\n";
+    check(selected_control_device(game) == ControlDevice::keyboard, "Empty installed selection prevented keyboard startup");
+    std::ofstream(config) << "Mouse\r\n";
     check(selected_control_device(game) == ControlDevice::mouse, "Ignored original mouse selection");
     QSettings("boarderzone-native", "viewer").setValue("controls/device", "Other");
     check(selected_control_device(game) == ControlDevice::mouse, "Corrupt native preference hid the installed choice");

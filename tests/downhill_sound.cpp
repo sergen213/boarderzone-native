@@ -507,8 +507,9 @@ void installed_field(const Installation& game) {
             if (network.tick() == 408) {
                 const auto& remote = network.snapshot(0);
                 const auto input = network.rider(0).remote_audio_input(remote, 1);
-                check(input.cant == 0 && input.velocity == remote.velocity() && input.position == remote.body().position,
-                      "Network sound used live controls or position, not the delivered snapshot");
+                check(input.cant == 0 && input.velocity == remote.estimated_velocity() &&
+                          input.position == remote.body().position,
+                      "Network sound needs the sample estimate, not filtered collision velocity or live controls");
             }
         }
         check(audio.rival_dispatches == (spatial ? 67u : 0u), "Disconnected rider still receiving dispatches");

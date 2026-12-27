@@ -189,6 +189,14 @@ void material_defaults() {
 }
 
 void synthetic() {
+    // A ridge along X isolates the first downhill derivative weight. The
+    // combined board probe and the normal-only reprojection differ by one ULP.
+    HeightField ridge{8, 8, 1, std::vector<float>(64, 0)};
+    for (int x = 0; x < 8; ++x) ridge.heights[8 + x] = 1;
+    const auto probe = ride_surface_point(ridge, 3, 3.51f);
+    const auto projected = ride_surface_normal(ridge, 3, 3.51f);
+    check(probe.normal.z == -.1191941574215889f && projected.z == -.1191941648721695f,
+          "Combined contact and reprojection lost their distinct downhill slopes");
     Fixture fixture;
     fixture.populate();
     const Installation game(fixture.root);
@@ -199,6 +207,11 @@ void synthetic() {
           std::abs(origin.height - 133) < 2e-5 &&
           glm::length(origin.normal - glm::normalize(glm::dvec3(0, -1, -10.5))) < 1e-5,
           "Material clamp and unsigned contact border were not independent");
+    // Each world unit spans two material columns. The largest in-range
+    // float clamps to the right edge; overflowing the signed index wraps to zero.
+    check(surface.sample(std::nextafter(0x1p30f, 0.f), 8).column == 31 &&
+          surface.sample(0x1p30f, 8).column == 0 && surface.sample(8, 0x1p31f).row == 0,
+          "Out-of-range material conversion bypassed the signed lower clamp");
     const auto low = surface.sample(7.25, 7.5);
     check(low.column == 14 && low.row == 8 && low.packed_word() == 0x0100718e,
           "Nearest-even index or row-major tile addressing is wrong");

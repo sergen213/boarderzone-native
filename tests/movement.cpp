@@ -72,6 +72,10 @@ void mouse() {
     check(state.joystick && !state.mouse && !state.steering, "Joystick retained mouse mode");
 }
 void integration() {
+    // A small component survives only if the opposite large terms cancel first.
+    const RideBasis cancelling{1,-1,1, -1,1,1, 1,1,-1};
+    check(ride_world_vector(cancelling, {0x1p-55f, 1, 1}) == glm::vec3(0x1p-55f, 2, 0),
+          "World transform changed the original row-specific summation order");
     RideBody body{{0, 1, 2}, {8, 0, -4}, {1, 2, 3}, {0,-1,0, 1,0,0, 0,0,1}, {1,0,0, 0,2,0, 0,0,3}, .25f};
     const glm::vec3 forces[]{{-4, 2, 8}, {0, -2, 0}};
     auto speed = integrate_body(body, forces, .25f);

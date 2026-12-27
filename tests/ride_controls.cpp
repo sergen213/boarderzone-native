@@ -24,6 +24,30 @@ void squat_threshold() {
     check(!ride_controls(tuning, keys, 20, 1).squatting, "Squat survived backward precedence");
 }
 
+void device_filters_before_squat() {
+    constexpr RideControlTuning tuning{.5f, 12};
+    RideInputState keys;
+    keys.poll({.left = true, .right = true, .forward = true, .cant = true, .jump = true});
+    const auto digital = ride_controls(tuning, keys, 20, 1);
+    check(keys.horizontal == -1 && digital.steering == .015f && digital.cant_angle == .0075f,
+          "Contradictory directions used the gesture axis or applied squat before the steering ramp");
+
+    keys.poll({.cant = true, .jump = true, .stick = StickAxes{24576, -6553}});
+    const auto inner = ride_controls(tuning, keys, 20, 1);
+    check(keys.horizontal > .9f && keys.longitudinal > .2f && !inner.squatting && inner.steering == 0,
+          "Amplified stick gesture axes leaked into jump steering or squat");
+    keys.poll({.cant = true, .jump = true, .stick = StickAxes{-32768, -6554}});
+    const auto outer = ride_controls(tuning, keys, 20, 1);
+    const float turn = float((-1. + .8f) * 1.1f);
+    check(outer.squatting && outer.steering == turn / 2 && outer.cant_angle == turn / 4 && keys.steering == turn,
+          "Stick jump turn did not survive squat as a separate input sample");
+
+    keys.poll({.mouse = MouseAxes{513, 409}});
+    const auto mouse = ride_controls(tuning, keys, 20, 1);
+    check(!keys.horizontal && mouse.squatting && mouse.steering == 1 / 1024.f && mouse.cant_angle == 1 / 2048.f,
+          "Mouse gesture dead zone suppressed a small turn while squatting");
+}
+
 void state_and_override() {
     constexpr RideControlTuning tuning{0.4f, 12};
     RideInputState keys;
@@ -46,6 +70,6 @@ void state_and_override() {
 } // namespace
 
 int main() {
-    try { squat_threshold(); state_and_override(); }
+    try { squat_threshold(); device_filters_before_squat(); state_and_override(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
