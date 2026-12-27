@@ -12,12 +12,21 @@ struct MenuPage {
     std::string title, subtitle;
     std::vector<MenuButton> buttons;
 };
+struct MenuHeadlines {
+    glm::vec3 title_position, subtitle_position;
+    float title_scale, subtitle_scale;
+};
+MenuHeadlines menu_headlines(const Installation& game);
 // One page of a selection list, in coordinates relative to its plate.
 struct MenuListRows {
     double step_x, step_y;
     int capacity, first = 0, visible = 0, selected = -1;
     void select(int current, int count);
     int hit(double y) const;
+};
+struct MenuPreviewBox {
+    glm::vec3 minimum{}, maximum{};
+    glm::vec3 center() const;
 };
 struct MenuSelectionControl {
     std::string kind, id, label, group;
@@ -31,7 +40,9 @@ struct MenuSelectionControl {
     int max_visible = 0; // visible_items for selection lists
     glm::vec3 orientation{}, rot_speed{}, offset{};
     float bone_speed = 0;
-
+    MenuPreviewBox preview_box;
+    float depth = 0;
+ 
     bool selectable() const;
     MenuListRows list_rows(int plate_height) const;
     std::string track_texture(bool down, std::string_view active_environment = {}) const;
@@ -45,16 +56,17 @@ struct MenuSelectionPage {
     std::vector<MenuSelectionControl> controls;
 };
 using MenuStrings = std::map<std::string, std::string>;
-using MenuFrame = std::map<std::string, glm::vec2>;
+using MenuTracks = std::map<std::string, std::vector<glm::vec2>>;
 struct RaceLoading {
     std::string course, location, event;
 };
 RaceLoading race_loading(const MenuStrings& strings, std::string course, std::string_view event_id);
 MenuStrings menu_strings(const Installation& game);
+MenuStrings menu_captions(const Installation& game);
 MenuPage menu_page(const Installation& game, const MenuStrings& strings, std::string_view id);
 MenuSelectionPage menu_selection_page(const Installation& game, const MenuStrings& strings, std::string_view id);
 std::vector<std::string> menu_sequence(const Installation& game, std::string_view action);
-std::vector<MenuFrame> menu_timeline(const fs::path& file);
+MenuTracks menu_tracks(const fs::path& file);
 struct VueSummary {
     unsigned frames = 0, first_frame = 0, transforms = 0, cameras = 0, lights = 0;
 };

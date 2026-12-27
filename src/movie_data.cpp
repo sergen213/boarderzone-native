@@ -158,6 +158,11 @@ struct HmsStream {
     Offset pos = 185;
     unsigned index = 0;
 
+    void rewind() {
+        pos = 185;
+        index = 0;
+    }
+
     unsigned read(HmsStats& stats, HmsPixels* pixels = nullptr) {
         // decodeStream 0x100014af adds the +5 field to the millisecond clock.
         // In these files the +1 span includes the nine-byte frame header.
@@ -175,8 +180,7 @@ struct HmsStream {
         if (++index == header.frames) {
             const auto stop = file.header<5>(pos, file.size);
             if (stop.data[0] != 0xff || stop.u32(1) || pos + 5 != file.size) file.fail("Invalid HMS end marker");
-            pos = 185;
-            index = 0;
+            rewind();
         }
         return ms;
     }
@@ -315,48 +319,73 @@ struct HmsMovie::Decoder {
     Movie file;
     HmsStream stream{file};
     HmsPixels pixels{stream.header.width, stream.header.height};
-    Playback playback;
-    unsigned cursor = 0;
-    bool header_pending = true;
-    explicit Decoder(const fs::path& path, Playback mode) : file(path), playback(mode) {}
+    explicit Decoder(const fs::path& path) : file(path) {}
 
-    bool advance() {
-        if (playback == Playback::menu) {
-            // Main_Menu 1001c0d2: decodeNextFrame stops at the next header,
-            // then the menu increments the cursor, even on a rewind. The
-            // first header presents zero planes. The next loop holds the
-            // old texture for the rewind and header ticks (Hms 100026fe).
-            if (cursor == stream.header.frames) {
-                cursor = 1;
-                header_pending = true;
-                stream.index = 0;
-                stream.pos = 185;
-                return false;
-            }
-            ++cursor;
-            if (header_pending) {
-                header_pending = false;
-                return cursor == 1;
-            }
-        }
-        HmsStats stats;
-        stream.read(stats, &pixels);
-        return stats.groups != 0;
+    void validate_output(std::span<std::uint8_t> rgba) const {
+        if (rgba.size() != stream.header.width * stream.header.height * 4)
+            file.fail("Incorrect HMS output size");
+    }
+
+    void write_picture(std::span<std::uint8_t> rgba) const {
+        const auto& planes = pixels.planes;
+        hms_to_rgba(planes[0], planes[1], planes[2], stream.header.width, rgba);
     }
 };
 
-HmsMovie::HmsMovie(const fs::path& file, Playback playback) : decoder_(std::make_unique<Decoder>(file, playback)) {}
+HmsMovie::HmsMovie(const fs::path& file) : decoder_(std::make_unique<Decoder>(file)) {}
 HmsMovie::~HmsMovie() = default;
 unsigned HmsMovie::width() const { return decoder_->stream.header.width; }
 unsigned HmsMovie::height() const { return decoder_->stream.header.height; }
 unsigned HmsMovie::frames() const { return decoder_->stream.header.frames; }
 
 bool HmsMovie::next(std::span<std::uint8_t> rgba) {
-    if (rgba.size() != width() * height() * 4) decoder_->file.fail("Incorrect HMS output size");
-    if (!decoder_->advance()) return false;
-    const auto& planes = decoder_->pixels.planes;
-    hms_to_rgba(planes[0], planes[1], planes[2], width(), rgba);
+    decoder_->validate_output(rgba);
+    HmsStats stats;
+    decoder_->stream.read(stats, &decoder_->pixels);
+    if (!stats.groups) return false;
+    decoder_->write_picture(rgba);
     return true;
+}
+
+void MenuHmsPlayback::play(bool loop, Clock::time_point now) {
+    // Main_Menu 1001bcd0 changes the repeat option even on a started player.
+    loop_ = loop;
+    if (started_) return;
+    started_ = playing_ = true;
+    last_step_ = now;
+}
+
+void MenuHmsPlayback::stop() {
+    // Main_Menu 1001bd10 leaves the cursor and displayed image in place.
+    started_ = playing_ = false;
+}
+
+MenuHmsPlayback::Step MenuHmsPlayback::advance(Clock::time_point now, std::span<std::uint8_t> rgba) {
+    if (!playing_ || now - last_step_ < interval) return Step::waiting;
+    // Main_Menu 1001c080 samples the current clock before making one attempt.
+    last_step_ = now;
+    if (cursor_ >= frames()) {
+        // HMS 100026fe checks the cursor before decoding. One-shot completion
+        // clears only the decoder's playing flag, not the menu's started flag.
+        if (!loop_) {
+            playing_ = false;
+            return Step::held;
+        }
+        // The menu increments the reset cursor but retains the previous image.
+        cursor_ = 1;
+        header_pending_ = true;
+        movie_.decoder_->stream.rewind();
+        return Step::held;
+    }
+    ++cursor_;
+    if (header_pending_) {
+        header_pending_ = false;
+        if (cursor_ != 1) return Step::held;
+        movie_.decoder_->validate_output(rgba);
+        movie_.decoder_->write_picture(rgba);
+        return Step::changed;
+    }
+    return movie_.next(rgba) ? Step::changed : Step::held;
 }
 
 IntroFormat intro_format(const fs::path& file) {

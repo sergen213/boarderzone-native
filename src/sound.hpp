@@ -1,8 +1,11 @@
 #pragma once
 
+#include "config.hpp"
 #include "installation.hpp"
 
+#include <array>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace boarder {
@@ -80,6 +83,42 @@ public:
 private:
     struct State;
     std::unique_ptr<State> state_;
+};
+
+enum class MenuSoundAction { focus, press, type };
+struct MenuSoundSample {
+    const fs::path* file = nullptr; // Borrows the Installation entry.
+    float gain = 1;
+};
+
+class MenuPageSounds {
+public:
+    MenuPageSounds() = default;
+    MenuPageSounds(const Installation& game, std::span<const Setting> templates);
+    MenuSoundSample sample(std::string_view page_template) const;
+private:
+    std::map<std::string, MenuSoundSample, std::less<>> pages_;
+};
+
+class MenuSoundPlayer {
+public:
+    explicit MenuSoundPlayer(const Installation& game);
+    bool play(MenuSoundAction action, float master_gain);
+    bool play_page(MenuSoundSample sample, float master_gain);
+    std::size_t update(); // Number of voices still playing.
+    void stop();
+private:
+    struct Voice {
+        std::optional<SoundPlayback> playback;
+        float gain = 1;
+        bool play(MenuSoundSample sample, float master_gain);
+        bool update();
+    };
+
+    static constexpr std::size_t action_count = 3;
+    std::array<MenuSoundSample, action_count> actions_;
+    std::array<Voice, action_count> action_voices_;
+    Voice page_voice_;
 };
 
 // Stream a single AU file on the selected device and wait for it to finish.

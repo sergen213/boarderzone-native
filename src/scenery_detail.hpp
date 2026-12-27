@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -19,6 +20,7 @@ struct TrimeshSlots {
     std::string space;
     std::array<float, 8> pixels{};
     float minimum_pixels = 0;
+    bool align_to_camera = false;
 
     explicit TrimeshSlots(std::span<const Setting> settings);
     unsigned first_visual() const;
@@ -71,7 +73,15 @@ struct CourseQuality {
 CourseQuality original_course_quality(const Installation& game, const OriginalGraphics& options = {});
 // World-space placement uses installed settings, not renderer overrides.
 glm::vec3 object_location_offset(const Installation& game);
-glm::mat3 billboard_basis(const glm::mat4& view);
+struct SceneryFacingAxes {
+    glm::mat3 camera, upright;
+    explicit SceneryFacingAxes(const glm::mat4& view);
+};
+
+struct SceneryFacing {
+    glm::mat3 basis; // Applied after the placement's uniform scale.
+    float radius_factor;
+};
 float scenery_radius(std::span<const glm::vec3> positions, glm::vec3 center);
 
 struct ScenerySphere {
@@ -108,9 +118,11 @@ struct SceneryDetail {
     };
     std::vector<Level> levels;
     float minimum_pixels = 0;
-    bool baked = true, billboard = false;
+    bool baked = true, billboard = false, align_to_camera = false;
     float limit_squared = std::numeric_limits<float>::max();
 
+    std::optional<SceneryFacing> facing(const SceneryFacingAxes& axes, const glm::mat4& placed,
+                                        float scale) const;
     void resize(float projection_pixels);
     // Returns levels.size() for a model below its minimum visible size.
     std::size_t select(const SceneryView& camera, glm::vec3 center, float radius) const;

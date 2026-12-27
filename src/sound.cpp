@@ -2,6 +2,7 @@
 
 #include "media_reader.hpp"
 #include "music.hpp"
+#include "wave_track.hpp"
 #include "world_config.hpp"
 
 #include <SDL3/SDL.h>
@@ -10,7 +11,6 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <fstream>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -24,7 +24,34 @@ constexpr auto music_config = "data/music/music_config.txt";
 constexpr auto menu_config = "data/main_menu/sounds/sound_config.txt";
 constexpr auto announcer_lines = "data/snd/announcer/lines.txt";
 
-float volume(const Settings& settings, std::string_view field, float fallback = 1) {
+struct MenuActionSetting {
+    struct Fields { const char* label; const char* sound; const char* volume; };
+    static constexpr std::array fields{
+        Fields{"focused", "focused_sound", "focused_volume"},
+        Fields{"pressed", "pressed_sound", "pressed_volume"},
+        Fields{"key_pressed", "key_pressed_sound", "key_pressed_volume"},
+    };
+    static constexpr std::string_view disabled = "<NO>";
+    std::string name{disabled};
+    float gain = 1;
+
+    bool enabled() const { return name != disabled; }
+};
+
+auto menu_action_settings(const Installation& game) {
+    std::array<MenuActionSetting, MenuActionSetting::fields.size()> actions;
+    const auto config = game.files().find(menu_config);
+    if (config == game.files().end()) return actions;
+    const auto settings = read_settings(config->second);
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        const auto& fields = MenuActionSetting::fields[i];
+        actions[i].name = text(settings, fields.sound, MenuActionSetting::disabled);
+        actions[i].gain = number(settings, fields.volume, 1);
+    }
+    return actions;
+}
+
+float volume(const Settings& settings, std::string_view field, float fallback) {
     const auto value = number(settings, field, fallback);
     if (value < 0 || value > 1) throw std::runtime_error("Sound volume outside 0–1: " + std::string(field));
     return value;
@@ -114,88 +141,101 @@ bool wave_file(const fs::path& file) {
     return SDL_strcasecmp(file.extension().c_str(), ".wav") == 0;
 }
 
-// Stream plain PCM, rather than loading an entire song into memory. Check
-// every extent against the actual file before seeking or reading samples.
-class WaveTrack {
-    std::ifstream input_;
-    std::uint32_t start_ = 0, length_ = 0, remaining_ = 0;
-    std::array<std::int16_t, 4096> pcm_;
+} // namespace
 
-    void read(void* output, std::size_t bytes) {
-        if (!input_.read(static_cast<char*>(output), static_cast<std::streamsize>(bytes)))
-            throw std::runtime_error("Cannot read WAV file");
-    }
+namespace detail {
+void WaveTrack::read(void* output, std::size_t bytes) {
+    if (!input_.read(static_cast<char*>(output), static_cast<std::streamsize>(bytes)))
+        throw std::runtime_error("Cannot read WAV file");
+}
 
-    template<class T>
-    T little() {
-        T value;
-        read(&value, sizeof(value));
-        if constexpr (std::endian::native == std::endian::big) return std::byteswap(value);
-        return value;
-    }
+template<class T>
+T WaveTrack::little() {
+    T value;
+    read(&value, sizeof(value));
+    if constexpr (std::endian::native == std::endian::big) return std::byteswap(value);
+    return value;
+}
 
-public:
-    int rate = 0, channels = 0;
+WaveTrack::WaveTrack(const fs::path& file) : input_(file, std::ios::binary) {
+    const auto size = fs::file_size(file);
+    if (size < 44 || size > 128 * 1024 * 1024)
+        throw std::runtime_error("Truncated or oversized WAV file");
+    char tag[4];
+    read(tag, 4);
+    if (std::string_view(tag, 4) != "RIFF" || little<std::uint32_t>() != size - 8)
+        throw std::runtime_error("Invalid WAV container");
+    read(tag, 4);
+    if (std::string_view(tag, 4) != "WAVE") throw std::runtime_error("Not a WAVE file");
 
-    explicit WaveTrack(const fs::path& file) : input_(file, std::ios::binary) {
-        const auto size = fs::file_size(file);
-        if (size < 44 || size > 128 * 1024 * 1024)
-            throw std::runtime_error("Truncated or oversized WAV file");
-        char tag[4];
+    unsigned chunks = 0;
+    for (std::uintmax_t offset = 12; offset < size;) {
+        if (++chunks > 256 || size - offset < 8) throw std::runtime_error("Invalid WAV chunk header");
+        input_.seekg(static_cast<std::streamoff>(offset));
         read(tag, 4);
-        if (std::string_view(tag, 4) != "RIFF" || little<std::uint32_t>() != size - 8)
-            throw std::runtime_error("Invalid WAV container");
-        read(tag, 4);
-        if (std::string_view(tag, 4) != "WAVE") throw std::runtime_error("Not a WAVE file");
-
-        unsigned chunks = 0;
-        for (std::uintmax_t offset = 12; offset < size;) {
-            if (++chunks > 256 || size - offset < 8) throw std::runtime_error("Invalid WAV chunk header");
-            input_.seekg(static_cast<std::streamoff>(offset));
-            read(tag, 4);
-            const auto bytes = little<std::uint32_t>();
-            offset += 8;
-            const auto padded = std::uintmax_t(bytes) + (bytes & 1);
-            if (padded > size - offset) throw std::runtime_error("Truncated WAV chunk");
-            if (std::string_view(tag, 4) == "fmt ") {
-                if (rate || (bytes != 16 && bytes != 18) || little<std::uint16_t>() != 1)
-                    throw std::runtime_error("Expected PCM WAV format");
-                channels = little<std::uint16_t>();
-                const auto frequency = little<std::uint32_t>();
-                if ((channels != 1 && channels != 2) || frequency < 8000 || frequency > 96000 ||
-                    little<std::uint32_t>() != frequency * channels * 2 ||
-                    little<std::uint16_t>() != channels * 2 || little<std::uint16_t>() != 16 ||
-                    (bytes == 18 && little<std::uint16_t>() != 0))
-                    throw std::runtime_error("Expected mono or stereo 16-bit PCM WAV");
-                rate = static_cast<int>(frequency);
-            } else if (std::string_view(tag, 4) == "data") {
-                if (!rate || length_ || !bytes || bytes % (channels * 2))
-                    throw std::runtime_error("Invalid WAV sample data");
-                start_ = static_cast<std::uint32_t>(offset);
-                length_ = bytes;
-            }
-            offset += padded;
+        const std::string_view chunk(tag, 4);
+        const auto bytes = little<std::uint32_t>();
+        offset += 8;
+        auto extent = std::uintmax_t(bytes) + (bytes & 1);
+        if (extent > size - offset) {
+            // Some original PCM assets omit the pad after an odd final mono payload.
+            if (chunk != "data" || sample_bytes_ != 1 || channels != 1 || bytes != size - offset)
+                throw std::runtime_error("Truncated WAV chunk");
+            extent = bytes;
         }
-        if (!length_) throw std::runtime_error("Missing WAV sample data");
-        rewind();
+        if (chunk == "fmt ") {
+            if (rate || (bytes != 16 && bytes != 18) || little<std::uint16_t>() != 1)
+                throw std::runtime_error("Expected PCM WAV format");
+            channels = little<std::uint16_t>();
+            const auto frequency = little<std::uint32_t>();
+            const auto byte_rate = little<std::uint32_t>();
+            const auto alignment = little<std::uint16_t>();
+            const auto bits = little<std::uint16_t>();
+            if ((channels != 1 && channels != 2) || (bits != 8 && bits != 16) ||
+                frequency < 8000 || frequency > 96000 || alignment != channels * (bits / 8) ||
+                byte_rate != frequency * alignment || (bytes == 18 && little<std::uint16_t>() != 0))
+                throw std::runtime_error("Expected mono or stereo 8- or 16-bit PCM WAV");
+            sample_bytes_ = bits / 8;
+            rate = static_cast<int>(frequency);
+        } else if (chunk == "data") {
+            if (!rate || length_ || !bytes || bytes % (channels * sample_bytes_))
+                throw std::runtime_error("Invalid WAV sample data");
+            start_ = static_cast<std::uint32_t>(offset);
+            length_ = bytes;
+        }
+        offset += extent;
     }
+    if (!length_) throw std::runtime_error("Missing WAV sample data");
+    rewind();
+}
 
-    void rewind() {
-        if (!input_.seekg(start_)) throw std::runtime_error("Cannot rewind WAV file");
-        remaining_ = length_;
-    }
+void WaveTrack::rewind() {
+    if (!input_.seekg(start_)) throw std::runtime_error("Cannot rewind WAV file");
+    remaining_ = length_;
+}
 
-    std::span<const std::int16_t> next() {
-        const auto bytes = std::min<std::size_t>(remaining_, sizeof(pcm_));
-        if (!bytes) return {};
-        read(pcm_.data(), bytes);
-        remaining_ -= bytes;
-        auto samples = std::span(pcm_).first(bytes / sizeof(std::int16_t));
-        if constexpr (std::endian::native == std::endian::big)
-            for (auto& sample : samples) sample = std::byteswap(sample);
-        return samples;
+std::span<const std::int16_t> WaveTrack::next() {
+    const auto bytes = std::min<std::size_t>(remaining_, pcm_.size() * sample_bytes_);
+    if (!bytes) return {};
+    read(pcm_.data(), bytes);
+    remaining_ -= bytes;
+    auto samples = std::span(pcm_).first(bytes / sample_bytes_);
+    if (sample_bytes_ == 1) {
+        // Expand unsigned WAV bytes in place, from the end to avoid overwriting unread input.
+        const auto encoded = std::as_bytes(samples);
+        for (auto i = samples.size(); i != 0;) {
+            --i;
+            samples[i] = static_cast<std::int16_t>((std::to_integer<int>(encoded[i]) - 128) * 256);
+        }
+    } else if constexpr (std::endian::native == std::endian::big) {
+        for (auto& sample : samples) sample = std::byteswap(sample);
     }
-};
+    return samples;
+}
+} // namespace detail
+
+namespace {
+using detail::WaveTrack;
 
 using Source = std::variant<EffectTrack, MusicTrack, WaveTrack>;
 Source open_source(const fs::path& file, SoundGroup group, int rate) {
@@ -340,12 +380,11 @@ std::vector<SoundEntry> sound_catalog(const Installation& game) {
     for (const auto& entry : result) configured.insert(entry.key);
 
     Labels labels;
-    if (files.contains(menu_config)) {
-        const auto settings = read_settings(game.require(menu_config));
-        for (const std::string action : {"focused", "pressed", "key_pressed"}) {
-            const auto file = text(settings, action + "_sound", "");
-            if (!file.empty()) labels[resource_key(file)] = {action, volume(settings, action + "_volume")};
-        }
+    const auto actions = menu_action_settings(game);
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        const auto& action = actions[i];
+        if (action.enabled() && !action.name.empty())
+            labels[resource_key(action.name)] = {MenuActionSetting::fields[i].label, action.gain};
     }
     if (files.contains(announcer_lines)) announcer_labels(game.require(announcer_lines), labels);
     for (const auto& [key, file] : files) {
@@ -398,7 +437,7 @@ MusicDirectory::MusicDirectory(const fs::path& directory) {
         }
         files_.emplace(name.native(), file);
     }
-    if (files_.empty()) throw std::runtime_error("No playable stereo ADP or 16-bit PCM WAV files in this folder.");
+    if (files_.empty()) throw std::runtime_error("No playable stereo ADP or 8- or 16-bit PCM WAV files in this folder.");
 }
 
 std::vector<SoundEntry> MusicDirectory::playlist() const & {
@@ -508,6 +547,77 @@ SoundPlayback::SoundPlayback(const fs::path& file, SoundGroup group, int music_r
     : state_(std::make_unique<State>(file, group, music_rate)) {}
 SoundPlayback::~SoundPlayback() = default;
 bool SoundPlayback::update(float gain, bool repeat) { return state_->update(gain, repeat); }
+
+MenuPageSounds::MenuPageSounds(const Installation& game, std::span<const Setting> templates) {
+    std::array<std::pair<std::string, MenuSoundSample>, 8> samples;
+    auto end = samples.begin();
+    for (const auto& page : templates) {
+        // A full original cache rejects another registration even if it would add nothing.
+        if (end == samples.end()) throw std::runtime_error("Too many menu page sounds (maximum 8)");
+        auto name = text(page.children, "sound", "");
+        if (name.empty()) continue;
+        const auto sample = std::find_if(samples.begin(), end, [&](const auto& entry) { return entry.first == name; });
+        if (sample == end) {
+            const auto* file = &game.require(name);
+            *end++ = {std::move(name), MenuSoundSample{file, number(page.children, "sound_volume", 1)}};
+        }
+        pages_.try_emplace(resource_key(page.name), sample->second);
+    }
+}
+
+MenuSoundSample MenuPageSounds::sample(std::string_view page_template) const {
+    const auto it = pages_.find(page_template);
+    return it == pages_.end() ? MenuSoundSample{} : it->second;
+}
+
+MenuSoundPlayer::MenuSoundPlayer(const Installation& game) {
+    static_assert(MenuActionSetting::fields.size() == action_count);
+    const auto settings = menu_action_settings(game);
+    for (std::size_t i = 0; i < settings.size(); ++i) {
+        const auto& cue = settings[i];
+        if (cue.enabled()) actions_[i] = {&game.require(cue.name), cue.gain};
+    }
+}
+
+bool MenuSoundPlayer::Voice::play(MenuSoundSample sample, float master_gain) {
+    if (!sample.file) return false;
+    playback.emplace(*sample.file, SoundGroup::effects);
+    gain = sample.gain * master_gain;
+    return true;
+}
+
+bool MenuSoundPlayer::Voice::update() {
+    if (!playback) return false;
+    try {
+        if (playback->update(gain, false)) return true;
+    } catch (const std::exception&) {
+        playback.reset();
+        throw;
+    }
+    playback.reset();
+    return false;
+}
+
+bool MenuSoundPlayer::play(MenuSoundAction action, float master_gain) {
+    const auto index = static_cast<std::size_t>(action);
+    return action_voices_[index].play(actions_[index], master_gain);
+}
+
+bool MenuSoundPlayer::play_page(MenuSoundSample sample, float master_gain) {
+    return page_voice_.play(sample, master_gain);
+}
+
+std::size_t MenuSoundPlayer::update() {
+    std::size_t playing = page_voice_.update();
+    for (auto& voice : action_voices_) playing += voice.update();
+    return playing;
+}
+
+void MenuSoundPlayer::stop() {
+    page_voice_.playback.reset();
+    for (auto& voice : action_voices_) voice.playback.reset();
+}
+
 void SoundPlayback::pause(bool paused) {
     const auto device = SDL_GetAudioStreamDevice(state_->stream.get());
     if (!(paused ? SDL_PauseAudioDevice(device) : SDL_ResumeAudioDevice(device)))

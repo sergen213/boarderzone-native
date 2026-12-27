@@ -9,7 +9,9 @@
 #include <QTemporaryDir>
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -36,6 +38,164 @@ int target(const auto& menu, std::string_view id) {
     if (bounds.isEmpty() || menu.hit(bounds.center()) != index)
         throw std::logic_error("Cannot select: " + std::string(id));
     return index;
+}
+
+void check_captions(const Installation& game, MenuFont& font, const MenuStrings& captions) {
+    const auto raw = menu_strings(game);
+    const auto main = menu_page(game, captions, "ID_MAIN_MENU");
+    const auto defaults = read_settings(game.require("data/fonts/frnk/frnk.dat"));
+    const auto cell_width = number(defaults, "default_width");
+    const auto paint = [&](std::string_view label) {
+        font.include(label);
+        QImage image(820, 80, QImage::Format_RGBA8888);
+        image.fill(Qt::transparent);
+        {
+            QPainter painter(&image);
+            font.draw(painter, {}, label, 1.5f, image.width());
+        }
+        return image;
+    };
+    // On both discs the fallback artwork is also the installed exclamation
+    // glyph. A phrase already ending in it still displays a second one.
+    const auto& mark = raw.at("TEXT_ID_EXCLAMATION");
+    const auto check = [&](const std::string& caption, const std::string& id) {
+        const auto& plain = raw.at(id);
+        const auto rendered = paint(caption);
+        require(rendered != paint(plain) && rendered == paint(plain + mark), "Wrong localized end glyph");
+        require(font.width(caption) == font.width(plain) + cell_width, "Wrong end glyph advance");
+    };
+    check(main.title, "ID_LABEL_MAINMENU_HEADLINE");
+    check(main.buttons.front().label, main.buttons.front().action);
+    check(captions.at("TEXT_ID_WHICH_IS_A_RECORD"), "TEXT_ID_WHICH_IS_A_RECORD");
+    require(main.subtitle.empty() && captions.at("ID_DUMMY").empty(), "Blank label acquired an end glyph");
+}
+
+void check_character_description_layout(const Installation& game, MenuFont& font) {
+    MenuSelectionControl control;
+    control.position = {12, 14};
+    control.scale = .5f;
+    control.left_edge = {.25f, 0, 0};
+    control.right_edge = {-.25f, 0, 0};
+    const auto defaults = read_settings(game.require("data/fonts/frnk/frnk.dat"));
+    const float glyph_cell = number(defaults, "default_height");
+    // The installed I and W entries specify only width. Their outer bottom
+    // is the DAT outer extent, not the full height of the textured plane.
+    const float advance = (2 * glyph_cell - number(defaults, "default_base_y")) * control.scale;
+    const float width = font.width("I") * control.scale;
+    const float fallback_width = font.width("\xff") * control.scale;
+    const float gap = font.width(" ") * control.scale;
+    const QPointF first(control.position.x, control.position.y);
+    const QPointF step(advance * control.left_edge.x, advance);
+    const float fallback_advance = glyph_cell * control.scale;
+    const QPointF fallback_step(fallback_advance * control.left_edge.x, fallback_advance);
+    font.include("IW\xff");
+    const auto paint = [](auto draw) {
+        QImage image(192, 100, QImage::Format_ARGB32);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        draw(painter);
+        painter.end();
+        return image;
+    };
+    const auto actual = [&](std::string_view text) {
+        return paint([&](QPainter& painter) { font.draw_text_shower(painter, text, control); });
+    };
+    const auto word = [&](QPainter& painter, QPointF at, std::string_view text) {
+        font.draw(painter, at, text, control.scale, 192);
+    };
+
+    control.width = 2 * width + fallback_width + 2 * gap + 4;
+    const auto justified = paint([&](QPainter& painter) {
+        word(painter, first, "I");
+        word(painter, first + QPointF(width + gap + 2, 0), "I");
+        word(painter, first + QPointF(control.width - fallback_width, 0), "\xff");
+        word(painter, first + fallback_step, "I");
+        word(painter, first + fallback_step + QPointF(control.width - advance * .5f - width, 0), "I");
+        word(painter, first + fallback_step + step, "\xff");
+    });
+    require(actual("I  I\t\xff I I \xff") == justified, "Character lines lost justification, edge taper or metric row advance");
+
+    control.right_edge = control.left_edge;
+    control.width = 2 * width + gap + 4;
+    const auto oversized = paint([&](QPainter& painter) {
+        word(painter, first, "WWWW");
+        word(painter, first + step, "I");
+        word(painter, first + step + QPointF(width + gap, 0), "I");
+    });
+    require(actual("WWWW I I") == oversized, "Character description shrank an oversized word or stretched its final line");
+}
+
+void check_track_captions(const Installation& game, const fs::path& root, const fs::path& overlay,
+                          const MenuStrings& strings) {
+    constexpr auto id = "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_2";
+    constexpr auto page = "supreme/main_menu/main_menu/id_hall_of_fame_choose_track.txt";
+    constexpr auto offsets = "supreme/main_menu/main_menu/menu_text_offsets.txt";
+    constexpr auto font_data = "data/fonts/frnk/frnk.dat";
+    const auto replace = [&](const fs::path& folder, const char* file, std::string_view field,
+                             std::string_view value, std::string_view replacement) {
+        std::ifstream input(game.require(file), std::ios::binary);
+        std::string contents(std::istreambuf_iterator<char>{input}, {});
+        const auto start = contents.find(field);
+        const auto position = contents.find(value, start);
+        require(position != std::string::npos, "Missing track caption fixture field");
+        contents.replace(position, value.size(), replacement);
+        const auto path = folder / file;
+        fs::create_directories(path.parent_path());
+        std::ofstream output(path, std::ios::binary);
+        output << contents;
+        output.close();
+        require(bool(output), "Cannot write track caption fixture");
+    };
+    const auto check = [&](const Installation& assets, QPointF offset, bool focused, const char* message) {
+        MenuFont font(assets, {});
+        MenuSprites sprites;
+        auto labels = strings;
+        const auto paint = [&](std::string text) {
+            labels.at(id) = std::move(text);
+            RaceMenu menu(assets, root, font, sprites, labels, "ID_HALL_OF_FAME_SEQUENCE", true);
+            const auto index = control(menu, id);
+            menu.choose(focused ? index : control(menu, "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_0"));
+            QImage image(1024, 768, QImage::Format_ARGB32);
+            image.fill(Qt::transparent);
+            {
+                QPainter painter(&image);
+                menu.draw(painter, focused ? index : -1, 0, true);
+            }
+            return image;
+        };
+        const auto blank = paint({});
+        const std::string label("A\0", 2);
+        const auto actual = paint(label);
+        const auto layout = menu_selection_page(assets, labels, "ID_HALL_OF_FAME_CHOOSE_TRACK");
+        const auto track = std::ranges::find(layout.controls, id, &MenuSelectionControl::id);
+        require(track != layout.controls.end(), "Missing Hall of Fame track layout");
+        const auto region = sprites.at(track->mesh).bounds({track->position.x, track->position.y});
+        const auto font_settings = read_settings(assets.require(font_data));
+        const auto height = number(font_settings, "default_height");
+        auto expected = blank;
+        {
+            QPainter painter(&expected);
+            font.draw(painter, QPointF(region.left(), region.center().y() - height * .5) + offset,
+                      label, 1, font.width(label));
+        }
+        require(expected != blank && actual == expected, message);
+    };
+
+    check(game, {35, 95}, false, "Small track caption is not centered against the ordinary button");
+    const auto regular = overlay / "RegularPlate";
+    replace(regular, page, id, "\"Track_Plate_Small\"", "\"Track_Plate\"");
+    check(Installation(root, {regular}), {50, 143}, false, "Track caption offset followed its group instead of its plate");
+
+    const auto moved = overlay / "MovedCaption";
+    replace(moved, offsets, "small_track_radio_button_label_offset", "{35,95,0}", "{35,72,0}");
+    check(Installation(root, {moved}), {35, 72}, true, "Track caption ignored authored Y or used focused artwork bounds");
+
+    const auto shorter = overlay / "ShorterText";
+    const auto defaults = read_settings(game.require(font_data));
+    const auto* height = find_setting(defaults, "default_height");
+    require(height != nullptr, "Missing installed font height");
+    replace(shorter, font_data, "default_height", height->value, "32");
+    check(Installation(root, {shorter}), {35, 95}, false, "Track caption ignored a change in the height of its text");
 }
 
 void check_rider_preview(const Installation& game, const MenuStrings& strings) {
@@ -93,6 +253,64 @@ void check_rider_preview(const Installation& game, const MenuStrings& strings) {
             "Rider used the new Y or Z angle too soon");
     require(resting != around_y && resting != around_z, "Rider lighting lagged behind the current angles");
     require(!same_outline(resting, interval({.375f, 0, 0}, 1.25)), "Rider X angle lagged a display");
+}
+
+void check_selector_lighting(const fs::path& root, const fs::path& overlay) {
+    const auto script = overlay / "supreme/main_menu/main_menu/character_selection_lights.txt";
+    fs::create_directories(script.parent_path());
+    const auto configure = [&](std::string_view ambient, std::string_view lights) {
+        std::ofstream file(script);
+        file << ambient << '\n' << lights;
+        file.close();
+        require(bool(file), "Cannot write selector light settings");
+    };
+    constexpr std::string_view dark = "Ambient { color = {0,0,0}; }";
+    configure(dark, {});
+    const Installation game(root, {overlay});
+    MenuSelectionControl control;
+    control.kind = "Character_Shower";
+    control.preview_box = {{497, 369, 0}, {527, 399, 0}}; // Page centre gives an exact zero model pivot.
+    const auto paint = [&](std::string_view ambient, std::string_view lights = {}) {
+        configure(ambient, lights);
+        MenuModel model(game, control, "data/characters/akiko/plrcnf.txt");
+        QImage image(1024, 768, QImage::Format_ARGB32);
+        image.fill(Qt::transparent);
+        {
+            QPainter painter(&image);
+            model.draw(painter, 0, false);
+        }
+        return image;
+    };
+    const auto unlit = paint(dark);
+    require(unlit == paint(dark, R"(
+        Point {}
+        Point { location = {0,0,-2}; color = {1,0,0}; }
+        Directional_Point {}
+    )"), "Plain or coincident point light changed the preview");
+    const auto lit = paint(dark, "Directional {}");
+    require(lit != unlit && lit == paint(dark, "Directional { direction = {0,0,2}; color = {1,1,1}; }"),
+            "Directional light lost its default axis, color or normalization");
+
+    const auto white = paint("Ambient {}");
+    require(white == paint("Ambient { color = {1,1,1}; }", "Directional { color = {4,4,4}; }"),
+            "Overbright preview color was applied to the texture before saturation");
+    require(paint("Ambient { color = {.4981,.4981,.4981}; }") ==
+            paint("Ambient { color = {.501,.501,.501}; }"),
+            "Two ambient levels in the same truncated byte rendered differently");
+
+    control.offset.z = 2;
+    const auto half = paint(dark, "Directional { color = {.5,.5,.5}; }");
+    require(half == paint(dark, "Directional_Point { damp = 4; }") &&
+            half == paint(dark, "Directional_Point { location = {0,0,1.5}; intensity = .5; }"),
+            "Directional point defaults or distance attenuation changed the preview");
+
+    bool zero_rejected = false;
+    try {
+        paint(dark, "Directional { direction = {0,0,0}; }");
+    } catch (const std::runtime_error& error) {
+        zero_rejected = std::string_view(error.what()) == "Invalid selector light direction";
+    }
+    require(zero_rejected, "Zero directional vector was accepted");
 }
 
 void check_club(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
@@ -191,12 +409,114 @@ void check_loading(const ClubSession& session, const MenuStrings& strings) {
             !player.qualifier, "Previewing a ride advanced the club session");
 }
 
+void check_vue_background(const Installation& game) {
+    // MainMenu_Background.HX has an Alaviuhu_Lod0 plane with no VUE track.
+    // It must not prevent the authored background planes from loading.
+    MenuFilms films;
+    const MenuBackdrop backdrop(game, "mainmenu_background", films, nullptr, {});
+    const auto sample = [&](int frame, int x, int y) {
+        QImage pixel(1, 1, QImage::Format_ARGB32);
+        pixel.fill(Qt::transparent);
+        {
+            QPainter painter(&pixel);
+            painter.translate(-x, -y);
+            backdrop.draw(painter, frame);
+        }
+        return pixel.pixelColor(0, 0);
+    };
+
+    // At the exit pose the red gradient has left the screen. The normal
+    // ink-splash material has white RGB here even though its TGA alpha is zero.
+    require(sample(65, 512, 384) == QColor(Qt::white), "The opaque VUE background dropped its zero-alpha RGB");
+    const auto ink = sample(65, 1005, 675);
+    require(ink.alpha() == 255 && ink.red() < 50 && ink.blue() > 70 && ink.blue() < 150,
+            "The opaque VUE background lost its blue ink-splash detail");
+    const auto gradient = sample(49, 512, 384);
+    require(gradient.alpha() == 255 && gradient.red() > gradient.green() && gradient.green() < 200,
+            "The animated VUE gradient did not blend over the background");
+    const auto logo = sample(65, 80, 384);
+    require(logo.alpha() == 255 && logo.red() > 100 && logo.green() < 80,
+            "The tracked VUE logo did not remain in front of the background");
+}
+
+void check_board_quality(const Installation& game, const fs::path& root, const fs::path& overlay,
+                         MenuFont& font, MenuSprites& sprites, const MenuStrings& strings, const Championship& profile) {
+    constexpr auto page = "supreme/main_menu/main_menu/id_championship_equipment.txt";
+    const auto board = fs::path(career_board(profile.career.human)).parent_path() / "menu_board_cnf.txt";
+    const auto settings = read_settings(game.require(board.generic_string()));
+    std::string appearance;
+    for (const auto* key : {"tri_file", "mat_file", "logo_texture"})
+        appearance += std::string(key) + " = \"" + text(settings, key) + "\";\n";
+    std::ifstream original(game.require(page), std::ios::binary);
+    const std::string layout{std::istreambuf_iterator<char>(original), std::istreambuf_iterator<char>()};
+    constexpr std::string_view friction = "\"Friction\"";
+    const auto property = layout.find(friction);
+    require(property != layout.npos, "Equipment layout has no Friction property");
+
+    const auto write = [](const fs::path& path, std::string_view contents) {
+        std::ofstream file(path, std::ios::binary);
+        file << contents;
+        file.close();
+        require(bool(file), "Cannot write board quality overlay");
+    };
+    fs::create_directories((overlay / page).parent_path());
+    fs::create_directories((overlay / board).parent_path());
+    write(overlay / page, layout);
+    write(overlay / board, appearance);
+    const Installation modified(root, {overlay});
+
+    const auto preview = [&] {
+        RaceMenu equipment(modified, font, sprites, strings, profile, Discipline::Downhill);
+        QImage result(1024, 768, QImage::Format_ARGB32);
+        result.fill(Qt::transparent);
+        {
+            QPainter painter(&result);
+            equipment.draw(painter, -1, 0, true);
+        }
+        return result;
+    };
+    const auto defaults = preview();
+    write(overlay / board, appearance + "sidecut_radius = 1; friction = 2; flexibility = 3;");
+    require(preview() == defaults, "Missing board ratings did not default to 1, 2 and 3");
+    write(overlay / board, appearance + "sidecut_radius = 0; friction = 5;");
+    require(preview() != defaults, "Board rating endpoints did not affect the bars");
+
+    const auto reject_quality = [&](std::string_view expected) {
+        try {
+            RaceMenu equipment(modified, font, sprites, strings, profile, Discipline::Downhill);
+        } catch (const std::runtime_error& error) {
+            require(error.what() == expected, "Unexpected failure preparing board quality bars");
+            return;
+        }
+        throw std::logic_error("Accepted invalid board quality");
+    };
+    for (const auto* amount : {"-1", "6", "1.5"}) {
+        write(overlay / board, appearance + "friction = " + amount + ';');
+        reject_quality("Invalid board quality: Friction");
+    }
+    write(overlay / board, appearance + "friction = \"broken\";");
+    reject_quality("Invalid numeric value for friction");
+
+    write(overlay / board, appearance + "friction = 2; Unlisted_Rating = 2;");
+    for (std::string_view invalid : {"friction", "Unlisted_Rating"}) {
+        auto edited = layout;
+        edited.replace(property + 1, friction.size() - 2, invalid);
+        write(overlay / page, edited);
+        reject_quality("Illegal board quality property: " + std::string(invalid));
+    }
+}
+
 void check_installation(const fs::path& root, const fs::path& folder) {
     const Installation game(root);
+    check_vue_background(game);
     MenuSprites sprites;
     MenuFont font(game, {});
-    const auto strings = menu_strings(game);
+    const auto strings = menu_captions(game);
+    check_captions(game, font, strings);
+    check_track_captions(game, root, folder.parent_path() / "TrackCaptions", strings);
+    check_character_description_layout(game, font);
     check_rider_preview(game, strings);
+    check_selector_lighting(root, folder.parent_path() / "SelectorLighting");
     const PlayerProfiles profiles(game, root);
     auto profile = new_championship(game, root, 26, "Probe", "data/characters/akiko/plrcnf.txt",
                                     "data/boards/board_1/boardcnf.txt");
@@ -241,6 +561,7 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     profile.career.human.standings[2].club = 3;
     save_championship(folder, profile);
     check_player_draft(game, root, profiles, folder, font, sprites, strings);
+    check_board_quality(game, root, folder.parent_path() / "BoardQuality", font, sprites, strings, profile);
     for (auto discipline : disciplines) {
         ClubSession session(game, root, profiles, folder, discipline);
         check_loading(session, strings);

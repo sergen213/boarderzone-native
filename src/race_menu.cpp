@@ -85,6 +85,19 @@ std::string board_config(const std::string& id) {
     return resource_key("data/boards/" + id + "/boardcnf.txt");
 }
 
+int board_quality(const Settings& board, const std::string& property) {
+    // Main_Menu US 1002f430 / EU 1002f420: display ratings use exact property names.
+    float fallback;
+    if (property == "Sidecut_Radius") fallback = 1;
+    else if (property == "Friction") fallback = 2;
+    else if (property == "Flexibility") fallback = 3;
+    else throw std::runtime_error("Illegal board quality property: " + property);
+    const auto amount = number(board, property, fallback);
+    if (amount < 0 || amount > quality_segments || std::trunc(amount) != amount)
+        throw std::runtime_error("Invalid board quality: " + property);
+    return static_cast<int>(amount);
+}
+
 std::string description(const fs::path& path) {
     std::ifstream input(path);
     std::string heading, content;
@@ -309,14 +322,7 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
             if (c.kind == "Board_Shower") board_preview = &c;
             else if (c.kind == "Board_Logo") load_menu_sprites(item.normal, game_, c.mesh, text(board, "logo_texture"));
             else {
-                // Main_Menu 1002fa12/5e/aa: display ratings are independent of race friction.
-                const float amount = c.property == "Sidecut_Radius" ? number(board, c.property, 1) :
-                                     c.property == "Friction" ? number(board, c.property, 2) :
-                                     c.property == "Flexibility" ? number(board, c.property, 3) :
-                                     number(board, c.property);
-                if (amount < 0 || amount > quality_segments || std::trunc(amount) != amount)
-                    throw std::runtime_error("Invalid board quality: " + c.property);
-                item.quality = int(amount);
+                item.quality = board_quality(board, c.property);
                 const auto offset = vector3(offsets_, "quality_bar_label_offset");
                 item.label_offset = {offset.x, offset.y};
                 item.label_scale = number(offsets_, "quality_bar_label_scale");
@@ -327,6 +333,11 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
             item.bounds = item.normal.at(c.plate_mesh).bounds(anchor(c));
             if (!item.normal.contains(c.plate_mesh + "_focus") || !item.down.contains(c.plate_mesh) ||
                 !item.down.contains(c.plate_mesh + "_focus")) throw std::runtime_error("Incomplete track plate");
+            // Main_Menu US 100299d0 / EU 100299c0 checks the down renderer
+            // type (already required by the layout parser) and the plate mesh.
+            const auto offset = vector3(offsets_, c.plate_mesh == "track_plate_small" ?
+                "small_track_radio_button_label_offset" : "track_radio_button_label_offset");
+            item.label_offset = {offset.x, offset.y};
             if (c.group == "ID_TRACK_SELECTION") item.enabled = track_available(unlocks_, difficulty(c.id));
         } else if (c.id == "TEXT_ID_CHARACTER_NAME")
             item.text = character_display_name(game_, playable_riders[character_]);
@@ -338,13 +349,12 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
         } else if (name_field(c.id)) item.text = latin(name_);
         else if (c.kind == "Menu_Button" && c.id != credits) item.text.clear();
         if (interactive(c)) {
-            const auto offset = vector3(offsets_, c.kind == "Menu_Check_Box" ? "check_box_label_offset" :
-                c.group == hall_group ? "small_track_radio_button_label_offset" :
-                c.kind == "Track_Radio_Button" ? "track_radio_button_label_offset" :
-                c.kind == "Menu_Radio_Button" ? "radio_button_label_offset" : "button_label_offset");
-            item.label_offset = {offset.x, offset.y};
+            if (c.kind != "Track_Radio_Button") {
+                const auto offset = vector3(offsets_, c.kind == "Menu_Check_Box" ? "check_box_label_offset" :
+                    c.kind == "Menu_Radio_Button" ? "radio_button_label_offset" : "button_label_offset");
+                item.label_offset = {offset.x, offset.y};
+            }
             item.bounds = item.bounds.united(sprites_.at(c.mesh).bounds(anchor(c)));
-            if (c.kind == "Track_Radio_Button") item.label_offset.setY(item.bounds.bottom() - c.position.y - 47);
             if (c.kind == "Menu_Check_Box") item.bounds.setWidth(c.id == guide ? 338 : 570);
         }
         font_.include(item.text);
@@ -590,20 +600,7 @@ void RaceMenu::draw(QPainter& painter, int focus, double seconds, bool reduce_mo
         }
         if (c.kind == "Text_Shower") {
             if (c.id == "TEXT_ID_CHARACTER_INFO") {
-                std::string_view remaining = item.text;
-                while (!remaining.empty() && pos.y() < 628) {
-                    const float width = std::min(c.width, float(1008 - pos.x()));
-                    auto end = remaining.find(' ');
-                    while (end != remaining.npos) {
-                        const auto word = remaining.find(' ', end + 1);
-                        if (font_.width(remaining.substr(0, word)) * c.scale > width) break;
-                        end = word;
-                    }
-                    font_.draw(painter, pos, remaining.substr(0, end), c.scale, width);
-                    if (end == remaining.npos) break;
-                    remaining.remove_prefix(end + 1);
-                    pos += QPointF(25 * c.left_edge.x, 25);
-                }
+                font_.draw_text_shower(painter, item.text, c);
             } else {
                 const float width = c.id.starts_with(ghost_text) ? (c.id.ends_with("_NAME") ? 218 : 142) : c.width;
                 font_.draw(painter, pos, item.text, c.scale, width);
@@ -636,8 +633,16 @@ void RaceMenu::draw(QPainter& painter, int focus, double seconds, bool reduce_mo
             const auto& plate = item.checked ? item.down : item.normal;
             plate.at(focused ? c.plate_mesh + "_focus" : c.plate_mesh).draw(painter, pos);
         }
-        if (!item.text.empty())
-            font_.draw(painter, pos + item.label_offset, item.text, 1, item.bounds.width() - item.label_offset.x() - 14);
+        if (!item.text.empty()) {
+            if (c.kind == "Track_Radio_Button") {
+                // UIT 10011550/10019490 aligns against the ordinary button
+                // renderer, even when selected or focused art is painted.
+                const auto& ordinary = focused || item.checked ? sprites_.at(c.mesh) : sprite;
+                font_.draw_button(painter, ordinary.bounds(pos), item.label_offset, item.text);
+            } else {
+                font_.draw(painter, pos + item.label_offset, item.text, 1, item.bounds.width() - item.label_offset.x() - 14);
+            }
+        }
         painter.restore();
     }
 }

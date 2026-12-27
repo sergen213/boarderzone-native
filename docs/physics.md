@@ -111,7 +111,7 @@ The original selectors start with slots 0–2 on and the guide off unless `Defau
  
 The US Village Easy Goofy observation matched 420 movement steps from keyboard input alone, including a swept impact and the subsequent fall. The live speedometer uses the magnitude of the last published three-dimensional velocity, not the signed speed along the board. G `10045526–1004555e` reads `10084f80` through the motion interface. Before the first publication the meter reads zero, even when the rider has launch momentum.
  
- The same rider appears as Craig in Boarder Zone and Keith in Supreme Snowboarding. This applies to the selector (B `458eb9`, E `458d97`) and Arcade opponents (B `418ddb`, E `418dda`). The installed character directory is `Keith` on both.
+ The same rider appears as Craig in Boarder Zone and Keith in Supreme Snowboarding. This applies to the selector (B `458eb9`, E `458d97`), Arcade opponents (B `418ddb`, E `418dda`) and the Practice HUD. Practice uses the selected rider’s name rather than a saved Arcade name. The installed character directory is `Keith` on both.
 
 `--record-replay NEW.dat` exports the last completed attempt on exit. It records one pose per tick from countdown through finish, using the selected character's name. It requires every checkpoint, never replaces an existing file and does not synthesize post-finish motion. `--record-ride` is separate: it records input changes for simulation, not a visual replay.
 

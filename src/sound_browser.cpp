@@ -204,7 +204,7 @@ private:
     }
 
     void show_original_source() {
-        folder_status_->setText("Use your own stereo ADP or 16-bit PCM WAV files for rides. Menu music stays original.");
+        folder_status_->setText("Use your own stereo ADP or 8- or 16-bit PCM WAV files for rides. Menu music stays original.");
     }
 
     void select_collection(Collection collection) {

@@ -73,7 +73,7 @@ Vulkan 1.3 is tried first, then OpenGL 4.5. `--renderer=opengl` and `--renderer=
 
 ### Graphics presets
 
-**Options → Graphics** selects Low, Standard, High, Very High or Custom from the original menu. Choose Custom to configure texture resolution and depth, player shadows, board trail, player lighting, volumetric shadows and snowflake lighting. Back keeps your choices in native preferences, not in the installation. Selecting a named level doesn't erase Custom. The launcher's **3D settings** also lets you return to the installed default.
+**Options → Graphics** selects Low, Standard, High, Very High or Custom from the original menu. Switching to Custom moves focus to **Configure**. Press Enter to adjust texture resolution and depth, player shadows, board trail, player lighting, volumetric shadows and snowflake lighting. Back keeps your choices in native preferences, not in the installation. Selecting a named level doesn't erase Custom. The launcher's **3D settings** also lets you return to the installed default.
 
 `--game-detail installed|low|standard|high|very-high|custom` selects the same level for a single run. For example, `--game-detail custom,resolution=high,depth=24,player-trail=off` keeps all other custom values from the game files. Resolution values in increasing order are `very-low`, `low`, `medium`, `high`. Depth `8` prefers palette textures, `16` uses reduced color precision and `24` requests full color. The original Compressed choice is unavailable on both supplied editions. Switches `player-shadow`, `player-trail`, `player-lit`, `volumetric-shadows` and `snowflakes-lit` take `on` or `off`.
 

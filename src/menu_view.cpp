@@ -60,6 +60,7 @@ class MenuViewer final : public QDialog {
     const MenuStrings strings_;
     const std::map<std::string, MenuPage> pages_;
     const MenuSelectionPage prompt_dialog_;
+    const Settings templates_;
     QPointF button_offset_;
     int prompt_focus_ = -1;
     enum class Prompt { exit, load, save } prompt_ = Prompt::exit;
@@ -69,8 +70,8 @@ class MenuViewer final : public QDialog {
     MenuSprites sprites_;
     MenuFilms films_;
     std::map<std::string, MenuBackdrop> backgrounds_;
-    const MenuBackdrop* background_ = nullptr;
-    const MenuBackdrop* incoming_ = nullptr;
+    MenuBackdrop* background_ = nullptr;
+    MenuBackdrop* incoming_ = nullptr;
     std::unique_ptr<RaceMenu> selection_;
     std::unique_ptr<ProfileMenu> profiles_;
     std::unique_ptr<ClubSession> session_;
@@ -83,16 +84,11 @@ class MenuViewer final : public QDialog {
     QImage loading_;
     QPointF title_, subtitle_;
     float title_scale_, subtitle_scale_;
-    std::optional<MenuEntrance> entrance_;
-    int last_out_;
-    double frame_, out_seconds_;
-    Clock::time_point started_;
-    enum class Transition { enter, still, leave } transition_ = Transition::still;
+    Clock::time_point started_, animation_tick_;
     std::string current_ = home, next_;
     int selected_ = 0, pressed_ = -1;
-    struct Cue { fs::path file; float volume; } focus_, press_, type_, change_;
-    std::unique_ptr<SoundPlayback> sound_;
-    float gain_ = 0;
+    MenuSoundPlayer sounds_;
+    MenuPageSounds page_sounds_;
     std::optional<SoundPlayback> music_;
     Clock::time_point music_started_;
     float music_volume_ = 0;
@@ -145,13 +141,9 @@ class MenuViewer final : public QDialog {
         }
         return -1;
     }
-    void play(const Cue& cue) {
+    void play(MenuSoundAction action) {
         try {
-            sound_.reset();
-            gain_ = cue.volume * effects_gain();
-            if (gain_ <= 0) return;
-            sound_ = std::make_unique<SoundPlayback>(cue.file, SoundGroup::effects);
-            tick_.start();
+            if (sounds_.play(action, effects_gain())) tick_.start();
         } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); update(); }
     }
     void start_music() {
@@ -170,16 +162,19 @@ class MenuViewer final : public QDialog {
         auto& focus = prompt_focus_ >= 0 ? prompt_focus_ : selected_;
         if (index < 0 || focus == index) return;
         focus = index;
-        play(focus_);
+        play(MenuSoundAction::focus);
         update();
     }
-    const MenuBackdrop* background(const std::string& name) {
-        return &backgrounds_.try_emplace(name, game_, name, films_, this).first->second;
+    MenuBackdrop* background(const std::string& name) {
+        return &backgrounds_.try_emplace(name, game_, name, films_, this, block(templates_, name)).first->second;
+    }
+    bool page_ready() const {
+        return !incoming_ && background_->transition().phase() == MenuTransition::Phase::idle;
     }
     void launch(QStringList args, const RaceLoading& loading) {
         for (const auto& overlay : overlays_) args << "--overlay" << QFile::decodeName(overlay.c_str());
         loading_ = race_loading_picture(game_, font_, loading);
-        sound_.reset();
+        sounds_.stop();
         music_.reset();
         tick_.stop();
         background_->stop();
@@ -195,7 +190,6 @@ class MenuViewer final : public QDialog {
         loading_ = {};
         setEnabled(true);
         warning_ = error;
-        background_->play(!presentation_.reduce_motion);
         start_music();
         if (error.isEmpty() && selection_) {
             selection_.reset();
@@ -203,6 +197,7 @@ class MenuViewer final : public QDialog {
             background_ = background("mainmenu_black");
             enter();
         } else {
+            background_->play(!presentation_.reduce_motion);
             tick_.start();
             update();
         }
@@ -317,11 +312,10 @@ class MenuViewer final : public QDialog {
         selected_ = detail_->initial_focus();
     }
     void step(DetailMenu::Action action) {
-        if (action == DetailMenu::Action::update) return update();
-        if (action == DetailMenu::Action::page) {
+        if (action == DetailMenu::Action::refocus || action == DetailMenu::Action::page)
             selected_ = detail_->initial_focus();
-            return leave(current_);
-        }
+        if (action == DetailMenu::Action::update || action == DetailMenu::Action::refocus) return update();
+        if (action == DetailMenu::Action::page) return leave(current_);
         QSettings settings("boarderzone-native", "viewer");
         if (read_original_graphics(settings) != detail_->settings()) {
             save_original_graphics(settings, detail_->settings());
@@ -366,7 +360,7 @@ class MenuViewer final : public QDialog {
             // directly to the native race, not to the solo child process.
             tick_.stop();
             background_->stop();
-            sound_.reset();
+            sounds_.stop();
             music_.reset();
             setEnabled(false);
             try {
@@ -433,17 +427,16 @@ class MenuViewer final : public QDialog {
         incoming_ = has_panel() ? active_panel([&](const auto& panel) {
             return background(panel.page().background_template);
         }) : background("mainmenu_black");
-        if (incoming_->size() <= std::size_t(last_out_)) throw std::runtime_error("Incomplete menu animation");
         pressed_ = -1;
         next_ = std::move(next);
-        started_ = Clock::now();
+        started_ = animation_tick_ = Clock::now();
         if (presentation_.reduce_motion) return finish_leave();
-        transition_ = Transition::leave;
+        background_->transition().start(MenuTransition::Phase::exit);
         tick_.start();
     }
     void activate() {
         warning_.clear();
-        play(press_);
+        play(MenuSoundAction::press);
         try {
             if (prompt_focus_ >= 0) return answer_prompt();
             if (selection_) return step(selection_->choose(selected_));
@@ -480,8 +473,10 @@ class MenuViewer final : public QDialog {
                 return step(NetworkFlow::Action::page);
             }
             if (action == "ID_OPTIONS_CONTROLS")
-                return show_keyboard_menu(this, game_, *background_, entrance_->still,
-                                          [this](bool pressed) { play(pressed ? press_ : focus_); });
+                return show_keyboard_menu(this, game_, *background_, background_->transition().still_frame(),
+                                          [this](bool pressed) {
+                                              play(pressed ? MenuSoundAction::press : MenuSoundAction::focus);
+                                          });
             if (action == "ID_OPTIONS_GRAPHICS") {
                 return_focus_ = selected_;
                 open_detail();
@@ -489,7 +484,8 @@ class MenuViewer final : public QDialog {
             }
             if (action == "ID_OPTIONS_SOUND") {
                 music_.reset();
-                show_sound_options(this, game_, *background_, entrance_->still);
+                show_sound_options(this, game_, *background_, background_->transition().still_frame(),
+                                   [this](MenuSoundAction cue) { play(cue); });
                 start_music();
                 return;
             }
@@ -517,28 +513,32 @@ class MenuViewer final : public QDialog {
             return begin_menu();
         }
         if (music_) {
-            // B 4342cc: start again from the beginning after the race and
-            // fade up for two seconds, independent of the page animation.
+            // Both hosts pass a float to the playback handle at 434329.
+            // Fade independently of the page animation.
             const auto seconds = std::chrono::duration<float>(Clock::now() - music_started_).count();
             const auto gain = std::min(1.f, seconds * .5f) * music_volume_;
             try {
-                music_->update(std::trunc(gain * 64) / 64, true);
+                music_->update(gain, true);
             } catch (const std::runtime_error& error) {
                 warning_ = QString::fromUtf8(error.what());
                 music_.reset();
                 update();
             }
         }
-        if (sound_) {
-            try {
-                if (!sound_->update(gain_, false)) sound_.reset();
-            } catch (const std::exception& error) {
-                warning_ = QString::fromUtf8(error.what());
-                sound_.reset();
-                update();
-            }
+        bool sounds_playing = true;
+        try {
+            sounds_playing = sounds_.update() != 0;
+        } catch (const std::exception& error) {
+            warning_ = QString::fromUtf8(error.what());
+            update();
         }
-        if (transition_ == Transition::still) {
+        auto& transition = background_->transition();
+        // Keep the outgoing crossing sample for one tick before switching pages.
+        if (incoming_ && transition.phase() == MenuTransition::Phase::idle) return finish_leave();
+        const bool ready = page_ready();
+        const auto now = Clock::now();
+        if (transition.advance(std::chrono::duration<float>(now - std::exchange(animation_tick_, now)).count())) update();
+        if (ready) {
             if (!presentation_.reduce_motion && (selection_ ? selection_->animated() : club_ && club_->animated())) update();
             else if (network_ && network_->polling()) {
                 try {
@@ -550,18 +550,8 @@ class MenuViewer final : public QDialog {
                     warning_ = QString::fromUtf8(error.what());
                     update();
                 }
-            } else if (!sound_ && !music_) tick_.stop();
-            return;
+            } else if (!sounds_playing && !music_) tick_.stop();
         }
-        const double elapsed = std::chrono::duration<double>(Clock::now() - started_).count();
-        if (transition_ == Transition::leave) {
-            if (elapsed >= out_seconds_) return finish_leave();
-            frame_ = entrance_->still + (last_out_ - entrance_->still) * elapsed / out_seconds_;
-        } else {
-            frame_ = entrance_->frame(elapsed, false);
-            if (entrance_->complete(elapsed)) transition_ = Transition::still;
-        }
-        update();
     }
     void finish_leave() {
         if (next_.empty()) return QDialog::reject();
@@ -572,22 +562,31 @@ class MenuViewer final : public QDialog {
                 if (incoming[i].action == current_) selected_ = i;
             current_ = next_;
         }
-        background_->stop();
-        background_ = incoming_;
+        // The original transfers a shared movie before disposing of the old
+        // template's remaining players; setting its repeat option is not a restart.
+        background_->stop_unshared_movie(*incoming_);
+        background_ = std::exchange(incoming_, nullptr);
         enter();
         update();
     }
     void enter() {
         background_->play(!presentation_.reduce_motion);
-        frame_ = entrance_->frame(0, presentation_.reduce_motion);
-        transition_ = presentation_.reduce_motion ? Transition::still : Transition::enter;
-        started_ = Clock::now();
-        play(change_);
+        background_->transition().start(presentation_.reduce_motion ? MenuTransition::Phase::idle :
+                                                                    MenuTransition::Phase::entrance);
+        started_ = animation_tick_ = Clock::now();
+        try {
+            for (const auto& [name, backdrop] : backgrounds_) {
+                if (&backdrop != background_) continue;
+                const auto sample = page_sounds_.sample(name);
+                if (sample.file) sounds_.play_page(sample, effects_gain());
+                break;
+            }
+        } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); }
         tick_.start();
     }
     void reject() override {
         if (intro_) return begin_menu();
-        if (!isEnabled() || transition_ != Transition::still) return;
+        if (!isEnabled() || !page_ready()) return;
         try {
             if (prompt_focus_ >= 0) dismiss_prompt();
             else if (selection_) step(selection_->back());
@@ -610,12 +609,12 @@ class MenuViewer final : public QDialog {
         return QDialog::event(event);
     }
     void keyPressEvent(QKeyEvent* key) override {
-        if (transition_ != Transition::still) return;
+        if (!page_ready()) return;
         if (selection_) {
             try {
                 const auto action = selection_->edit(*key);
                 // B/E Main_Menu 1000fa00: text-field edits use cue 2, not the button press.
-                if (action == RaceMenu::KeyAction::typed) play(type_);
+                if (action == RaceMenu::KeyAction::typed) play(MenuSoundAction::type);
                 if (action != RaceMenu::KeyAction::pass) return update();
             } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); return update(); }
         }
@@ -648,19 +647,19 @@ class MenuViewer final : public QDialog {
     }
     void wheelEvent(QWheelEvent* event) override {
         const int delta = event->angleDelta().y();
-        if (delta && transition_ == Transition::still && club_ && !selection_ && prompt_focus_ < 0 &&
+        if (delta && page_ready() && club_ && !selection_ && prompt_focus_ < 0 &&
             club_->scroll(delta > 0 ? -1 : 1)) return update();
         QDialog::wheelEvent(event);
     }
     void mouseMoveEvent(QMouseEvent* event) override {
-        if (intro_ || transition_ != Transition::still) return;
+        if (intro_ || !page_ready()) return;
         const auto index = hit(event->position());
         if (choosing_player()) profiles_->hover(index);
         if (network_ && !selection_) network_->hover(index);
         move_to(index);
     }
     void mousePressEvent(QMouseEvent* event) override {
-        if (event->button() != Qt::LeftButton || transition_ != Transition::still) return;
+        if (event->button() != Qt::LeftButton || !page_ready()) return;
         pressed_ = hit(event->position());
         move_to(pressed_);
         if (choosing_player() && profiles_->select_row(pressed_)) {
@@ -671,7 +670,7 @@ class MenuViewer final : public QDialog {
     void mouseReleaseEvent(QMouseEvent* event) override {
         if (event->button() != Qt::LeftButton) return;
         const auto start = std::exchange(pressed_, -1);
-        if (start >= 0 && start == hit(event->position()) && transition_ == Transition::still) {
+        if (start >= 0 && start == hit(event->position()) && page_ready()) {
             move_to(start);
             activate();
         }
@@ -688,8 +687,7 @@ class MenuViewer final : public QDialog {
             const auto& sprite = prompt_button(i);
             const auto position = prompt_position(i);
             sprite.draw(painter, position);
-            const auto text = position + sprite.origin + button_offset_ + QPointF(0, (sprite.image.height() - 32) * .5);
-            font_.draw(painter, text, prompt_dialog_.controls[i].label, 1, sprite.image.width() - 2 * button_offset_.x());
+            font_.draw_button(painter, sprite.bounds(position), button_offset_, prompt_dialog_.controls[i].label);
         }
     }
     void paintEvent(QPaintEvent*) override {
@@ -701,8 +699,9 @@ class MenuViewer final : public QDialog {
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         if (!loading_.isNull()) return painter.drawImage(QPointF(), loading_);
         painter.fillRect(QRectF(0, 0, 1024, 768), QColor(46, 76, 96));
-        background_->draw(painter, frame_);
-        if (transition_ == Transition::still && has_panel()) {
+        background_->draw(painter, background_->transition().pose());
+        const bool ready = page_ready();
+        if (ready && has_panel()) {
             active_panel([&](const auto& panel) {
                 const auto& page = panel.page();
                 font_.draw(painter, title_, page.title, title_scale_, 820);
@@ -712,7 +711,7 @@ class MenuViewer final : public QDialog {
                                 presentation_.reduce_motion);
                 if (presentation_.highlight_focus && prompt_focus_ < 0) draw_menu_focus(painter, panel.focus_bounds(selected_));
             });
-        } else if (transition_ == Transition::still) {
+        } else if (ready) {
             font_.draw(painter, title_, page().title, title_scale_, 820);
             font_.draw(painter, subtitle_, page().subtitle, subtitle_scale_, 820);
             for (int i = 0; i < int(buttons().size()); ++i) {
@@ -721,7 +720,7 @@ class MenuViewer final : public QDialog {
                 const auto location = point(button.position);
                 panel.draw(painter, location);
                 if (button.action != "ID_DUMMY" && button.action != "ID_BACK")
-                    font_.draw(painter, location + QPointF(20, 6), button.label, 1.15f, panel.image.width() - 38);
+                    font_.draw_button(painter, panel.bounds(location), button_offset_, button.label);
             }
             if (presentation_.highlight_focus && prompt_focus_ < 0) {
                 const auto& button = buttons()[selected_];
@@ -744,9 +743,10 @@ class MenuViewer final : public QDialog {
 public:
     MenuViewer(const Installation& game, const fs::path& root, const std::vector<fs::path>& overlays, bool interactive,
                NetworkRide& ride)
-        : game_(game), root_(root), overlays_(overlays), strings_(menu_strings(game)),
+        : game_(game), root_(root), overlays_(overlays), strings_(menu_captions(game)),
           pages_(load_pages(game, strings_)), prompt_dialog_(menu_selection_page(game, strings_, "ID_ARE_YOU_SURE_DIALOG")),
-          font_(game, pages_), ride_(ride) {
+          templates_(read_settings(game.require("data/main_menu/templates/page_list.txt"))),
+          font_(game, pages_), ride_(ride), sounds_(game), page_sounds_(game, templates_) {
         setWindowTitle("Boarder Zone — Game menus");
         connect(&child_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
             if (error == QProcess::FailedToStart) returned(child_.errorString());
@@ -767,11 +767,11 @@ public:
         if (interactive) size_menu();
         else resize(960, 720);
         setMouseTracking(true);
-        const auto headline = read_settings(game.require("supreme/main_menu/main_menu/headlines.txt"));
-        title_ = point(vector3(headline, "title_pos"));
-        subtitle_ = point(vector3(headline, "subtitle_pos"));
-        title_scale_ = number(headline, "title_scale");
-        subtitle_scale_ = number(headline, "subtitle_scale");
+        const auto headlines = menu_headlines(game);
+        title_ = point(headlines.title_position);
+        subtitle_ = point(headlines.subtitle_position);
+        title_scale_ = headlines.title_scale;
+        subtitle_scale_ = headlines.subtitle_scale;
         auto load_button = [&](const std::string& mesh) {
             if (!sprites_.contains(mesh)) load_menu_sprites(sprites_, game, mesh);
             if (!sprites_.contains(mesh) || !sprites_.contains(mesh + "_focus"))
@@ -791,21 +791,6 @@ public:
             font_.include(button.label);
         }
         background_ = background("mainmenu_black");
-        const auto templates = read_settings(game.require("data/main_menu/templates/page_list.txt"));
-        const auto& animation = block(templates, "Mainmenu_Black");
-        entrance_.emplace(animation, background_->size());
-        frame_ = entrance_->still;
-        const auto last = number(animation, "last_fade_out_frame");
-        out_seconds_ = number(animation, "fade_out_time");
-        if (last < entrance_->still || last >= background_->size() || last != std::floor(last) ||
-            number(animation, "reverse_fade_out") || out_seconds_ < 0 || out_seconds_ > 30)
-            throw std::runtime_error("Unsupported menu transition settings");
-        last_out_ = int(last);
-        const auto cues = read_settings(game.require("data/main_menu/sounds/sound_config.txt"));
-        focus_ = {game.require(text(cues, "focused_sound")), number(cues, "focused_volume")};
-        press_ = {game.require(text(cues, "pressed_sound")), number(cues, "pressed_volume")};
-        type_ = {game.require(text(cues, "key_pressed_sound")), number(cues, "key_pressed_volume")};
-        change_ = {game.require(text(animation, "sound")), number(animation, "sound_volume")};
         tick_.setInterval(10);
         connect(&tick_, &QTimer::timeout, this, [this] { advance(); });
         if (interactive) {

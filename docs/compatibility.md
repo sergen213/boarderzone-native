@@ -100,7 +100,7 @@ ZIP, 7z and Microsoft CAB use libarchive; InstallShield uses libunshield. `cabex
 
 ## Configuration locations
 
-The US frontend references `rd_config.txt` at `0x401220` and `0x451db0`; Supreme_Game references `Data/Detail_Config.txt` at `0x100cc230` and `0x100daa20`. The four shipped detail presets are present even when those two files are absent. The sound settings actually supplied are **`Data/Main_Menu/Sounds/Sound_Config.txt`**, not `Data/Sound_Config.txt`. Main_Menu `0x10036760` references this menu sound file. It pairs the focus, press and key-press samples with volumes. It is not a general mixer configuration.
+The US frontend references `rd_config.txt` at `0x401220` and `0x451db0`; Supreme_Game references `Data/Detail_Config.txt` at `0x100cc230` and `0x100daa20`. The four shipped detail presets are present even when those two files are absent. The sound settings actually supplied are **`Data/Main_Menu/Sounds/Sound_Config.txt`**, not `Data/Sound_Config.txt`. The US Main_Menu loads this path at `0x10036a56` and opens it at `0x10037920`. It pairs the focus, press and key-press samples with volumes. It is not a general mixer configuration.
 
 Network Race menu pages under `Supreme/Main_Menu/Main_Menu` include server selection, game selection, equipment and waiting. The US Supreme_Server module references connection-port handling at `0x100093d0`. These static observations do not establish a working connection or a compatible network protocol. See [network evidence](research.md#network-race).
 

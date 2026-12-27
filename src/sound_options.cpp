@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -43,6 +42,7 @@ class SoundOptions final : public QDialog {
     MenuFont font_;
     MenuSprites sprites_;
     const MenuBackdrop& background_;
+    const SoundOptionsCuePlayer& play_;
     int still_;
     struct Caption { std::string label; QPointF pos; float scale, width; } title_, subtitle_;
     struct Row { Plane panel; Caption caption; };
@@ -54,10 +54,8 @@ class SoundOptions final : public QDialog {
     int focused_, pressed_ = -1;
     const bool highlight_ = menu_presentation().highlight_focus;
 
-    struct Cue { const fs::path* file; float volume; } focus_, press_;
     const fs::path* song_ = nullptr;
-    std::optional<SoundPlayback> effect_, music_;
-    float effect_gain_ = 0;
+    std::optional<SoundPlayback> music_;
     Clock::time_point music_started_;
     QTimer timer_;
     QString warning_;
@@ -65,15 +63,6 @@ class SoundOptions final : public QDialog {
     void warn(const std::exception& error) {
         warning_ = QString::fromUtf8(error.what());
         update();
-    }
-    void play(const Cue& cue) {
-        effect_.reset();
-        effect_gain_ = cue.volume * percent_[0] / 100;
-        if (effect_gain_ <= 0) return;
-        try {
-            effect_.emplace(*cue.file, SoundGroup::effects);
-            timer_.start();
-        } catch (const std::exception& error) { warn(error); }
     }
     void update_music() {
         if (!percent_[1]) return music_.reset();
@@ -85,20 +74,15 @@ class SoundOptions final : public QDialog {
         } catch (const std::exception& error) { warn(error); }
     }
     void feed() {
-        if (effect_) {
-            try {
-                if (!effect_->update(effect_gain_, false)) effect_.reset();
-            } catch (const std::exception& error) { effect_.reset(); warn(error); }
-        }
         if (music_) {
-            // Same menu.adp loop, two-second fade and gain steps as the parent menu.
+            // Same menu.adp loop and two-second fade as the parent menu.
             const float seconds = std::chrono::duration<float>(Clock::now() - music_started_).count();
             const float gain = std::min(1.f, seconds * .5f) * (percent_[1] / 100.f * .2f);
             try {
-                music_->update(std::trunc(gain * 64) / 64, true);
+                music_->update(gain, true);
             } catch (const std::exception& error) { music_.reset(); warn(error); }
         }
-        if (!effect_ && !music_) timer_.stop();
+        if (!music_) timer_.stop();
     }
     int checked(int row) const {
         // The browser also accepts intermediate percentages. Only round for display.
@@ -121,7 +105,7 @@ class SoundOptions final : public QDialog {
     void select(int index) {
         if (index < 0 || index == focused_) return;
         focused_ = index;
-        play(focus_);
+        play_(MenuSoundAction::focus);
         update();
     }
     void activate() {
@@ -134,7 +118,7 @@ class SoundOptions final : public QDialog {
         // Preserve independent browser settings until Sound is actually chosen.
         if (row == 0) settings_.setValue("sound/voices", value);
         else update_music();
-        play(press_);
+        play_(MenuSoundAction::press);
         update();
     }
     void keyPressEvent(QKeyEvent* key) override {
@@ -180,9 +164,7 @@ class SoundOptions final : public QDialog {
             const auto& radio = radios_[i];
             const auto& panel = i == checked(i / levels) ? radio.checked : radio.normal;
             panel.draw(painter, i == focused_);
-            const auto bounds = panel.bounds();
-            const auto pos = bounds.topLeft() + QPointF(0, (bounds.height() - 32) / 2) + radio_offset_;
-            font_.draw(painter, pos, radio.label, 1, bounds.width() - 2 * radio_offset_.x());
+            font_.draw_button(painter, panel.bounds(), radio_offset_, radio.label);
         }
         empty_.draw(painter);
         back_.draw(painter, focused_ == back);
@@ -194,17 +176,18 @@ class SoundOptions final : public QDialog {
         }
     }
 public:
-    SoundOptions(QWidget* parent, const Installation& game, const MenuBackdrop& background, int still)
-        : QDialog(parent), font_(game, {}), background_(background), still_(still) {
-        const auto page = menu_selection_page(game, menu_strings(game), "ID_OPTIONS_SOUND");
+    SoundOptions(QWidget* parent, const Installation& game, const MenuBackdrop& background, int still,
+                 const SoundOptionsCuePlayer& play)
+        : QDialog(parent), font_(game, {}), background_(background), play_(play), still_(still) {
+        const auto page = menu_selection_page(game, menu_captions(game), "ID_OPTIONS_SOUND");
         if (page.background_template != "mainmenu_black") throw std::runtime_error("Unsupported sound menu background");
         background_.observe(this);
 
-        const auto headlines = read_settings(game.require("supreme/main_menu/main_menu/headlines.txt"));
+        const auto headlines = menu_headlines(game);
         const auto offsets = read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"));
         radio_offset_ = point(vector3(offsets, "radio_button_label_offset"));
-        title_ = {page.title, point(vector3(headlines, "title_pos")), number(headlines, "title_scale"), 820};
-        subtitle_ = {page.subtitle, point(vector3(headlines, "subtitle_pos")), number(headlines, "subtitle_scale"), 820};
+        title_ = {page.title, point(headlines.title_position), headlines.title_scale, 820};
+        subtitle_ = {page.subtitle, point(headlines.subtitle_position), headlines.subtitle_scale, 820};
         font_.include(page.title);
         font_.include(page.subtitle);
         const auto find = [&](std::string_view id) -> const MenuSelectionControl& {
@@ -231,9 +214,6 @@ public:
             percent_[row] = std::clamp(settings_.value(keys[row], row ? default_music_percent : 50).toInt(), 0, 100);
         }
         focused_ = checked(0);
-        const auto cues = read_settings(game.require("data/main_menu/sounds/sound_config.txt"));
-        focus_ = {&game.require(text(cues, "focused_sound")), number(cues, "focused_volume")};
-        press_ = {&game.require(text(cues, "pressed_sound")), number(cues, "pressed_volume")};
         if (const auto song = game.files().find("data/music/menu.adp"); song != game.files().end()) song_ = &song->second;
         timer_.setInterval(10);
         connect(&timer_, &QTimer::timeout, this, &SoundOptions::feed);
@@ -245,9 +225,10 @@ public:
 };
 } // namespace
 
-void show_sound_options(QWidget* parent, const Installation& game, const MenuBackdrop& background, int still) {
+void show_sound_options(QWidget* parent, const Installation& game, const MenuBackdrop& background, int still,
+                        const SoundOptionsCuePlayer& play) {
     try {
-        SoundOptions(parent, game, background, still).exec();
+        SoundOptions(parent, game, background, still, play).exec();
     } catch (const std::exception& error) {
         QMessageBox::warning(parent, "Cannot open Sound Options", QString::fromUtf8(error.what()));
     }

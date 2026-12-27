@@ -114,6 +114,9 @@ FrnkFont::FrnkFont(const Installation& game, const Settings& defaults)
     const auto& file = game.require("data/fonts/frnk/frnk.chs");
     const float left = -number(defaults, "default_base_x", 0);
     const float default_advance = cell_width - left;
+    const float top = number(defaults, "default_base_y", 0) - cell_height;
+    const float default_outer_height = cell_height - top;
+    outer_bottoms_.fill(cell_height);
     if (!(default_advance >= 0 && default_advance <= 128))
         throw std::runtime_error("Invalid FRNK default advance");
 
@@ -130,6 +133,8 @@ FrnkFont::FrnkFont(const Installation& game, const Settings& defaults)
         // inherits a default. The CHS base is measured back from the origin.
         const float width = number(segment.children, "width", -1);
         const float base = number(segment.children, "base_x", -1);
+        const float height = number(segment.children, "height", -1);
+        outer_bottoms_[code] = std::trunc(height > -1 ? height : default_outer_height);
         const float right = std::trunc(width > -1 ? width : default_advance);
         const float advance = right - std::trunc(base > -1 ? -base : left);
         if (!(advance >= 0 && advance <= 128))

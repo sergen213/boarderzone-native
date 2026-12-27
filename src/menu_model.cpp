@@ -28,9 +28,7 @@ const double focal = 512 / std::sin(0.49741885066); // 1003c159, 10036260
 const glm::dvec2 page_center(512, 384);
 
 glm::dvec2 unproject(const MenuSelectionControl& control) {
-    // 1000fc60: the Null_Render is a point for boards, 30x30 for riders.
-    glm::dvec2 anchor(control.position);
-    if (control.kind == "Character_Shower") anchor += glm::dvec2(15);
+    const glm::dvec2 anchor(control.preview_box.center());
     return (page_center - anchor) * (camera_distance / focal);
 }
 
@@ -91,34 +89,54 @@ struct Lighting {
         const auto settings = read_settings(game.require(character
             ? "supreme/main_menu/main_menu/character_selection_lights.txt"
             : "supreme/main_menu/main_menu/board_selection_selected_lights.txt"));
-        ambient = glm::clamp(vector3(block(settings, "Ambient"), "color"), vec3(0), vec3(1));
+        constexpr vec3 white(1);
+        bool has_ambient = false;
         for (const auto& entry : settings) {
-            if (entry.name == "Ambient") continue;
-            if (lights.size() >= 16) throw std::runtime_error("Too many selector lights");
             const auto& fields = entry.children;
-            vec3 color = vector3(fields, "color");
-            vec3 direction;
-            if (entry.name == "Directional") {
-                direction = -vector3(fields, "direction");
+            if (entry.name == "Ambient") {
+                if (!entry.value.empty()) throw std::runtime_error("Expected a scene block: " + entry.name);
+                ambient = vector3(fields, "color", white);
+                has_ambient = true;
+            } else if (entry.name == "Point") {
+                // The plain Point reads its settings but the 1001dff0 shading slot is empty.
+                vector3(fields, "location", vec3(0, 0, -20));
+                vector3(fields, "color", white);
+            } else if (entry.name == "Directional") {
+                const auto direction = -vector3(fields, "direction", vec3(0, 0, 1));
+                const float length = glm::length(direction);
+                if (!(length > 0 && std::isfinite(length)))
+                    throw std::runtime_error("Invalid selector light direction");
+                lights.push_back({direction / length, vector3(fields, "color", white)});
             } else if (entry.name == "Directional_Point") {
-                // 10010fb4, 1001daf0: subtract the translated model origin.
-                direction = vector3(fields, "location") - origin;
+                // 1001daf0 measures from the translated model origin, ignores damp,
+                // and divides intensity by distance floored at one.
+                const auto direction = vector3(fields, "location", vec3(0)) - origin;
+                const auto color = vector3(fields, "color", white);
+                const float intensity = number(fields, "intensity", 1);
+                number(fields, "damp", 1);
+                const float distance = glm::length(direction);
+                if (distance == 0) continue;
+                if (!std::isfinite(distance)) throw std::runtime_error("Invalid selector light distance");
+                lights.push_back({direction / distance, color * (intensity / std::max(1.f, distance))});
             } else throw std::runtime_error("Unknown selector light: " + entry.name);
-            const float length = glm::length(direction);
-            if (!(length > 0 && std::isfinite(length))) throw std::runtime_error("Invalid selector light");
-            // 1001db8b..1001dc1f divides by distance, not distance squared.
-            if (entry.name == "Directional_Point") color *= number(fields, "intensity") / std::max(1.f, length);
-            lights.push_back({direction / length, glm::clamp(color, vec3(0), vec3(16))});
         }
+        if (!has_ambient) throw std::runtime_error("Missing scene setting: Ambient");
     }
 
     vec3 shade(vec3 normal) const {
-        const float length = glm::length(normal);
-        if (length == 0) return ambient;
-        normal /= normal.z > 0 ? -length : length;
         auto color = ambient;
-        for (const auto& light : lights) color += light.color * std::max(0.f, glm::dot(normal, light.direction));
-        return color;
+        const float length = glm::length(normal);
+        if (length > 0) {
+            normal /= normal.z > 0 ? -length : length;
+            for (const auto& light : lights) {
+                const float incidence = glm::dot(normal, light.direction);
+                if (incidence > 0) color += light.color * incidence;
+            }
+        }
+        // Main_Menu US 1001d0f0 / EU 1001d0e0 caps accumulated emissive
+        // channels before srVP +27c. Keep the truncated KNI bytes in float
+        // lanes for raster interpolation; alpha here is model coverage.
+        return glm::floor(255.f * glm::clamp(color, vec3(0), vec3(1)));
     }
 };
 
@@ -170,8 +188,8 @@ struct Surface {
                 const auto light = (wa * a.light + wb * b.light + wc * c.light) * distance;
                 auto rgb = material.base
                     ? material.base->sample((wa * uv[0] + wb * uv[2] + wc * uv[4]) * distance,
-                                            -(wa * uv[1] + wb * uv[3] + wc * uv[5]) * distance) * light
-                    : vec3(255) * light;
+                                            -(wa * uv[1] + wb * uv[3] + wc * uv[5]) * distance) * (light * (1.f / 255))
+                    : light;
                 if (material.reflection) {
                     const auto st = (wa * a.reflection + wb * b.reflection + wc * c.reflection) * distance;
                     rgb += material.reflection->sample(st.x, st.y);

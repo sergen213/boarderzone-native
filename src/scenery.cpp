@@ -313,6 +313,9 @@ class Scenery {
         detail.baked = policy.bake;
         detail.billboard = billboard;
         TrimeshSlots mesh_slots(config);
+        // HMG US 1001213c / EU 100120fc sets the flag on live instances.
+        // Game-baked polygon meshes submit vertices without that instance.
+        detail.align_to_camera = !policy.bake && mesh_slots.align_to_camera;
         detail.minimum_pixels = mesh_slots.minimum_pixels;
         // A gap repeats the next model; one copy suffices for the reverse scan.
         const auto first = mesh_slots.first_visual();
@@ -599,18 +602,28 @@ class Scenery {
                     fitted_.vertices.resize(local.mesh.vertices.size());
                     for (std::size_t j = 0; j < fitted_.vertices.size(); ++j) {
                         const auto& original = local.mesh.vertices[j];
-                        fitted_.vertices[j].position = transform.world(original.position);
+                        // A live aligned mesh still fits in its placement frame,
+                        // but needs the fitted local vertices for camera submission.
+                        fitted_.vertices[j].position = detail.align_to_camera ? transform.fitted(original.position)
+                                                                              : transform.world(original.position);
                         fitted_.vertices[j].uv0 = original.uv0;
                     }
                     fitted_.recalculate_normals();
-                    upload(fitted_, glm::mat4(1), glm::mat3(1), 1, !detail.baked, height);
-                    if (shadows && i < base_parts) cast_shadows(fitted_);
+                    if (detail.align_to_camera) {
+                        upload(fitted_, placement, orientation, scale, true, height);
+                        scene_.objects.back().center *= scale;
+                        if (shadows && i < base_parts) cast_shadows(fitted_, &placement);
+                    } else {
+                        upload(fitted_, glm::mat4(1), glm::mat3(1), 1, !detail.baked, height);
+                        if (shadows && i < base_parts) cast_shadows(fitted_);
+                    }
                 } else {
                     upload(local.mesh, placement, orientation, scale, !detail.baked, 0, &local);
                     if (shadows && i < base_parts) cast_shadows(local.mesh, &placement);
                     auto& part = scene_.objects.back();
-                    // Facing planes keep a scaled local center until camera submission.
-                    part.center = detail.billboard ? part.center * scale : vec3(placement * vec4(part.center, 1));
+                    // Camera-oriented models keep a scaled local center until submission.
+                    part.center = (detail.billboard || detail.align_to_camera) ? part.center * scale
+                                                                             : vec3(placement * vec4(part.center, 1));
                 }
             }
             scene_.instances.push_back({first, mesh.parts.size(), SceneryCells(box), mesh.detail,

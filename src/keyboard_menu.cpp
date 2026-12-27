@@ -207,9 +207,7 @@ class KeyboardMenu final : public QDialog {
         page().back.draw(painter, selected_ == back_index());
         if (highlight_ && selected_ == back_index()) draw_menu_focus(painter, page().back.bounds());
         const auto label = [&](const Plane& panel, std::string_view text, QPointF offset) {
-            const auto bounds = panel.bounds();
-            const auto pos = bounds.topLeft() + QPointF(0, (bounds.height() - 32) / 2) + offset;
-            font_.draw(painter, pos, text, 1, bounds.width() - 2 * offset.x());
+            font_.draw_button(painter, panel.bounds(), offset, text);
         };
         if (!editing_) {
             for (int i = 0; i < int(radios_.size()); ++i) {
@@ -242,16 +240,16 @@ public:
                  const ControlCuePlayer& play)
         : QDialog(parent), font_(game, {}), background_(background), play_(play), still_(still),
           device_(selected_control_device(game)) {
-        const auto strings = menu_strings(game);
+        const auto strings = menu_captions(game);
         const auto devices = menu_selection_page(game, strings, "ID_OPTIONS_CONTROLS");
         const auto keyboard = menu_selection_page(game, strings, "ID_OPTIONS_CONTROLS_KBD");
         if (devices.background_template != "mainmenu_black" || keyboard.background_template != devices.background_template)
             throw std::runtime_error("Unsupported keyboard menu background");
-        const auto headlines = read_settings(game.require("supreme/main_menu/main_menu/headlines.txt"));
-        title_ = point(vector3(headlines, "title_pos"));
-        subtitle_ = point(vector3(headlines, "subtitle_pos"));
-        title_scale_ = number(headlines, "title_scale");
-        subtitle_scale_ = number(headlines, "subtitle_scale");
+        const auto headlines = menu_headlines(game);
+        title_ = point(headlines.title_position);
+        subtitle_ = point(headlines.subtitle_position);
+        title_scale_ = headlines.title_scale;
+        subtitle_scale_ = headlines.subtitle_scale;
         background_.observe(this);
 
         const auto find = [](const MenuSelectionPage& page, std::string_view id) -> const MenuSelectionControl& {

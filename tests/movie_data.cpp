@@ -116,11 +116,53 @@ void playback(const Directory& dir) {
         throw std::logic_error("HMS update lost unselected tiles or MSB-first order");
     if (clip.next(pixels) || clip.next(pixels) || pixels[0] || !clip.next(pixels) || pixels[0] != 132)
         throw std::logic_error("HMS did not hold and rewind");
-    HmsMovie timed(dir.root / "loop.hms", HmsMovie::Playback::menu);
+    using namespace std::chrono_literals;
+    using Step = MenuHmsPlayback::Step;
+    auto now = MenuHmsPlayback::Clock::time_point{};
+    MenuHmsPlayback timed(dir.root / "loop.hms");
+    timed.play(true, now);
     for (unsigned red : {0, 132, 0, 0, 0, 0, 132, 0, 0, 0, 132}) {
-        timed.next(pixels);
+        timed.advance(now += 40ms, pixels);
         if (pixels[0] != red) throw std::logic_error("HMS header/rewind changed the menu frame schedule");
     }
+
+    // A distinct third picture is the terminal menu texture. The fourth
+    // stored picture must not replace it, even on an overdue update.
+    const auto penultimate = frame(66, plane(0, fill("\x80\x01", 128, 63), 1) + empty);
+    dir.inspect("once.hms", header + first + update + penultimate + update + "\xff" + le(0));
+    MenuHmsPlayback once(dir.root / "once.hms");
+    now = {};
+    once.play(true, now);
+    pixels.fill(91);
+    if (once.advance(now += 39ms, pixels) != Step::waiting || pixels[0] != 91)
+        throw std::logic_error("Menu movie decoded before the first 40 ms threshold");
+    once.play(false, now);
+    if (once.advance(now += 1ms, pixels) != Step::changed || pixels[0] != 0)
+        throw std::logic_error("Updating the repeat option reset the running movie clock");
+    if (once.advance(now += 200ms, pixels) != Step::changed || pixels[0] != 132 ||
+        once.advance(now, pixels) != Step::waiting)
+        throw std::logic_error("Late menu movie update caught up more than one step");
+
+    once.stop();
+    if (once.advance(now += 3s, pixels) != Step::waiting || pixels[0] != 132)
+        throw std::logic_error("Explicit stop did not retain the menu movie texture");
+    once.play(false, now);
+    if (once.advance(now += 39ms, pixels) != Step::waiting ||
+        once.advance(now += 1ms, pixels) != Step::changed || pixels[0] != 0 ||
+        once.advance(now += 40ms, pixels) != Step::changed || pixels[0] != 255)
+        throw std::logic_error("Reactivation did not reset timing and preserve the decoder cursor");
+    if (once.advance(now += 40ms, pixels) != Step::held || once.playing() || pixels[0] != 255)
+        throw std::logic_error("One-shot menu movie did not stop on the last presented picture");
+
+    once.play(true, now);
+    if (once.advance(now += 3s, pixels) != Step::waiting || pixels[0] != 255)
+        throw std::logic_error("Changing the repeat flag reactivated a finished menu movie");
+    once.stop();
+    once.play(true, now);
+    if (once.advance(now += 40ms, pixels) != Step::held || pixels[0] != 255 ||
+        once.advance(now += 40ms, pixels) != Step::held || pixels[0] != 255 ||
+        once.advance(now += 40ms, pixels) != Step::changed || pixels[0] != 132)
+        throw std::logic_error("Looping reactivation did not rewind from the retained terminal cursor");
     const auto reject = [](auto action) {
         try { action(); }
         catch (const std::runtime_error&) { return; }
@@ -132,6 +174,11 @@ void playback(const Directory& dir) {
     HmsMovie invalid(dir.root / "bad.hms");
     invalid.next(pixels);
     reject([&] { invalid.next(pixels); });
+    MenuHmsPlayback invalid_menu(dir.root / "bad.hms");
+    invalid_menu.play(false, now);
+    invalid_menu.advance(now += 40ms, pixels);
+    invalid_menu.advance(now += 40ms, pixels);
+    reject([&] { invalid_menu.advance(now += 40ms, pixels); });
 
     const std::uint8_t packed[]{32, 0, 0, 0, 3, 'A', 'B', 0xee, 0xff, 0, 9};
     std::array<std::uint8_t, 32> decoded{};
@@ -151,15 +198,13 @@ void playback(const Directory& dir) {
 }
 
 // Optional private comparison with raw little-endian Hms::getRGBRect output.
-void compare_movie(const fs::path& path, const fs::path& reference, bool menu_clock) {
-    using Movie = boarder::HmsMovie;
-    Movie movie(path, menu_clock ? Movie::Playback::menu : Movie::Playback::all_frames);
+void compare_movie(const fs::path& path, const fs::path& reference, unsigned width, unsigned height,
+                   unsigned count, auto next) {
     std::ifstream expected(reference, std::ios::binary);
-    std::vector<std::uint16_t> original(movie.width() * movie.height());
+    std::vector<std::uint16_t> original(width * height);
     std::vector<std::uint8_t> rgba(original.size() * 4);
-    const unsigned count = menu_clock ? 2 * movie.frames() + 4 : movie.frames();
     for (unsigned frame = 0; frame < count; ++frame) {
-        movie.next(rgba);
+        next(rgba);
         if (!expected.read(reinterpret_cast<char*>(original.data()), original.size() * 2))
             throw std::runtime_error("Missing original HMS frame");
         for (unsigned i = 0; i < original.size(); ++i) {
@@ -223,8 +268,15 @@ int main(int argc, char** argv) try {
     playback(temp);
     intro(temp);
     if (argc == 4) {
-        compare_movie(argv[1], argv[2], false);
-        compare_movie(argv[1], argv[3], true);
+        boarder::HmsMovie all(argv[1]);
+        compare_movie(argv[1], argv[2], all.width(), all.height(), all.frames(),
+                      [&](auto& rgba) { all.next(rgba); });
+        using Playback = boarder::MenuHmsPlayback;
+        Playback menu(argv[1]);
+        auto now = Playback::Clock::time_point{};
+        menu.play(true, now);
+        compare_movie(argv[1], argv[3], menu.width(), menu.height(), 2 * menu.frames() + 4,
+                      [&](auto& rgba) { menu.advance(now += Playback::interval, rgba); });
     } else if (argc != 1) throw std::invalid_argument("Expected MOVIE.hms ALL.rgb565 MENU.rgb565");
     return 0;
 } catch (const std::exception& e) {

@@ -21,13 +21,14 @@ private:
     struct Button {
         std::string action;
         Picture normal, focused;
+        float depth;
         bool enabled = true;
     };
     using Page = std::vector<Button>;
     struct Dialog {
         Page buttons;
         Picture panel{};
-        int yes = 0;
+        int yes = 0, no = 0;
     };
     Page live_, finish_;
     Dialog confirmation_, ghost_;

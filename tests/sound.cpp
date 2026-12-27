@@ -1,6 +1,7 @@
 #include "music.hpp"
 #include "ride_music.hpp"
 #include "sound.hpp"
+#include "wave_track.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,6 +80,144 @@ struct Fixture {
 
 const auto song = "\x17\x42\x00\x04\x62\x06\x9c\xff\x00\x64\x00\x00\x79\x4b"s;
 
+void menu_sounds(const Fixture& fixture) {
+    constexpr auto config = "data/main_menu/sounds/sound_config.txt";
+    const auto sample = ".snd\0\0\0\x18\0\0\0\x01\0\0\0\x01\0\0\x2b\x11\0\0\0\x01\xfe"s;
+    fixture.write("cue.au", sample);
+    fixture.write("<no>", sample);
+    for (int i = 0; i < 6; ++i) fixture.write("cue" + std::to_string(i) + ".au", sample);
+    fixture.write(config, R"(focused_sound = "cue.au"; pressed_sound = "<NO>"; key_pressed_sound = "<no>";)");
+    const Installation game(fixture.root);
+    const auto entries = sound_catalog(game);
+    const auto cue = std::ranges::find(entries, std::string_view{"cue.au"}, &SoundEntry::key);
+    check(cue != entries.end() && cue->volume == 1, "Omitted action gain did not default to one");
+
+    auto templates = R"(
+        First { sound = "cue.au"; sound_volume = 0.25; };
+        Repeat { sound = "cue.au"; sound_volume = 0.75; };
+        Silent { sound = ""; };
+        CaseAlias { sound = "CUE.AU"; sound_volume = 0.5; };
+    )"s;
+    for (int i = 0; i < 6; ++i)
+        templates += "Page" + std::to_string(i) + " { sound = \"cue" + std::to_string(i) + ".au\"; };\n";
+    const auto load_pages = [&](std::string_view data) {
+        return MenuPageSounds(game, parse_settings("page_list.txt", data));
+    };
+    const auto pages = load_pages(templates);
+    const auto first = pages.sample("first");
+    const auto repeat = pages.sample("repeat");
+    const auto alias = pages.sample("casealias");
+    check(first.file && first.file == repeat.file && first.file == alias.file &&
+          first.gain == 0.25f && repeat.gain == 0.25f && alias.gain == 0.5f,
+          "Page cue lost first gain or case-exact cache identity");
+    reject([&] { load_pages(templates + R"(Overflow { sound = ""; };)"); }, "maximum 8");
+    reject([&] { load_pages(templates + R"(Overflow { sound = "cue.au"; };)"); }, "maximum 8");
+
+    MenuSoundPlayer player(game);
+    check(player.play(MenuSoundAction::focus, 1) && player.play(MenuSoundAction::focus, 1) &&
+          !player.play(MenuSoundAction::press, 1) && player.play(MenuSoundAction::type, 1) &&
+          player.play_page(first, 1) && !player.play_page(pages.sample("silent"), 1) &&
+          player.update() == 3, "Action or page cue replaced another slot, or silence stopped playback");
+    player.stop();
+
+    fixture.write(config, R"(focused_volume = 0.25; pressed_sound = "cue.au";)");
+    MenuSoundPlayer defaults(game);
+    check(defaults.play(MenuSoundAction::press, 1) && !defaults.play(MenuSoundAction::focus, 1) &&
+          !defaults.play(MenuSoundAction::type, 1) && defaults.update() == 1,
+          "Missing action names did not remain disabled or interrupted the press");
+    defaults.stop();
+
+    fixture.write(config, R"(focused_sound = "cue.au"; pressed_sound = "cue.au"; key_pressed_sound = "cue.au";)");
+    MenuSoundPlayer all_actions(game);
+    check(all_actions.play(MenuSoundAction::focus, 1) && all_actions.play(MenuSoundAction::press, 1) &&
+          all_actions.play(MenuSoundAction::type, 1) && all_actions.update() == 3,
+          "Fixed action slots shared a voice when configured with the same sample");
+    all_actions.stop();
+
+    fixture.write(config, R"(focused_sound = "";)");
+    reject([&] { MenuSoundPlayer invalid(game); }, "Invalid game path");
+}
+
+std::string pcm_wave(int channels, int bits, int rate, std::string_view samples, bool pad = true) {
+    const auto alignment = channels * (bits / 8);
+    std::string chunks = "WAVEfmt ";
+    const auto little = [](std::string& output, std::uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) output.push_back(static_cast<char>((value >> (8 * i)) & 0xff));
+    };
+    little(chunks, 16, 4); // fmt size
+    little(chunks, 1, 2);  // PCM
+    little(chunks, channels, 2);
+    little(chunks, rate, 4);
+    little(chunks, rate * alignment, 4);
+    little(chunks, alignment, 2);
+    little(chunks, bits, 2);
+    chunks += "data";
+    little(chunks, static_cast<std::uint32_t>(samples.size()), 4);
+    chunks += samples;
+    if (pad && samples.size() % 2) chunks += '\x55'; // Distinguish padding from silence.
+    std::string wave = "RIFF";
+    little(wave, static_cast<std::uint32_t>(chunks.size()), 4);
+    return wave + chunks;
+}
+
+void wave_streams(const Fixture& fixture) {
+    constexpr std::array codes{0x00, 0x80, 0xff, 0x7f, 0x81, 0x01, 0xfe};
+    constexpr std::array levels{-32768, 0, 32512, -256, 256, -32512, 32256};
+    for (const int channels : {1, 2}) {
+        const auto file = channels == 1 ? "mono.wav" : "stereo.wav";
+        const int rate = channels == 1 ? 8000 : 96000;
+        // Cross the decoder's refill boundary with different neighbors and an uneven tail.
+        std::string data(8200 + channels, '\0');
+        for (std::size_t i = 0; i < data.size(); ++i)
+            data[i] = static_cast<char>(codes[i % codes.size()]);
+        fixture.write(file, pcm_wave(channels, 8, rate, data));
+        detail::WaveTrack stream(fixture.root / file);
+        check(stream.channels == channels && stream.rate == rate, "8-bit WAV lost its source layout");
+        std::size_t offset = 0;
+        for (auto samples = stream.next(); !samples.empty(); samples = stream.next()) {
+            check(samples.size() % channels == 0 && samples.size() <= data.size() - offset,
+                  "WAV refill split a stereo pair or read the RIFF pad");
+            for (const auto sample : samples) {
+                check(sample == levels[offset % levels.size()], "Unsigned WAV conversion or channel order");
+                ++offset;
+            }
+        }
+        check(offset == data.size(), "WAV stopped before consuming all frames");
+        stream.rewind();
+        const auto rewound = stream.next();
+        check(rewound.size() >= levels.size() && std::ranges::equal(rewound.first(levels.size()), levels),
+              "WAV rewind did not restore the first samples");
+
+        const MusicDirectory folder(fixture.root);
+        SoundPlayback playback(folder.require(file), SoundGroup::music);
+        check(playback.channels() == channels && playback.rate() == rate, "8-bit custom music lost its source layout");
+    }
+
+    fixture.write("unpadded.wav", pcm_wave(1, 8, 22050, "\x00\x80\xff"s, false));
+    detail::WaveTrack unpadded(fixture.root / "unpadded.wav");
+    check(std::ranges::equal(unpadded.next(), std::array{-32768, 0, 32512}) && unpadded.next().empty(),
+          "Odd final mono WAV without a pad lost a sample or overread");
+    fixture.write("incomplete.wav", pcm_wave(2, 8, 22050, "\xff\x00\x80"s));
+    reject([&] { detail::WaveTrack partial(fixture.root / "incomplete.wav"); }, "Invalid WAV sample data");
+
+    auto malformed = pcm_wave(2, 8, 22050, "\xff\x00"s);
+    malformed[28] = '\0'; // Wrong byte rate.
+    fixture.write("byte-rate.wav", malformed);
+    reject([&] { detail::WaveTrack wrong_rate(fixture.root / "byte-rate.wav"); }, "Expected mono or stereo");
+    malformed = pcm_wave(2, 8, 22050, "\xff\x00"s);
+    malformed[32] = '\x01'; // Mono alignment in a stereo file.
+    fixture.write("stride.wav", malformed);
+    reject([&] { detail::WaveTrack wrong_stride(fixture.root / "stride.wav"); }, "Expected mono or stereo");
+    fixture.write("24-bit.wav", pcm_wave(1, 24, 22050, "\x00\x00\x00"s));
+    reject([&] { detail::WaveTrack unsupported(fixture.root / "24-bit.wav"); }, "Expected mono or stereo");
+
+    fixture.write("signed.wav", pcm_wave(1, 16, 11025, "\x00\x80\x34\x12\xff\x7f"s));
+    detail::WaveTrack signed_pcm(fixture.root / "signed.wav");
+    check(signed_pcm.channels == 1 && signed_pcm.rate == 11025 &&
+          std::ranges::equal(signed_pcm.next(), std::array{-32768, 0x1234, 32767}) && signed_pcm.next().empty(),
+          "16-bit mono WAV no longer yields the original signed PCM");
+}
+
 void custom_music(const Fixture& fixture) {
     // One stereo frame at 48 kHz, with an odd, padded metadata chunk.
     const auto wave = "RIFF\x32\0\0\0WAVE"
@@ -121,6 +260,9 @@ void custom_music(const Fixture& fixture) {
     fixture.write("z.adP", song);
     fixture.write("A.WaV", wave);
     fixture.write("a.WaV", wave);
+    detail::WaveTrack decoded(root / "A.WaV");
+    check(std::ranges::equal(decoded.next(), std::array{32767, -32768}) && decoded.next().empty(),
+          "16-bit stereo WAV no longer preserves interleaved PCM");
     const MusicDirectory folder(root);
     const auto songs = folder.playlist();
     check(songs.size() == 3 && songs[0].key == "A.WaV" && songs[1].key == "a.WaV" &&
@@ -277,6 +419,8 @@ int main() {
         check(setenv("SDL_AUDIO_DRIVER", "dummy", 1) == 0, "Cannot select silent test device");
         pcm();
         library(Fixture{});
+        menu_sounds(Fixture{});
+        wave_streams(Fixture{});
         custom_music(Fixture{});
         return 0;
     } catch (const std::exception& error) {

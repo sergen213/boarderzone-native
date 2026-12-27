@@ -577,20 +577,19 @@ struct CoursePresentation {
         if (benchmark) benchmark->mark(CourseBenchmark::terrain);
         visible_objects = visible_billboards = outside_cells = below_minimum = 0;
         visible_lods.fill(0);
-        const auto facing = billboard_basis(lighting.view);
+        const SceneryFacingAxes facing_axes(lighting.view);
         const SceneryView scenery_view(pose.eye, lighting.view, lighting.projection, height);
         for (const auto& instance : scene.instances) {
             if (!cells.intersects(instance.cells)) {
                 ++outside_cells;
                 continue;
             }
-            bool billboard = false;
+            std::optional<SceneryFacing> facing;
             auto parts = std::span(scene.objects).subspan(instance.first, instance.count);
             std::span<const BakedPatch> patches;
             std::size_t level = 0;
             if (instance.detail) {
                 const auto& detail = scene.details[*instance.detail];
-                billboard = detail.billboard;
                 level = detail.select(scenery_view, instance.center, instance.radius);
                 if (level == detail.levels.size()) {
                     ++below_minimum;
@@ -599,18 +598,19 @@ struct CoursePresentation {
                 const auto start = level ? detail.levels[level - 1].end : 0;
                 parts = parts.subspan(start, detail.levels[level].end - start);
                 patches = detail.levels[level].patches;
+                facing = detail.facing(facing_axes, parts.front().draw.model, instance.scale);
             }
             const auto before = visible_objects;
             // Keep disjoint runs of one baked object together in the backend's
             // stable blended sort. The material sphere bounds all of its runs.
             const float patch_depth = patches.empty() ? 0 : glm::dot(instance.center - pose.eye, pose.forward);
             const auto submit = [&](const ScenePart& part, const BakedPatch* patch) {
-                const auto center = billboard ? glm::vec3(part.draw.model[3]) + facing * part.center : part.center;
-                // Replacing one camera row can stretch a unit vector by at most sqrt(2).
-                if (!frustum.visible(center, billboard ? part.radius * 1.414214f : part.radius)) return;
+                const auto center = facing ? glm::vec3(part.draw.model[3]) + facing->basis * part.center : part.center;
+                const float radius = facing ? part.radius * facing->radius_factor : part.radius;
+                if (!frustum.visible(center, radius)) return;
                 auto draw = part.draw;
-                if (billboard) {
-                    for (int i = 0; i < 3; ++i) draw.model[i] = glm::vec4(facing[i] * instance.scale, 0);
+                if (facing) {
+                    for (int i = 0; i < 3; ++i) draw.model[i] = glm::vec4(facing->basis[i] * instance.scale, 0);
                 }
                 if (patch) {
                     draw.firstIndex += patch->first_index;
@@ -620,7 +620,7 @@ struct CoursePresentation {
                     draw.sortDepth = glm::dot(center - pose.eye, pose.forward);
                 }
                 renderer.draw(draw);
-                scene.occlusion.submit(draw, center, billboard ? part.radius * 1.414214f : part.radius);
+                scene.occlusion.submit(draw, center, radius);
                 if (part.reflection.texture) part.reflection.submit(renderer, draw);
                 if (!patch || !patch->first_index) ++visible_objects;
             };
@@ -631,7 +631,7 @@ struct CoursePresentation {
             }
             if (visible_objects != before && instance.detail) {
                 ++visible_lods[level];
-                if (billboard) ++visible_billboards;
+                if (facing) ++visible_billboards;
             }
         }
         if (benchmark) benchmark->mark(CourseBenchmark::objects);
@@ -1200,7 +1200,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     const bool automatic_replay = !accelerated && !network && !race && !options.time_qualifier &&
                                   (arcade || tricks || mode == CourseMode::Practice || options.time_attack);
     if (player_name.empty() && (book || tricks || mode == CourseMode::Practice))
-        solo_name = arcade_name(game, roster_item_id(resource_key(options.player)));
+        solo_name = solo_rider_name(game, mode, roster_item_id(resource_key(options.player)));
     const auto& display_name = player_name.empty() ? solo_name : player_name;
     std::optional<PaceRider> guide;
     if (options.guide) guide.emplace(game.require(directory + "replays/guide.dat"), options.simulate_only);

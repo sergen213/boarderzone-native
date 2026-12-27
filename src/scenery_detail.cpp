@@ -165,6 +165,9 @@ TrimeshSlots::TrimeshSlots(std::span<const Setting> settings) {
         if (key == "minimum_visible_size_in_pixels") {
             // Unlike the per-model sizes this is extracted as a signed int.
             minimum_pixels = float(detail_number<int>(field));
+        } else if (key == "align_to_camera") {
+            // HMG 1000d9e4 / EU 1000d9a4 registers a false boolean.
+            align_to_camera = detail_switch(field);
         } else if (key == "hx_mesh_name_space_model") {
             space = text(field);
         } else if (key.size() == mesh.size() + 1 && key.starts_with(mesh) &&
@@ -238,15 +241,35 @@ CourseQuality original_course_quality(const Installation& game, const OriginalGr
     return result;
 }
 
-glm::mat3 billboard_basis(const glm::mat4& view) {
-    // G 100d719c–100d71e4: camera right, down, forward with the world Y
-    // row replaced. The X/Z components retain pitch and roll; don't normalize.
-    auto axes = glm::transpose(glm::mat3(view));
-    axes[1] = -axes[1];
-    axes[2] = -axes[2];
-    axes[0].y = axes[2].y = 0;
-    axes[1].y = 1;
-    return axes;
+SceneryFacingAxes::SceneryFacingAxes(const glm::mat4& view) : camera(glm::transpose(glm::mat3(view))) {
+    camera[1] = -camera[1];
+    camera[2] = -camera[2];
+    // G 100d719c–100d71e4 replaces the world Y row for _2d_mesh nodes.
+    // The X/Z components retain pitch and roll; don't normalize.
+    upright = camera;
+    upright[0].y = upright[2].y = 0;
+    upright[1].y = 1;
+}
+
+std::optional<SceneryFacing> SceneryDetail::facing(const SceneryFacingAxes& axes,
+                                                  const glm::mat4& placed, float scale) const {
+    if (!align_to_camera) {
+        if (billboard) return SceneryFacing{axes.upright, 1.414214f};
+        return {};
+    }
+
+    // srModelInstance::process (SR 100577b2) preserves view-space translation,
+    // replaces all three axes, and retains each world-axis length (1005d290).
+    // Its final Z flip and original down-positive view map to right/down/forward.
+    // A facing node's upright transform happens before this renderer override.
+    glm::vec3 lengths;
+    auto basis = axes.camera;
+    const float reciprocal = 1.f / scale;
+    for (int i = 0; i < 3; ++i) {
+        lengths[i] = billboard ? glm::length(axes.upright[i]) : glm::length(glm::vec3(placed[i])) * reciprocal;
+        basis[i] *= lengths[i];
+    }
+    return SceneryFacing{basis, std::max({lengths.x, lengths.y, lengths.z})};
 }
 
 namespace {

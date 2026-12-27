@@ -19,6 +19,67 @@ void reject(auto action) {
     try { action(); } catch (const std::runtime_error&) { return; }
     throw std::logic_error("Accepted malformed menu data");
 }
+void headline_settings() {
+    Directory temp;
+    const auto file = temp.root / "Supreme/Main_Menu/Main_Menu/Headlines.txt";
+    fs::create_directories(file.parent_path());
+    std::ofstream(file) << '\n';
+    const Installation game(temp.root);
+
+    const auto defaults = menu_headlines(game);
+    if (defaults.title_position != glm::vec3(0) || defaults.subtitle_position != glm::vec3(0) ||
+        defaults.title_scale != 1.0f || defaults.subtitle_scale != 1.2f)
+        throw std::logic_error("Missing headline fields lost their original defaults");
+
+    std::ofstream(file) << "title_pos = {125, -29, 3.5};\nsubtitle_scale = 0;\n";
+    const auto mixed = menu_headlines(game);
+    if (mixed.title_position != glm::vec3(125, -29, 3.5f) || mixed.subtitle_position != glm::vec3(0) ||
+        mixed.title_scale != 1.0f || mixed.subtitle_scale != 0)
+        throw std::logic_error("Headline fields did not override defaults independently");
+
+    std::ofstream(file) << "subtitle_pos = {-80, 56, 1};\ntitle_scale = 0.75;\n";
+    const auto other = menu_headlines(game);
+    if (other.title_position != glm::vec3(0) || other.subtitle_position != glm::vec3(-80, 56, 1) ||
+        other.title_scale != 0.75f || other.subtitle_scale != 1.2f)
+        throw std::logic_error("Headline reload lost an override or kept an old value");
+
+    for (const auto* malformed : {"title_pos = {1,2};", "subtitle_pos = {1,2,3,4};",
+                                  "title_scale = \"large\";", "subtitle_scale = 1 2;"}) {
+        std::ofstream(file) << malformed;
+        reject([&] { menu_headlines(game); });
+    }
+}
+void preview_anchors(const fs::path& file, std::string_view header, std::string_view track,
+                     const Installation& game, const MenuStrings& strings) {
+    const struct {
+        std::string_view kind, location, bounds;
+        glm::vec3 center;
+    } cases[] = {
+        {"Board_Shower", "{300,350,0}", "{{0,0,0},{0,0,0},{X,Y,-}}};", {300,350,0}},
+        {"Character_Shower", "{430,427,0}", "{{0,0,0},{0,0,0},{X,Y,-}}};", {430,427,0}},
+        {"Character_Shower", "{178.8,382.2,0}", "{{0,0,0},{0,0,0},{X,Y,-}}};", {178.8f,382.2f,0}},
+        {"Character_Shower", "{336,344,0}", "{{336,344,0},{366,374,0},{X,Y,-}}};", {351,359,0}},
+        // The fractional, non-square board detects rounding before relocation
+        // completes on Y, and averaging before the relocated maximum is stored on X.
+        {"Board_Shower", "{178.8,382.2,42}", "{{12.3,12.7,5},{25.6,29.9,9},{X,Y,-}}};",
+         {0x1.72e668p+7f,0x1.86cccep+8f,7}},
+    };
+    for (const auto& test : cases) {
+        {
+            std::ofstream output(file);
+            output << header << track << test.kind << " {\n" << test.kind
+                   << " {\nname = \"Preview\";\nlocation = " << test.location << ";\n";
+            if (test.kind == "Character_Shower")
+                output << "orientation = {0,0,0};\nrot_speed = {0,0,0};\noffset = {0,0,0};\nbone_speed = 1;\n";
+            output << "};\nNull_Render {\n" << test.bounds << "\n};\n";
+        }
+        const auto page = menu_selection_page(game, strings, "ID_PICK");
+        const auto& preview = page.controls.at(1);
+        if (preview.selectable() || preview.preview_box.center() != test.center)
+            throw std::logic_error("Wrong " + std::string(test.kind) + " preview anchor at " +
+                                   std::string(test.location));
+    }
+}
 void selectors() {
     Directory temp;
     const auto directory = temp.root / "Supreme/Main_Menu/Main_Menu";
@@ -38,7 +99,7 @@ Null_Render {
     const std::string track = R"(Track_Radio_Button {
 Track_Radio_Button {
 name = "ID_COURSE";
-location = {160,247.68,0};
+location = {160,247.68,-2.5};
 group = "ID_TRACK";
 label = "editor text";
 environment = "Mountain";
@@ -91,7 +152,7 @@ name = "Arrow_Right";
         course.id != "ID_COURSE" || course.label != "Beginner" || course.group != "ID_TRACK" ||
         course.environment != "Mountain" || course.type != "Tracks" || course.level != "Easy" ||
         course.mesh != "normal" || course.selected_mesh != "lit" || course.plate_mesh != "plate" ||
-        course.position.y != 247.68f || !course.selectable())
+        course.position.y != 247.68f || course.depth != -2.5f || !course.selectable())
         throw std::logic_error("Lost selector course or mesh bindings");
     if (course.track_texture(false) != "data/levels/mountain/tracks/easy/menu_texture_normal.tga" ||
         course.track_texture(true, "Valley") != "data/levels/valley/tracks/easy/menu_texture_down.tga")
@@ -100,18 +161,7 @@ name = "Arrow_Right";
         !time.mesh.empty() || time.left_edge.x != 0.125f || time.width != 450 || time.scale != 0.9f ||
         !arrow.selectable() || arrow.item_type != "Board" || arrow.direction != 1 || arrow.mesh != "arrow_right")
         throw std::logic_error("Wrong selector caption or navigation");
-    std::ofstream(file) << header << track << R"(Board_Shower {
-Board_Shower {
-name = "Board";
-location = {300,350,0};
-};
-Null_Render {
-{{300,350,0},{300,350,0},{X,Y,-}}};
-};
-)";
-    const auto preview = menu_selection_page(game, strings, "ID_PICK");
-    if (preview.controls.at(1).position.y != 350 || preview.controls.at(1).selectable())
-        throw std::logic_error("Omitted ring fields disabled the board preview anchor");
+    preview_anchors(file, header, track, game, strings);
     const std::string keyboard = R"(Keyboard_Configurer {
 Keyboard_Configurer {
 name = "Bindings";
@@ -269,7 +319,13 @@ name = "Item_Button";
     page_file(race, "") << button;
     if (menu_selection_page(game, strings, race).controls.at(0).id != "ID_OK")
         throw std::logic_error("Network result required an explicit background");
-    page_file(race, R"(title_id = "UNKNOWN";)") << button;
+    page_file(race, R"(title_id = "UNKNOWN"; subtitle_id = "ID_TITLE";)") << button;
+    const auto untranslated = menu_selection_page(game, strings, race);
+    const auto& ok = untranslated.controls.at(0);
+    if (untranslated.title_id != "UNKNOWN" || !untranslated.title.empty() ||
+        untranslated.subtitle != "Choose a race" || ok.id != "ID_OK" || ok.label != "OK" || !ok.selectable())
+        throw std::logic_error("An untranslated heading changed the other caption or disabled the results button");
+    page_file(race, "title_id = 123;") << button;
     reject([&] { menu_selection_page(game, strings, race); });
     page_file(total, "");
     reject([&] { menu_selection_page(game, strings, total); });
@@ -377,7 +433,39 @@ Null_Render {
     results(steps.at(1), false, "2.5");
     reject([&] { menu_selection_page(game, strings, steps.at(1)); });
 }
+void caption_records() {
+    Directory temp;
+    const auto file = temp.root / "Supreme/Main_Menu/Main_Menu/English/Menu_Strings.txt";
+    fs::create_directories(file.parent_path());
+    std::ofstream(file) << "// ID_COMMENT {ignored};\r\n"
+                          "{ }; ID_SAMPLE \r\n{  \"/raw\\n\" {nested;{deeper}} / kept\r\n final  };"
+                          "ID_DUPLICATE {first}; ID_DUPLICATE {ignored}; id_duplicate {distinct};\r\n"
+                          "ID_BLANK {}; ID_BLANK {ignored}; ID_BARE ;\r\n"
+                          "ID_NO_TERMINATOR {kept}\r\n"
+                          "ID_SWALLOWED {ignored}; ID_AFTER {still readable};\r\n"
+                          "ID_AT_EOF {tail}";
+    const Installation game(temp.root);
+    const std::string sample = "  \"/raw\\n\" {nested;{deeper}} / kept\n final  ";
+    const auto strings = menu_strings(game);
+    if (strings.at("ID_SAMPLE") != sample || strings.contains("ID_COMMENT") || strings.contains(""))
+        throw std::logic_error("Caption records lost raw multiline text or admitted a comment or empty key");
+    if (strings.at("ID_DUPLICATE") != "first" || strings.at("id_duplicate") != "distinct" ||
+        !strings.at("ID_BLANK").empty() || !strings.at("ID_BARE").empty())
+        throw std::logic_error("Caption keys lost their first definition, case, or blank value");
+    if (strings.at("ID_NO_TERMINATOR") != "kept" || strings.contains("ID_SWALLOWED") ||
+        strings.at("ID_AFTER") != "still readable" || strings.at("ID_AT_EOF") != "tail")
+        throw std::logic_error("Caption scan did not consume through the next semicolon or EOF");
+
+    const auto captions = menu_captions(game);
+    if (captions.at("ID_SAMPLE") != sample + '\0' || !captions.at("ID_BLANK").empty() ||
+        !captions.at("ID_BARE").empty())
+        throw std::logic_error("Blank menu labels acquired a glyph or visible text lost its end glyph");
+
+    std::ofstream(file) << "ID_UNCLOSED {A raw nested brace: {";
+    reject([&] { menu_strings(game); });
+}
 void pages() {
+    caption_records();
     Directory temp;
     const auto directory = temp.root / "Supreme/Main_Menu/Main_Menu";
     fs::create_directories(directory / "English");
@@ -414,30 +502,59 @@ name = "Button";
         throw std::logic_error("Wrong localized menu geometry");
     if (menu_sequence(game, button.action) != std::vector<std::string>{"ID_PLAYER", "ID_RAMP"})
         throw std::logic_error("Lost sequence order");
-    reject([&] { menu_page(game, {}, "ID_TEST"); });
+
+    std::ofstream(directory / "English/Menu_Strings.txt") << "ID_TITLE {Test};\n"
+        "ID_PREVIOUS {Kept}\nID_RIDE_SEQUENCE {Consumed with the previous record};\n";
+    const auto missing_caption = menu_strings(game);
+    const auto launcher = menu_page(game, missing_caption, "ID_TEST");
+    const auto selector = menu_selection_page(game, missing_caption, "ID_TEST");
+    const auto& blank_button = launcher.buttons.at(0);
+    const auto& blank_control = selector.controls.at(0);
+    if (launcher.title != "Test" || blank_button.action != button.action || blank_button.mesh != button.mesh ||
+        blank_button.position != button.position || !blank_button.label.empty() ||
+        blank_control.id != button.action || !blank_control.selectable() || !blank_control.label.empty())
+        throw std::logic_error("A missing localized caption hid a menu action or exposed its editor text");
+
     std::ofstream(sequence) << R"({"ID_RAMP",})";
     reject([&] { menu_sequence(game, button.action); });
+}
+
+void vue_records() {
+    Directory temp;
     const auto vue = temp.root / "scene.vue";
     const std::string first = "VERSION 202\nframe 0\ntransform \"Panel\" 1 0 0 0 1 0 0 0 1 34 -600 -58\n";
-    std::ofstream(vue) << first;
-    if (menu_timeline(vue).at(0).at("panel") != glm::vec2(34, 58)) throw std::logic_error("Wrong screen axes");
-    for (const auto suffix : {"frame 2", "transform \"Rotated\" 0 1 0 0 1 0 0 0 1 0 0 0", "camera 0 1 2"}) {
+    std::ofstream(vue) << first << "camera 0 1 2 3 4 5\n"
+                       << "transform \"panel\" 1 0 0 0 1 0 0 0 1 7 8 -9\n"
+                       << "transform \"Panel\" 1 0 0 0 1 0 0 0 1 11 0 -12 unused tail\n"
+                       << "transform \"Trim\\Panel \" 1 0 0 0 1 0 0 0 1 15 0 -16\n"
+                       << "camera 0 1 2 3 4 5 field-of-view not parsed\nframe 1\n"
+                       << "transform pPanel 1 0 0 0 1 0 0 0 1 13 0 -14\n";
+    const auto tracks = menu_tracks(vue);
+    if (tracks.at("Panel") != std::vector<glm::vec2>{{34, 58}, {11, 12}, {13, 14}} ||
+        tracks.at("panel") != std::vector<glm::vec2>{{7, 9}} ||
+        tracks.at("Trim\\Panel ") != std::vector<glm::vec2>{{15, 16}})
+        throw std::logic_error("VUE names or exact-name sample order were lost");
+    const auto records = inspect_vue(vue);
+    if (records.cameras != 2 || records.transforms != 5)
+        throw std::logic_error("VUE record tails or repeated transform records were not consumed correctly");
+    for (const auto suffix : {"frame 2", "transform \"Rotated\" 0 1 0 0 1 0 0 0 1 0 0 0", "camera 0 1 2 3 4",
+                              "transform \"Unclosed"}) {
         std::ofstream(vue) << first << suffix;
-        reject([&] { menu_timeline(vue); });
+        reject([&] { menu_tracks(vue); });
     }
     std::ofstream(vue) << "VERSION 202\nframe 10\nlight \"Sun\" 1 2 3 0.4 0.5 0.6\n"
                           "transform \"Rotated\" 0 1 0 -1 0 0 0 0 1 0 0 0\n";
     const auto scene = inspect_vue(vue);
     if (scene.frames != 1 || scene.first_frame != 10 || scene.lights != 1 || scene.transforms != 1)
         throw std::logic_error("Incorrect VUE scene summary");
-    reject([&] { menu_timeline(vue); });
-    std::ofstream(vue) << "camera 0 1 2 3 4 5 6 7";
+    reject([&] { menu_tracks(vue); });
+    std::ofstream(vue) << "camera 0 1 2 3 4 5 unused tail";
     if (inspect_vue(vue).cameras != 1) throw std::logic_error("Lost standalone VUE camera");
     std::ofstream(vue) << first << "light \"Sun\" 1 2 3 0.4";
     reject([&] { inspect_vue(vue); });
 }
 } // namespace
 int main() {
-    try { pages(); selectors(); network_pages(); hall_of_fame(); }
+    try { headline_settings(); pages(); vue_records(); selectors(); network_pages(); hall_of_fame(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

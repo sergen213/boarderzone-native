@@ -25,6 +25,15 @@ std::string arcade_name(const Installation& game, std::string_view character) {
     return std::string(character);
 }
 
+std::string solo_rider_name(const Installation& game, CourseMode mode, std::string character) {
+    if (mode != CourseMode::Practice) return arcade_name(game, character);
+    // In Practice (43a920), US passes the display name through 455e10;
+    // EU copies the character ID directly. Neither reads the Arcade save.
+    if (const auto name = character_display_name(game, character); name != character)
+        character = name;
+    return character;
+}
+
 ArcadeRace arcade_race(const Installation& game, std::string_view course, std::string_view character_config,
                        std::string_view board_config, std::uint32_t seed) {
     ArcadeRace race;

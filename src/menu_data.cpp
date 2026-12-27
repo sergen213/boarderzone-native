@@ -1,6 +1,7 @@
 #include "menu_data.hpp"
 #include "world_config.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -23,6 +24,55 @@ std::string_view trim(std::string_view line) {
     if (begin == line.npos) return {};
     return line.substr(begin, line.find_last_not_of(" \t\r\n") - begin + 1);
 }
+MenuPreviewBox read_preview_box(std::string_view source, glm::vec3 location, const fs::path& file) {
+    const auto invalid = [&] { throw std::runtime_error("Invalid preview bounds: " + file.string()); };
+    const auto symbol = [&](char expected) {
+        if (!source.starts_with(expected)) invalid();
+        source = trim(source.substr(1));
+    };
+    const auto corner = [&] {
+        symbol('{');
+        glm::vec3 point;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (axis) symbol(',');
+            if (source.empty()) invalid();
+            if (source.starts_with('+') && !source.starts_with("+-")) source.remove_prefix(1);
+            const auto end = source.data() + source.size();
+            const auto parsed = std::from_chars(source.data(), end, point[axis]);
+            if (parsed.ec != std::errc{} || !std::isfinite(point[axis])) invalid();
+            source = trim(source.substr(parsed.ptr - source.data()));
+        }
+        symbol('}');
+        return point;
+    };
+
+    symbol('{');
+    MenuPreviewBox box;
+    box.minimum = corner();
+    symbol(',');
+    box.maximum = corner();
+    symbol(',');
+    symbol('{');
+    for (int axis = 0; axis < 3; ++axis) {
+        if (axis) symbol(',');
+        if (source.starts_with('-')) {
+            symbol('-'); // A disabled axis keeps both authored coordinates.
+        } else {
+            symbol("XYZ"[axis]);
+            // UIT 10004220/10003cc0 move the box without resizing it.
+            // HTL 100057a0 adds and subtracts before storing the new maximum.
+            box.maximum[axis] = float(double(location[axis]) + box.maximum[axis] - box.minimum[axis]);
+            box.minimum[axis] = location[axis];
+        }
+    }
+    symbol('}');
+    symbol('}');
+    symbol('}');
+    symbol(';');
+    if (!source.empty()) invalid();
+    return box;
+}
+
 // Outer page records contain a Null_Render bounding box in a different,
 // unbalanced dialect. Only the inner property and mesh records are settings.
 Settings fields(std::ifstream& input, const fs::path& file) {
@@ -36,22 +86,73 @@ Settings fields(std::ifstream& input, const fs::path& file) {
 }
 std::string label(const MenuStrings& strings, const std::string& id) {
     if (id.empty()) return {};
-    auto entry = strings.find(id);
-    if (entry == strings.end()) throw std::runtime_error("Missing menu text: " + id);
-    return entry->second;
+    const auto entry = strings.find(id);
+    return entry == strings.end() ? std::string{} : entry->second;
 }
 } // namespace
 
+MenuHeadlines menu_headlines(const Installation& game) {
+    const auto settings = read_settings(game.require("supreme/main_menu/main_menu/headlines.txt"));
+    // Main_Menu EU 10031be0 / US 10031bf0 initialize each bound field before reading the file.
+    return {vector3(settings, "title_pos", glm::vec3(0)),
+            vector3(settings, "subtitle_pos", glm::vec3(0)),
+            number(settings, "title_scale", 1.0f),
+            number(settings, "subtitle_scale", 1.2f)};
+}
+
 MenuStrings menu_strings(const Installation& game) {
-    auto input = open_menu(game.require(std::string(directory) + "english/menu_strings.txt"));
+    const auto& file = game.require(std::string(directory) + "english/menu_strings.txt");
+    auto input = open_menu(file);
+    constexpr auto until_end = std::numeric_limits<std::streamsize>::max();
+    const auto word_character = [](char c) {
+        return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+
     MenuStrings strings;
-    for (std::string line; std::getline(input, line);) {
-        auto source = trim(line);
-        const auto begin = source.find('{'), end = source.rfind('}');
-        if (begin == source.npos || end == source.npos || begin >= end || source.starts_with("//")) continue;
-        strings.emplace(trim(source.substr(0, begin)), source.substr(begin + 1, end - begin - 1));
+    while (input) {
+        // HMG_Legacy's Word skips slash comments and consumes the delimiter
+        // after the identifier. Segment then scans for a brace or semicolon.
+        std::string name;
+        bool in_word = false;
+        char c;
+        while (input.get(c)) {
+            if (c == '/') {
+                input.ignore(until_end, '\n');
+                in_word = false;
+            } else if (word_character(c)) {
+                name += c;
+                in_word = true;
+            } else if (in_word) break;
+        }
+        if (name.empty()) break;
+        while (input.get(c) && c != '{' && c != ';') {}
+
+        // Main_Menu US 1002d200 / EU 1002d1f0 keep the first exact spelling.
+        auto [entry, inserted] = strings.try_emplace(std::move(name));
+        if (!input || c != '{') continue;
+        unsigned depth = 1;
+        while (input.get(c)) {
+            if (c == '{') ++depth;
+            else if (c == '}' && --depth == 0) break;
+            // No quote or backslash escapes. The Windows text stream only
+            // normalizes CRLF, including within a multiline label.
+            if (inserted && (c != '\r' || input.peek() != '\n')) entry->second += c;
+        }
+        if (depth != 0) throw std::runtime_error("Unterminated menu caption: " + file.string());
+        // A missing semicolon consumes up to the next one, even across records.
+        input.ignore(until_end, ';');
     }
     return strings;
+}
+
+MenuStrings menu_captions(const Installation& game) {
+    // Main_Menu US 1002d4bd / EU 1002d4ad inserts std::ends before copying
+    // the localized string. SR_UIT paints that byte too. Keep this out of
+    // the raw string table, user input and labels generated by the host.
+    auto captions = menu_strings(game);
+    for (auto& [id, caption] : captions)
+        if (!caption.empty()) caption += '\0';
+    return captions;
 }
 
 RaceLoading race_loading(const MenuStrings& strings, std::string course, std::string_view event_id) {
@@ -168,6 +269,12 @@ std::string MenuSelectionControl::track_texture(bool down, std::string_view acti
     return resource_key(path);
 }
 
+glm::vec3 MenuPreviewBox::center() const {
+    // Main_Menu 1000fc60 averages the located corners, with one float store
+    // after the add and multiply in HTL 10002110.
+    return glm::vec3((glm::dvec3(minimum) + glm::dvec3(maximum)) * 0.5);
+}
+
 MenuSelectionPage menu_selection_page(const Installation& game, const MenuStrings& strings, std::string_view id) {
     const auto& file = game.require(std::string(directory) + std::string(id) + ".txt");
     auto input = open_menu(file);
@@ -220,9 +327,9 @@ MenuSelectionPage menu_selection_page(const Installation& game, const MenuString
         if (!background.empty()) page.background_template = resource_key(background);
         page.title_id = network_results ? text(header, "title_id", "") : text(header, "title_id");
         page.subtitle_id = text(header, "subtitle_id", "");
+        // Main_Menu EU 10028310 / US 10028320 localize both headings before setting them.
         page.title = label(strings, page.title_id);
-        // The standalone daytime page names an untranslated subtitle in both editions.
-        if (auto found = strings.find(page.subtitle_id); found != strings.end()) page.subtitle = found->second;
+        page.subtitle = label(strings, page.subtitle_id);
         expect("Null_Render {");
         null_render();
     }
@@ -243,12 +350,13 @@ MenuSelectionPage menu_selection_page(const Installation& game, const MenuString
         if (point.x < 0 || point.x >= 1024 || point.y < 0 || point.y >= 768)
             throw std::runtime_error("Invalid menu layout: " + file.string());
         control.position = {point.x, point.y};
+        control.depth = point.z;
 
         // Editor labels can contain stale translations and undefined-ID messages.
         // Preview captions and ghost cells instead get their text from game state.
         const auto& kind = control.kind;
         if (kind == "Text_Shower") {
-            if (auto found = strings.find(control.id); found != strings.end()) control.label = found->second;
+            control.label = label(strings, control.id);
             control.scale = number(data, "scale");
             control.width = number(data, "width");
             // The earlier race picker predates the caption edge vectors.
@@ -267,7 +375,7 @@ MenuSelectionPage menu_selection_page(const Installation& game, const MenuString
             continue;
         } else if (kind == "Menu_Text_Field") {
             // Character pages supply the current player's name at runtime.
-            if (auto found = strings.find(control.id); found != strings.end()) control.label = found->second;
+            control.label = label(strings, control.id);
         } else if (kind == "Menu_Results_Shower" || kind == "Menu_Selection_List") {
             const bool list = kind == "Menu_Selection_List";
             if (list && (race_picker || id == "ID_MULTIPLAYER_NETWORK_RACE_START_GAME"))
@@ -321,10 +429,11 @@ MenuSelectionPage menu_selection_page(const Installation& game, const MenuString
             control.selected_mesh = mesh();
         }
         const auto render = next();
-        if (render == plane) control.mesh = mesh();
-        else if (render == "Null_Render {" &&
-                 (kind == "Text_Shower" || kind == "Menu_Results_Shower" ||
-                  kind == "Character_Shower" || kind == "Board_Shower"))
+        if (kind == "Character_Shower" || kind == "Board_Shower") {
+            if (render != "Null_Render {") throw std::runtime_error("Expected preview bounds: " + file.string());
+            control.preview_box = read_preview_box(next(), point, file);
+        } else if (render == plane) control.mesh = mesh();
+        else if (render == "Null_Render {" && (kind == "Text_Shower" || kind == "Menu_Results_Shower"))
             null_render();
         else throw std::runtime_error("Invalid selector render: " + file.string());
         expect("};");
@@ -358,10 +467,9 @@ std::vector<std::string> menu_sequence(const Installation& game, std::string_vie
 namespace {
 // The launcher draws translations only. Inspection can count general
 // transforms and lights without flattening a 3D scene to a menu.
-VueSummary read_vue(const fs::path& file, std::vector<MenuFrame>* timeline) {
+VueSummary read_vue(const fs::path& file, MenuTracks* tracks) {
     auto input = open_menu(file);
     VueSummary summary;
-    MenuFrame frame;
     std::string command;
     unsigned version;
     auto scalar = [&] {
@@ -370,12 +478,19 @@ VueSummary read_vue(const fs::path& file, std::vector<MenuFrame>* timeline) {
             throw std::runtime_error("Invalid VUE coordinate: " + file.string());
         return value;
     };
+    const auto skip_record_tail = [&] {
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    };
+    const auto camera = [&] {
+        for (int i = 0; i < 6; ++i) scalar();
+        skip_record_tail();
+        ++summary.cameras;
+    };
     input >> command;
-    if (!timeline && command == "camera") {
+    if (!tracks && command == "camera") {
         // Data/Main_Menu/Old/camera.vue is a camera record with no frame or version.
-        for (int i = 0; i < 8; ++i) scalar();
+        camera();
         if (input >> command) throw std::runtime_error("Trailing standalone camera data");
-        summary.cameras = 1;
         return summary;
     }
     if (command != "VERSION" || !(input >> version) || version != 202)
@@ -384,27 +499,33 @@ VueSummary read_vue(const fs::path& file, std::vector<MenuFrame>* timeline) {
         if (command == "frame") {
             unsigned index;
             if (!(input >> index) || index >= 4096) throw std::runtime_error("Invalid VUE frame index");
-            if (!summary.frames && !timeline) summary.first_frame = index;
+            if (!summary.frames && !tracks) summary.first_frame = index;
             if (index != summary.first_frame + summary.frames)
                 throw std::runtime_error("Expected consecutive VUE frames");
-            if (timeline && summary.frames) timeline->push_back(std::move(frame));
-            frame.clear();
             ++summary.frames;
         } else if (command == "transform" && summary.frames) {
             std::string mesh;
-            if (!(input >> std::quoted(mesh)) || frame.size() >= 128) throw std::runtime_error("Invalid VUE mesh");
+            // The opening byte is consumed even on the unquoted path.
+            // Inside quotes, a backslash is an ordinary name byte.
+            const auto opening = (input >> std::ws).get();
+            if (opening == '"' ? !std::getline(input, mesh, '"') || input.eof() : !(input >> mesh))
+                throw std::runtime_error("Invalid VUE mesh");
             for (int i = 0; i < 9; ++i)
-                if (scalar() != (i % 4 == 0 ? 1.f : 0.f) && timeline)
+                if (scalar() != (i % 4 == 0 ? 1.f : 0.f) && tracks)
                     throw std::runtime_error("Expected a translation-only menu template");
             const float x = scalar();
             scalar(); // depth, drawn in layer order
             const float y = -scalar();
-            if (!frame.try_emplace(resource_key(mesh), x, y).second) throw std::runtime_error("Duplicate VUE mesh");
+            if (tracks) {
+                auto& samples = (*tracks)[std::move(mesh)];
+                if (tracks->size() > 128) throw std::runtime_error("Too many VUE tracks");
+                samples.emplace_back(x, y);
+            }
+            skip_record_tail();
             ++summary.transforms;
         } else if (command == "camera" && summary.frames) {
-            for (int i = 0; i < 8; ++i) scalar();
-            ++summary.cameras;
-        } else if (!timeline && command == "light" && summary.frames) {
+            camera();
+        } else if (!tracks && command == "light" && summary.frames) {
             std::string name;
             if (!(input >> std::quoted(name)) || name.empty()) throw std::runtime_error("Invalid VUE light");
             for (int i = 0; i < 6; ++i) scalar();
@@ -412,15 +533,14 @@ VueSummary read_vue(const fs::path& file, std::vector<MenuFrame>* timeline) {
         } else throw std::runtime_error("Unsupported VUE command: " + command);
     }
     if (!summary.frames) throw std::runtime_error("Empty VUE template");
-    if (timeline) timeline->push_back(std::move(frame));
     return summary;
 }
 } // namespace
 
-std::vector<MenuFrame> menu_timeline(const fs::path& file) {
-    std::vector<MenuFrame> frames;
-    read_vue(file, &frames);
-    return frames;
+MenuTracks menu_tracks(const fs::path& file) {
+    MenuTracks tracks;
+    read_vue(file, &tracks);
+    return tracks;
 }
 
 VueSummary inspect_vue(const fs::path& file) {

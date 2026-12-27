@@ -15,7 +15,7 @@ public:
     QRectF focus_bounds(int index) const;
     void draw(QPainter& painter, int focus, double seconds, bool reduce_motion) const;
 
-    enum class Action { update, page, back, modern };
+    enum class Action { update, refocus, page, back, modern };
     Action choose(int index);
     Action back();
 

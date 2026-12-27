@@ -35,7 +35,7 @@ struct Canvas {
 RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool allow_restart, bool has_music,
                    bool can_save_ghost) {
     const auto& game = source.game;
-    const auto strings = menu_strings(game);
+    const auto strings = menu_captions(game);
     const auto base = "ID_" + std::string(prefix) + "_IN_GAME_";
     const auto offsets = read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"));
     const auto label_offset = vector3(offsets, "button_label_offset");
@@ -56,12 +56,13 @@ RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool all
             {
                 QPainter painter(&image);
                 painter.setRenderHint(QPainter::SmoothPixmapTransform);
-                // UIT aligns a button's text line left and vertically centered
-                // before applying its configured offset. Menu_Dialog::Locate
-                // places its title relative to the dialog's own anchor instead.
-                const QPointF text = dialog ? QPointF(16, 30) - panel.origin :
-                    QPointF(label_offset.x, (image.height() - 32) * .5 + label_offset.y);
-                font.draw(painter, text, label, 1, image.width() - 2 * float(text.x()));
+                if (dialog) {
+                    // Menu_Dialog::Locate uses the dialog's own anchor.
+                    const auto title = QPointF(16, 30) - panel.origin;
+                    font.draw(painter, title, label, 1, image.width() - 2 * title.x());
+                } else {
+                    font.draw_button(painter, image.rect(), {label_offset.x, label_offset.y}, label);
+                }
             }
             render::TextureDesc desc;
             desc.width = image.width();
@@ -89,7 +90,7 @@ RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool all
             const auto point = layout.position + control.position;
             auto normal = picture(mesh, id, control.label, point);
             auto focused = picture(mesh + "_focus", id, control.label, point);
-            page.push_back({std::move(control.id), normal, focused});
+            page.push_back({std::move(control.id), normal, focused, control.depth});
         }
         if (page.empty()) throw std::runtime_error("No enabled buttons on " + name);
         return layout;
@@ -104,9 +105,11 @@ RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool all
         if (!sprites.contains(layout.mesh)) load_menu_sprites(sprites, game, layout.mesh, {}, layout.mesh);
         target.panel = picture(layout.mesh, name, strings.at(prompt), layout.position, true);
         const auto yes = find_button(buttons, "ID_YES");
-        if (yes == buttons.end() || find_button(buttons, "ID_NO") == buttons.end())
+        const auto no = find_button(buttons, "ID_NO");
+        if (yes == buttons.end() || no == buttons.end())
             throw std::runtime_error("Incomplete ride dialog: " + name);
         target.yes = int(yes - buttons.begin());
+        target.no = int(no - buttons.begin());
     };
     load(live_, base + "MENU");
     load(finish_, base + "FINISH_MENU");
@@ -156,14 +159,17 @@ const RideMenu::Page& RideMenu::page() const {
 int RideMenu::hit(float x, float y, int width, int height) const {
     const Canvas canvas(width, height);
     const auto& buttons = page();
-    for (int i = int(buttons.size()) - 1; i >= 0; --i) {
-        if (!buttons[i].enabled) continue;
-        const auto& picture = i == focus_ ? buttons[i].focused : buttons[i].normal;
+    // UIT keeps the first visible hit at the lowest location Z.
+    int best = -1;
+    for (int i = 0; i < int(buttons.size()); ++i) {
+        const auto& button = buttons[i];
+        if (!button.enabled || (best >= 0 && button.depth >= buttons[best].depth)) continue;
+        const auto& picture = i == focus_ ? button.focused : button.normal;
         const auto start = canvas.pixel(picture.position);
         const auto end = canvas.pixel(picture.position + picture.size);
-        if (x >= start.x && x < end.x && y >= start.y && y < end.y) return i;
+        if (x >= start.x && x < end.x && y >= start.y && y < end.y) best = i;
     }
-    return -1;
+    return best;
 }
 
 void RideMenu::navigate(glm::vec2 direction) {
@@ -226,16 +232,18 @@ std::string_view RideMenu::input(const SDL_Event& event, int width, int height) 
     if (event.type == SDL_EVENT_KEY_DOWN) {
         pressed_ = -1;
         const auto key = event.key.key;
-        if (saving_ghost_ && (key == SDLK_Y || key == SDLK_N || key == SDLK_ESCAPE)) {
-            visible_ = saving_ghost_ = false;
-            return key == SDLK_Y ? "ID_YES" : "ID_NO";
+        if ((saving_ghost_ || pending_ >= 0) && (key == SDLK_ESCAPE || key == SDLK_BACKSPACE)) {
+            // US 453770 / EU 453760: both keys dispatch the first available back action.
+            // The active Yes/No dialog contains ID_NO, irrespective of its focused button.
+            focus_ = (saving_ghost_ ? ghost_ : confirmation_).no;
+            return activate();
+        }
+        if (saving_ghost_ && (key == SDLK_Y || key == SDLK_N)) {
+            focus_ = key == SDLK_Y ? ghost_.yes : ghost_.no;
+            return activate();
         }
         switch (key) {
         case SDLK_ESCAPE:
-            if (pending_ >= 0) {
-                focus_ = std::exchange(pending_, -1);
-                return {};
-            }
             visible_ = false;
             return "ID_CONTINUE";
         case SDLK_UP: navigate({0, -1}); break;

@@ -22,7 +22,6 @@ class ClubCeremony final : public QDialog {
     MenuSelectionPage page_;
     MenuFilms films_;
     MenuBackdrop background_;
-    const MenuEntrance entrance_;
     MenuFont font_;
     MenuSprites sprites_;
     const MenuSelectionControl& forward_;
@@ -31,7 +30,7 @@ class ClubCeremony final : public QDialog {
     float title_scale_, subtitle_scale_;
     bool pressed_ = false;
     QTimer transition_, scroll_;
-    Clock::time_point opened_;
+    Clock::time_point opened_, animation_tick_;
 
     double elapsed() const {
         return std::chrono::duration<double>(Clock::now() - opened_).count();
@@ -84,7 +83,7 @@ class ClubCeremony final : public QDialog {
         painter.setClipRect(QRectF(0, 0, 1024, 768));
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         const auto seconds = elapsed();
-        background_.draw(painter, entrance_.frame(seconds, options_.reduce_motion));
+        background_.draw(painter, background_.transition().pose());
         // Both series enter B 4286e0. Input is live while the template
         // moves; Button_Pressed (42e4a0) ends the loop at 428902 without
         // starting Main_Menu's separate fade-out state (1001ea50).
@@ -106,9 +105,8 @@ public:
                  const nlohmann::json& round, bool exhibition, int next_club)
         : QDialog(parent), page_(menu_selection_page(game, strings,
               (exhibition ? "ID_OEE_CEREMONY_" : "ID_CHAMPIONSHIP_CEREMONY_") + std::to_string(round.at("previous_club").get<int>()))),
-          background_(game, page_.background_template, films_, this),
-          entrance_(block(read_settings(game.require("data/main_menu/templates/page_list.txt")), page_.background_template),
-                    background_.size()),
+          background_(game, page_.background_template, films_, this,
+                      block(read_settings(game.require("data/main_menu/templates/page_list.txt")), page_.background_template)),
           font_(game, {}), forward_(find("ID_OK")),
           results_(strings, font_, find("Results"), round.at("ranking")) {
         const auto previous = round.at("previous_club").get<int>();
@@ -124,11 +122,11 @@ public:
             if (control.kind == "Text_Shower") font_.include(control.label);
         }
         if (!sprites_.contains(forward_.mesh + "_focus")) throw std::runtime_error("Missing forward button focus");
-        const auto headlines = read_settings(game.require("supreme/main_menu/main_menu/headlines.txt"));
-        title_ = point(vector3(headlines, "title_pos"));
-        subtitle_ = point(vector3(headlines, "subtitle_pos"));
-        title_scale_ = number(headlines, "title_scale");
-        subtitle_scale_ = number(headlines, "subtitle_scale");
+        const auto headlines = menu_headlines(game);
+        title_ = point(headlines.title_position);
+        subtitle_ = point(headlines.subtitle_position);
+        title_scale_ = headlines.title_scale;
+        subtitle_scale_ = headlines.subtitle_scale;
         font_.include(page_.title);
         font_.include(page_.subtitle);
         setWindowTitle(QString::fromLatin1(page_.title.c_str()));
@@ -136,14 +134,18 @@ public:
         const auto scale = std::min({options_.size_percent / 100., available.width() / 960., available.height() / 720.});
         resize(qRound(960 * scale), qRound(720 * scale));
         background_.play(!options_.reduce_motion);
-        opened_ = Clock::now();
-        if (!options_.reduce_motion && entrance_.seconds > 0) {
+        opened_ = animation_tick_ = Clock::now();
+        if (!options_.reduce_motion) {
+            background_.transition().start(MenuTransition::Phase::entrance);
             // Main_Menu 1003c550 uses 10 ms menu cycles, independent of
             // the trophy movie and manual scrolling of the results.
             transition_.setTimerType(Qt::PreciseTimer);
             connect(&transition_, &QTimer::timeout, this, [this] {
-                if (entrance_.complete(elapsed())) transition_.stop();
-                update();
+                auto& motion = background_.transition();
+                const bool idle = motion.phase() == MenuTransition::Phase::idle;
+                const auto now = Clock::now();
+                if (motion.advance(std::chrono::duration<float>(now - std::exchange(animation_tick_, now)).count())) update();
+                if (idle) transition_.stop();
             });
             transition_.start(10);
         }
@@ -157,6 +159,6 @@ public:
 
 void show_club_ceremony(QWidget* parent, const Installation& game, const nlohmann::json& round,
                         bool exhibition, int next_club) {
-    ClubCeremony(parent, game, menu_strings(game), round, exhibition, next_club).exec();
+    ClubCeremony(parent, game, menu_captions(game), round, exhibition, next_club).exec();
 }
 } // namespace boarder

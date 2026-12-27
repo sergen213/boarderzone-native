@@ -206,15 +206,21 @@ DetailMenu::Action DetailMenu::choose(int index) {
     } else if (!item.selected) {
         for (int i = 0; i < int(current.items.size()); ++i)
             if (current.layout.controls[i].group == c.group) current.items[i].selected = i == index;
-        current.focus = index;
         if (!advanced_) {
             settings_.preset = item.preset;
-            basic_.items[configure_].enabled = item.preset == GameDetail::custom;
+            const bool custom = item.preset == GameDetail::custom;
+            basic_.items[configure_].enabled = custom;
+            // Main_Menu's Set_Enabled focuses Configure when it re-enables it.
+            if (custom) {
+                current.focus = configure_;
+                return Action::refocus;
+            }
         } else {
             settings_.preset = GameDetail::custom;
             if (item.resolution) settings_.resolution = item.resolution;
             if (item.depth) settings_.depth = item.depth;
         }
+        current.focus = index;
     }
     return Action::update;
 }

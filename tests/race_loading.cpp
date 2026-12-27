@@ -1,3 +1,4 @@
+#include "arcade.hpp"
 #include "menu_art.hpp"
 #include "race_menu.hpp"
 #include <QApplication>
@@ -34,6 +35,23 @@ void captions() {
     const MenuStrings localized{{"TEXT_ID_GET_READY_FOR", ""}, {"TEXT_ID_RACE", "Course"}};
     const auto empty = race_loading(localized, "data/levels/village/tracks/easy/resource_config.txt", "TEXT_ID_RACE");
     require(empty.event == " Course", "An empty translated prefix must keep the separating space");
+}
+
+void rider_names(const fs::path& work) {
+    for (const auto& [edition, practice_name] : {std::pair{"Boarder Zone", "Craig"},
+                                                 {"Supreme Snowboarding", "Keith"}}) {
+        const auto root = work / edition;
+        fs::create_directories(root / "Saved_Data");
+        std::ofstream(root / "boarderzone-edition.txt") << edition << '\n';
+        std::ofstream(root / "Saved_Data" / "Arcade_Player.txt") << "\"My Arcade Rider\"\n";
+        const Installation game(root);
+        require(solo_rider_name(game, CourseMode::Practice, "Keith") == practice_name,
+                "Practice HUD must use the edition's Keith label, not the saved Arcade name");
+        require(solo_rider_name(game, CourseMode::Practice, "Akiko") == "Akiko",
+                "Practice HUD changed a rider without an edition alias");
+        require(arcade_name(game, "Keith") == "My Arcade Rider",
+                "Arcade lost its authored name for Keith");
+    }
 }
 
 void tile(const fs::path& path, unsigned char red) {
@@ -120,6 +138,7 @@ int main(int argc, char** argv) try {
         root = work / "Game";
     }
     captions();
+    rider_names(work);
     installed(root, work, argc == 3 ? argv[2] : nullptr);
     return 0;
 } catch (const std::exception& error) {

@@ -26,7 +26,7 @@ The folder is remembered for future rides, not copied into the game or written i
 Supported files (extensions are case-insensitive):
 
 - **`.adp`** — the game's stereo format described below, up to 16 MiB. The `menu.adp` rate convention still applies.
-- **`.wav`** — standard little-endian RIFF/WAVE, **16-bit integer PCM**, mono or stereo, 8,000–96,000 Hz, up to 128 MiB. Use one PCM format chunk and one audio data chunk. Floating-point, extensible and compressed WAV, MP3 and other formats are not supported.
+- **`.wav`** — standard little-endian RIFF/WAVE, **unsigned 8-bit or signed 16-bit PCM**, mono or stereo, 8,000–96,000 Hz, up to 128 MiB. Use one PCM format chunk and one audio data chunk. Floating-point, extensible and compressed WAV, MP3 and other formats are not supported.
 
 Choose a folder with at most 4,096 ADP/WAV entries. Only direct, regular files with printable UTF-8 names are considered; links and subfolders are skipped. Bad headers are skipped at selection. Later ADP blocks are checked during playback. Choosing an empty or invalid folder leaves the previous choice intact. If a saved folder becomes unavailable or has no usable songs, rides use the original soundtrack until the folder is usable again or you change the setting.
 

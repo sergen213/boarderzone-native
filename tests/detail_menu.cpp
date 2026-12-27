@@ -40,9 +40,11 @@ void check_installation(const fs::path& root) {
     require(menu.focus_bounds(index(configure)).isEmpty() && menu.choose(index(configure)) == Action::update,
             "Low preset allowed custom edits");
     require(original_course_quality(game, menu.settings()).preset == GameDetail::low, "Low preset did not reach course");
-    choose(custom);
-    require(menu.navigate(index(custom), 0, 1) == index(configure), "Configure unreachable by keyboard");
-    require(choose(configure) == Action::page, "Configure did not open");
+    const auto custom_point = menu.focus_bounds(index(custom)).center();
+    require(menu.hit(custom_point) == index(custom) && menu.choose(menu.hit(custom_point)) == Action::refocus &&
+            menu.initial_focus() == index(configure), "Clicking Custom did not move focus to Configure");
+    require(menu.hit(custom_point) == index(custom), "The focus change moved the Custom hit target");
+    require(menu.choose(menu.initial_focus()) == Action::page, "Enter after clicking Custom did not open Configure");
     const auto defaults = original_course_quality(game, menu.settings());
     choose("ID_TEXTURE_RESOLUTION_SELECTION_VERY_LOW");
     choose("ID_TEXTURE_RESOLUTION_SELECTION_HIGH");
@@ -66,12 +68,19 @@ void check_installation(const fs::path& root) {
             "Custom checkboxes affected unrelated settings");
     require(choose("ID_BACK") == Action::page && menu.initial_focus() == index(configure), "Lost focus on return");
     const auto draft = menu.settings();
+    const int custom_focus = menu.navigate(menu.initial_focus(), 0, -1);
+    require(custom_focus == index(custom) && menu.choose(custom_focus) == Action::update &&
+            menu.settings() == draft, "Re-selecting Custom ran its focus callback");
+    require(menu.navigate(custom_focus, 0, 1) == index(configure), "Configure unreachable by keyboard");
+    require(choose(configure) == Action::page && menu.back() == Action::page &&
+            menu.initial_focus() == index(configure), "Keyboard Back did not restore Configure focus");
     choose("ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH");
     require(choose("ID_DISPLAY_AND_EFFECTS") == Action::modern, "Cannot reach native display controls");
     save_original_graphics(preferences, menu.settings());
     DetailMenu reopened(game, font, sprites, strings, read_original_graphics(preferences));
     require(reopened.initial_focus() == index("ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH"), "Wrong preset after reopening");
-    reopened.choose(index(custom));
+    require(reopened.choose(index(custom)) == Action::refocus && reopened.initial_focus() == index(configure),
+            "Selecting Custom by keyboard did not focus Configure");
     require(reopened.settings() == draft && reopened.back() == Action::back, "Lost unsaved Custom edits when switching presets");
 }
 } // namespace
