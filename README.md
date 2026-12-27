@@ -2,7 +2,7 @@
 
 [Download the Linux x86-64 preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.1.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
 
-The preview archive uses system libraries on current Arch Linux and CachyOS. Install the [dependencies](docs/packaging.md#build-dependencies), check the archive against `SHA256SUMS`, extract it and run `AppRun`. On other systems, build from source. The download does not include game data.
+The preview archive requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Install the [runtime dependencies](docs/packaging.md#linux-preview-download), check the archive against `SHA256SUMS`, extract it and run `AppRun`. On other systems, build from source. The download does not include game data.
 
 Native Linux development preview for user-owned **Boarder Zone** and **Supreme Snowboarding** installations. Includes experimental solo and championship races, time trials, trick events, an importer, replay viewer and editing tools. This is **not** the complete game. The original program still runs under Wine for developer comparisons only. The native program uses your data, not the Windows executables or DLLs.
 

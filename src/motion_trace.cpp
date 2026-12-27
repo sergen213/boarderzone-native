@@ -680,7 +680,7 @@ json verify_ride(const Installation& game, std::string_view course, std::string_
                 runout = keyboard.state.finish_turn();
                 live.ride_out(actions);
             } else live.step(actions);
-        } else if (row.contains("point") && dispatch.is_null()) dispatch = std::move(row);
+        } else if (row.contains("point") && dispatch.is_null()) std::swap(dispatch, row);
         else if (row.contains("position") && !dispatch.is_null()) {
             chain.step(state, settings, surface, objects, runout ? *runout : keyboard.state, dispatch, row, input.line);
             independent.compare(row, input.line);
