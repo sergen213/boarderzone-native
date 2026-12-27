@@ -93,13 +93,12 @@ def independent_results(directory, digest, body_ranges=None, symbols=None):
     return results
 
 
-def seeded_results(directory, digest, expected_starts):
-    pass_directory = directory / 'seeded'
+def targeted_results(pass_directory, digest, expected_starts):
     if not pass_directory.exists():
         return {}, {}
     starts = {int(line, 16) for line in (pass_directory / f'{digest}.starts').read_text().splitlines()}
     if starts != expected_starts:
-        raise ValueError(f'Stale targeted analysis for {digest}; rerun the seeded pass')
+        raise ValueError(f'Stale targeted analysis for {digest}; rerun the {pass_directory.name} pass')
     if not starts:
         return {}, {}
     body_ranges = []
@@ -190,7 +189,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
             {(image['edition'], image['module']): image['sha256'] for image in manifest} != image_hashes):
         raise ValueError('Analysis is not for the reviewed US and EU images')
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
-              'test', 'independent', 'seeded', 'containing_body', 'original_rule', 'runtime_role', 'scene_role',
+              'test', 'independent', 'seeded', 'containing_body', 'interior', 'original_rule', 'runtime_role', 'scene_role',
               'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'function_name', 'name_source',
               'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
@@ -209,15 +208,17 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
         discovered = independent_results(directory, digest, body_ranges, symbols)
         unmatched = functions.keys() - discovered.keys()
         independent_owners = body_owners(body_ranges, unmatched)
-        seeded, seeded_owners = seeded_results(directory, digest, unmatched - independent_owners.keys())
+        seeded, seeded_owners = targeted_results(directory / 'seeded', digest, unmatched - independent_owners.keys())
+        interior, _ = targeted_results(directory / 'interior', digest, independent_owners.keys() | seeded_owners.keys())
         summary['inside_independent'] += len(independent_owners)
         summary['inside_seeded'] += len(seeded_owners)
         summary['outside_bodies'] += len(unmatched - independent_owners.keys() - seeded.keys()) + sum(
             status == 'not_created' and address not in seeded_owners for address, status in seeded.items())
-        for address, status in seeded.items():
-            summary['seeded_' + status] += 1
-            if functions[address]['status'] == 'partial':
-                summary['zword_partial_seeded_' + status] += 1
+        for pass_name, results in (('seeded', seeded), ('interior', interior)):
+            for address, status in results.items():
+                summary[pass_name + '_' + status] += 1
+                if functions[address]['status'] == 'partial':
+                    summary['zword_partial_' + pass_name + '_' + status] += 1
         for address, (status, is_handler) in discovered.items():
             if is_handler:
                 summary['exception_' + status] += 1
@@ -311,7 +312,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
             writer.writerow([module, editions, f'0x{address:08x}', record['origin'],
                              record['status'], native_status, link.get('behavior'), link.get('source'),
                              link.get('test'), 'exception_' + independent_status if is_handler else independent_status,
-                             seeded.get(address), containing_body, rule['behavior'] if rule else '', record.get('runtime'),
+                             seeded.get(address), containing_body, interior.get(address),
+                             rule['behavior'] if rule else '', record.get('runtime'),
                              record.get('scene'), record.get('class_slot'), record.get('lifetime'),
                              record.get('receiver'), record.get('scene_hook'), function_name, name_source,
                              record.get('artifact'), digest])

@@ -28,7 +28,7 @@ These are machine-local paths. If a root is missing, locate the private data or 
 
 ## Whole-image inventory
 
-The build does not use this analysis. `python3 tools/native_coverage.py` checks the tracked module identities, [original rules](../tools/original_rules.tsv) and [native links](../tools/native_functions.tsv) without any game data. To reproduce both views, use the exact [pinned originals](../tools/native_modules.tsv), Python 3.11+, the Zword CLI with `sweep-*` and `decompile-at`, radare2, GNU objdump and Ghidra (tested with 12.2). The EU `setup` tree contains the DLLs, **not** the host on the disc. Keep all outputs under `.local/`, outside the installations. Omit both `independent_decomp.py` commands for a Zword-only workspace. Use `--launcher /path/to/analyzeHeadless` if the launcher is not named `ghidra-analyzeHeadless`.
+The build does not use this analysis. `python3 tools/native_coverage.py` checks the tracked module identities, [original rules](../tools/original_rules.tsv) and [native links](../tools/native_functions.tsv) without any game data. To reproduce both views, use the exact [pinned originals](../tools/native_modules.tsv), Python 3.11+, the Zword CLI with `sweep-*` and `decompile-at`, radare2, GNU objdump and Ghidra (tested with 12.2). The EU `setup` tree contains the DLLs, **not** the host on the disc. Keep all outputs under `.local/`, outside the installations. Omit all `independent_decomp.py` commands for a Zword-only workspace. Use `--launcher /path/to/analyzeHeadless` if the launcher is not named `ghidra-analyzeHeadless`.
 
 ```bash
 analysis="$PWD/.local/native-decomp"
@@ -42,13 +42,18 @@ systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 
 systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 2400 \
   env PYTHONDONTWRITEBYTECODE=1 python3 tools/independent_decomp.py "$US" "$reference/setup" \
     "$reference/disc/data/Supreme.exe" "$analysis" --workers 3 --seeded
+systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 2400 \
+  env PYTHONDONTWRITEBYTECODE=1 python3 tools/independent_decomp.py "$US" "$reference/setup" \
+    "$reference/disc/data/Supreme.exe" "$analysis" --workers 3 --interior
 systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 1800 \
   python3 tools/native_coverage.py "$analysis" --verify 3
 ```
 
-Each pass resumes by image hash. Run independent discovery first, then Zword, then the targeted pass. `decompile_game.py --refresh` rechecks the sweep and rebuilds reports using saved artifacts. When the set of starts changes, move the affected image’s `.starts`, `.tsv` and `.txt` files from `seeded/` to a private backup before regenerating them. Omit `--verify 3` for a quick count without reading back every Zword artifact.
+Each pass resumes by image hash. Run independent discovery first, then Zword, then the seeded and interior passes in order. `decompile_game.py --refresh` rechecks the sweep and rebuilds reports using saved artifacts. When the set of starts changes, move the affected image’s `.starts`, `.tsv` and `.txt` files from `seeded/` and `interior/` to a private backup before regenerating them. Omit `--verify 3` for a quick count without reading back every Zword artifact.
 
-`independent/` holds Ghidra's own entries, including exception handlers. `seeded/` uses a fresh import without auto-analysis for Zword starts outside those bodies. Each per-image `.tsv` indexes a private `.txt` by byte offset and size. `rendered` means the decompiler produced text without a reported warning, not that its inferred types, targets or control flow are correct. `warning` retains the diagnostic, and `failed` is not a decompilation. Where multiple starts share a body, `coverage.tsv` names its pass and owning entry in `containing_body`. Do not count that as a separate rendering. A named import jump or stream lifetime helper in `runtime_role` is not a Linux rewrite.
+`independent/` holds Ghidra's own entries, including exception handlers. `seeded/` uses a fresh import without auto-analysis for Zword starts outside those bodies. `interior/` uses a separate import for starts inside bodies from either pass. It never splits the earlier results. `coverage.tsv` preserves the original `containing_body` even when there is a separate `interior` rendering. The latter can begin at a shared branch, so it does not establish a second callable function.
+
+Each per-image `.tsv` indexes a private `.txt` by byte offset and size. `rendered` means the decompiler produced text without a reported warning, not that its inferred types, targets or control flow are correct. `warning` retains the diagnostic, `failed` is not a decompilation and `not_created` means Ghidra did not establish a body at that address. A named import jump or stream lifetime helper in `runtime_role` is not a Linux rewrite.
 
 For `Supreme_Game.dll`, `scene_role` links the startup table, name binding, exit registration and guarded destructor to the same object. The shared destructor (US `100d9e90`, EU `100d9df0`) calls itself to destroy a removed list head. The alternate decompiler can misread that call as a position-independent branch in each exit callback. The private index preserves the warning. A factory may have several registered names; a method may have several owning tables. Only the compact constructors with verified base calls, table stores and deleting destructors supply method identities. Use `original_rule` to distinguish a reviewed behavior from a recovered name or slot.
 
