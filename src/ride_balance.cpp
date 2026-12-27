@@ -3,8 +3,9 @@
 
 namespace boarder {
 RideBalanceTuning read_ride_balance_tuning(const RiderConfig& config) {
-    return {number(config.general, "landing_reacting_time", .5f), number(config.general, "landing_prediction_offset", .8f),
-            number(config.general, "landing_start_height", 5)};
+    const auto& general = config.general;
+    return {rider_number(general, "landing_reacting_time", .5f), rider_number(general, "landing_prediction_offset", .8f),
+            rider_number(general, "landing_start_height", 5)};
 }
 
 void update_ride_balance(RideBalance& balance, const RideBalanceTuning& tuning, const HeightField& terrain,

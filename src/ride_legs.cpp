@@ -3,6 +3,7 @@
 #include "downhill.hpp"
 #include "replay_animation.hpp"
 #include "ride_approach.hpp"
+#include "rider_config.hpp"
 #include "world_config.hpp"
 #include <algorithm>
 #include <cmath>
@@ -47,16 +48,16 @@ RideLegs::RideLegs(const Installation& game)
 
 // G 10090f43..100911b9 supplies defaults; 100898e8 builds both gains.
 RideLegs::RideLegs(const Settings& settings)
-    : foot_offset_(number(settings, "foot_offset", .2f)),
-      max_amplitude_(number(settings, "tremor_max_amplitude", .032f)),
-      relative_frequency_(number(settings, "tremor_relative_freq", .01f)),
-      speed_gain_(number(settings, "tremor_damp_start_speed", 6), 0,
-                  number(settings, "tremor_damp_end_speed", 28), 1),
-      acceleration_gain_(number(settings, "tremor_damp_start_acc", 10),
-                         number(settings, "tremor_damp_rel_min_acc", .5f),
-                         number(settings, "tremor_damp_end_acc", 20), 1) {
+    : foot_offset_(rider_number(settings, "foot_offset", .2f)),
+      max_amplitude_(rider_number(settings, "tremor_max_amplitude", .032f)),
+      relative_frequency_(rider_number(settings, "tremor_relative_freq", .01f)),
+      speed_gain_(rider_number(settings, "tremor_damp_start_speed", 6), 0,
+                  rider_number(settings, "tremor_damp_end_speed", 28), 1),
+      acceleration_gain_(rider_number(settings, "tremor_damp_start_acc", 10),
+                         rider_number(settings, "tremor_damp_rel_min_acc", .5f),
+                         rider_number(settings, "tremor_damp_end_acc", 20), 1) {
     if (relative_frequency_ < 0) throw std::runtime_error("Negative tremor_relative_freq");
-    const float minimum = number(settings, "tremor_min_amplitude", .015f);
+    const float minimum = rider_number(settings, "tremor_min_amplitude", .015f);
     min_fraction_ = max_amplitude_ == 0 ? 0 : std::clamp(minimum / max_amplitude_, 0.f, 1.f);
 }
 
@@ -80,15 +81,14 @@ void RideLegs::reset() {
     sample_ = true;
 }
 
-float RideLegs::step(ReplayAnimation& frame, int probe_state, const RideLegPose& pose, float half_width,
+float RideLegs::step(ReplayAnimation& frame, bool probe_feet, const RideLegPose& pose, float half_width,
                      const RideSurface& surface, const DownhillState& ride, const DownhillResult& result,
                      std::uint32_t& seed) {
     // G 1008e5d0 increments before checking parity. Even ticks publish
     // the held offsets again, including when the state has just changed.
     if (sample_) {
         float left = .05f, right = .05f, rate = .035f;
-        // Morph-state virtual +1c (G 10089ae4..10089cde), gated by +370.
-        if (!ride.motion.no_contact && (probe_state == 1 || probe_state == 3 || probe_state == 9)) {
+        if (probe_feet && !ride.motion.no_contact) {
             const auto& body = ride.body;
             const auto tile = surface.sample(body.position.x, body.position.z).tile;
             // Keep both independent byte weights in extended precision until

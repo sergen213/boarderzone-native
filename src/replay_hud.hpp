@@ -65,7 +65,10 @@ private:
     render::TextureHandle left_bar_ = 0, right_bar_ = 0;
     enum class Align { left, right, center };
     struct Canvas;
-    void load(const CourseSource& source);
+    ReplayHud(const CourseSource& source, std::string_view player_name, const RaceField* field,
+              const RecordBook* records, HudTimeMode mode, const Settings& font);
+    ReplayHud(const CourseSource& source, const Trajectory& primary, const Trajectory* comparison, const Settings& font);
+    void load(const CourseSource& source, const Settings& font);
     float text_width(std::string_view text) const;
     void label(const Canvas& canvas, std::string_view text, float x, float y,
                Align align, float available = 166, float scale = 1.25f, glm::vec4 tint = glm::vec4(1),

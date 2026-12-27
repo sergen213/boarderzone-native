@@ -54,7 +54,7 @@ public:
     explicit RideAnimator(const RidePoseTuning& tuning);
     void reset(bool reversed = false);
     int state() const { return active_; }
-    int probe_state() const { return probe_state_; }
+    bool allows_foot_probes() const { return foot_probes_; }
     const ReplayAnimation& current() const { return frame_; }
     // Once per 100 Hz tick, after step_downhill. The returned frame is owned
     // by the animator; read state() before the next control dispatch.
@@ -84,8 +84,8 @@ private:
     RidePoseTuning rates_;
     AnimationRamp fall_air_;
     ReplayAnimation frame_{};
-    int active_ = 1, destination_ = 0, probe_state_ = 1;
-    bool leaving_ = false;
+    int active_ = 1, destination_ = 0;
+    bool leaving_ = false, foot_probes_ = true;
     float blend_ = 0, phase_ = 0;
     unsigned clip_ = 0;
     Pair outgoing_{};

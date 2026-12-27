@@ -1,5 +1,7 @@
 #include "shadow_projection.hpp"
+#include "board_corners.hpp"
 #include "ride_forces.hpp"
+#include "ride_objects.hpp"
 #include "ride_surface.hpp"
 
 #include <algorithm>
@@ -66,6 +68,23 @@ std::uint32_t lighting(const HeightField& grid, const ShadowLight& light, glm::v
 }
 } // namespace
 
+std::size_t shadow_distance_band(glm::vec3 eye, glm::vec3 rider, std::span<const float> squared_limits) {
+    // G 10014ea0: only the squared distance is stored as a float.
+    const auto d = glm::dvec3(eye) - glm::dvec3(rider);
+    const float squared = float(d.z * d.z + d.y * d.y + d.x * d.x);
+    auto band = squared_limits.size();
+    while (band && squared <= squared_limits[band - 1]) --band;
+    return band;
+}
+
+std::array<glm::vec3, 4> board_shadow_offsets(const BoardFrame& board, glm::vec2 half_extent, glm::vec3 rider) {
+    const auto& m = board.rotation;
+    auto corners = board_world_corners(board.position, {m[0], m[3], m[6]}, {m[2], m[5], m[8]}, half_extent);
+    // G 1008f270 subtracts the endpoint only after the four float stores.
+    for (auto& corner : corners) corner -= rider;
+    return corners;
+}
+
 std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, glm::vec3 origin,
                            std::span<const glm::vec3> points, std::span<const ShadowLink> links,
                            const std::array<glm::vec3, 4>& board, std::span<ShadowCorner> output) {
@@ -76,8 +95,14 @@ std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, gl
         p.y -= .15f;
         output[count++] = {p, color};
     };
+    // G 100a774c and 100a82d0 store the difference and each HTL
+    // cross product separately. Canceling origin algebraically can
+    // resurrect a strip whose two projected endpoints coincided.
+    const auto cross = [](glm::vec3 a, glm::vec3 b) {
+        return glm::vec3(glm::cross(glm::dvec3(a), glm::dvec3(b)));
+    };
     const auto projected = [&](glm::vec3 v) {
-        return glm::cross(light.direction, glm::cross(v, light.direction));
+        return cross(light.direction, cross(v - origin, light.direction));
     };
     // G 100a8330: orient the strip in the light plane but extend the
     // unprojected endpoints, so every corner casts its own terrain ray.
@@ -88,7 +113,7 @@ std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, gl
         if (squared == 0) continue;
         if (output.size() - count < 8) return 0;
         const auto along = unit(delta, squared);
-        const auto side = glm::cross(along, light.direction);
+        const auto side = cross(along, light.direction);
         const auto start = a - link.from_radius * along, end = b + link.to_radius * along;
         emit(start - link.from_radius * side);
         emit(start + link.from_radius * side);
@@ -96,10 +121,7 @@ std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, gl
         emit(end - link.to_radius * side);
     }
     if (output.size() - count < 4) return 0;
-    emit(board[0]);
-    emit(board[1]);
-    emit(board[3]);
-    emit(board[2]);
+    for (const auto& corner : board) emit(corner);
     return count;
 }
 } // namespace boarder

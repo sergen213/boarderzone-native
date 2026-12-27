@@ -1,4 +1,5 @@
 #include "rider_bounds.hpp"
+#include "remote_rider.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -24,6 +25,13 @@ void broad_phase() {
     const BoardFrame shared{{1.3f, 1, 0}, identity};
     check(!riders_overlap(rider(0), shared, rider(2.605f), shared), "broad tangency counts as a hit");
     check(riders_overlap(rider(0), shared, rider(std::nextafter(2.605f, 0.f)), shared), "broad padding ignored");
+}
+
+void missing_remote_samples() {
+    const RemoteRider remote{};
+    // The unsampled pose is at the origin, inside the local contact spheres.
+    const BoardFrame board{{0, 0, 0}, identity};
+    check(!riders_overlap(rider(0), board, remote, 0), "unsampled remote became a collision obstacle");
 }
 
 void body_spheres() {
@@ -76,6 +84,7 @@ void mixed_spheres() {
 
 int main() try {
     broad_phase();
+    missing_remote_samples();
     body_spheres();
     animated_board();
     mixed_spheres();

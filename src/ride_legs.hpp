@@ -23,11 +23,11 @@ public:
     explicit RideLegs(const std::vector<Setting>& settings);
     void reset();
 
-    // Prime once after reset, then advance after each physics tick. Pass the
-    // destination state during blends. Returns absolute displayed Y; the
+    // Prime once after reset, then advance after each physics tick with
+    // the animator's probe permission. Returns absolute displayed Y; the
     // two rounded subtractions cannot be replaced by one combined shift.
     // Draw amplitudes from the same stream as controller and pilot updates.
-    float step(ReplayAnimation& frame, int probe_state, const RideLegPose& pose, float half_width,
+    float step(ReplayAnimation& frame, bool probe_feet, const RideLegPose& pose, float half_width,
                const RideSurface& surface, const DownhillState& ride, const DownhillResult& result,
                std::uint32_t& seed);
 

@@ -172,15 +172,22 @@ double CantingDamping::operator()(float speed) const {
 
 RideForceTuning read_ride_force_tuning(const RiderConfig& config) {
     const auto& general = config.general;
-    return {config.mass, number(config.player, "fluid_friction_coeff", 3),
-            number(general, "air_fluid_friction_coeff", 4), number(general, "air_fluid_friction_coeff_fall", 12),
-            number(general, "normal_friction_coeff", .1f), number(general, "fall_friction_factor_norm", 6),
-            number(general, "fall_friction_factor_fluid", 10), number(general, "squat_fluid_friction_factor", .5f),
-            number(general, "board_dir_scale", .7f), number(general, "board_friction_scale", 200),
-            number(general, "board_friction_coeff", .5f), number(general, "board_canting_friction_coeff", .5f),
-            number(general, "halfpipe_board_friction_coeff", 1), number(general, "halfpipe_board_canting_friction_coeff", .75f),
-            {number(general, "canting_damping_start_speed", 17), number(general, "canting_damping_end_speed", 35),
-             number(general, "max_canting_damping", .15f)}};
+    return {config.mass, rider_number(config.player, "fluid_friction_coeff", 3),
+            rider_number(general, "air_fluid_friction_coeff", 4),
+            rider_number(general, "air_fluid_friction_coeff_fall", 12),
+            rider_number(general, "normal_friction_coeff", .1f),
+            rider_number(general, "fall_friction_factor_norm", 6),
+            rider_number(general, "fall_friction_factor_fluid", 10),
+            rider_number(general, "squat_fluid_friction_factor", .5f),
+            rider_number(general, "board_dir_scale", .7f),
+            rider_number(general, "board_friction_scale", 200),
+            rider_number(general, "board_friction_coeff", .5f),
+            rider_number(general, "board_canting_friction_coeff", .5f),
+            rider_number(general, "halfpipe_board_friction_coeff", 1),
+            rider_number(general, "halfpipe_board_canting_friction_coeff", .75f),
+            {rider_number(general, "canting_damping_start_speed", 17),
+             rider_number(general, "canting_damping_end_speed", 35),
+             rider_number(general, "max_canting_damping", .15f)}};
 }
 
 glm::vec3 ride_air_resistance(const RideForceTuning& tuning, glm::vec3 velocity, bool falling) {

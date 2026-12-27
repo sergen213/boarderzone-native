@@ -71,6 +71,7 @@ RiderSounds::RiderSounds(const Installation& game, std::string_view player_confi
         easy_jump_[i] = clip("easy_jump_" + suffix);
         hop_[i] = clip("hop_" + suffix);
         hard_landing_[i] = clip("hard_landing_" + suffix);
+        out_of_my_way_[i] = clip("out_of_my_way_" + suffix);
         hit_by_other_[i] = clip("hit_by_other_" + suffix);
         victory_[i] = clip("victory_" + suffix);
     }
@@ -107,6 +108,7 @@ unsigned RiderSounds::draw(unsigned count) {
 RideSoundEvent RiderSounds::speak(const std::string& file, bool selected) const {
     // G 100a38c0 checks +6d after the time and variant decisions, then
     // replaces the single +178 voice with the configured base volume.
+    // The bind reads the default sample rate; only material cues override it.
     return selected ? RideSoundEvent{file, volume_} : RideSoundEvent{};
 }
 
@@ -166,12 +168,12 @@ RideSoundEvent RiderSounds::material(const RideAudioUpdate& update, double now, 
     return {};
 }
 
-RideSoundEvent RiderSounds::hit_by_other(double now, bool selected) {
+RideSoundEvent RiderSounds::request(RiderLine line, double now, bool selected) {
+    // G 100a3a80 (slot 10) draws without touching either clock. None of
+    // the observed calls through 100882a0 request it automatically.
+    if (line == RiderLine::out_of_my_way) return speak(out_of_my_way_[draw(3)], selected);
     // G 100a3ac0 gates the +4c variants before drawing.
-    return ordinary(hit_by_other_, now, selected);
-}
-
-RideSoundEvent RiderSounds::victory(double now, bool selected) {
+    if (line == RiderLine::hit_by_other) return ordinary(hit_by_other_, now, selected);
     // G 100a3aa0 always draws and requests a +58 variant. The subsequent
     // ordinary timer check advances the clock only if it was already ready.
     const auto event = speak(victory_[draw(3)], selected);

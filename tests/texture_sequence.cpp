@@ -1,5 +1,6 @@
 #include "texture_sequence.hpp"
 
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -28,7 +29,7 @@ void settings() {
         throw std::logic_error("Accepted malformed texture list");
     }
     const auto fixed = sequence("\"Data/A B.TGA, Data/c.tga,Data/A B.TGA\"", "0");
-    expect(fixed.files == std::vector<std::string>{"Data/A B.TGA", "Data/c.tga", "Data/A B.TGA"},
+    expect(fixed.files == std::vector<std::string>{"Data/A B.TGA", " Data/c.tga", "Data/A B.TGA"},
            "Changed texture paths, order or duplicates");
     expect(fixed.start(seed) == 2 && fixed.advance(2, 100) == 2, "Zero rate lost random frame");
     const auto single = sequence("\"a,\"", "0");
@@ -47,7 +48,8 @@ void playback() {
            "First elapsed tick must precede the first texture assignment");
     expect(fire.index(0) == 0 && fire.index(1) == 0 && fire.index(2) == 2 && fire.index(3) == 2,
            "Integer phase ties must select the even frame");
-    expect(fire.index(1.9999f) == 1 && fire.index(3.0001f) == 3, "Rounded across a frame boundary");
+    expect(fire.index(std::nextafter(2.f, 0.f)) == 1 && fire.index(std::nextafter(3.f, 4.f)) == 3,
+           "Rounded across a frame boundary");
     expect(fire.advance(8, 10) == 0 && fire.advance(8, 20) == 1, "Forward wrap lost overshoot");
     expect(fire.advance(8, 110) == 0, "Live multi-wrap must snap");
 
@@ -58,7 +60,15 @@ void playback() {
     const auto slow = sequence("\"a,b,c,d,e,f,g,h,i\"", "-0.0000001");
     const float wrapped = slow.advance(0, 1);
     expect(wrapped == 9 && slow.index(wrapped) == 8, "Reverse wrap rounded past the last fire frame");
+    expect(slow.index(slow.phase_at(0, 1)) == 8, "Reverse seek skipped the last fire frame");
+    const auto backward = sequence("\"a,b,c,d,e,f,g,h,i\"", "-0.1");
+    // Ten times the stored rate is just below -1. Rounding the product
+    // before adding the initial phase would give zero and show frame 0.
+    expect(backward.index(backward.advance(1, 10)) == 8, "Rounded the frame increment before adding it");
     expect(reverse.index(reverse.advance(0, 0.0000001)) == 0, "Even count indexed beyond the last frame");
+    expect(reverse.index(reverse.phase_at(0, 0.0000001)) == 0, "Even count seek exceeded the frame list");
+    const auto almost = sequence("\"a,b,c,d,e,f,g,h,i\"", "0.9999999");
+    expect(almost.phase_at(8, 1) == 0, "Forward seek failed to wrap a rounded endpoint");
     const auto forward = sequence("\"a,b,c,d\"", "0.5");
     expect(forward.phase_at(1, 19.5) == 2.75f, "Seek lost initial phase or fractional ticks");
 }

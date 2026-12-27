@@ -8,7 +8,8 @@
 namespace boarder {
 RideControlTuning read_ride_control_tuning(const RiderConfig& config) {
     // G 10090923..10090987 registers general configuration +7c/+80.
-    return {number(config.general, "squat_control_factor", .4f), number(config.general, "squat_speed_limit", 12)};
+    return {rider_number(config.general, "squat_control_factor", .4f),
+            rider_number(config.general, "squat_speed_limit", 12)};
 }
 
 RideControls ride_controls(const RideControlTuning& tuning, const RideInputState& keys, float speed, int entry_state) {

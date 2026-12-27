@@ -64,8 +64,8 @@ RideFinishTuning read_ride_finish_tuning(const RiderConfig& config) {
     const auto& general = config.general;
     const auto jump = read_jump_tuning(general, config.player);
     if (jump.move_time == 0) throw std::runtime_error("jump_move_time_len must be positive for jump motion");
-    return {jump, config.mass, number(general, "jump_move_up", .3f), number(general, "spin_scale", 1),
-            number(general, "flip_scale", 2.5f)};
+    return {jump, config.mass, rider_number(general, "jump_move_up", .3f),
+            rider_number(general, "spin_scale", 1), rider_number(general, "flip_scale", 2.5f)};
 }
 
 void finish_ride(RideBody& body, RideVelocity& velocity, glm::vec3& previous_position, RideFinish& state,

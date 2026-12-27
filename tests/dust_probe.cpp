@@ -56,6 +56,24 @@ void tilted(const HeightField& flat) {
           "zero longitudinal projection keeps the first edge");
 }
 
+void edge_boundaries(const HeightField& flat) {
+    const glm::mat3 identity(1.f);
+    // A tiny negative forward projection vanishes when the cosine spills,
+    // but the live sign still chooses the reverse end of the negative edge.
+    const auto reverse = dust_probe(flat, origin, {}, identity, extent, {-0x1p-151, -1});
+    check(reverse.reverse && close(reverse.position, {3.8f, 0, 4.8f}),
+          "Rounding the forward sign selected the broadside corner");
+
+    // Rounding the cosine to one removes all cant before choosing a side.
+    const auto aligned = dust_probe(flat, origin, {}, identity, extent, {1.0 - 0x1p-26, .0001});
+    check(aligned.cant == 0 && aligned.side.x < 0 && aligned.position.z == origin.z,
+          "An unrounded cosine moved the probe off the edge midpoint");
+
+    const glm::mat3 vertical({1,0,0}, {0,0,-1}, {0,1,0});
+    const auto parallel = dust_probe(flat, origin, {}, vertical, extent, {1, 0});
+    check(parallel.side == glm::vec3(1,0,0), "Parallel board and normal must fall back to world X");
+}
+
 void slope() {
     HeightField grid{12, 8, 1, {}};
     for (unsigned row = 0; row < grid.rows; ++row)
@@ -76,6 +94,7 @@ int main() try {
     const boarder::HeightField flat{8, 8, 1, std::vector<float>(64, 0)};
     straight(flat);
     tilted(flat);
+    edge_boundaries(flat);
     slope();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

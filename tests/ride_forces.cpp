@@ -87,13 +87,15 @@ void configuration() {
     const auto directory = temp.root / "Data/Characters";
     fs::create_directories(directory);
     std::ofstream(directory / "plrgencnf.txt") <<
+        "normal_friction_coeff=0;board_friction_scale=1;canting_damping_end_speed=2;"
         "air_fluid_friction_coeff=7;air_fluid_friction_coeff_fall=11;normal_friction_coeff=0.125;"
         "fall_friction_factor_norm=4;fall_friction_factor_fluid=5;squat_fluid_friction_factor=0.25;"
         "board_dir_scale=1;board_friction_scale=0.5;board_friction_coeff=2;board_canting_friction_coeff=4;"
         "halfpipe_board_friction_coeff=1;halfpipe_board_canting_friction_coeff=2;"
-        "canting_damping_start_speed=2;canting_damping_end_speed=10;max_canting_damping=0.5;";
+        "canting_damping_start_speed=2;canting_damping_end_speed=10;max_canting_damping=0.5;"
+        "MAX_CANTING_DAMPING=bad;Air_fluid_friction_coeff_fall=0;";
     const auto player = temp.root / "Player.txt";
-    std::ofstream(player) << "mass=10;fluid_friction_coeff=2;";
+    std::ofstream(player) << "mass=10;fluid_friction_coeff=3;fluid_friction_coeff=2;Fluid_friction_coeff=0;";
     std::ofstream(temp.root / "Board.txt") << "norm_friction_scale=0.5;dir_friction_scale=3;";
     const Installation game(temp.root);
     const BoardConfig installed(game, "board.txt");
@@ -127,10 +129,12 @@ void configuration() {
     reject(std::numeric_limits<float>::max());
     std::ofstream(player) << "mass=0;fluid_friction_coeff=2;";
     reject(1);
-    std::ofstream(player) << "mass=10;fluid_friction_coeff=bad;";
+    std::ofstream(player) << "mass=10;fluid_friction_coeff=bad;fluid_friction_coeff=2;";
     reject(1);
-    std::ofstream(player) << "uniform_scale=0.01;";
-    std::ofstream(directory / "plrgencnf.txt") << "air_fluid_friction_coeff=0;";
+    std::ofstream(player) << "uniform_scale=0.01;FLUID_FRICTION_COEFF=0;";
+    std::ofstream(directory / "plrgencnf.txt") << "canting_damping_end_speed=35;canting_damping_end_speed=17;";
+    reject(1);
+    std::ofstream(directory / "plrgencnf.txt") << "air_fluid_friction_coeff=0;AIR_FLUID_FRICTION_COEFF_FALL=0;";
     const auto sparse = inspect_ride_forces(game, "player.txt", 8);
     check(sparse.at("mass") == 70 && sparse.at("fluid_friction_coeff") == 3 &&
           sparse.at("air").at("fall_resistance_x") == -96 && sparse.at("air").at("resistance_x") == 0,

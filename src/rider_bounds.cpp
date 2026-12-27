@@ -50,6 +50,8 @@ bool riders_overlap(const RideBody& first, const BoardFrame& first_board,
 }
 
 bool riders_overlap(const RideBody& local, const BoardFrame& board, const RemoteRider& remote, unsigned lane) {
+    // G 100831f0 withholds the model until both sample timestamps exist.
+    if (!remote.ready()) return false;
     // G 10082480: the received model uses a larger broad sphere. Only
     // place its board after this gate; 101c05fc matches the local spheres.
     constexpr float reach = float(double(1.3f) + 1.4f + padding);

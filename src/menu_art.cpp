@@ -258,18 +258,8 @@ void draw_menu_focus(QPainter& painter, QRectF bounds) {
     painter.restore();
 }
 
-std::pair<std::string, float> frnk_glyph(const Settings& metrics, unsigned char code) {
-    const auto digits = std::to_string(code);
-    // Both editions supply FRNK0255 (ÿ), but the advance table stops at
-    // 254. Keep its bitmap and use the advance of the base letter y.
-    const auto& metric = block(metrics, code == 255 && !find_setting(metrics, digits) ? "121" : digits);
-    const auto width = number(metric, "width");
-    if (!(width > 0 && width <= 128)) throw std::runtime_error("Invalid font width: " + digits);
-    return {"data/fonts/frnk/frnk" + std::string(4 - digits.size(), '0') + digits + ".tga", width};
-}
-
 MenuFont::MenuFont(const Installation& game, const std::map<std::string, MenuPage>& pages)
-    : game_(game), metrics_(read_settings(game.require("data/fonts/frnk/frnk.chs"))) {
+    : game_(game), metrics_(game, read_settings(game.require("data/fonts/frnk/frnk.dat"))) {
     for (const auto& [name, page] : pages) {
         include(page.title);
         include(page.subtitle);
@@ -279,13 +269,12 @@ MenuFont::MenuFont(const Installation& game, const std::map<std::string, MenuPag
 void MenuFont::include(std::string_view label) {
     for (const unsigned char code : label) {
         if (glyphs_.contains(code)) continue;
-        const auto [key, advance] = frnk_glyph(metrics_, code);
-        glyphs_.emplace(code, Glyph{menu_texture(game_, key, 128), advance, {}});
+        glyphs_.emplace(code, Glyph{menu_texture(game_, metrics_.texture(game_, code), 128), {}});
     }
 }
 float MenuFont::width(std::string_view text) const {
     float advance = 0;
-    for (const unsigned char code : text) advance += glyphs_.at(code).advance;
+    for (const unsigned char code : text) advance += metrics_.advance(code);
     return advance;
 }
 const QImage& MenuFont::Glyph::selected_image() const {
@@ -331,12 +320,12 @@ QImage race_loading_picture(const Installation& game, MenuFont& font, const Race
 void MenuFont::draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available,
                     bool selected) const {
     if (text.empty()) return;
-    scale = std::min(scale, available / width(text));
+    if (const float length = width(text); length > 0) scale = std::min(scale, available / length);
+    QRectF cell(position, QSizeF(metrics_.cell_width, metrics_.cell_height) * double(scale));
     for (const unsigned char code : text) {
         const auto& glyph = glyphs_.at(code);
-        painter.drawImage(QRectF(position, glyph.image.size() * double(scale)),
-                          selected ? glyph.selected_image() : glyph.image);
-        position.rx() += glyph.advance * scale;
+        painter.drawImage(cell, selected ? glyph.selected_image() : glyph.image);
+        cell.translate(metrics_.advance(code) * scale, 0);
     }
 }
 } // namespace boarder

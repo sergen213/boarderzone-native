@@ -133,41 +133,6 @@ BoneIndices bind_tracks(const Sequence& hierarchy, const Sequence& animation, st
     return indices;
 }
 
-// The game reduces each bone separately, so a shared frame index would
-// interpolate different time intervals in the torso, feet and helpers.
-struct RiderChannel {
-    Track track;
-    std::vector<std::uint32_t> retained;
-    bool root;
-    std::size_t first = 0;
-    float start = -1, end = -1;
-    bone::Transform a{}, b{};
-
-    bone::Transform decode_key(const media::Key& key) const {
-        auto value = bone::decode(key);
-        if (root) bone::rotate_root(value);
-        return value;
-    }
-
-    bone::Transform sample(float time) {
-        if (time < start || time > end) {
-            std::size_t low = 0, high = retained.size() - 1;
-            while (high - low > 1) {
-                const auto mid = (low + high) / 2;
-                if (track.key(retained[mid]).time < time) low = mid;
-                else high = mid;
-            }
-            const auto left = track.key(retained[low]), right = track.key(retained[high]);
-            a = first + 1 == low && end >= 0 ? b : decode_key(left);
-            b = decode_key(right);
-            first = low;
-            start = left.time;
-            end = right.time;
-        }
-        return bone::blend(a, b, float((double(time) - start) / (double(end) - start)));
-    }
-};
-
 // Both live and recorded poses blend local transforms, not vertices. Hold the source strings
 // in stable storage: the bound SKL tracks are views into those buffers.
 class BlendedPoses {
@@ -184,7 +149,7 @@ class BlendedPoses {
             duration = sequence.duration;
             channels.reserve(values.size());
             each_track(hierarchy, sequence, [&](const Track& node, const Track& track) {
-                channels.push_back({track, rider_bone_keys(track, sequence.keys_per_bone), node.root});
+                channels.emplace_back(track, sequence.keys_per_bone, node.root);
             });
         }
     };
@@ -213,7 +178,8 @@ class BlendedPoses {
 
     std::span<const bone::Transform> evaluate(ReplayClip leaf) {
         auto& clip = bind(leaf);
-        const float time = leaf.seconds(clip.duration);
+        // BNI 10002e24 rounds phase * header duration before clamping.
+        const float time = std::clamp(leaf.seconds(clip.duration), 0.f, clip.duration);
         if (time != clip.current) {
             for (std::size_t i = 0; i < clip.channels.size(); ++i)
                 clip.values[i] = clip.channels[i].sample(time);

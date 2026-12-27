@@ -503,6 +503,17 @@ void exercise(const Fixture& fixture) {
     near(board_start[3].x, 1);
     near(board_start[3].y, 2);
     near(board_start[3].z, 3);
+    // The clip lasts 1.75s, but its final authored key is at 2s.
+    auto outside = live_frame;
+    outside.pose.first.first.phase = 1;
+    live.set_live_pose(outside);
+    const auto at_duration = live.live_board();
+    outside.pose.first.first.phase = 2;
+    live.set_live_pose(outside);
+    check(live.live_board() == at_duration, "Sample exceeded the clip header duration");
+    outside.pose.first.first.phase = -.25f;
+    live.set_live_pose(outside);
+    check(live.live_board() == board_start, "Negative clip phase extrapolated before the first key");
     const auto resting = live.live_pose();
     near(resting.positions.front().x, 1.25);
     live.set_live_pose(only);

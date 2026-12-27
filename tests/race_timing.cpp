@@ -239,6 +239,47 @@ void recording() {
         throw std::runtime_error("An invalid finish erased standings writes or accepted an out-of-order split");
 }
 
+void shared_marker() {
+    const Fixture fixture;
+    const boarder::Installation game(fixture.root);
+    const auto objects = fixture.root / fixture.track / "Object_Data.txt";
+    const auto compare = [&] {
+        return boarder::inspect_race_timing(game, fixture.track + "resource_config.txt", fixture.recording)
+            .at("comparisons");
+    };
+
+    // Both final planes fire only on sample 9. The DAT still says 8, so
+    // only the last writer should report a one-sample discrepancy.
+    const char* course = "Start_Point { loc={1,0,0.5}; }; Check_Point_1 { loc={1,0,2.75}; };"
+                         "Check_Point_2 { loc={1,0,4}; };";
+    const char* finish = "Finish_Point { loc={1,0,7.5}; };";
+    const char* duplicate = "Check_Point_2 { loc={1,0,7.5}; };";
+    std::ofstream(objects) << course << finish << duplicate;
+    const auto checkpoint_last = compare();
+    if (checkpoint_last.at("check_point_2").at("marker_minus_prediction") != -1 ||
+        checkpoint_last.at("check_point_2").at("marker_minus_tick") != 3 ||
+        checkpoint_last.at("finish_point").at("accepted_tick") != 9 ||
+        checkpoint_last.at("finish_point").contains("markers_match_score") ||
+        checkpoint_last.at("finish_point").contains("marker_minus_prediction"))
+        throw std::runtime_error("A later checkpoint write was attributed to the latched finish");
+
+    std::ofstream(objects) << course << duplicate << finish;
+    const auto finish_last = compare();
+    if (finish_last.at("finish_point").at("marker_minus_prediction") != -1 ||
+        finish_last.at("check_point_2").contains("marker_minus_prediction"))
+        throw std::runtime_error("Equal-tick marker writes ignored gate placement order");
+
+    // No start: the finish callback still writes on both samples 8 and 9.
+    std::ofstream(objects) << "Start_Point { loc={1,0,12}; }; Check_Point_2 { loc={1,0,4}; };"
+                              "Finish_Point { loc={1,0,6.25}; };";
+    const auto early = compare();
+    const auto& rejected = early.at("finish_point");
+    if (rejected.at("marker_minus_prediction") != -1 || rejected.contains("marker_minus_tick") ||
+        rejected.contains("marker_elapsed_ticks") || rejected.contains("markers_match_score") ||
+        early.at("start_point").contains("marker_minus_prediction"))
+        throw std::runtime_error("An unstarted finish lost its marker or acquired a race time");
+}
+
 void ghost() {
     const Fixture fixture;
     const boarder::Installation game(fixture.root);
@@ -369,6 +410,7 @@ int main(int argc, char** argv) try {
     splits();
     finish_readouts();
     recording();
+    shared_marker();
     ghost();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 } catch (const std::exception& error) {

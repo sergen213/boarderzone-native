@@ -55,6 +55,36 @@ void interval_boundary() {
     require(trail.step(false).dust, "Clock lost a nearly complete interval");
 }
 
+void distance_boundary() {
+    const auto emitter = DustEmitter::load(parse_settings("dust", "emit_time=.01; min_distance=.25;"));
+    DustTrail trail(emitter, StreamConfig::load(parse_settings("stream", "max_distance=.01;")));
+    SnowCover cover;
+    trail.step(false);
+    trail.step(false);
+    const auto first = trail.step(false);
+    require(first.stream && !first.dust, "The stream must establish the initial probe");
+    // Squared distance rounds to .25f but is still below .25 in the gate.
+    DustSource source{};
+    source.position = {0x1.fffffep-2f, 0, .00015f};
+    trail.refresh(first, source, cover);
+    const auto inside = trail.step(false);
+    require(inside.stream && !inside.dust, "Rounding the squared separation admitted an interior probe");
+    source.position = {.5f, 0, 0};
+    trail.refresh(inside, source, cover);
+    require(trail.step(false).dust, "A probe exactly on the distance boundary must emit");
+}
+
+void tint_boundary() {
+    const auto emitter = DustEmitter::load(parse_settings("dust",
+        "snow_color={.07,.48,0}; snow_lightning_percentage=.04;"));
+    DustTrail trail(emitter, {});
+    DustPool pool(1, 0, 0);
+    const DustLaunch puff{{}, {}, 1, 0, 255, 0};
+    pool.step(&puff, trail.tint({.82f,.98f,0}));
+    require(pool.particles().front().rgba == 0xff007f1a,
+            "Spilling the snow product before adding light changed two packed channels");
+}
+
 void shared_probe() {
     const auto emitter = DustEmitter::load(parse_settings("dust", "emit_time=.02; min_distance=0;"));
     DustTrail trail(emitter, StreamConfig::load(parse_settings("stream", "max_distance=.01;")));
@@ -148,6 +178,9 @@ void removal() {
 } // namespace
 
 int main() {
-    try { emission_clock(); interval_boundary(); shared_probe(); hidden_rider(); pool_motion(); removal(); }
+    try {
+        emission_clock(); interval_boundary(); distance_boundary(); tint_boundary();
+        shared_probe(); hidden_rider(); pool_motion(); removal();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

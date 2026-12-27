@@ -134,11 +134,11 @@ def native_links(image_hashes):
     for row in links.values():
         if row['status'] not in ('partial', 'rewritten'):
             raise ValueError(f'Invalid native status: {row}')
-        for column, folder in [('source', 'src'), ('test', 'tests')]:
+        for column, folders in [('source', ('src', 'libs')), ('test', ('tests',))]:
             if column == 'test' and row[column] == '-':
                 continue
             path = (TOOLS.parent / row[column]).resolve()
-            if not path.is_relative_to(TOOLS.parent / folder) or not path.is_file():
+            if not any(path.is_relative_to(TOOLS.parent / folder) for folder in folders) or not path.is_file():
                 raise ValueError(f'Invalid {column}: {row[column]}')
     return links
 

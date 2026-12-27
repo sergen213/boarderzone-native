@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -24,6 +25,17 @@ void check_camera() {
     };
     require(!inside(original, .099f) && inside(original, .101f) &&
             inside(original, 319) && !inside(original, 321), "Original geometric clip range");
+    // At this power-of-two boundary, rounding near + far and far - near
+    // to float before division moves the depth edge by over half an ulp.
+    const auto extended = projection(800, 600, options.vertical_fov, 1024);
+    const double far_depth = -double(extended[2][2]) + double(extended[3][2]) / 1024;
+    require(std::abs(far_depth - 1) <= std::numeric_limits<float>::epsilon() / 2,
+            "Premature rounding shifted the far clipping plane");
+    for (float far_clip : {original_near_clip, .05f, std::numeric_limits<float>::infinity()}) {
+        try { (void)projection(800, 600, options.vertical_fov, far_clip); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::runtime_error("Accepted a degenerate, reversed or nonfinite scene clip interval");
+    }
     options.quality.visibility_width = 1200;
     require(inside(projection(800, 600, options.vertical_fov, options.far_clip()), 600),
             "Extended scenery was clipped at the original range");

@@ -130,7 +130,7 @@ void NetworkField::step(const FieldTick& input) {
             if (lane == other || !(active_ & (1u << other))) continue;
             auto& remote = snapshots_[other];
             remote.observe(lane, view);
-            if (local.frame().released && remote.ready()) local.collide_with(remote, lane);
+            if (local.frame().released) local.collide_with(remote, lane);
         }
         observer.follow(local);
     }

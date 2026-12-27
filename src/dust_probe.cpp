@@ -23,8 +23,11 @@ BoardSlip board_slip(const HeightField& grid, const TrackPoint& body, glm::vec3 
 DustSource dust_probe(const HeightField& grid, glm::vec3 origin, glm::vec3 velocity,
                       const glm::mat3& orientation, glm::vec2 board_half_extent, BoardSlip slip) {
     const glm::vec3 direction = orientation[2]; // G 100805d0 / 10085040
+    // G 10117354 / EU 101172b4 tests the live sign but feeds the stored
+    // cosine to _CIacos. The angle spills again before the cant scale.
     const bool reverse = slip.forward < 0;
-    const float angle = std::acos(std::abs(float(slip.forward)));
+    const float cosine = std::abs(float(slip.forward));
+    const float angle = float(std::acos(double(cosine)));
     const float cant = (slip.lateral < 0 ? -angle : angle) * (2.f / std::numbers::pi_v<float>);
 
     // G 1008ecb0 / 1008f470 select one long edge. Exactly broadside
@@ -41,10 +44,15 @@ DustSource dust_probe(const HeightField& grid, glm::vec3 origin, glm::vec3 veloc
 
     // G 101174a2: the launch frame uses a second normal at the projected edge.
     const auto normal = ride_surface_normal(grid, position.x, position.z);
-    const glm::vec3 cross(glm::cross(glm::dvec3(direction), glm::dvec3(normal)));
-    const glm::dvec3 side(cant > 0 ? cross : -cross);
-    const float squared = float(glm::dot(side, side));
-    const auto unit = squared == 0 ? glm::vec3(1, 0, 0) : glm::vec3(side * ride_inverse_root(squared));
+    const glm::dvec3 axis(direction), up(normal);
+    const glm::vec3 cross(cant > 0 ? glm::cross(axis, up) : glm::cross(up, axis));
+    const glm::dvec3 side(cross);
+    // G 10117501 tests the stored XYZ sum for zero; 10117571 rebuilds
+    // the squared length in reverse order for HTL's inverse root.
+    const auto squares = side * side;
+    const bool degenerate = float(squares.x + squares.y + squares.z) == 0;
+    const auto unit = degenerate ? glm::vec3(1, 0, 0) :
+        glm::vec3(side * ride_inverse_root(float(squares.z + squares.y + squares.x)));
     return {position, velocity, unit, direction, normal, 0, cant, reverse};
 }
 } // namespace boarder

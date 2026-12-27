@@ -1,7 +1,6 @@
 #include "course_view.hpp"
 #include "replay_transform.hpp"
 #include "surface.hpp"
-#include <glm/ext/matrix_clip_space.hpp>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -11,9 +10,24 @@ namespace boarder {
 glm::mat4 projection(int width, int height, float vertical_fov, float far_clip) {
     if (width <= 0 || height <= 0 || !(vertical_fov >= 20 && vertical_fov <= 120))
         throw std::runtime_error("Invalid camera dimensions or vertical FOV");
-    // srCamera 10050223, 1002b460. Preserve the original height at all
-    // resolutions; scale the plane's width rather than stretching pixels.
-    return glm::perspectiveRH_NO(glm::radians(vertical_fov), float(width) / height, original_near_clip, far_clip);
+    // The game checks the interval before srCamera can reorder its ends.
+    if (!(far_clip > original_near_clip) || !std::isfinite(far_clip))
+        throw std::runtime_error("Invalid camera clip range");
+
+    // The stock scenes specify the plane, not a rounded angle. Preserve
+    // its height and expand the width with the viewport aspect ratio.
+    const double half_height = vertical_fov == original_vertical_fov
+        ? .75 : std::tan(glm::radians(double(vertical_fov)) * .5);
+    const double half_width = half_height * width / height;
+
+    // srGERD 1002b460: the near distance cancels in the centered X/Y
+    // scales. Keep the depth ratios in double until the matrix stores.
+    const double near_distance = original_near_clip, far_distance = far_clip;
+    const double range = far_distance - near_distance;
+    return {{float(1 / half_width), 0, 0, 0},
+            {0, float(1 / half_height), 0, 0},
+            {0, 0, float(-(far_distance + near_distance) / range), -1},
+            {0, 0, float(-2 * far_distance * near_distance / range), 0}};
 }
 
 CameraPose follow_recording(std::span<const TrackPoint> points, double sample, const HeightField& grid,

@@ -117,11 +117,7 @@ void RiderShadow::prepare(const CourseScene& scene, glm::vec3 eye, PoseSampler& 
 void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig, const ReplayAnimation& pose,
                           glm::vec3 origin, const glm::mat3& basis, const BoardFrame& board, glm::vec3 board_origin,
                           bool first_person) {
-    // G 10014ea0: exactly on a boundary still selects the nearer level.
-    const auto delta = origin - eye;
-    const float distance = glm::dot(delta, delta);
-    auto lod = distance_squared_.size();
-    while (lod && distance <= distance_squared_[lod - 1]) --lod;
+    const auto lod = shadow_distance_band(eye, origin, distance_squared_);
     const auto& level = levels_[std::min(lod, levels_.size() - 1)];
     auto lamps = scene.lamp_grid.at(origin.x, origin.z);
     lamps = lamps.first(std::min(lamps.size(), std::size_t(level.max_lights - 1)));
@@ -131,11 +127,7 @@ void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSam
     auto points = std::span(points_).first(level.markers.size());
     rig.shadow_points(level.markers, points, pose);
     for (auto& point : points) point = basis * point;
-    const auto& m = board.rotation;
-    const auto x = glm::vec3(m[0], m[3], m[6]) * half_extent_.x;
-    const auto z = glm::vec3(m[2], m[5], m[8]) * half_extent_.y;
-    const auto center = board.position - board_origin;
-    const std::array deck{center - x + z, center + x + z, center - x - z, center + x - z};
+    const auto deck = board_shadow_offsets(board, half_extent_, board_origin);
     std::size_t used = 0;
     const auto append = [&](const ShadowLight& source) {
         const auto count = project_shadow(*grid_, source, origin, points, level.links, deck, corners_);

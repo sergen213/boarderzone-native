@@ -24,8 +24,9 @@ JumpTuning read_jump_tuning(const Installation& game, std::string_view player_co
 }
 
 JumpTuning read_jump_tuning(const Settings& general, const Settings& player) {
-    const JumpTuning tuning{initial_jump_fraction(general), number(general, "jump_max_load_time", 2),
-                            number(general, "jump_move_time_len", .04f), number(player, "max_jump_impulse", 450)};
+    const JumpTuning tuning{initial_jump_fraction(general), rider_number(general, "jump_max_load_time", 2),
+                            rider_number(general, "jump_move_time_len", .04f),
+                            rider_number(player, "max_jump_impulse", 450)};
     // G 10096b70: zero saturates the load ratio before the division.
     if (tuning.max_load_time < 0) throw std::runtime_error("jump_max_load_time cannot be negative");
     if (tuning.move_time < 0) throw std::runtime_error("jump_move_time_len cannot be negative");

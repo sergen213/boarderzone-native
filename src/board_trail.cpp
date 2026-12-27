@@ -1,4 +1,5 @@
 #include "board_trail.hpp"
+#include "board_corners.hpp"
 #include "ride_forces.hpp"
 #include "ride_surface.hpp"
 #include <algorithm>
@@ -97,10 +98,7 @@ std::array<glm::vec3, 3> contact_points(glm::vec3 center, const glm::mat3& orien
                                        glm::vec2 half_extent, BoardSlip slip, float width) {
     constexpr unsigned corners[4][4] = {{0,2,3,1}, {1,3,2,0}, {2,0,1,3}, {3,1,0,2}};
     const auto& order = corners[slip.quadrant()];
-    const glm::dvec3 x = glm::dvec3(orientation[0]) * double(half_extent.x);
-    const glm::dvec3 z = glm::dvec3(orientation[2]) * double(half_extent.y);
-    const glm::dvec3 origin(center);
-    const glm::vec3 board[] = {(-x+z)+origin, (x+z)+origin, (x-z)+origin, (-x-z)+origin};
+    const auto board = board_world_corners(center, orientation[0], orientation[2], half_extent);
     // HTL 10005760 stores the sum of the first three corners before
     // G 100511cd adds the fourth. The center also drives strip rollover.
     const glm::vec3 sum{glm::dvec3(board[0]) + glm::dvec3(board[1]) + glm::dvec3(board[2])};

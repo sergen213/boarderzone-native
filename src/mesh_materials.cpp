@@ -4,6 +4,15 @@
 
 namespace boarder {
 namespace {
+// Material_Config uses HTL's exact identifiers and reads every assignment
+// in file order. Only the subsequent HX name comparison ignores case.
+std::string material_string(const Settings& material, std::string_view name) {
+    std::string value = "not_defined";
+    for (const auto& field : material)
+        if (field.name == name) value = text(field);
+    return value;
+}
+
 std::string lowercase(std::string value) {
     for (auto& c : value)
         if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -17,9 +26,9 @@ MeshMaterials::MeshMaterials(const surrender::Database& database, const surrende
     // reversed list, keeping its last match, or its head if none match.
     std::map<std::string, std::uint32_t> names;
     for (const auto& item : materials) {
-        if (lowercase(item.name) != "material") continue;
+        if (item.name != "material") continue;
         if (entries.size() >= limit) throw std::runtime_error("Too many materials: " + mesh.name);
-        names.try_emplace(lowercase(text(item.children, "material_name", "not_defined")), entries.size());
+        names.try_emplace(lowercase(material_string(item.children, "material_name")), entries.size());
         entries.push_back(&item.children);
     }
     if (entries.empty()) throw std::runtime_error("Missing materials: " + mesh.name);
@@ -43,7 +52,7 @@ MeshMaterials::MeshMaterials(const surrender::Database& database, const surrende
 }
 
 std::string environment_texture(const Settings& material) {
-    auto path = text(material, "envmap_texture", "");
+    auto path = material_string(material, "envmap_texture");
     if (path == "not_defined") path.clear();
     return path;
 }

@@ -1,5 +1,7 @@
 #include "jump_charge.hpp"
 #include "installation.hpp"
+#include "ride_finish.hpp"
+#include "rider_config.hpp"
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -92,13 +94,19 @@ void configuration() {
         std::ofstream(general) << "jump_init_magnitude_factor=" << initial << ";jump_max_load_time=" << load
                                << ";jump_move_time_len=" << move << ';';
     };
-    settings("0.5", "0.2", "0.005");
-    std::ofstream(player) << "max_jump_impulse=310;";
+    std::ofstream(general) << "jump_init_magnitude_factor=0.5;jump_max_load_time=1;jump_max_load_time=0.2;"
+                              "jump_move_time_len=0.04;jump_move_time_len=0.005;Jump_move_time_len=1;"
+                              "jump_move_up=0.1;jump_move_up=0.25;spin_scale=1;spin_scale=2;Spin_scale=bad;"
+                              "flip_scale=1;flip_scale=0;";
+    std::ofstream(player) << "max_jump_impulse=200;max_jump_impulse=310;MAX_JUMP_IMPULSE=0;";
     const Installation game(temp.root);
     const auto report = inspect_jump_charge(game, name, 10);
     check(report.at("ticks_after_release_to_transfer") == 0 && report.at("release_state") == 5 &&
           report.at("impulse_magnitude_if_contact_factor_is_one") == 232.49998f, "Ignored installed tuning");
     check(inspect_jump_charge(game, name, 0).at("ticks_after_release_to_transfer").is_null(), "Idle reported a transfer");
+    const auto launch = read_ride_finish_tuning({game, name});
+    check(launch.move_up == .25f && launch.spin_scale == 2 && launch.flip_scale == 0,
+          "Jump lift or rotation ignored the last exact assignment");
     auto reject = [&] {
         try { read_jump_tuning(game, name); } catch (const std::runtime_error&) { return; }
         throw std::logic_error("Accepted invalid jump settings");
@@ -107,18 +115,24 @@ void configuration() {
     settings("0.5", "-0.1", "0.1"); reject();
     settings("0.5", "1", "-0.1"); reject();
     settings("0.5", "1", "0.1");
-    std::ofstream(player) << "max_jump_impulse=nan;"; reject();
+    std::ofstream(player) << "max_jump_impulse=nan;max_jump_impulse=310;"; reject();
     std::ofstream(player) << "max_jump_impulse=-1;"; reject();
-    std::ofstream(player) << "mass=50;";
-    std::ofstream(general) << "jump_max_load_time=0;";
+    std::ofstream(player) << "mass=50;Max_jump_impulse=1;";
+    std::ofstream(general) << "jump_move_time_len=bad;jump_move_time_len=0.04;"; reject();
+    std::ofstream(general) << "jump_max_load_time=2;jump_max_load_time=0;";
     const auto instant = inspect_jump_charge(game, name, 10);
     check(instant.at("impulse_magnitude_if_contact_factor_is_one") == 450 &&
           instant.at("ticks_after_release_to_transfer") == 4,
           "Zero charge time did not saturate the jump independently of transfer delay");
-    std::ofstream(general) << "jump_move_time_len=0.04;";
+    std::ofstream(general) << "jump_move_time_len=0.04;Jump_max_load_time=0;";
     const auto partial = inspect_jump_charge(game, name, 10);
     check(partial.at("transfer_fraction") == .62f,
           "Omitting charge time used the zero-time rule or lost the original initial fraction");
+    std::ofstream(general) << "jump_move_time_len=0.04;jump_move_time_len=0;";
+    check(inspect_jump_charge(game, name, 1).at("ticks_after_release_to_transfer") == 0,
+          "Zero movement duration delayed a tap");
+    try { read_ride_finish_tuning({game, name}); } catch (const std::runtime_error&) { return; }
+    throw std::logic_error("Jump lift accepted zero movement duration");
 }
 } // namespace
 

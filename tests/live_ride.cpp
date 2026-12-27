@@ -395,6 +395,25 @@ void village_launch(const Installation& game) {
     }
 }
 
+void ordered_rider_settings(const char* directory) {
+    Workspace overlay(fs::temp_directory_path() / "rider-settings");
+    const auto folder = overlay.root / "data/characters";
+    fs::create_directories(folder / "akiko");
+    std::ofstream(folder / "akiko/plrcnf.txt") << "mass=40; mass=60; Mass=70;";
+    std::ofstream(folder / "plrgencnf.txt") << "reference_speed=21; reference_speed=19; REFERENCE_SPEED=22;";
+    std::ofstream(folder / "morph_cnf.txt") << "down_morphing_speed=.125; down_morphing_speed=.25; Down_morphing_speed=.5;";
+    const Installation game(directory, {overlay.root});
+    const RiderConfig config(game, "data/characters/akiko/plrcnf.txt");
+    require(config.mass == 60 && rider_reference_speed(config.general) == 19,
+            "Rider assignment lost order or allowed a case variant to replace a registered field");
+    const RideAnimator pose(config);
+    require(pose.current().pose.first.second_weight == .25f, "Initial squat ignored the final authored morph rate");
+    std::ofstream(folder / "morph_cnf.txt") << "down_morphing_speed=invalid; down_morphing_speed=.25;";
+    try { RideAnimator invalid(config); }
+    catch (const std::runtime_error&) { return; }
+    throw std::logic_error("A later assignment hid an invalid morph rate");
+}
+
 void village_transitions(const Installation& game) {
     const auto guide = read_replay_animations(game.require("data/levels/village/tracks/easy/replays/guide.dat"));
     RideAnimator animator(RiderConfig{game, "data/characters/akiko/plrcnf.txt"});
@@ -438,6 +457,7 @@ void installed(const char* directory) {
     rider_contacts(directory);
     finish_lines(directory);
     namesake_finish(directory);
+    ordered_rider_settings(directory);
     const Installation game(directory);
     village_air(game);
     village_launch(game);

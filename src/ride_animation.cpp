@@ -19,13 +19,13 @@ RidePoseTuning read_tuning(const RiderConfig& config) {
     const auto morph = read_settings(game.require("data/characters/morph_cnf.txt"));
     // G 1008f4d0 registers the rate for each clip separately. A missing
     // transition does not inherit the default riding transition.
-    const auto rate = [&](std::string_view key, float initial) { return number(morph, key, initial); };
+    const auto rate = [&](std::string_view key, float initial) { return rider_number(morph, key, initial); };
     const auto normal = rate("default_trans_speed", .02f);
     RidePoseTuning tuning{
-        config.mass, number(general, "canting_damp_off_speed", 10),
-        number(general, "landing_h_offset", .8f), number(general, "landing_h_scale", .3f),
+        config.mass, rider_number(general, "canting_damp_off_speed", 10),
+        rider_number(general, "landing_h_offset", .8f), rider_number(general, "landing_h_scale", .3f),
         rate("down_morphing_speed", .035f), rate("turn_morphing_speed", .02f), rate("tilt_morphing_speed", .02f),
-        rate("down_turn_morphing_speed", .02f), number(general, "stance_simple_ms", .035f),
+        rate("down_turn_morphing_speed", .02f), rider_number(general, "stance_simple_ms", .035f),
         rate("start_push_morphing_speed", .013f), rate("push_morphing_speed", .002f),
         rate("push_spin_morphing_speed", .095f), rate("ollie_morphing_speed", .018f),
         rate("trick_morphing_speed", .03f), rate("on_air_morphing_speed", .06f),
@@ -94,7 +94,8 @@ RideAnimator::RideAnimator(const RidePoseTuning& tuning)
 
 void RideAnimator::reset(bool reversed) {
     // G 1008d670 calls the normal update once before racing, with no load.
-    active_ = probe_state_ = riding;
+    active_ = riding;
+    foot_probes_ = true;
     destination_ = 0;
     leaving_ = false;
     normal_ = {};
@@ -319,7 +320,11 @@ bool RideAnimator::advance(const RidePoseInput& input, const DownhillState& ride
 const ReplayAnimation& RideAnimator::step(RidePoseInput input, const DownhillState& ride, const DownhillResult& result) {
     // G 10084b97 -> 1008d770. Both endpoints freeze during a handoff. Write
     // the old weight before advancing it; strict > 1 publishes the new label.
-    probe_state_ = destination_ ? destination_ : active_;
+    // Morph_State +1c defaults to false (10089eb0). Only these three
+    // states override it. During a blend the destination owns the query
+    // even while state() still reports the outgoing pose.
+    const auto pose = destination_ ? destination_ : active_;
+    foot_probes_ = pose == riding || pose == crouching || pose == stance;
     if (destination_ && active_ == stance) {
         active_ = destination_;
         destination_ = 0;

@@ -10,17 +10,16 @@ TextureSequence::TextureSequence(const Settings& spec)
     : delta_(number(spec, "texture_animation_frame_delta", 0)) {
     const auto list = text(spec, "texture_animation_file_list", "");
     std::string_view remaining(list);
-    // G 100d5bd1 only appends a nonempty tail after the last comma.
+    // G 100d5b29: only commas separate names. Spaces belong to the path;
+    // 100d5bd1 skips an empty tail after the last comma.
     while (!remaining.empty()) {
         const auto comma = remaining.find(',');
-        auto name = remaining.substr(0, comma);
-        constexpr std::string_view space = " \t\r\n";
-        const auto first = name.find_first_not_of(space);
-        if (first == name.npos || name.find('\0') != name.npos || name.find('"') != name.npos)
+        const auto name = remaining.substr(0, comma);
+        if (name.find_first_not_of(" \t\r\n") == name.npos || name.contains('\0') || name.contains('"'))
             throw std::runtime_error("Invalid filename in texture_animation_file_list");
         // Bound the number of resources a mod can request from a single list.
         if (files.size() == 65536) throw std::runtime_error("Too many animated textures");
-        files.emplace_back(name.substr(first, name.find_last_not_of(space) - first + 1));
+        files.emplace_back(name);
         if (comma == remaining.npos) break;
         remaining.remove_prefix(comma + 1);
     }
@@ -49,8 +48,10 @@ float TextureSequence::advance(float phase, double ticks) const {
 float TextureSequence::phase_at(float initial, double ticks) const {
     if (files.empty()) return 0;
     const double count = double(files.size());
-    double phase = std::fmod(initial + ticks * delta_, count);
-    if (phase < 0) phase += count;
+    const double phase = std::fmod(initial + ticks * delta_, count);
+    // As in advance(), a reverse correction can round to count. Keep that
+    // endpoint for index() rather than treating it as a forward wrap.
+    if (phase < 0) return float(phase + count);
     const float sample = float(phase);
     return sample < count ? sample : 0;
 }

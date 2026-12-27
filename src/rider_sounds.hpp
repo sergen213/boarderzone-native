@@ -12,6 +12,9 @@ struct RideAudioUpdate;
 struct RideDispatch;
 struct RideDispatchFrame;
 
+// Direct requests, distinct from the state and material transitions below.
+enum class RiderLine { out_of_my_way, hit_by_other, victory };
+
 // One speaker per rider. Requests borrow their keys from this object and
 // replace the previous voice. Use the same monotonic clock for all requests.
 class RiderSounds {
@@ -29,12 +32,11 @@ public:
     void accept(const DownhillResult& result);
     // Only at the selected rider's material audio update, not every physics tick.
     RideSoundEvent material(const RideAudioUpdate& update, double now_seconds, bool selected);
-    RideSoundEvent hit_by_other(double now_seconds, bool selected);
-    RideSoundEvent victory(double now_seconds, bool selected);
+    RideSoundEvent request(RiderLine line, double now_seconds, bool selected);
 private:
     using Variants = std::array<std::string, 3>;
     std::string medium_hit_, hard_hit_, close_call_, medium_jump_, death_scream_, yippee_;
-    Variants easy_jump_, hop_, hard_landing_, hit_by_other_, victory_;
+    Variants easy_jump_, hop_, hard_landing_, out_of_my_way_, hit_by_other_, victory_;
     float volume_;
     double last_voice_, last_air_;
     std::uint32_t seed_;

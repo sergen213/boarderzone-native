@@ -32,7 +32,7 @@ struct Fixture {
             medium_hit_file="old.au"; medium_hit_file="new.au"; MEDIUM_HIT_FILE="wrong.au";
             hop_3_file="first.au"; hop_3_file="last.au";
             hard_hit_file="old.au"; hard_hit_file="";
-            VICTORY_3_FILE="wrong.au"; out_of_my_way_3_file="unused.au";
+            VICTORY_3_FILE="wrong.au"; out_of_my_way_3_file="first.au"; out_of_my_way_3_file="Last.AU";
         )";
         std::ofstream cfg(root / "Data/Characters/Test/speech_cfg.txt");
         cfg.exceptions(std::ios::badbit | std::ios::failbit);
@@ -41,7 +41,7 @@ struct Fixture {
             medium_hit_file="Voice/Hit.AU"; hard_hit_file="hard.au"; close_call_file="close.au";
             medium_jump_file="jump.au"; death_scream_file="scream.au"; yippee_file="cheer.au";
         )";
-        for (const char* key : {"easy_jump", "hop", "hard_landing", "hit_by_other", "victory"})
+        for (const char* key : {"easy_jump", "hop", "hard_landing", "out_of_my_way", "hit_by_other", "victory"})
             for (int i = 1; i <= 3; ++i)
                 cfg << key << '_' << i << "_file=\"" << key << i << ".au\";\n";
     }
@@ -78,8 +78,8 @@ void bindings(const Installation& game) {
     expect(r.step(3, 11, 11), "new.au", .5f);
     expect(r.step(6, 10, 1), "last.au", .5f);
     // A selected, unconfigured line still replaces the previous sample.
-    expect(r.voice.victory(6, true), "<not set>", .5f);
-    check(r.voice.hit_by_other(8, true).file.empty(), "Blocked speech requested a missing sample");
+    expect(r.voice.request(RiderLine::victory, 6, true), "<not set>", .5f);
+    check(r.voice.request(RiderLine::hit_by_other, 8, true).file.empty(), "Blocked speech requested a missing sample");
     r.control.recovery_state = 11;
     expect(r.step(9, 2, 11), "<not set>", .5f);
     check(r.step(10, 10, 1).file.empty(), "Empty clip did not consume its cooldown");
@@ -87,7 +87,8 @@ void bindings(const Installation& game) {
     Rider missing(game, "Data/Characters/NoSpeech/plrcnf.txt");
     missing.fall();
     expect(missing.step(3, 11, 11), "<not set>", 1);
-    expect(missing.voice.victory(3, true), "<not set>", 1);
+    expect(missing.voice.request(RiderLine::victory, 3, true), "<not set>", 1);
+    expect(missing.voice.request(RiderLine::out_of_my_way, 3, true), "<not set>", 1);
 }
 
 void timer_precision(const Installation& game) {
@@ -95,8 +96,8 @@ void timer_precision(const Installation& game) {
     r.voice.reset(1000);
     // At 2e9 and 8e9 Linux monotonic ticks the float spacings are 128
     // and 512 ticks. Exactly half a step rounds down to the even count.
-    check(r.voice.hit_by_other(1002.000000064, true).file.empty(), "Contact rounded a tie up");
-    expect(r.voice.hit_by_other(1002.000000065, true), "hit_by_other3.au");
+    check(r.voice.request(RiderLine::hit_by_other, 1002.000000064, true).file.empty(), "Contact rounded a tie up");
+    expect(r.voice.request(RiderLine::hit_by_other, 1002.000000065, true), "hit_by_other3.au");
     r.origin = {2, 0, 2};
     r.published_velocity = {0, -21, 0};
     check(r.step(1008.000000256, 6, 6).file.empty(), "Flight rounded a tie up");
@@ -202,46 +203,67 @@ void materials(const Installation& game) {
     expect(r.step(15.01, 10, 1), "hop1.au");
 }
 
+void out_of_my_way(const Installation& game) {
+    Rider alternate(game, "Data/Characters/Alternate/plrcnf.txt");
+    expect(alternate.voice.request(RiderLine::out_of_my_way, 0, true), "last.au", .5f);
+
+    Rider r(game);
+    // The second draw is consumed even though the rider isn't selected.
+    const auto line = RiderLine::out_of_my_way;
+    expect(r.voice.request(line, 0, true), "out_of_my_way3.au");
+    check(r.voice.request(line, 1, false).file.empty(), "Unselected warning spoke");
+    expect(r.voice.request(line, 9, true), "out_of_my_way2.au");
+    expect(r.voice.request(line, 9, true), "out_of_my_way1.au");
+    // Both timers were ready at nine seconds and must still be ready.
+    expect(r.step(9, 2, 1), "close.au");
+    r.origin = {2, 0, 2};
+    r.published_velocity = {0, -21, 0};
+    expect(r.step(9, 7, 7), "scream.au");
+}
+
 void contact_and_finish(const Installation& game) {
     Rider r(game);
-    check(r.voice.hit_by_other(2, true).file.empty(), "Contact spoke at exactly two seconds");
-    expect(r.voice.victory(2, true), "victory3.au");
+    const auto contact = RiderLine::hit_by_other;
+    const auto victory = RiderLine::victory;
+    check(r.voice.request(contact, 2, true).file.empty(), "Contact spoke at exactly two seconds");
+    expect(r.voice.request(victory, 2, true), "victory3.au");
     // Victory during cooldown doesn't extend it. Contact shares the ordinary
     // timer and a blocked contact doesn't draw, leaving the third roll for victory.
-    expect(r.voice.hit_by_other(2.01, true), "hit_by_other3.au");
+    expect(r.voice.request(contact, 2.01, true), "hit_by_other3.au");
     check(r.step(3, 10, 1).file.empty(), "Push bypassed the contact cooldown");
-    check(r.voice.hit_by_other(4, true).file.empty(), "Contact bypassed its cooldown");
-    expect(r.voice.victory(4, true), "victory2.au");
-    expect(r.voice.victory(5, true), "victory1.au");
-    check(r.voice.hit_by_other(7, true).file.empty(), "Victory failed to consume a ready cooldown");
+    check(r.voice.request(contact, 4, true).file.empty(), "Contact bypassed its cooldown");
+    expect(r.voice.request(victory, 4, true), "victory2.au");
+    expect(r.voice.request(victory, 5, true), "victory1.au");
+    check(r.voice.request(contact, 7, true).file.empty(), "Victory failed to consume a ready cooldown");
 
     r.voice.reset();
-    check(r.voice.hit_by_other(3, false).file.empty(), "Unselected contact spoke");
-    check(r.voice.hit_by_other(4, true).file.empty(), "Unselected contact skipped its cooldown");
-    check(r.voice.victory(6, false).file.empty(), "Unselected victory spoke");
+    check(r.voice.request(contact, 3, false).file.empty(), "Unselected contact spoke");
+    check(r.voice.request(contact, 4, true).file.empty(), "Unselected contact skipped its cooldown");
+    check(r.voice.request(victory, 6, false).file.empty(), "Unselected victory spoke");
     check(r.step(8, 10, 1).file.empty(), "Unselected victory skipped its cooldown");
-    expect(r.voice.hit_by_other(8.01, true), "hit_by_other2.au");
-    expect(r.voice.hit_by_other(11, true), "hit_by_other1.au");
+    expect(r.voice.request(contact, 8.01, true), "hit_by_other2.au");
+    expect(r.voice.request(contact, 11, true), "hit_by_other1.au");
 }
 
 void installed(const fs::path& root) {
     const Installation game(root);
     auto rider = [&](std::string_view player, std::string_view hit, std::string_view hop,
-                     std::string_view contact, std::string_view victory, float gain) {
+                     std::string_view contact, std::string_view victory, std::string_view warning, float gain) {
         Rider r(game, player);
         r.fall();
         expect(r.step(3, 11, 11), hit, gain);
         expect(r.step(6, 10, 1), hop, gain);
-        expect(r.voice.hit_by_other(9, true), contact, gain);
-        expect(r.voice.victory(9, true), victory, gain);
-        for (auto file : {hit, hop, contact, victory}) game.require(file);
+        expect(r.voice.request(RiderLine::hit_by_other, 9, true), contact, gain);
+        expect(r.voice.request(RiderLine::victory, 9, true), victory, gain);
+        expect(r.voice.request(RiderLine::out_of_my_way, 9, true), warning, gain);
+        for (auto file : {hit, hop, contact, victory, warning}) game.require(file);
     };
     rider("Data/Characters/Akiko/plrcnf.txt", "data/snd/akiko/02bgs05a.au", "data/snd/akiko/oah03.au",
-          "data/snd/akiko/03gc05f.au", "data/snd/akiko/03gc05h.au", .25f);
+          "data/snd/akiko/03gc05f.au", "data/snd/akiko/03gc05h.au", "data/snd/akiko/03gc05a.au", .25f);
     rider("Data/Characters/Bulk_1/plrcnf.txt", "data/snd/akiko/02bgs05a.au", "data/snd/akiko/oah03.au",
-          "data/snd/akiko/03gc05f.au", "data/snd/akiko/03gc05h.au", .25f);
+          "data/snd/akiko/03gc05f.au", "data/snd/akiko/03gc05h.au", "data/snd/akiko/03gc05a.au", .25f);
     rider("Data/Characters/Karl/plrcnf.txt", "data/snd/karl/02bgs04a.au", "data/snd/karl/oah03.au",
-          "data/snd/karl/03gc04f.au", "data/snd/karl/03gc04h.au", .35f);
+          "data/snd/karl/03gc04f.au", "data/snd/karl/03gc04h.au", "data/snd/karl/03gc04a.au", .35f);
 }
 } // namespace
 
@@ -256,6 +278,7 @@ int main(int argc, char** argv) {
         releases(game);
         flight(game);
         materials(game);
+        out_of_my_way(game);
         contact_and_finish(game);
         for (int i = 1; i < argc; ++i) installed(argv[i]);
     } catch (const std::exception& error) {

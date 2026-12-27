@@ -1,5 +1,5 @@
 #include "halfpipe.hpp"
-#include "world_config.hpp"
+#include "rider_config.hpp"
 #include <cmath>
 #include <glm/geometric.hpp>
 #include <limits>
@@ -130,10 +130,10 @@ float PipeWall::distance(vec3 position) const {
 HalfpipeRide::HalfpipeRide(const Installation& game, std::string_view directory, const HeightField& surface, float mass)
     : terrain_(surface), walls_(read_pipe_walls(game, directory)), mass_(mass) {
     const auto general = read_settings(game.require("data/characters/plrgencnf.txt"));
-    position_gain_ = number(general, "hjf_p_factor", -1);
-    velocity_gain_ = number(general, "hjf_d_factor", -1);
-    positive_width_ = number(general, "hjf_plane_pos_width", .7f);
-    negative_width_ = number(general, "hjf_plane_neg_width", 2);
+    position_gain_ = rider_number(general, "hjf_p_factor", -1);
+    velocity_gain_ = rider_number(general, "hjf_d_factor", -1);
+    positive_width_ = rider_number(general, "hjf_plane_pos_width", .7f);
+    negative_width_ = rider_number(general, "hjf_plane_neg_width", 2);
 }
 
 void HalfpipeRide::reset() {

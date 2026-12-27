@@ -155,11 +155,16 @@ struct GateEvents {
 };
 using Events = std::array<GateEvents, course_gate_names.size()>;
 
+struct MarkerWrite {
+    int tick = -1;
+    RaceGate gate{};
+};
+
 struct TimingRun {
     unsigned checkpoints;
     RaceTiming timer;
     Events events{};
-    std::array<int, 3> markers{-1, -1, -1};
+    std::array<MarkerWrite, 3> markers{};
     int release = -1;
 };
 
@@ -205,11 +210,12 @@ TimingRun run_timing(std::span<const CourseGate> gates, RaceCountdown countdown,
                 // G 1005290f/10052d20 always write the indexed marker.
                 // Finish writes the same slot as the highest checkpoint
                 // (or start) until the finish latch suppresses callbacks.
-                // G 10084b39 keeps visiting gates in placement order.
+                // G 10084b39 keeps visiting gates in placement order, so
+                // even writes at the same tick can change the slot's owner.
                 if (stage == RaceGate::finish) {
-                    if (!finished) run.markers[checkpoints] = int(tick);
+                    if (!finished) run.markers[checkpoints] = {int(tick), stage};
                 } else if (stage != RaceGate::start || accepted) {
-                    run.markers[gate.stage] = int(tick);
+                    run.markers[gate.stage] = {int(tick), stage};
                 }
 
                 // G 10052866/10052c77 refresh the score entry even on
@@ -252,26 +258,29 @@ json compare(const Trajectory& replay, const TimingRun& run, const json& score) 
         auto& row = comparisons[course_gate_names[index]];
         row["plane_hits"] = event.hits;
         if (event.accepted >= 0) row["accepted_tick"] = event.accepted;
-        const bool marker = matching_slots && (index < checkpoints || (index == 3 && event.accepted >= 0));
-        const unsigned slot = index == 3 ? checkpoints : index;
+        const auto stage = static_cast<RaceGate>(index);
+        const unsigned slot = stage == RaceGate::finish ? checkpoints : index;
+        const auto& predicted = run.markers[slot];
+        const bool marker = matching_slots && predicted.tick >= 0 && predicted.gate == stage;
         const int boundary = marker ? int(replay.markers[slot]) : 0;
         if (marker) {
-            const int predicted = run.markers[slot];
-            if (predicted >= 0) row["marker_minus_prediction"] = boundary - predicted;
+            row["marker_minus_prediction"] = boundary - predicted.tick;
             if (event.accepted >= 0) row["marker_minus_tick"] = boundary - event.accepted;
         }
         if (!index) continue;
         const bool timed = event.accepted >= 0 && events.front().accepted >= 0;
         const int elapsed = event.accepted - events.front().accepted;
         if (timed) row["elapsed_ticks"] = elapsed;
-        if (marker && checkpoints) row["marker_elapsed_ticks"] = boundary - int(replay.markers[0]);
+        const bool marker_timed = marker && checkpoints && events.front().accepted >= 0 &&
+                                  predicted.tick >= events.front().accepted;
+        if (marker_timed) row["marker_elapsed_ticks"] = boundary - int(replay.markers[0]);
         if (event.score_centiseconds >= 0) row["predicted_score_centiseconds"] = event.score_centiseconds;
         if (score.is_null()) continue;
         const auto seconds = score.at("seconds").at(index - 1).get<double>();
         if (event.score_centiseconds >= 0)
             row["prediction_matches_score"] = event.score_centiseconds / 100.0 == seconds;
         if (timed) row["ticks_match_score"] = elapsed / 100.0 == seconds;
-        if (marker && checkpoints) row["markers_match_score"] = (boundary - int(replay.markers[0])) / 100.0 == seconds;
+        if (marker_timed) row["markers_match_score"] = (boundary - int(replay.markers[0])) / 100.0 == seconds;
     }
     return comparisons;
 }
@@ -288,7 +297,7 @@ GhostTiming ghost_timing(std::span<const CourseGate> gates, RaceCountdown countd
     if (replay.markers.size() != run.checkpoints + 1)
         throw std::runtime_error("Ghost marker count does not match the course gates");
     for (unsigned index = 0; index <= run.checkpoints; ++index)
-        if (replay.markers[index] != unsigned(run.markers[index]))
+        if (replay.markers[index] != unsigned(run.markers[index].tick))
             throw std::runtime_error("Ghost markers do not match the course gate crossings");
 
     GhostTiming ghost;

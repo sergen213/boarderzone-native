@@ -60,47 +60,47 @@ void exercise(const Installation& game) {
     ride.motion.published_velocity = {0,0,20};
     ride.motion.no_contact = false;
     RideLegPose pose{{0,0,.25f}, {0,0,-.25f}, {0,0,1}, {0,0,-1}, {1,0,0}};
-    const auto tick = [&](int state, float shift, float left, float right, const char* reason) {
-        const auto actual = legs.step(frame, state, pose, .03f, surface, ride, result, seed);
+    const auto tick = [&](bool probe_feet, float shift, float left, float right, const char* reason) {
+        const auto actual = legs.step(frame, probe_feet, pose, .03f, surface, ride, result, seed);
         const auto close = [](float a, float b) { return std::abs(a - b) < .00001f; };
         if (!close(actual, ride.body.position.y - shift) || !close(frame.left_leg_adjustment, left) ||
             !close(frame.right_leg_adjustment, right)) throw std::logic_error(reason);
     };
-    tick(1, .04f, .03f, -.03f, "Forward snow relief or foot offset");
+    tick(true, .04f, .03f, -.03f, "Forward snow relief or foot offset");
     frame.flip_output_z = true;
-    tick(3, .04f, .03f, -.03f, "Even tick must hold both legs");
-    tick(3, .04f, -.03f, .03f, "Reversed crouch must swap snow relief");
+    tick(true, .04f, .03f, -.03f, "Even tick must hold both legs");
+    tick(true, .04f, -.03f, .03f, "Reversed crouch must swap snow relief");
     ride.motion.published_velocity.z = -20;
     legs.reset();
-    tick(9, .04f, .03f, -.03f, "Backwards stance after reset");
-    tick(4, .04f, .03f, -.03f, "Transition must not change sample parity");
-    tick(4, .0475f, .0025f, -.0025f, "Inactive state must approach neutral independently");
+    tick(true, .04f, .03f, -.03f, "Backwards stance after reset");
+    tick(false, .04f, .03f, -.03f, "Transition must not change sample parity");
+    tick(false, .0475f, .0025f, -.0025f, "Inactive state must approach neutral independently");
     legs.reset();
     ride.motion.no_contact = true;
-    tick(1, .035f, 0, 0, "Airborne tick must use the slower neutral ramp");
+    tick(true, .035f, 0, 0, "Airborne tick must use the slower neutral ramp");
     result.falling = true;
-    tick(11, .045f, 0, 0, "Fall shift must advance on a held airborne tick");
-    tick(11, .07f, 0, 0, "Fall shift must not enter the leg filters");
+    tick(false, .045f, 0, 0, "Fall shift must advance on a held airborne tick");
+    tick(false, .07f, 0, 0, "Fall shift must not enter the leg filters");
     result.falling = false;
-    tick(1, .06f, 0, 0, "Fall shift must decay rather than snap to zero");
+    tick(true, .06f, 0, 0, "Fall shift must decay rather than snap to zero");
 
     // The first subtraction rounds at pose +30, before the fall lift.
     legs.reset();
     ride.body.position.y = -100;
     result.falling = true;
-    if (legs.step(frame, 11, pose, .03f, surface, ride, result, seed) != -100.04500579833984f)
+    if (legs.step(frame, false, pose, .03f, surface, ride, result, seed) != -100.04500579833984f)
         throw std::logic_error("Fall and leg adjustments were combined before rounding");
     result.falling = false;
     ride.motion.no_contact = false;
     ride.motion.published_velocity.z = 0;
     ride.body.position.y = -.25f;
     legs.reset();
-    tick(1, -.07f, 0, 0, "Missing terrain penetration must contribute zero");
-    tick(1, -.07f, 0, 0, "Negative held displacement");
-    tick(1, -.1f, -.04f, -.04f, "Clamp only the common shift, not each leg");
+    tick(true, -.07f, 0, 0, "Missing terrain penetration must contribute zero");
+    tick(true, -.07f, 0, 0, "Negative held displacement");
+    tick(true, -.1f, -.04f, -.04f, "Clamp only the common shift, not each leg");
     legs.reset();
     result.scenery[1].depth = .5f;
-    tick(1, 0, .07f, -.07f, "Raw positive-Z scenery depth must drive only the left leg");
+    tick(true, 0, .07f, -.07f, "Raw positive-Z scenery depth must drive only the left leg");
     result.scenery = {};
     legs.reset();
     ride.body.position.y = .075f;
@@ -120,7 +120,7 @@ void vibration(const Installation& game) {
     std::uint32_t seed = 1;
     const auto check = [&](RideLegs& legs, float adjustment, float lift = .05f) {
         // State 4 does not query terrain but still vibrates on contact.
-        const float height = legs.step(frame, 4, {}, .03f, surface, ride, result, seed);
+        const float height = legs.step(frame, false, {}, .03f, surface, ride, result, seed);
         if (frame.left_leg_adjustment != adjustment || frame.right_leg_adjustment != adjustment ||
             height != (100.f - lift) - (result.falling ? .01f : 0.f))
             throw std::logic_error("Unexpected leg vibration or displaced rider origin");
@@ -168,7 +168,8 @@ void vibration(const Installation& game) {
     auto capped = configured("tremor_max_amplitude=.02; tremor_min_amplitude=.04; tremor_damp_start_speed=30;"
                              "tremor_damp_end_speed=5; tremor_damp_rel_min_acc=1;");
     check(capped, .00400000112131238f);
-    auto disabled = configured("tremor_max_amplitude=0; tremor_min_amplitude=0;");
+    auto disabled = configured("tremor_max_amplitude=.04; tremor_max_amplitude=0; TREMOR_MAX_AMPLITUDE=.09;"
+                               "tremor_min_amplitude=0;");
     check(disabled, 0);
     if (seed != 2745024u) throw std::logic_error("Muted vibration changed the next random choice");
     for (auto invalid : {"tremor_damp_end_acc=10;", "tremor_damp_start_speed=28;", "tremor_relative_freq=-1;"}) {

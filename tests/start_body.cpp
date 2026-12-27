@@ -1,4 +1,8 @@
 #include "start_body.hpp"
+#include "board_config.hpp"
+#include "ride_balance.hpp"
+#include "ride_dispatch.hpp"
+#include "rider_config.hpp"
 #include "trajectory.hpp"
 
 #include <cmath>
@@ -62,6 +66,51 @@ struct Fixture {
     ~Fixture() { std::error_code error; fs::remove_all(root, error); }
 };
 
+void launch_settings() {
+    const Fixture fixture;
+    const auto directory = fixture.root / "data/characters";
+    fs::create_directories(directory);
+    const auto general = directory / "plrgencnf.txt";
+    std::ofstream(general) <<
+        "player_init_speed=3; player_init_speed=5; Player_init_speed=0;"
+        "START_HEIGHT=0; start_height=2;"
+        "squat_speed_limit=6; squat_speed_limit=4; squat_control_factor=0.25;"
+        "on_air_height_limit=3; on_air_height_limit=1.5;"
+        "landing_start_height=4; landing_start_height=2;"
+        "halfpipe_reference_speed=12; halfpipe_reference_speed=18; halfpipe_reference_speed_factor=0.01;";
+    std::ofstream(directory / "plrcnf.txt") << "mass=60;";
+    std::ofstream(fixture.root / "boardcnf.txt") << "speed_compesation_scale=0.5;";
+    const Installation game(fixture.root);
+    constexpr auto player = "data/characters/plrcnf.txt";
+    const RiderConfig config(game, player);
+    const auto settings = read_downhill_settings(config, BoardConfig(game, "boardcnf.txt"));
+    const HeightField flat{8, 8, 1, std::vector<float>(64, 0)};
+    const auto start = start_body(flat, {{4, 0, 4}, {0, 0, 1}}, read_start_tuning(config));
+    const auto rider = start_downhill(flat, start);
+    check(rider.motion.speed == 5 && rider.motion.clearance == 2,
+          "Launch did not use the last exact start speed and height");
+    check(settings.impulse.halfpipe_reference_speed == 9 && settings.impulse.halfpipe_reference_speed_factor == .01f,
+          "Board compensation must scale the final halfpipe speed but not its factor");
+
+    // Equal starting clearances can only predict a landing via the high branch.
+    RideBalance balance;
+    update_ride_balance(balance, read_ride_balance_tuning(config), flat, rider.body.position, rider.motion);
+    check(balance.ready, "Landing forecast ignored the revised starting height");
+    RideInputState keys;
+    keys.push = true;
+    keys.steering = .5f;
+    RideDispatch control;
+    const auto frame = dispatch_ride(control, read_ride_dispatch_tuning(config), settings, rider, keys, 1, balance.ready);
+    const auto input = ride_controls(settings.controls, keys, rider.motion.speed, frame.entry_state);
+    check(frame.state == 7 && input.squatting && input.steering == .125f,
+          "First tick ignored the revised air or squat threshold");
+
+    std::ofstream(general) << "start_height=1; start_height=bad; start_height=2;";
+    try { read_start_tuning({game, player}); }
+    catch (const std::runtime_error&) { return; }
+    throw std::logic_error("A later start height hid an invalid assignment");
+}
+
 void grid_cases() {
     const Fixture fixture;
     const auto file = fixture.root / "Object_Data.txt";
@@ -124,6 +173,7 @@ void installed(const Installation& game) {
 int main(int argc, char** argv) {
     try {
         synthetic();
+        launch_settings();
         grid_cases();
         for (int i = 1; i < argc; ++i) installed(Installation(argv[i]));
     } catch (const std::exception& error) {

@@ -92,7 +92,8 @@ void forecast() {
     } fixture;
     fs::create_directories(fixture.root / "data/characters");
     std::ofstream(fixture.root / "data/characters/plrgencnf.txt") <<
-        "hjf_p_factor=-1; hjf_d_factor=-1; hjf_plane_pos_width=2; hjf_plane_neg_width=2;";
+        "hjf_p_factor=-2; hjf_p_factor=-1; HJF_P_FACTOR=0; hjf_d_factor=-1;"
+        "hjf_plane_pos_width=1; hjf_plane_pos_width=2; hjf_plane_neg_width=2;";
     std::ofstream(fixture.root / "object_data.txt") <<
         "Fixplane_Point { loc={10,0,100}; }; Fixplane_Point { loc={10,0,0}; };"
         "Fixplane_Point { loc={40,0,60}; };";

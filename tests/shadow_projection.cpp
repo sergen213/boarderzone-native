@@ -1,5 +1,6 @@
 #include "shadow_projection.hpp"
 #include "installation.hpp"
+#include "ride_objects.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -22,12 +23,34 @@ void position(glm::vec3 actual, glm::vec3 expected) {
           std::abs(actual.z - expected.z) < .0001f, "Wrong projected world corner");
 }
 
+void distance_bands() {
+    const float limits[]{25, 100, 625};
+    check(shadow_distance_band({3, 4, 0}, {}, limits) == 0, "Exact shadow distance dropped the near model");
+    check(shadow_distance_band({5, 0, 0}, {-2e-7f, 0, 0}, limits) == 1,
+          "Rounding the coordinate difference hid a shadow distance change");
+    check(shadow_distance_band({5, 0, 0}, {-5e-8f, 0, 0}, limits) == 0,
+          "Compared an unrounded squared distance instead of the stored value");
+    check(shadow_distance_band({0, 0, 26}, {}, limits) == 3, "Far shadow lost the last observer band");
+}
+
+void board_offsets() {
+    const BoardFrame frame{{1024, 5, 2048}, {1,0,0, 0,1,0, 0,0,1}};
+    const auto deck = board_shadow_offsets(frame, {.1f, .2f}, {1024, 4, 2048});
+    constexpr float x = .0999755859375f, z = .199951171875f;
+    check(deck == Board{{{-x, 1, z}, {x, 1, z}, {x, 1, -z}, {-x, 1, -z}}},
+          "Board shadow lost the stored world-corner precision or perimeter order");
+    const BoardFrame turned{{0, 1, 0}, {0,0,1, 0,1,0, -1,0,0}};
+    const auto rotated = board_shadow_offsets(turned, {2, 3}, {0, 1, 0});
+    check(rotated[0] == glm::vec3(3, 0, 2) && rotated[2] == glm::vec3(-3, 0, -2),
+          "Board offsets did not follow the physical side and forward axes");
+}
+
 void strips() {
     const glm::vec3 origin(16, 1, 16);
     const ShadowLight sun{{16, -999, 16}, {0, -1, 0}, {.2f, .4f, .8f}, sunlight, 0};
-    const glm::vec3 points[]{{0, 0, 0}, {0, 4, 0}, {2, 2, 0}};
-    const ShadowLink links[]{{0, 1, 1, 1}, {0, 2, 1, .5f}, {2, 2, 1, 1}};
-    const Board board{{{-2, 0, 3}, {2, 0, 3}, {-2, 0, -3}, {2, 0, -3}}};
+    const glm::vec3 points[]{{0, 0, 0}, {0, 4, 0}, {2, 2, 0}, {3e-7f, 0, 0}};
+    const ShadowLink links[]{{0, 1, 1, 1}, {0, 3, 1, 1}, {0, 2, 1, .5f}, {2, 2, 1, 1}};
+    const Board board{{{-2, 0, 3}, {2, 0, 3}, {2, 0, -3}, {-2, 0, -3}}};
     ShadowCorner corners[8];
     check(project_shadow(flat, sun, origin, points, links, board, corners) == 8,
           "Parallel and collapsed links must leave no gaps");
@@ -96,6 +119,8 @@ void lamps() {
 } // namespace
 
 int main() try {
+    distance_bands();
+    board_offsets();
     strips();
     terrain();
     lamps();

@@ -8,9 +8,9 @@
 namespace boarder {
 RideDispatchTuning read_ride_dispatch_tuning(const RiderConfig& config) {
     const auto& general = config.general;
-    return {number(general, "on_air_height_limit", 3), number(general, "stance_change_speed_limit", 4),
-            number(general, "stance_min_change_time", 2), number(general, "fall_end_speed", .5f),
-            number(general, "fall_wait_time", 2.5f), number(general, "trick_break_ang_momentum_scale", .3f)};
+    return {rider_number(general, "on_air_height_limit", 3), rider_number(general, "stance_change_speed_limit", 4),
+            rider_number(general, "stance_min_change_time", 2), rider_number(general, "fall_end_speed", .5f),
+            rider_number(general, "fall_wait_time", 2.5f), rider_number(general, "trick_break_ang_momentum_scale", .3f)};
 }
 
 namespace {

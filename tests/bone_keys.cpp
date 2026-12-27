@@ -10,7 +10,7 @@
 namespace {
 using boarder::media::Key;
 
-std::vector<std::uint32_t> reduce(std::initializer_list<Key> frames) {
+std::string encode(std::initializer_list<Key> frames) {
     std::string bytes;
     const auto number = [&](float value) {
         const auto bits = std::bit_cast<std::uint32_t>(value);
@@ -20,6 +20,11 @@ std::vector<std::uint32_t> reduce(std::initializer_list<Key> frames) {
         number(key.time);
         for (const auto value : key.transform) number(value);
     }
+    return bytes;
+}
+
+std::vector<std::uint32_t> reduce(std::initializer_list<Key> frames) {
+    const auto bytes = encode(frames);
     return boarder::rider_bone_keys({"bone", "parent", false, bytes}, static_cast<std::uint32_t>(frames.size()));
 }
 
@@ -29,6 +34,32 @@ void expect(std::initializer_list<Key> frames, const std::vector<std::uint32_t>&
 
 Key moved(float time, float x, float y = 0, float z = 0) { return {time, {0, 0, 0, x, y, z}}; }
 Key turned(float time, float angle) { return {time, {0, 0, angle, 0, 0, 0}}; }
+
+void sample_keys() {
+    // The middle probe is [2,3]. Each neighbor crosses a quaternion sign
+    // boundary, so the chosen interval is observable at both shared keys.
+    const auto bytes = encode({turned(0, -2.09f), turned(1, -2.10f), turned(2, -2.09f),
+                               turned(3, -2.10f), turned(4, -2.09f)});
+    const boarder::media::Track track{"bone", "parent", false, bytes};
+    boarder::RiderChannel channel(track, 5, false);
+    const auto reference = boarder::bone::decode(track.key(2)).rotation;
+    channel.sample(1.5f);
+    if (glm::dot(channel.sample(2).rotation, reference) < .999f)
+        throw std::runtime_error("Forward seek kept the preceding key hemisphere");
+    channel.sample(3.5f);
+    if (glm::dot(channel.sample(3).rotation, reference) < .999f)
+        throw std::runtime_error("Backward seek kept the following key hemisphere");
+
+    // The clock differences round in opposite directions if stored as floats
+    // before division. A one-ulp weight change moves this key by .0625.
+    const auto motion = {moved(0, 8), moved(0x1p-25f, 0), moved(0x1.000002p-1f, 524288), moved(1, 1048576)};
+    expect(motion, {0, 1, 2, 3}, "Rounded clock differences during reduction");
+    const auto sparse = encode({moved(0, 8), moved(0x1p-25f, 0), moved(1, 1048576)});
+    boarder::RiderChannel position({"bone", "parent", false, sparse}, 3, false);
+    if (position.sample(0x1.000002p-1f).position.x != 524288.0625f ||
+        position.sample(1).position.x != 1048576 || position.sample(0).position.x != 8)
+        throw std::runtime_error("Lost key-time precision or a channel endpoint");
+}
 
 void exercise() {
     expect({moved(0, 1), moved(1, 1)}, {0, 1}, "Lost duplicate endpoint");
@@ -61,6 +92,7 @@ void exercise() {
 int main() {
     try {
         exercise();
+        sample_keys();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

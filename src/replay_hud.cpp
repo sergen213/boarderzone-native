@@ -4,7 +4,8 @@
 #include "live_ride.hpp"
 #include "race_field.hpp"
 #include "record_book.hpp"
-#include "menu_art.hpp"
+#include "font_data.hpp"
+#include "menu_data.hpp"
 #include "replay_readout.hpp"
 #include "replay_marks.hpp"
 #include "world_config.hpp"
@@ -19,8 +20,7 @@ namespace boarder {
 namespace {
 constexpr glm::vec4 hud_ink(1, 1, 1, .8f);
 
-HudLayout read_layout(const Installation& game, HudPrompts* prompts = nullptr) {
-    const auto font = read_settings(game.require("data/fonts/frnk/frnk.dat"));
+HudLayout read_layout(const Installation& game, const Settings& font, HudPrompts* prompts = nullptr) {
     if (prompts) {
         const auto classes = read_settings(game.require("data/general/object_classes.txt"));
         *prompts = read_hud_prompts(block(classes, "player"), font);
@@ -96,7 +96,12 @@ struct ReplayHud::Canvas {
 
 ReplayHud::ReplayHud(const CourseSource& source, std::string_view player_name, const RaceField* field,
                      const RecordBook* records, HudTimeMode clock_mode)
-    : left_name_(hud_text(player_name)), layout_(read_layout(source.game, &prompts_)),
+    : ReplayHud(source, player_name, field, records, clock_mode,
+                read_settings(source.game.require("data/fonts/frnk/frnk.dat"))) {}
+
+ReplayHud::ReplayHud(const CourseSource& source, std::string_view player_name, const RaceField* field,
+                     const RecordBook* records, HudTimeMode clock_mode, const Settings& font)
+    : left_name_(hud_text(player_name)), layout_(read_layout(source.game, font, &prompts_)),
       mode_(clock_mode), field_(field), records_(records),
       map_(std::in_place, source), meters_(std::in_place, source) {
     const auto strings = menu_strings(source.game);
@@ -140,30 +145,34 @@ ReplayHud::ReplayHud(const CourseSource& source, std::string_view player_name, c
         }
     }
     clear_results();
-    load(source);
+    load(source, font);
 }
 
 ReplayHud::ReplayHud(const CourseSource& source, const Trajectory& primary, const Trajectory* comparison)
+    : ReplayHud(source, primary, comparison, read_settings(source.game.require("data/fonts/frnk/frnk.dat"))) {}
+
+ReplayHud::ReplayHud(const CourseSource& source, const Trajectory& primary, const Trajectory* comparison,
+                     const Settings& font)
     : primary_(&primary), comparison_(comparison), left_name_(display_name(primary)),
-      right_name_(comparison ? display_name(*comparison) : ""), layout_(read_layout(source.game)) {
-    load(source);
+      right_name_(comparison ? display_name(*comparison) : ""), layout_(read_layout(source.game, font)) {
+    load(source, font);
 }
 
-void ReplayHud::load(const CourseSource& source) {
+void ReplayHud::load(const CourseSource& source, const Settings& font) {
     if (layout_.backgrounds) {
         left_bar_ = source.textures.texture(layout_.left.texture);
         right_bar_ = source.textures.texture(layout_.right.texture);
     }
-    const auto metrics = read_settings(source.game.require("data/fonts/frnk/frnk.chs"));
+    const FrnkFont metrics(source.game, font);
     auto include = [&](std::string_view chars) {
         for (unsigned char code : chars) {
             if (!printable(code)) throw std::runtime_error("Unsupported HUD prompt character");
             auto& glyph = glyphs_[code];
             if (glyph.texture) continue;
-            const auto [key, advance] = frnk_glyph(metrics, code);
+            const auto key = metrics.texture(source.game, code);
             const auto& image = source.textures.image(key);
             if (image.width() > 128 || image.height() > 128) throw std::runtime_error("Oversized HUD glyph: " + key);
-            glyph = {source.textures.texture(key), advance};
+            glyph = {source.textures.texture(key), metrics.advance(code)};
         }
     };
     include("0123456789:km/h");
@@ -207,7 +216,7 @@ void ReplayHud::label(const Canvas& canvas, std::string_view text, float x, floa
                       Align align, float available, float scale, glm::vec4 tint, float fixed_advance) const {
     if (text.empty()) return;
     const float width = fixed_advance ? fixed_advance * text.size() : text_width(text);
-    scale = std::min(scale, available / width);
+    if (!fixed_advance && width > 0 && double(width) * scale > available) scale = available / width;
     if (align == Align::right) x -= width * scale;
     if (align == Align::center) x -= width * scale / 2;
     for (unsigned char code : text) {

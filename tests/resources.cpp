@@ -143,6 +143,26 @@ void database() {
     expect(!unassigned.find(37) && !unassigned.find(41), "Mixed IDs took the model-wide binding");
     expect(MeshMaterials(object, pine, single, 1).find(37) == &single.front().children,
            "Single renamed board material did not bind");
+    const auto overrides = parse_settings("overrides", R"(
+        Material { material_name = "env.tga"; };
+        material { Material_Name = "env.tga"; };
+        material {
+            material_name = "old"; material_name = "Env.TGA"; MATERIAL_NAME = "ignored";
+            envmap_texture = "not_defined"; envmap_texture = "Mirror.TGA"; ENVMAP_TEXTURE = "ignored";
+        };
+        material { material_name = "other"; envmap_texture = "old"; envmap_texture = "not_defined"; };
+    )");
+    const MeshMaterials ordered(object, mixed, overrides, 3);
+    expect(ordered.find(37) == &overrides[2].children && ordered.find(41) == &overrides[1].children,
+           "Mesh material identifiers must match exactly and later assignments must replace earlier ones");
+    expect(environment_texture(*ordered.find(37)) == "Mirror.TGA" &&
+           environment_texture(overrides.back().children).empty(),
+           "Environment map assignments must preserve path case and allow disabling a previous map");
+    rejects([&] {
+        const auto invalid = parse_settings("invalid", R"(material { material_name = 1; material_name = "ok"; };)");
+        MeshMaterials(object, pine, invalid, 1);
+    });
+    rejects([] { environment_texture(parse_settings("invalid", R"(envmap_texture = 1; envmap_texture = "ok";)")); });
     // Point at one word, six words, an unaligned string, then no payload.
     for (const auto reference : {count - 2, 0u, 2u, 0xffffffffu}) {
         store(named, node(18) + 4, reference);

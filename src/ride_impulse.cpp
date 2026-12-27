@@ -12,14 +12,14 @@ namespace boarder {
 RideImpulseTuning read_ride_impulse_tuning(const RiderConfig& config, float board_speed_scale) {
     const auto& general = config.general;
     // G 100982eb–10098342: both course types share the board multiplier.
-    return {rider_reference_speed(general) * board_speed_scale, number(general, "reference_speed_factor", .001f),
-            number(general, "halfpipe_reference_speed", 16) * board_speed_scale,
-            number(general, "halfpipe_reference_speed_factor", .002f),
-            number(general, "board_dir_scale_air", .7f),
-            number(general, "updown_dir_scale", 2.2f), number(general, "turning_factor", .16f),
-            number(general, "start_push_speed_limit", 2.5f), number(general, "start_push_impulse_speed", 4.5f),
-            number(general, "rock_fall_speed_limit", 8), number(general, "rock_fall_speed_factor", .7f),
-            number(general, "fall_impulse_limit", 700), number(general, "tumble_impulse_limit", 200)};
+    return {rider_reference_speed(general) * board_speed_scale, rider_number(general, "reference_speed_factor", .001f),
+            rider_number(general, "halfpipe_reference_speed", 16) * board_speed_scale,
+            rider_number(general, "halfpipe_reference_speed_factor", .002f),
+            rider_number(general, "board_dir_scale_air", .7f),
+            rider_number(general, "updown_dir_scale", 2.2f), rider_number(general, "turning_factor", .16f),
+            rider_number(general, "start_push_speed_limit", 2.5f), rider_number(general, "start_push_impulse_speed", 4.5f),
+            rider_number(general, "rock_fall_speed_limit", 8), rider_number(general, "rock_fall_speed_factor", .7f),
+            rider_number(general, "fall_impulse_limit", 700), rider_number(general, "tumble_impulse_limit", 200)};
 }
 
 glm::vec3 rival_brake_impulse(glm::vec3 velocity, float mass, float brake) {

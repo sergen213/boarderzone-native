@@ -78,6 +78,18 @@ void start_push() {
     check(reverse.flip_output_z && reverse.pose.first.first.phase == .5625f, "Reverse stance failed to mirror damped steering");
 }
 
+void foot_probe_handoff() {
+    for (int label = 2; label <= 11; ++label) {
+        Rider r;
+        r.input.tumble = 1;
+        r.tick(label);
+        check(r.animator.allows_foot_probes(), "A request changed the probes before its first blend tick");
+        r.tick(label);
+        check(r.animator.state() == 1 && r.animator.allows_foot_probes() == (label == 3 || label == 9),
+              "The outgoing riding pose overrode the destination's foot probes");
+    }
+}
+
 void stance_handoff() {
     auto rates = tuning();
     rates.stance = .996f;
@@ -261,6 +273,7 @@ void tumble_and_fall() {
 int main() try {
     response_curves();
     start_push();
+    foot_probe_handoff();
     stance_handoff();
     empty_pose_slots();
     squat();

@@ -31,7 +31,11 @@ void DustTrail::reset() {
 }
 
 glm::vec3 DustTrail::tint(glm::vec3 light) const {
-    return emitter_.color * (1.f - emitter_.light_weight) + light * emitter_.light_weight;
+    // G 10111474 / EU 101113d4 spills the weighted light first. HTL
+    // 10002150 keeps the snow product wide through the addition.
+    const auto lighting = light * emitter_.light_weight;
+    const float snow_weight = 1.f - emitter_.light_weight;
+    return glm::vec3(glm::dvec3(emitter_.color) * double(snow_weight) + glm::dvec3(lighting));
 }
 
 DustTrail::Probe DustTrail::step(bool airborne, bool emitting) {
@@ -46,13 +50,16 @@ DustTrail::Probe DustTrail::step(bool airborne, bool emitting) {
         if (stream_) stream_->step(true, nullptr);
         return {};
     }
-    // G 10110eb0 compares the sum before rounding it into the clock.
-    const double elapsed = airborne ? emitter_.interval : double(elapsed_) + tick;
-    elapsed_ = float(elapsed);
-    // G 10110f30 tests the *previous* probe against min_distance directly.
-    // A failed test leaves the emitter due; the stream can still move the probe.
-    const bool due = emitter_.enabled && !airborne && elapsed >= emitter_.interval &&
-                     squared_distance(cached_, last_emission_) >= emitter_.minimum_distance;
+    bool due = false;
+    if (emitter_.enabled) {
+        // G 10110eb0 compares the sum before rounding it into the clock.
+        const double elapsed = airborne ? emitter_.interval : double(elapsed_) + tick;
+        elapsed_ = float(elapsed);
+        // G 10110f30 tests the *previous* probe against min_distance directly.
+        // A failed test leaves the emitter due; the stream can still move the probe.
+        due = !airborne && elapsed >= emitter_.interval &&
+              squared_distance(cached_, last_emission_) >= emitter_.minimum_distance;
+    }
     bool refresh = false;
     if (stream_) {
         // G 10119f00: max_distance is a period in seconds. On exact

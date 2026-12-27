@@ -135,7 +135,8 @@ std::vector<RideSpawn> read_race_spawns(const Installation& game, std::string_vi
 }
 
 RideStartTuning read_start_tuning(const RiderConfig& config) {
-    return {config.mass, number(config.general, "player_init_speed", 3.5f), number(config.general, "start_height", 1.65f)};
+    return {config.mass, rider_number(config.general, "player_init_speed", 3.5f),
+            rider_number(config.general, "start_height", 1.65f)};
 }
 
 RideStart read_start_body(const Installation& game, std::string_view course,

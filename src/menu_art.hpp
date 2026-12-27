@@ -1,4 +1,5 @@
 #pragma once
+#include "font_data.hpp"
 #include "menu_data.hpp"
 #include "movie_data.hpp"
 #include "world_config.hpp"
@@ -62,17 +63,15 @@ public:
     void observe(QWidget* viewer) const { if (film_) film_->observe(viewer); }
     void draw(QPainter& painter, double index) const;
 };
-std::pair<std::string, float> frnk_glyph(const Settings& metrics, unsigned char code);
 class MenuFont {
     struct Glyph {
         QImage image;
-        float advance;
         mutable QImage selected;
         const QImage& selected_image() const;
     };
     std::map<unsigned char, Glyph> glyphs_;
     const Installation& game_;
-    Settings metrics_;
+    FrnkFont metrics_;
 public:
     MenuFont(const Installation& game, const std::map<std::string, MenuPage>& pages);
     void include(std::string_view label);

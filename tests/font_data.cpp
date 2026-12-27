@@ -1,4 +1,5 @@
 #include "font_data.hpp"
+#include "installation.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -85,9 +86,59 @@ void widths(const Directory& temp) {
     temp.reject("frnk.chs", entry + "00 {width=9;};");
     temp.reject("chil.chs", entry + '\0' + entry);
     for (auto text : {"", "32 {}", "32 = 2;", "32 {width=2;", "32 {width=2; width=3;};",
-                      "32 {height=2;};", "32 {width=-1;};", "32 {width=nan;};", "32 {width=4.5px;};",
+                      "32 {unknown=2;};", "32 {width=nan;};", "32 {width=4.5px;};",
                       "-1 {width=8;};", "256 {width=8;};", "4294967296 {width=8;};", "9z {width=8;};"})
         temp.reject("frnk.chs", text);
+}
+
+void advances() {
+    const Directory temp;
+    const auto folder = temp.root / "Data/Fonts/Frnk";
+    fs::create_directories(folder);
+    const auto table = folder / "frnk.chs";
+    std::ofstream(table) << R"(
+        0032 {width=0;};
+        65 {width=7.9; base_x=2.75;};
+        66 {height=19;};
+        67 {width=-1; base_x=0;};
+        68 {width=-0.5;};
+        121 {width=11;};
+        254 {width=6;};
+    )";
+    std::ofstream(folder / "Frnk0255.TGA") << "indexed";
+    std::ofstream(folder / "Frnk0033.TGA") << "fallback";
+    const boarder::Installation game(temp.root);
+    const auto defaults = boarder::parse_settings("frnk.dat", R"(
+        default_width=24.5; default_height=32; default_base_x=0;
+        default_texture="Frnk0033.TGA";
+    )");
+    const boarder::FrnkFont font(game, defaults);
+    if (font.advance(0) != 24.5f || font.advance(33) != 24.5f || font.advance(255) != 24.5f ||
+        font.advance(121) != 11 || font.advance(254) != 6)
+        throw std::logic_error("A sparse FRNK table did not preserve default advances");
+    if (font.advance(32) != 0 || font.advance(65) != 9 || font.advance(66) != 24 ||
+        font.advance(67) != 24 || font.advance(68) != 0)
+        throw std::logic_error("Explicit glyph endpoints or inherited CHS components were rounded incorrectly");
+    if (font.texture(game, 255) != "data/fonts/frnk/frnk0255.tga" ||
+        font.texture(game, 65) != "data/fonts/frnk/frnk0033.tga")
+        throw std::logic_error("Glyph texture resolution depended on the CHS override");
+    const auto report = inspect_font_data(table);
+    if (report.at("characters").at(3).at("width") != -1 || report.at("characters").at(2).contains("width"))
+        throw std::logic_error("Standalone CHS inspection substituted unresolved defaults");
+
+    const auto shifted = boarder::parse_settings("frnk.dat", R"(
+        default_width=18.5; default_height=32; default_base_x=2.75;
+        default_texture="Frnk0033.TGA";
+    )");
+    const boarder::FrnkFont offset(game, shifted);
+    if (offset.advance(0) != 21.25f || offset.advance(66) != 23 || offset.advance(67) != 21 ||
+        offset.advance(254) != 8)
+        throw std::logic_error("Default outer endpoints were confused with the DAT cell width");
+
+    std::ofstream(table) << "5 {width=8;}; 3 {width=15;}; 8 {width=9;};";
+    const boarder::FrnkFont unordered(game, defaults);
+    if (unordered.advance(5) != 8 || unordered.advance(3) != 24.5f || unordered.advance(8) != 24.5f)
+        throw std::logic_error("CHS parsing jumped backwards instead of filling the remaining slots");
 }
 } // namespace
 
@@ -96,6 +147,7 @@ int main() {
         const Directory temp;
         descriptor(temp);
         widths(temp);
+        advances();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

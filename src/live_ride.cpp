@@ -172,7 +172,7 @@ struct LiveRide::Data : RiderMotion {
         scene.board = board_frame(rider.body, feet, sampler.board_offset(), display.flip_output_z);
         // G 10084a36 / 10084aa0 → 1008d6ad: the reset pose consumes the
         // first leg sample. Countdown copies it; the first move holds it.
-        frame.display_y = legs.step(display, animator.probe_state(), feet, half_width, surface, rider, {}, random_state);
+        frame.display_y = legs.step(display, animator.allows_foot_probes(), feet, half_width, surface, rider, {}, random_state);
         scene.previous_shape = ride_hull(rider.body, scene.board);
         scene.previous_rotation = rider.body.rotation;
         metrics.resume(rider.body.position);
@@ -259,7 +259,7 @@ struct LiveRide::Data : RiderMotion {
         frame.falling = dispatch.falling;
         frame.velocity = rider.velocity.linear;
         if (voice_rules && !material_only) {
-            const auto line = voice_rules->hit_by_other(sound_seconds(), true);
+            const auto line = voice_rules->request(RiderLine::hit_by_other, sound_seconds(), true);
             if (!line.file.empty()) voice = line;
         }
     }
@@ -278,7 +278,7 @@ struct LiveRide::Data : RiderMotion {
                 // unrounded time argument (zero on a missed split) in mode 7.
                 const float result = timer.phase() == RacePhase::finished ? timer.elapsed_seconds() : 0.f;
                 if (leads_field || result < time_target)
-                    voice = voice_rules->victory(sound_seconds(), true);
+                    voice = voice_rules->request(RiderLine::victory, sound_seconds(), true);
             }
             gate_ticks[index] = markers[gate.stage] = int(frame.tick);
             if (gate.stage > 0) centiseconds[gate.stage - 1] = int(double(timer.elapsed_seconds()) * 100);
@@ -356,7 +356,7 @@ struct LiveRide::Data : RiderMotion {
         // resets after this pose; it neither takes a remainder nor resamples now.
         if (++pose_phase >= (driver == Driver::hidden_rival ? 10u : 4u)) pose_phase = 0;
         scene.board = board_frame(rider.body, feet, sampler.board_offset(), display.flip_output_z);
-        frame.display_y = legs.step(display, animator.probe_state(), feet, half_width, surface, rider, result, seed);
+        frame.display_y = legs.step(display, animator.allows_foot_probes(), feet, half_width, surface, rider, result, seed);
         if (frame.terminal()) {
             publish_motion();
             return;

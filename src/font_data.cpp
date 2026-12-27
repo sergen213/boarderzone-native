@@ -1,14 +1,16 @@
 #include "font_data.hpp"
-#include "config.hpp"
 #include "installation.hpp"
+#include "world_config.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <format>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 
@@ -78,7 +80,7 @@ json defaults(const fs::path& file, std::string_view font, const std::vector<Set
 }
 
 // Sr_Plane_Font::Create (0x1000c3f0) matches decimal CHS segments against
-// 256 slots. Inspect just the width overrides present, not inferred defaults.
+// 256 slots. Keep authored overrides and inheritance sentinels in the report.
 json characters(const fs::path& file, const std::vector<Setting>& settings) {
     std::array<bool, 256> seen{};
     if (settings.empty() || settings.size() > seen.size())
@@ -88,15 +90,61 @@ json characters(const fs::path& file, const std::vector<Setting>& settings) {
         const auto code = character_code(file, block.name);
         if (seen[code]) throw std::runtime_error("Duplicate font character: " + file.string());
         seen[code] = true;
-        if (block.children.size() != 1 || block.children.front().name != "width")
-            throw std::runtime_error("Expected one font character width: " + file.string());
-        const auto width = metric(file, block.children.front());
-        if (width < 0) throw std::runtime_error("Negative font character width: " + file.string());
-        entries.push_back({{"code", code}, {"width", width}});
+        if (block.children.empty()) throw std::runtime_error("Expected font character metrics: " + file.string());
+        json entry{{"code", code}};
+        for (const auto& field : block.children) {
+            static constexpr std::string_view metrics[]{"ascent", "descent", "max_ascent", "max_descent",
+                "width", "height", "depth", "base_x", "base_y", "base_z"};
+            if (!std::ranges::contains(metrics, field.name) || entry.contains(field.name))
+                throw std::runtime_error("Invalid font character metric: " + file.string());
+            entry[field.name] = metric(file, field);
+        }
+        entries.push_back(std::move(entry));
     }
     return entries;
 }
 } // namespace
+
+FrnkFont::FrnkFont(const Installation& game, const Settings& defaults)
+    : fallback_("data/fonts/frnk/" + resource_key(text(defaults, "default_texture"))),
+      cell_width(number(defaults, "default_width")), cell_height(number(defaults, "default_height")) {
+    if (!(cell_width > 0 && cell_width <= 128 && cell_height > 0 && cell_height <= 128))
+        throw std::runtime_error("Invalid FRNK font cell");
+
+    const auto& file = game.require("data/fonts/frnk/frnk.chs");
+    const float left = -number(defaults, "default_base_x", 0);
+    const float default_advance = cell_width - left;
+    if (!(default_advance >= 0 && default_advance <= 128))
+        throw std::runtime_error("Invalid FRNK default advance");
+
+    // SR_UIT 1000cd56..1000cde2 walks forward only. Gaps, including the
+    // tail after the last segment, copy the original floating-point bounds.
+    unsigned next = 0;
+    for (const auto& segment : read_settings(file)) {
+        const auto code = character_code(file, segment.name);
+        if (code < next) break;
+        if (!segment.value.empty()) throw std::runtime_error("Expected a FRNK character block");
+        std::fill(advances_.begin() + next, advances_.begin() + code, default_advance);
+
+        // Explicit entries use integer endpoints, even when one component
+        // inherits a default. The CHS base is measured back from the origin.
+        const float width = number(segment.children, "width", -1);
+        const float base = number(segment.children, "base_x", -1);
+        const float right = std::trunc(width > -1 ? width : default_advance);
+        const float advance = right - std::trunc(base > -1 ? -base : left);
+        if (!(advance >= 0 && advance <= 128))
+            throw std::runtime_error("Invalid FRNK advance: " + segment.name);
+        advances_[code] = advance;
+        next = code + 1;
+    }
+    std::fill(advances_.begin() + next, advances_.end(), default_advance);
+}
+
+std::string FrnkFont::texture(const Installation& game, unsigned char code) const {
+    auto key = std::format("data/fonts/frnk/frnk{:04}.tga", unsigned(code));
+    if (!game.files().contains(key)) return fallback_;
+    return key;
+}
 
 bool is_font_data(std::string_view key) {
     if (!key.ends_with(".dat") && !key.ends_with(".chs")) return false;

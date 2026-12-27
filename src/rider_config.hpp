@@ -16,6 +16,8 @@ struct RiderConfig {
     float mass;
 };
 
+// HTL binds numeric rider fields by exact name and applies assignments in file order.
+float rider_number(const Settings& settings, std::string_view name, float fallback);
 float rider_mass(const Settings& player);
 float initial_jump_fraction(const Settings& general);
 float rider_reference_speed(const Settings& general);
