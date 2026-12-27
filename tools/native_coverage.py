@@ -13,7 +13,7 @@ import subprocess
 TOOLS = Path(__file__).resolve().parent
 
 
-SUMMARY_COLUMNS = ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer',
+SUMMARY_COLUMNS = ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer', 'lifetime',
                    'complete', 'partial', 'failed', 'unsupported', 'rewritten', 'partial_native')
 
 
@@ -157,6 +157,8 @@ def _function_name(rule, link, record, symbol):
         return rule['behavior'], 'original_rule'
     if link:
         return link['behavior'], 'native_rule'
+    if role := record.get('lifetime'):
+        return role.split(' via body ', 1)[0], 'lifetime'
     if symbol:
         return symbol, 'ghidra'
     if role := record.get('runtime'):
@@ -180,7 +182,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
         raise ValueError('Analysis is not for the reviewed US and EU images')
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
               'test', 'independent', 'seeded', 'containing_body', 'original_rule', 'runtime_role', 'scene_role',
-              'function_name', 'name_source', 'artifact', 'sha256']
+              'class_slot', 'lifetime_role', 'function_name', 'name_source', 'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
     total = Counter()
@@ -217,7 +219,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                     summary['zword_partial_' + status] += 1
         for address, record in functions.items():
             origin, zword_status = record['origin'], record['status']
-            if (origin not in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer')
+            if (origin not in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer', 'lifetime')
                     or zword_status not in ('complete', 'partial', 'failed', 'unsupported')):
                 raise ValueError(f'Unrecognized analysis: {module} {address:#x} {record}')
             if zword_status in ('complete', 'partial') and not record['artifact']:
@@ -265,8 +267,14 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                 summary[scene_kind] += 1
                 if record['status'] == 'partial':
                     summary[scene_kind + '_partial'] += 1
+            if record.get('class_slot'):
+                summary['class_method'] += 1
+            if record.get('lifetime'):
+                summary['class_lifetime'] += 1
+                if record['status'] == 'partial':
+                    summary['class_lifetime_partial'] += 1
             if native_status == 'unmapped' and not rule and not record.get('runtime') and not record.get('scene'):
-                summary['unclassified'] += 1
+                summary['class_lifetime_only' if record.get('lifetime') else 'unclassified'] += 1
             containing_body = ''
             if address in independent_owners:
                 containing_body = f'independent:0x{independent_owners[address]:08x}'
@@ -279,7 +287,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                              record['status'], native_status, link.get('behavior'), link.get('source'),
                              link.get('test'), 'exception_' + independent_status if is_handler else independent_status,
                              seeded.get(address), containing_body, rule['behavior'] if rule else '', record.get('runtime'),
-                             record.get('scene'), function_name, name_source, record.get('artifact'), digest])
+                             record.get('scene'), record.get('class_slot'), record.get('lifetime'),
+                             function_name, name_source, record.get('artifact'), digest])
         total.update(summary)
         print(module, editions, *(summary[column] for column in SUMMARY_COLUMNS))
     return total

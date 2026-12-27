@@ -249,6 +249,90 @@ def scene_initializers(code_sections, data_sections, table_targets):
     return roles
 
 
+def _section_at(sections, address, size):
+    for start, section in sections:
+        offset = address - start
+        if 0 <= offset <= len(section) - size:
+            return section[offset:offset + size]
+    return None
+
+
+def _primary_class(data_sections, locator):
+    # Require a primary MSVC complete-object locator, its hierarchy and the
+    # self descriptor to agree. A nearby type-name string alone is not enough.
+    header = _section_at(data_sections, locator, 20)
+    if header is None:
+        return None
+    signature, offset, displacement, type_info, hierarchy = struct.unpack('<5I', header)
+    if signature or offset or displacement:
+        return None
+    tree = _section_at(data_sections, hierarchy, 16)
+    if tree is None:
+        return None
+    signature, _, count, bases = struct.unpack('<4I', tree)
+    base_array = _section_at(data_sections, bases, 4 * count)
+    if signature or not count or base_array is None:
+        return None
+    first_base, = struct.unpack_from('<I', base_array)
+    descriptor = _section_at(data_sections, first_base, 20)
+    if descriptor is None or struct.unpack('<5I', descriptor) != (type_info, count - 1, 0, 0xffffffff, 0):
+        return None
+    for start, section in data_sections:
+        if start <= type_info and type_info + 8 < start + len(section):
+            # Do not guess the meaning of encoded templates or backreferences.
+            name = re.match(rb'\.\?A[VU]([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@\0', section[type_info + 8 - start:])
+            if name:
+                return '::'.join(reversed(name[1].decode('ascii').split('@')))
+    return None
+
+
+def _deletion_target(code_sections, imports, address):
+    # The scalar deleting destructor preserves this in ESI, calls the body,
+    # tests flags & 1, skips exactly the free path if clear and returns this.
+    code = _section_at(code_sections, address, 30)
+    if code is None or not re.match(
+            rb'\x56\x8b\xf1\xe8....\xf6\x44\x24\x08\x01\x74'
+            rb'(?:\x09\x56\xe8....\x83\xc4\x04|\x07\x56\xe8....\x59)\x8b\xc6\x5e\xc2\x04\x00', code, re.S):
+        return None
+    release = address + 21 + struct.unpack_from('<i', code, 17)[0]
+    adapter = _section_at(code_sections, release, 11)
+    if adapter is not None and re.fullmatch(rb'\xff\x74\x24\x04\xe8....\x59\xc3', adapter, re.S):
+        release += 9 + struct.unpack_from('<i', adapter, 5)[0]
+    jump = _section_at(code_sections, release, 6)
+    if jump is None or jump[:2] != b'\xff\x25':
+        return None
+    library, symbol = imports.get(int.from_bytes(jump[2:], 'little'), ('', ''))
+    if library.lower() != 'msvcrt.dll' or symbol not in ('free', '??3@YAXPAX@Z'):
+        return None
+    body = address + 8 + struct.unpack_from('<i', code, 4)[0]
+    if _section_at(code_sections, body, 1) is not None:
+        return body
+    return None
+
+
+def _class_methods(code_sections, imports, tables):
+    slots = {}
+    wrappers = {}
+    bodies = {}
+    for owner, table, methods in tables:
+        for index, address in enumerate(methods):
+            slots.setdefault(address, []).append(f'{owner} table {table:#010x} slot +{4 * index:02x}')
+            body = _deletion_target(code_sections, imports, address)
+            if body is not None:
+                wrappers.setdefault(address, set()).add((owner, body))
+                bodies.setdefault(body, set()).add(owner)
+    # Shared code cannot safely be named after just one concrete type.
+    lifetimes = {}
+    for address, targets in wrappers.items():
+        if len(targets) == 1:
+            owner, body = next(iter(targets))
+            lifetimes[address] = f'Destroy {owner} and optionally free storage via body {body:#010x}'
+    for address, owners in bodies.items():
+        if len(owners) == 1 and address not in slots:
+            lifetimes[address] = f'Destroy {next(iter(owners))}'
+    return {address: '; '.join(roles) for address, roles in slots.items()}, lifetimes
+
+
 def scan_image(path):
     # Only called for the pinned PE32 originals. A run of code pointers picks
     # up indirect calls (notably the speech vtable) and CRT initializers.
@@ -278,14 +362,24 @@ def scan_image(path):
         elif name.rstrip(b'\0') in (b'.data', b'.rdata'):
             data_sections.append((image_base + rva, section))
     table_targets = set()
-    for _, section in data_sections:
+    tables = []
+    for section_start, section in data_sections:
         previous = None
-        for pointer, in struct.iter_unpack('<I', section[:len(section) // 4 * 4]):
+        methods = None
+        for index, (pointer,) in enumerate(struct.iter_unpack('<I', section[:len(section) // 4 * 4])):
             if not any(start <= pointer < end for start, end in code_ranges):
                 previous = None
+                methods = None
                 continue
             if previous is not None:
                 table_targets.update((previous, pointer))
+            elif index:
+                locator, = struct.unpack_from('<I', section, 4 * (index - 1))
+                if owner := _primary_class(data_sections, locator):
+                    methods = []
+                    tables.append((owner, section_start + 4 * index, methods))
+            if methods is not None:
+                methods.append(pointer)
             previous = pointer
     imports = import_slots(path, image_base)
     import_jumps = {}
@@ -298,7 +392,12 @@ def scan_image(path):
                 library, symbol = imports[slot]
                 import_jumps[section_start + match.start()] = f'forward to {library}!{symbol} via {slot:#010x}'
     scene_roles = scene_initializers(code_sections, data_sections, table_targets) if path.name == 'Supreme_Game.dll' else {}
-    return table_targets, aligned_starts, stream_initializers(imports, code_sections), import_jumps, scene_roles
+    class_slots, lifetimes = _class_methods(code_sections, imports, tables)
+    # Single-slot primary tables have no adjacent code pointer, but the
+    # locator and self descriptor provide the missing evidence.
+    table_targets.update(class_slots)
+    return (table_targets, aligned_starts, stream_initializers(imports, code_sections), import_jumps,
+            scene_roles, class_slots, lifetimes)
 
 
 def decompile_entry(store, digest, address):
@@ -328,34 +427,33 @@ def analyze_image(directory, digest, path, workers, reviewed_starts, refresh):
         sweep, records = sweep_image(store, digest, path, workers)
         radare2_candidates = radare2_starts(path)
         radare2_count = len(radare2_candidates)
-    table_targets, aligned_starts, stream_roles, import_jumps, scene_roles = scan_image(path)
+    table_targets, aligned_starts, stream_roles, import_jumps, scene_roles, class_slots, lifetimes = scan_image(path)
     ghidra_starts = {address for address, (_, is_handler) in independent_results(directory, digest).items()
                      if not is_handler}
     new_origins = {}
     for origin, addresses in [('additional', radare2_candidates), ('table', table_targets),
                               ('alignment', aligned_starts), ('manual', reviewed_starts), ('ghidra', ghidra_starts),
-                              ('runtime', stream_roles.keys()), ('initializer', scene_roles.keys())]:
+                               ('runtime', stream_roles.keys()), ('initializer', scene_roles.keys()),
+                               ('lifetime', lifetimes.keys())]:
         for address in addresses - records.keys():
             new_origins.setdefault(address, origin)
     runtime_roles = stream_roles | {address: role for address, role in import_jumps.items()
                                     if address in records or address in new_origins}
+    annotations = {'runtime': runtime_roles, 'scene': scene_roles, 'class_slot': class_slots, 'lifetime': lifetimes}
     if not new_origins and inventory_path.exists() and not refresh:
-        if (runtime_roles == {address: row['runtime'] for address, row in records.items() if 'runtime' in row} and
-                scene_roles == {address: row['scene'] for address, row in records.items() if 'scene' in row}):
+        if all(row.get(key) == roles.get(address) for key, roles in annotations.items()
+               for address, row in records.items()):
             return
     print(f'{path.name}: {len(records)} indexed, {len(new_origins)} new starts', flush=True)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for address, entry in pool.map(lambda start: decompile_entry(store, digest, start), sorted(new_origins)):
             records[address] = dict(origin=new_origins[address], **entry)
-    for address, row in records.items():
-        if address in runtime_roles:
-            row['runtime'] = runtime_roles[address]
-        else:
-            row.pop('runtime', None)
-        if address in scene_roles:
-            row['scene'] = scene_roles[address]
-        else:
-            row.pop('scene', None)
+    for key, roles in annotations.items():
+        for address, row in records.items():
+            if address in roles:
+                row[key] = roles[address]
+            else:
+                row.pop(key, None)
     pending = inventory_path.with_suffix('.tmp')
     with pending.open('w') as inventory:
         json.dump(dict(sweep=sweep, independent_candidates=radare2_count,
