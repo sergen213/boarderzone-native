@@ -19,16 +19,31 @@ public:
     const int rate;
     static constexpr int channels = 2;
 
-    // The returned span is valid until the next call. Empty means EOF.
+    // A refill can cross block boundaries. Valid until the next call; empty at EOF.
     std::span<const std::int16_t> next();
     void rewind();
+    std::size_t blocks_read() const { return blocks_read_; }
 private:
-    static constexpr std::size_t block_size = 1024;
-    static constexpr std::size_t header_size = 12;
+    struct Channel {
+        int predictor = 0;
+        int index = 0;
+
+        void reset(const std::uint8_t* state);
+        std::int16_t decode(int code, int underflow);
+    };
+
+    void start_block();
+
+    static constexpr std::size_t header_size = 6 + 3 * channels;
+    // One standard song block's worth of PCM, independent of the encoded length.
+    static constexpr std::size_t refill_frames = 1024 - header_size;
     const std::uintmax_t size_;
     std::uintmax_t remaining_;
     std::ifstream input_;
-    std::array<std::int16_t, channels * (block_size - header_size)> pcm_;
+    std::size_t blocks_read_ = 0;
+    std::size_t payload_remaining_ = 0;
+    Channel left_, right_;
+    std::array<std::int16_t, channels * refill_frames> pcm_;
 };
 
 // Decode the whole ADP file without opening an audio device.

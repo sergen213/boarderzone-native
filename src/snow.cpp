@@ -123,9 +123,9 @@ void BoardEffects::load(const CourseSource& source, const CourseScene& scene, bo
         const auto settings = read_settings(source.game.require("data/snow_effect/board_trail_config.txt"));
         const auto config = TrailSettings::load(settings);
         marks_.emplace(config);
-        const auto materials = read_settings(source.game.require(text(settings, "snow_trail_material_file")));
+        const auto materials = read_settings(source.game.require(board_trail_material_file(settings)));
         auto& material = mark_draw_.material;
-        material.baseTexture = source.textures.texture(text(block(materials, "material"), "texture"));
+        material.baseTexture = source.textures.texture(board_trail_texture(materials));
         material.blend = render::BlendMode::AlphaBlend;
         material.cull = render::CullMode::None;
         material.depthWrite = material.lit = false;
@@ -271,7 +271,7 @@ unsigned BoardEffects::draw_tracks(render::IRenderer& renderer) {
                 for (unsigned i = 0; i < 3; ++i) {
                     const auto& lane = row.lanes[i];
                     auto& vertex = mark_vertices_[used++];
-                    vertex.position = lane.surface + lane.normal * lift;
+                    vertex.position = lane.position(lift);
                     vertex.uv0 = {.5f * i, row.v};
                     const auto rgb = ground_light(lane.surface, lane.light_normal, *scene_,
                                                   scene_->lighting.ambient, scene_->trail_shadows);

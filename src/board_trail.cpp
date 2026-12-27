@@ -7,6 +7,25 @@
 #include <stdexcept>
 
 namespace boarder {
+namespace {
+const Setting& last_trail_setting(const Settings& entries, std::string_view name) {
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+        if (it->name == name) return *it;
+    throw std::runtime_error("Missing board trail " + std::string(name));
+}
+} // namespace
+
+std::string board_trail_material_file(const Settings& settings) {
+    return text(last_trail_setting(settings, "snow_trail_material_file"));
+}
+
+std::string board_trail_texture(const Settings& materials) {
+    // HMG_3DE US 10013170 / EU 10013120 prepend exact material blocks.
+    // G 1004ea29 keeps the list head. HTL also assigns exact keys in order.
+    const auto& material = last_trail_setting(materials, "material");
+    return text(last_trail_setting(material.children, "texture"));
+}
+
 TrailSettings TrailSettings::load(const Settings& settings) {
     // G 1008649c constructs a fresh set of defaults, then 1004e8f0
     // assigns every registered occurrence in stream order.

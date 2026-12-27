@@ -3,9 +3,13 @@
 #include "snow_contact.hpp"
 #include <array>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace boarder {
+std::string board_trail_material_file(const Settings& settings);
+std::string board_trail_texture(const Settings& materials);
+
 struct TrailSettings {
     float length, width, depth, alpha, lift, impact;
     unsigned segments, tiles, retained;
@@ -15,6 +19,12 @@ struct TrailSettings {
 struct TrailLane {
     glm::vec3 surface, normal, light_normal;
     float alpha;
+
+    glm::vec3 position(float lift) const {
+        // G 10050370/38c/3ac: HTL 10002150 rounds only after adding
+        // the offset along the terrain normal, not the lighting normal.
+        return glm::vec3(glm::dvec3(surface) + glm::dvec3(normal) * double(lift));
+    }
 };
 struct TrailRow {
     std::array<TrailLane, 3> lanes;

@@ -17,9 +17,14 @@ constexpr int numpad(int key) { return key | int(Qt::KeypadModifier); }
 // HMG_Cetsup's KC_ captions without the prefix. This is a translation table,
 // not a keyboard layout: resolve the logical keys against SDL at event start.
 constexpr KeyboardBindings::Key keys[]{
+    // Qt capture and defaults take the first match (either side). Saved
+    // Cetsup names can also select just one side, as in host 40f710.
     {Qt::Key_Control, "CONTROL", SDLK_LCTRL, SDLK_RCTRL},
+    {Qt::Key_Control, "L_CONTROL", SDLK_LCTRL}, {Qt::Key_Control, "R_CONTROL", SDLK_RCTRL},
     {Qt::Key_Shift, "SHIFT", SDLK_LSHIFT, SDLK_RSHIFT},
+    {Qt::Key_Shift, "L_SHIFT", SDLK_LSHIFT}, {Qt::Key_Shift, "R_SHIFT", SDLK_RSHIFT},
     {Qt::Key_Alt, "ALT", SDLK_LALT, SDLK_RALT},
+    {Qt::Key_Alt, "L_ALT", SDLK_LALT}, {Qt::Key_Alt, "R_ALT", SDLK_RALT},
     {Qt::Key_Left, "LEFT", SDLK_LEFT}, {Qt::Key_Right, "RIGHT", SDLK_RIGHT},
     {Qt::Key_Up, "UP", SDLK_UP}, {Qt::Key_Down, "DOWN", SDLK_DOWN},
     {Qt::Key_Space, "SPACE", SDLK_SPACE}, {Qt::Key_Tab, "TAB", SDLK_TAB},
@@ -67,7 +72,11 @@ bool KeyboardBindings::decode(std::string_view remaining) {
     for (int i = 0; i < count; ++i) {
         const auto comma = remaining.find(',');
         if ((comma == remaining.npos) != (i == count - 1)) return false;
-        keys_[i] = std::ranges::find(keys, remaining.substr(0, comma), &Key::name);
+        // Cetsup's Name_To_Code uses KC_ identifiers; the menu displays
+        // and saves the same case-sensitive names without the prefix.
+        auto name = remaining.substr(0, comma);
+        if (name.starts_with("KC_")) name.remove_prefix(3);
+        keys_[i] = std::ranges::find(keys, name, &Key::name);
         if (keys_[i] == std::end(keys)) return false;
         if (comma != remaining.npos) remaining.remove_prefix(comma + 1);
     }

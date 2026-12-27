@@ -61,6 +61,10 @@ For `Supreme_Game.dll`, `scene_role` links the startup table, name binding, exit
 
 `function_name` gives the most specific available description, preferring reviewed original behavior, then the native rule, a validated class teardown or forwarding path, a Ghidra name or a recognizable import, stream or registration role. `name_source` records the evidence. Blank means the method's purpose is still unknown. `runtime_role` preserves full import names even where the display name omits the signature.
 
+`container_role` identifies exact copies of reviewed operations such as counting entries, advancing an iterator or copying a range. It supplies a name only when no stronger name exists. An identical body establishes the operation, not the type of object stored in a particular list. These matches neither discover new starts nor count as native rewrites.
+
+`forwarded_from` identifies an indexed entry that jumps across eleven padding bytes to the next aligned function. The link is recorded even when both starts were already known. Only a pointer-table source can supply a missing destination under the `forward` origin. Review the destination separately: it may return immediately, initialize data or forward again.
+
 `class_slot` lists primary and secondary virtual tables and offsets, including shared methods. `lifetime_role` distinguishes destruction from optional storage release. `receiver_role` identifies a call through a base interface when the code adjusts the object pointer by exactly the offset in the class hierarchy. Its target is in the same image. `scene_role` gives scene registrations independently. `scene_hook` identifies the load and cleanup callbacks of scene initializers, including callbacks that return immediately. A slot alone does not name a method. Names are not unique; never match editions by name alone.
 
 `coverage.tsv` retains the original Zword status and native status separately. Use its last two fields with the preferred address to inspect a pinned result:

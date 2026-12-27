@@ -65,6 +65,39 @@ void images() {
     }
 }
 
+void projection_boundaries() {
+    SunFlareOptics optics;
+    optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={0,0,-1};"
+                                       "sun_flare_sample_area=180;"));
+    auto rotated = camera();
+    rotated.cameraPosition = {10000, 0, 0};
+    rotated.view[0] = {.8f, .6f, 0, 0};
+    rotated.view[1] = {-.6f, .8f, 0, 0};
+    rotated.view[3] = {-8000, -6000, 0, 1};
+    // The residual of 10000 * float(0.8) - 8000 puts the left marker
+    // inside the view. The centre and four diagonals are also visible.
+    require(optics.project(rotated, 640, 480, 100).on_screen == 6,
+            "view translation rounded away the inward probe");
+
+    auto distant = camera();
+    distant.projection[2][2] = -1.00000011920928955078125f;
+    distant.projection[3][2] = -.000012f;
+    // The full Z row rounds to 90, exactly W. Rounding its product first
+    // leaves Z one float below W and admits false visibility.
+    require(optics.project(distant, 640, 480, 100).on_screen == 0,
+            "marker projection rounded before adding the depth translation");
+
+    optics.read(parse_settings("light", "sun_flare_count=2; sun_flare_direction={3,0,-4};"
+                                       "sun_flare_size_1=64; sun_flare_white_out=0.111111119389534;"
+                                       "sun_flare_white_out_size=1024;"));
+    // NDC X is float(1/3). Its exact square is just below the threshold;
+    // rounding it to float first would make the two compare equal.
+    const auto sun = optics.project(camera(4.f / 9), 640, 480, 100);
+    const auto glow = optics.sprite(sun, 1, 1);
+    require(near(glow.model[0].x * 640 / sun.depth, 64.0009765625f),
+            "white-out dropped the sub-float radius difference");
+}
+
 void visibility() {
     SunFlareOptics optics;
     optics.read(parse_settings("light", "sun_flare_count=1; sun_flare_direction={1,0,-1};"
@@ -113,6 +146,6 @@ void invalid_settings() {
 } // namespace
 
 int main() {
-    try { images(); visibility(); invalid_settings(); }
+    try { images(); projection_boundaries(); visibility(); invalid_settings(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

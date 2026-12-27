@@ -163,20 +163,24 @@ void nearby_lights(std::span<const CourseLamp> lamps, render::SceneParams& param
 
 using CourseCamera = std::variant<FollowCamera, RecordedChaseCamera>;
 
-std::vector<CourseCamera> read_cameras(const Installation& game, bool halfpipe, const ViewOptions& options,
-                                       const HeightField& grid, const Trajectory& recording, RiderModel* rider) {
+struct CourseCameras {
+    std::vector<CourseCamera> cameras;
+    std::vector<CameraView> views;
+};
+
+CourseCameras read_cameras(const Installation& game, bool halfpipe, const ViewOptions& options,
+                           const HeightField& grid, const Trajectory& recording, RiderModel* rider) {
     const auto& route = recording.points;
     const bool chase = !options.quality.smooth_camera && route.size() > 1;
     const auto observer = chase || rider ? read_settings(game.require("data/general/observer_config.txt")) : Settings{};
-    const auto entries = camera_settings(game, halfpipe, options.camera);
+    auto settings = camera_settings(game, halfpipe, options.camera, rider != nullptr);
     std::vector<CourseCamera> cameras;
-    cameras.reserve(entries.size());
-    for (const auto& entry : entries) {
+    cameras.reserve(settings.entries.size());
+    for (const auto& entry : settings.entries) {
         const auto& fields = entry.children;
         if (find_setting(fields, "parent_bone")) {
-            if (rider)
-                cameras.emplace_back(std::in_place_type<RecordedChaseCamera>, recording, rider->recorded_sampler(),
-                                     grid, fields, observer);
+            cameras.emplace_back(std::in_place_type<RecordedChaseCamera>, recording, rider->recorded_sampler(),
+                                 grid, fields, observer);
         } else if (chase) {
             cameras.emplace_back(std::in_place_type<RecordedChaseCamera>, route, grid, fields, observer, options.distance);
         } else {
@@ -186,13 +190,11 @@ std::vector<CourseCamera> read_cameras(const Installation& game, bool halfpipe, 
                                               number(fields, "min_height"), options.quality.smooth_camera});
         }
     }
-    if (std::size_t(options.camera) > cameras.size())
-        throw std::runtime_error("First person requires a recording and --rider PLAYER BOARD");
-    return cameras;
+    return {std::move(cameras), std::move(settings.views)};
 }
 
 struct Explorer : ReplayPlayback {
-    unsigned camera;
+    std::size_t camera;
     bool free = false;
     bool show_riders = true;
     bool show_hud = true;
@@ -200,7 +202,7 @@ struct Explorer : ReplayPlayback {
     CameraPose pose{};
     bool quit = false;
 
-    void events(SDL_Window* window, int last, unsigned camera_count, bool has_head, Gamepad& gamepad) {
+    void events(SDL_Window* window, int last, std::span<const CameraView> views, Gamepad& gamepad) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
@@ -213,9 +215,9 @@ struct Explorer : ReplayPlayback {
             if (!keyboard && (command == SDLK_UNKNOWN || SDL_GetKeyboardFocus() != window)) continue;
             switch (keyboard ? event.key.key : command) {
             case SDLK_ESCAPE: quit = true; break;
-            case SDLK_C: camera = (camera + 1) % camera_count; break;
-            case SDLK_F1: camera = camera_step(camera, camera_count - has_head, has_head, true); break;
-            case SDLK_F2: camera = camera_step(camera, camera_count - has_head, has_head, false); break;
+            case SDLK_C: camera = (camera + 1) % views.size(); break;
+            case SDLK_F1: camera = views[camera].nearer; break;
+            case SDLK_F2: camera = views[camera].farther; break;
             case SDLK_R: show_riders = !show_riders; break;
             case SDLK_H: show_hud = !show_hud; break;
             case SDLK_MINUS: change_speed(false); break;
@@ -750,8 +752,9 @@ struct RecordedRider {
 
 nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, RiderShadow& shadow,
                    std::span<const RecordedRider> riders,
-                   const std::optional<ReplayHud>& hud, const HeightField& grid, std::span<CourseCamera> cameras,
+                   const std::optional<ReplayHud>& hud, const HeightField& grid, CourseCameras& course_cameras,
                    std::span<const ReplayMarks> marks, std::string_view route_path) {
+    auto& cameras = course_cameras.cameras;
     const auto& options = view.options;
     auto& renderer = *view.display.renderer;
     const auto& route = riders.front().recording.points;
@@ -789,7 +792,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (measuring) benchmark.previous = Clock::now();
         double elapsed = 0;
         if (!frame_limit) {
-            viewer.events(view.display.window(), last, cameras.size(), has_head, *gamepad);
+            viewer.events(view.display.window(), last, course_cameras.views, *gamepad);
             if (viewer.quit) break;
             const auto now = Clock::now();
             viewer.advance(now - previous, last);
@@ -959,7 +962,7 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
     if (!(options.sample >= 0 && options.sample <= double(route.size()) - 1))
         throw std::runtime_error("Sample outside this recording (count: " + std::to_string(route.size()) + ")");
     const auto grid = read_terrain(game, config);
-    std::vector<CourseCamera> cameras;
+    CourseCameras cameras;
     if (recording.empty() && (show_riders || options.hud || appearance.tracks != BoardTracks::off || appearance.powder || comparison_count))
         throw std::runtime_error("A recorded route is required for riders, HUD, trails, powder and comparisons");
     int movie_frames = 0;
@@ -1735,7 +1738,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     if (shortcut != SDLK_C && camera.shot) break;
                     const auto next = spectator ? camera.selected :
                         shortcut == SDLK_C ? (camera.selected + 1) % (count + has_head) :
-                        camera_step(camera.selected, count, has_head, shortcut == SDLK_F1);
+                        camera.step_view(shortcut == SDLK_F1);
                     if (!spectator && next == camera.selected) break;
                     camera.change_view(next);
                     if (spectator || !camera.shot) {

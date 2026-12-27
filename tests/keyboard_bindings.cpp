@@ -116,6 +116,42 @@ void timed_edges() {
     unsetenv("BZ_KEYBOARD");
 }
 
+void modifier_sides() {
+    check(!setenv("BZ_KEYBOARD", "KC_L_CONTROL,R_CONTROL,KC_CONTROL,L_SHIFT,KC_R_SHIFT,L_ALT,KC_R_ALT,KC_TAB", 1),
+          "Cannot set side-specific bindings");
+    Keys keys;
+    check(keys[Keys::jump].name == "L_CONTROL" && keys[Keys::menu].name == "TAB",
+          "Menu displayed the internal key prefix");
+    boarder::RideKeyboard keyboard;
+    const auto press = [&](SDL_Scancode code) {
+        keyboard.reset();
+        SDL_KeyboardEvent event{};
+        event.scancode = code;
+        event.down = true;
+        keyboard.enqueue(event);
+        return keyboard.actions(0);
+    };
+    using boarder::RideActions;
+    check(press(SDL_SCANCODE_LCTRL) == RideActions{.trick = true, .jump = true} &&
+          press(SDL_SCANCODE_RCTRL) == RideActions{.cant = true, .trick = true},
+          "Side-specific Control and either-side Control did not overlap correctly");
+    check(press(SDL_SCANCODE_LSHIFT) == RideActions{.left = true} &&
+          press(SDL_SCANCODE_RSHIFT) == RideActions{.right = true},
+          "Left and right Shift were not independent");
+    check(press(SDL_SCANCODE_LALT) == RideActions{.forward = true} &&
+          press(SDL_SCANCODE_RALT) == RideActions{.backward = true},
+          "Left and right Alt were not independent");
+
+    check(keys.assign(Keys::jump, Qt::Key_Control, false) && keys.assign(Keys::left, Qt::Key_Shift, false) &&
+          keys.assign(Keys::forward, Qt::Key_AltGr, false), "Cannot restore either-side modifiers");
+    const Keys edited;
+    check(edited[Keys::jump].alternate == SDLK_RCTRL && edited[Keys::left].alternate == SDLK_RSHIFT &&
+          edited[Keys::forward].alternate == SDLK_RALT, "Qt capture selected a single modifier side");
+    check(edited[Keys::cant].name == "R_CONTROL" && edited[Keys::right].name == "R_SHIFT" &&
+          edited[Keys::backward].name == "R_ALT", "Generic assignments displaced existing side bindings");
+    unsetenv("BZ_KEYBOARD");
+}
+
 void function_keys() {
     check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,F5", 1),
           "Cannot set shortcut fixture");
@@ -140,7 +176,8 @@ void function_keys() {
 
 void malformed_preferences() {
     QSettings settings("boarderzone-native", "viewer");
-    for (const auto* table : {"A,B,C,D,E,F,G", "A,B,C,D,E,F,G,H,I", "A,B,C,,E,F,G,H", "A,B,C,D,E,F,G,INVALID"}) {
+    for (const auto* table : {"A,B,C,D,E,F,G", "A,B,C,D,E,F,G,H,I", "A,B,C,,E,F,G,H", "A,B,C,D,E,F,G,INVALID",
+                              "A,B,C,D,E,F,G,KC_ESCAPE", "A,B,C,D,E,F,G,KC_r_ALT"}) {
         settings.setValue("controls/keyboard", QString::fromLatin1(table));
         settings.sync();
         check(settings.status() == QSettings::NoError, "Cannot write malformed keyboard fixture");
@@ -167,6 +204,7 @@ int main(int argc, char** argv) try {
     preferences();
     malformed_preferences();
     timed_edges();
+    modifier_sides();
     function_keys();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

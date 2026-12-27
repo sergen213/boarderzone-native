@@ -65,7 +65,37 @@ void music(const Fixture& fixture) {
     check(song.at("blocks") == 2 && song.at("frames") == 1014 && song.at("sample_rate") == 44100 &&
           song.at("duration_seconds") == 1014.0 / 44100, "incorrect duration for final short block");
 
+    // A 1025-byte block straddles two refills. Code 4 must use the step
+    // established by code 7 immediately before the split, not a new header.
+    auto long_block = short_block;
+    long_block[2] = 1;
+    long_block[4] = 0x63;
+    long_block.insert(12, 1011, '\0');
+    auto tiny = short_block;
+    tiny[2] = 14;
+    tiny[3] = 0;
+    tiny[4] = 0x6c;
+    const auto mixed = fixture.inspect(long_block + tiny + short_block.substr(0, 13));
+    check(mixed.at("blocks") == 3 && mixed.at("frames") == 1016 &&
+          mixed.at("last_frame") == menu.at("first_frame"), "ADP lengths or short tail miscounted");
+
+    boarder::MusicTrack split(fixture.root / "song.adp");
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) split.rewind();
+        const auto first = split.next();
+        check(first.size() == 2024 && first[0] == -100 && first[1] == 100 &&
+              first[2022] == -89 && first[2023] == 99, "rewind did not discard partial ADP state");
+    }
+    const auto rest = split.next();
+    check(rest.size() == 8 && rest[0] == -71 && rest[1] == 95 &&
+          rest[2] == -89 && rest[3] == 99 && rest[4] == -71 && rest[5] == 95 &&
+          rest[6] == -89 && rest[7] == 99 && split.next().empty(),
+          "ADP predictors reset at a refill instead of a block boundary");
+
+    // A file size of 1024 + 1 does not imply a one-byte trailing header.
+    check(fixture.inspect(long_block).at("frames") == 1013, "valid ADP length rejected as partial header");
     fixture.reject(full + short_block.substr(0, 12), "incomplete");
+    fixture.reject(tiny + short_block.substr(0, 5), "incomplete");
     auto broken = short_block;
     broken[6] = 0;
     fixture.reject(full + broken, "checksum");
@@ -73,10 +103,12 @@ void music(const Fixture& fixture) {
     broken[11] = 89;
     broken[4] = static_cast<char>(0xbb);
     fixture.reject(broken, "step index");
-    broken = short_block;
-    broken[3] = 2;
-    broken[4] = 0x60;
-    fixture.reject(broken, "header");
+    for (int length : {0, 11, 12}) {
+        broken = tiny;
+        broken[2] = static_cast<char>(length);
+        broken[4] = static_cast<char>(0x5e + length);
+        fixture.reject(tiny + broken, "header");
+    }
 }
 } // namespace
 

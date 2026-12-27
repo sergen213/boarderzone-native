@@ -38,25 +38,6 @@ constexpr auto differences = [] {
     return table;
 }();
 
-struct Channel {
-    int predictor;
-    int index;
-
-    explicit Channel(const std::uint8_t* state)
-        : predictor(static_cast<std::int16_t>(state[0] | (state[1] << 8))), index(state[2]) {
-        if (index > 88) throw std::runtime_error("invalid ADP step index");
-    }
-
-    std::int16_t decode(int code, int underflow) {
-        constexpr int adjustment[] = {-1, -1, -1, -1, 2, 4, 6, 8};
-        predictor += differences[index][code];
-        if (predictor > 32767) predictor = 32767;
-        if (predictor < -32768) predictor = underflow;
-        index = std::clamp(index + adjustment[code & 7], 0, 88);
-        return static_cast<std::int16_t>(predictor);
-    }
-};
-
 int sample_rate(const std::filesystem::path& path) {
     // No rate in the stream. BoarderZ opens the menu at half the default
     // rate of the stereo songs in Supreme_Game's Music configuration.
@@ -81,37 +62,70 @@ MusicTrack::MusicTrack(const std::filesystem::path& path, int rate_override)
       size_(std::filesystem::file_size(path)), remaining_(size_), input_(path, std::ios::binary) {
     if (!input_) throw std::runtime_error("cannot open music: " + path.string());
     if (!size_ || size_ > 16 * 1024 * 1024) throw std::runtime_error("empty or oversized ADP file");
-    const auto tail = size_ % block_size;
-    if (tail && tail <= header_size) throw std::runtime_error("incomplete ADP block");
+    if (size_ <= header_size) throw std::runtime_error("incomplete ADP block");
 }
 
 void MusicTrack::rewind() {
     input_.seekg(0);
     if (!input_) throw std::runtime_error("cannot rewind ADP file");
     remaining_ = size_;
+    blocks_read_ = 0;
+    payload_remaining_ = 0;
 }
 
-std::span<const std::int16_t> MusicTrack::next() {
-    if (!remaining_) return {};
-    // The final block still declares 1024 bytes. Only decode bytes on disk.
-    std::uint8_t data[block_size];
-    const auto bytes = std::min<std::uintmax_t>(remaining_, block_size);
-    if (!input_.read(reinterpret_cast<char*>(data), static_cast<std::streamsize>(bytes)))
-        throw std::runtime_error("cannot read ADP block");
-    remaining_ -= bytes;
-    if (data[0] != 0x17 || data[1] != 0x42 || (data[2] | (data[3] << 8)) != block_size || data[5] != 6)
+void MusicTrack::Channel::reset(const std::uint8_t* state) {
+    predictor = static_cast<std::int16_t>(state[0] | (state[1] << 8));
+    index = state[2];
+    if (index > 88) throw std::runtime_error("invalid ADP step index");
+}
+
+std::int16_t MusicTrack::Channel::decode(int code, int underflow) {
+    constexpr int adjustment[] = {-1, -1, -1, -1, 2, 4, 6, 8};
+    predictor += differences[index][code];
+    if (predictor > 32767) predictor = 32767;
+    if (predictor < -32768) predictor = underflow;
+    index = std::clamp(index + adjustment[code & 7], 0, 88);
+    return static_cast<std::int16_t>(predictor);
+}
+
+void MusicTrack::start_block() {
+    if (remaining_ <= header_size) throw std::runtime_error("incomplete ADP block");
+    std::uint8_t data[header_size];
+    if (!input_.read(reinterpret_cast<char*>(data), header_size))
+        throw std::runtime_error("cannot read ADP header");
+    remaining_ -= header_size;
+    const std::size_t length = data[2] | (data[3] << 8);
+    if (data[0] != 0x17 || data[1] != 0x42 || length <= header_size || data[5] != 6)
         throw std::runtime_error("invalid ADP stereo block header");
     std::uint8_t sum = 0;
     for (std::size_t i = 0; i < header_size; ++i) if (i != 4) sum += data[i];
     if (sum != data[4]) throw std::runtime_error("ADP header checksum mismatch");
 
-    Channel left(data + 6), right(data + 9);
+    left_.reset(data + 6);
+    right_.reset(data + 9);
+    // HMG_Sound 10012dc4: the length includes the header. The last block
+    // can declare more payload than the file contains; don't synthesize frames.
+    payload_remaining_ = std::min<std::uintmax_t>(length - header_size, remaining_);
+    ++blocks_read_;
+}
+
+std::span<const std::int16_t> MusicTrack::next() {
+    std::uint8_t data[refill_frames];
     auto* out = pcm_.data();
-    for (std::size_t i = header_size; i < bytes; ++i) {
-        // The original stereo routine treats negative overflow differently
-        // on the left. Exactly -32768 is representable on both channels.
-        *out++ = left.decode(data[i] >> 4, -32767);
-        *out++ = right.decode(data[i] & 15, -32768);
+    std::size_t space = refill_frames;
+    while (remaining_ && space) {
+        if (!payload_remaining_) start_block();
+        const auto bytes = std::min(payload_remaining_, space);
+        if (!input_.read(reinterpret_cast<char*>(data), static_cast<std::streamsize>(bytes)))
+            throw std::runtime_error("cannot read ADP block");
+        remaining_ -= bytes;
+        payload_remaining_ -= bytes;
+        space -= bytes;
+        for (std::size_t i = 0; i < bytes; ++i) {
+            // Only strict negative overflow differs between the channels.
+            *out++ = left_.decode(data[i] >> 4, -32767);
+            *out++ = right_.decode(data[i] & 15, -32768);
+        }
     }
     return {pcm_.data(), out};
 }
@@ -123,18 +137,17 @@ nlohmann::json inspect_music(const std::filesystem::path& path) {
     const std::array first{samples[0], samples[1]};
     std::array<std::int16_t, 2> last;
     std::int16_t minimum = 32767, maximum = -32768;
-    std::size_t frames = 0, blocks = 0;
+    std::size_t frames = 0;
     do {
         const auto [low, high] = std::minmax_element(samples.begin(), samples.end());
         minimum = std::min(minimum, *low);
         maximum = std::max(maximum, *high);
         last = {samples[samples.size() - 2], samples.back()};
         frames += samples.size() / MusicTrack::channels;
-        ++blocks;
         samples = track.next();
     } while (!samples.empty());
     return {{"format", "adp"}, {"encoding", "IMA ADPCM"}, {"sample_rate", rate}, {"channels", MusicTrack::channels},
-            {"blocks", blocks}, {"frames", frames}, {"duration_seconds", static_cast<double>(frames) / rate},
+            {"blocks", track.blocks_read()}, {"frames", frames}, {"duration_seconds", static_cast<double>(frames) / rate},
             {"pcm16_range", {minimum, maximum}}, {"first_frame", first}, {"last_frame", last}};
 }
 

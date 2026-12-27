@@ -12,8 +12,10 @@ public:
     struct Projection {
         std::array<glm::vec3, 9> samples;
         unsigned on_screen = 0;
-        float depth = 0, half_extent = 0, radius_squared = 0;
-        glm::vec3 axis, offset;
+        float depth = 0, half_extent = 0;
+        double radius_squared = 0;
+        glm::vec3 axis;
+        glm::vec2 offset; // Eye-plane position before each layer's displacement.
         glm::mat3 basis;
     };
 

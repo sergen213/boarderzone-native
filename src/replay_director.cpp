@@ -151,9 +151,14 @@ ChasePose ReplayDirector::step(const LiveFrame& rider, CourseShot shot, float fa
 
     // G 10013d5f–10013e12: every override refreshes the rider-relative
     // pose and consumes the first fade tick, including the last rail frame.
-    relative_shot_ = {eye - position, forward, roll};
-    fade_seconds_ = fade_remaining_ = fade_seconds;
-    return transition(position, {eye, forward, roll});
+    const ChasePose pose{eye, forward, roll};
+    begin_transition(position, pose, fade_seconds);
+    return transition(position, pose);
+}
+
+void ReplayDirector::begin_transition(glm::vec3 position, ChasePose previous, float seconds) {
+    relative_shot_ = {previous.eye - position, previous.forward, previous.roll};
+    fade_seconds_ = fade_remaining_ = seconds;
 }
 
 ChasePose ReplayDirector::transition(glm::vec3 position, ChasePose chase) {
@@ -172,28 +177,60 @@ ChasePose ReplayDirector::transition(glm::vec3 position, ChasePose chase) {
             float(relative_shot_.roll * from + chase.roll * to)};
 }
 
-Settings camera_settings(const Installation& game, bool halfpipe, int selected) {
+namespace {
+Settings authored_cameras(const Installation& game, bool halfpipe, int selected) {
     const auto file = halfpipe ? "data/general/ingamecamera_halfpipe.txt" : "data/general/ingamecamera.txt";
     auto entries = read_settings(game.require(file));
+    // G 100106de: select camera sections by name. A head camera can omit
+    // its local offset; an unrelated section can also have an offset.
     std::erase_if(entries, [](const Setting& entry) {
-        return !find_setting(entry.children, "offset");
+        return resource_key(entry.name) != "in_game_camera";
     });
     if (selected < 1 || std::size_t(selected) > entries.size()) throw std::runtime_error("Course camera unavailable");
-    const auto parented = [](const Setting& entry) { return find_setting(entry.children, "parent_bone"); };
-    auto head = std::ranges::find_if(entries, parented);
-    if (head != entries.end()) {
-        if (resource_key(text(head->children, "parent_bone")) != "fps" ||
-            std::find_if(head + 1, entries.end(), parented) != entries.end())
-            throw std::runtime_error("Unsupported camera attachment in " + std::string(file));
-        std::rotate(head, head + 1, entries.end());
-    }
     return entries;
 }
 
-std::size_t camera_step(std::size_t selected, std::size_t behind_count, bool has_head, bool nearer) {
-    if (selected == behind_count) return nearer ? selected : 0;
-    if (nearer) return selected ? selected - 1 : has_head ? behind_count : 0;
-    return selected + 1 < behind_count ? selected + 1 : selected;
+std::size_t head_slot(const Settings& entries) {
+    const auto parented = [](const Setting& entry) { return find_setting(entry.children, "parent_bone"); };
+    const auto head = std::ranges::find_if(entries, parented);
+    if (head != entries.end() && (resource_key(text(head->children, "parent_bone")) != "fps" ||
+                                  std::find_if(head + 1, entries.end(), parented) != entries.end()))
+        throw std::runtime_error("Unsupported in-game camera attachment");
+    return std::size_t(head - entries.begin());
+}
+} // namespace
+
+CameraSettings camera_order(Settings entries, bool include_head) {
+    auto head = head_slot(entries);
+    if (!include_head && head < entries.size()) {
+        entries.erase(entries.begin() + head);
+        head = entries.size();
+    }
+    const auto id = [head, count = entries.size()](std::size_t slot) {
+        return slot == head ? count - 1 : slot - (slot > head);
+    };
+    // G 10014a00 walks the original list, including attached views.
+    const auto safe = std::ranges::find_if(entries, [](const Setting& entry) {
+        return number(entry.children, "camera_safe", 0) != 0;
+    });
+    std::vector<CameraView> views(entries.size());
+    for (std::size_t slot = 0; slot < entries.size(); ++slot) {
+        const auto current = id(slot);
+        const bool unsafe = number(entries[slot].children, "camera_unsafe", 0) != 0;
+        views[current] = {slot ? id(slot - 1) : current,
+                          slot + 1 < entries.size() ? id(slot + 1) : current,
+                          unsafe && safe != entries.end() ? id(safe - entries.begin()) : current};
+    }
+    // Link the available views before moving first person to its stable ID.
+    if (head < entries.size()) std::rotate(entries.begin() + head, entries.begin() + head + 1, entries.end());
+    return {std::move(entries), std::move(views)};
+}
+
+CameraSettings camera_settings(const Installation& game, bool halfpipe, int selected, bool include_head) {
+    auto settings = camera_order(authored_cameras(game, halfpipe, selected), include_head);
+    if (std::size_t(selected) > settings.entries.size())
+        throw std::runtime_error("First person requires a recording and --rider PLAYER BOARD");
+    return settings;
 }
 
 LiveCamera::LiveCamera(const Installation& game, const LiveRide& ride, const std::string& directory,
@@ -202,7 +239,9 @@ LiveCamera::LiveCamera(const Installation& game, const LiveRide& ride, const std
       director(ride.terrain(), read_settings(game.require(directory + "object_data.txt")), clearance),
       full_race(full) {
     // G 100105b7 and 1001191a test +174h, not the event type or stadion flag.
-    const auto entries = camera_settings(game, ride.uses_halfpipe(), camera);
+    auto settings = camera_settings(game, ride.uses_halfpipe(), camera, true);
+    views = std::move(settings.views);
+    const auto& entries = settings.entries;
     const auto observer = read_settings(game.require("data/general/observer_config.txt"));
     fade = number(observer, "camera_fade_time", 1);
     cone_depth = number(observer, "cone_depth", 200);
@@ -210,19 +249,21 @@ LiveCamera::LiveCamera(const Installation& game, const LiveRide& ride, const std
     for (const auto& entry : entries) {
         if (find_setting(entry.children, "parent_bone")) {
             head.emplace(entry.children, observer);
-            unsafe_head = number(entry.children, "camera_unsafe", 0) != 0;
         } else {
-            if (!safe && number(entry.children, "camera_safe", 0) != 0) safe = cameras.size();
             cameras.emplace_back(entry.children, observer, distance);
         }
     }
     reset(ride, false);
 }
 
+void LiveCamera::reset_view(std::size_t index) {
+    if (index == cameras.size()) head->reset();
+    else cameras[index].reset();
+}
+
 void LiveCamera::change_view(std::size_t index) {
     selected = index;
-    if (selected == cameras.size()) head->reset();
-    else cameras[selected].reset();
+    reset_view(index);
 }
 
 void LiveCamera::follow(const LiveRide& ride, bool playback) {
@@ -238,14 +279,20 @@ void LiveCamera::follow(const LiveRide& ride, bool playback) {
         pose = director.step(frame, *shot, fade);
         return;
     }
-    // G 10011f2f–100121ff: a fall temporarily replaces an unsafe view
-    // with the first safe one. It does not overwrite the user's choice.
-    if (!frame.falling) {
-        if (active != selected) change_view(selected);
-        active = selected;
-    } else if (first_person() && unsafe_head && safe) {
-        active = *safe;
-        cameras[active].reset();
+    // G 10011f50 -> 10084e80 reads the fall latch. During a fall the
+    // active view, not a pending F1/F2 choice, determines the override.
+    const auto next = frame.falling ? views[active].on_fall : selected;
+    if (next != active) {
+        if (frame.falling) {
+            // G 10011f85..100121de resets both histories without arming a fade.
+            reset_view(active);
+        } else {
+            // G 10014ad4: leaving the first authored entry cuts immediately.
+            const bool first = views[active].nearer == active;
+            director.begin_transition(frame.display_position(), pose, first ? 0.f : fade);
+        }
+        reset_view(next);
+        active = next;
     }
     if (first_person()) {
         // G 10013dc9: a full camera matrix bypasses the chase fade.

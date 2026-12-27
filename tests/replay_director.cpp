@@ -20,10 +20,45 @@ LiveFrame stationary(glm::vec3 position) {
 }
 
 void check_selection() {
-    check(camera_step(0, 3, true, true) == 3 && camera_step(3, 3, true, true) == 3 &&
-          camera_step(3, 3, true, false) == 0 && camera_step(0, 3, true, false) == 1 &&
-          camera_step(2, 3, true, false) == 2 && camera_step(0, 3, false, true) == 0,
+    const auto stock = camera_order(parse_settings("head first", R"(
+        in_game_camera { parent_bone="fps"; camera_unsafe=1; };
+        in_game_camera { camera_safe=1; };
+        in_game_camera { camera_safe=1; };
+        in_game_camera { camera_unsafe=1; };
+    )")).views;
+    check(stock[0].nearer == 3 && stock[3].nearer == 3 && stock[3].farther == 0 &&
+          stock[0].farther == 1 && stock[2].farther == 2,
           "Near/far controls skipped first person or wrapped past an endpoint");
+    check(stock[3].on_fall == 0 && stock[2].on_fall == 0 && stock[1].on_fall == 1,
+          "Fall did not redirect only unsafe views to the first safe camera");
+
+    auto custom = parse_settings("head between chase views", R"(
+        in_game_camera { camera_unsafe=1; };
+        in_game_camera { parent_bone="fps"; camera_safe=1; };
+        in_game_camera { camera_safe=1; };
+    )");
+    const auto ordered = camera_order(custom);
+    const auto& mixed = ordered.views;
+    check(find_setting(ordered.entries[2].children, "parent_bone") &&
+          find_setting(ordered.entries[1].children, "camera_safe"),
+          "Authored switch order changed stable camera numbers");
+    const auto without_rider = camera_order(std::move(custom), false);
+    check(without_rider.entries.size() == 2 && without_rider.views.size() == 2 &&
+          without_rider.views[0].farther == 1 && without_rider.views[1].nearer == 0 &&
+          without_rider.views[0].on_fall == 1 && without_rider.views[1].farther == 1,
+          "A recording without a model retained a link to the unavailable head");
+    check(mixed[0].nearer == 0 && mixed[0].farther == 2 && mixed[2].nearer == 0 &&
+          mixed[2].farther == 1 && mixed[1].nearer == 2 && mixed[1].farther == 1,
+          "Stable camera numbers displaced the head from its authored switch order");
+    check(mixed[0].on_fall == 2 && mixed[2].on_fall == 2,
+          "Earlier safe head camera lost priority to a later chase camera");
+
+    const auto chase = camera_order(parse_settings("no fallback", R"(
+        in_game_camera { camera_unsafe=1; };
+        in_game_camera { camera_unsafe=1; };
+    )")).views;
+    check(chase[0].nearer == 0 && chase[1].nearer == 0 && chase[1].on_fall == 1,
+          "A chase-only camera list invented a head view or fall fallback");
     ReplayDirector director(flat, parse_settings("cameras", R"(
         Camera { loc={9,0,5}; offset={0,-5,0}; view_distance={0,0,0}; };
         Camera { loc={5,0,5}; camera_type=4; offset={0,-5,0}; view_distance={0,0,0}; };
@@ -81,6 +116,73 @@ void check_transition() {
     director.step(start, CourseShot::Countdown);
     director.reset();
     check(director.transition(moved, chase).roll == 0, "Restart retained the previous countdown fade");
+}
+
+void check_interrupted_switch() {
+    ReplayDirector director(flat, {});
+    const glm::vec3 position(2,-5,3);
+    const ChasePose near{position + glm::vec3(0,0,-2), {0,0,1}, .25f};
+    const ChasePose far{position + glm::vec3(0,0,-6), {0,0,1}, -.25f};
+    director.begin_transition(position, near, .04f);
+    const auto partial = director.transition(position, far);
+    check(partial.eye.z == 0 && partial.roll == .125f, "Switch skipped its first fade step");
+
+    // Change again before the far view is reached, then move the rider.
+    director.begin_transition(position, partial, .02f);
+    const glm::vec3 moved(4,-5,6);
+    const ChasePose side{moved + glm::vec3(-4,0,0), {1,0,0}, 0};
+    const auto halfway = director.transition(moved, side);
+    check(halfway.eye == moved + glm::vec3(-2,0,-1.5f) && halfway.roll == .0625f &&
+          glm::distance(halfway.forward, glm::normalize(glm::vec3(1,0,1))) < 1e-5f,
+          "Interrupted switch did not start from the visible rider-relative pose");
+    director.begin_transition(moved, halfway, 0);
+    check(director.transition(moved, side).eye == side.eye, "Instant cut retained an interrupted fade");
+}
+
+void check_installed_switch(const Installation& game) {
+    constexpr auto directory = "data/levels/village/tracks/easy/";
+    LiveRide ride(game, "data/levels/village/tracks/easy/resource_config.txt",
+                  "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "night");
+    for (int i = 0; i < 320; ++i) ride.step({});
+    LiveCamera camera(game, ride, directory, 1);
+    LiveCamera far(game, ride, directory, 3);
+    const auto start = camera.pose.eye;
+    camera.change_view(2);
+    camera.follow(ride);
+    const auto step = glm::distance(camera.pose.eye, start);
+    const auto distance = glm::distance(far.pose.eye, start);
+    check(step > 0 && step < distance && std::abs(step - distance * (.01f / camera.fade)) < .0001f,
+          "Changing chase views cut directly to the new camera or used the wrong fade duration");
+    camera.change_view(camera.cameras.size());
+    camera.follow(ride);
+    check(camera.first_person(), "Switch into the head camera did not bypass the chase fade");
+    camera.change_view(2);
+    camera.follow(ride);
+    check(camera.pose.eye == far.pose.eye && camera.pose.forward == far.pose.forward,
+          "Leaving first person resumed a chase fade instead of cutting");
+
+    // Same camera filters and native IDs, but author the head second.
+    camera.views = camera_order(parse_settings("chase first", R"(
+        in_game_camera { camera_safe=1; };
+        in_game_camera { parent_bone="fps"; camera_unsafe=1; };
+        in_game_camera { camera_safe=1; };
+        in_game_camera { camera_safe=1; };
+    )")).views;
+    camera.change_view(0);
+    camera.reset(ride, false);
+    check(camera.step_view(true) == 0 && camera.step_view(false) == camera.cameras.size(),
+          "F1/F2 still treated first person as the first authored entry");
+    camera.change_view(2);
+    camera.follow(ride);
+    check(camera.pose.eye == far.pose.eye && camera.pose.forward == far.pose.forward,
+          "Leaving the first authored chase view armed a fade");
+    camera.change_view(camera.cameras.size());
+    camera.follow(ride);
+    const auto head = camera.pose.eye;
+    camera.change_view(2);
+    camera.follow(ride);
+    check(glm::distance(camera.pose.eye, head) < glm::distance(camera.pose.eye, far.pose.eye),
+          "Leaving a later head camera cut instead of fading from its displayed pose");
 }
 
 void check_rail() {
@@ -188,8 +290,11 @@ void check_zoom() {
 }
 } // namespace
 
-int main() {
-    try { check_selection(); check_course_shots(); check_transition(); check_rail(); check_zoom(); check_obstructed_rail(); }
+int main(int argc, char** argv) {
+    try {
+        check_selection(); check_course_shots(); check_transition(); check_interrupted_switch();
         check_rail(); check_zoom(); check_obstructed_rail();
+        for (int i = 1; i < argc; ++i) check_installed_switch(Installation(argv[i]));
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

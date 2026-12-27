@@ -78,6 +78,32 @@ void contacts() {
           trail.strip(0).back().lanes[1].surface.z == 9, "Teleport did not discard just the active strip");
 }
 
+void lifted_vertex() {
+    // Rounding the product first cancels X to zero on this slope.
+    const TrailLane lane{{.075f, 0, 2}, {-.75f, .6614378f, 0}, {0, 0, 1}, 1};
+    const auto vertex = lane.position(.1f);
+    check(vertex.x == 0x1p-29f && vertex.y == .6614378f * .1f && vertex.z == 2,
+          "Trail lift rounded early or followed the shaded normal");
+}
+
+void break_at_capacity() {
+    auto settings = config;
+    settings.segments = 1;
+    settings.length = 1;
+    settings.retained = 0;
+    BoardTrail trail(settings);
+    move(trail, 8);
+    move(trail, 9, settings.depth);
+    check(trail.strip_count() == 1 && trail.strip(0).front().lanes[1].surface.z == 9,
+          "Exact contact depth suppressed the new seam at zero lifetime");
+    move(trail, 10, std::nextafter(settings.depth, 2.f));
+    check(trail.strip_count() == 0,
+          "Out-of-reach rollover started another strip or retained the finished one");
+    move(trail, 10.5f);
+    check(trail.strip_count() == 1 && trail.strip(0).front().lanes[1].surface.z == 10.5f,
+          "Landing did not restart the sole strip at the new contact");
+}
+
 void rotated_board() {
     BoardTrail trail(config);
     SnowCover cover;
@@ -130,6 +156,22 @@ void interruptions() {
           "Recovery joined different parts of the course");
 }
 
+void material_selection() {
+    const auto settings = parse_settings("trail", R"(
+        snow_trail_material_file="old.txt";
+        snow_trail_material_file="tracks.txt";
+        Snow_Trail_Material_File="ignored.txt";
+    )");
+    check(board_trail_material_file(settings) == "tracks.txt", "Wrong board trail material list");
+    const auto materials = parse_settings("tracks", R"(
+        material { texture="first.tga"; }
+        material { texture="earlier.tga"; texture="ridge.tga"; Texture="ignored.tga"; }
+        Material { texture="wrong-case.tga"; }
+    )");
+    check(board_trail_texture(materials) == "ridge.tga",
+          "Board trail did not use the last exact material block and texture assignment");
+}
+
 void configured_strip() {
     BoardTrail trail(TrailSettings::load(parse_settings("trail", R"(
         snow_trail_width=1; snow_trail_polycount=4; snow_trail_width=2;
@@ -166,9 +208,12 @@ void limits() {
 int main() try {
     cadence();
     contacts();
+    lifted_vertex();
+    break_at_capacity();
     rotated_board();
     near_cutoff();
     interruptions();
+    material_selection();
     configured_strip();
     limits();
 } catch (const std::exception& error) {

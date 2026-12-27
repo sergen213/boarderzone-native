@@ -14,7 +14,7 @@ TOOLS = Path(__file__).resolve().parent
 
 
 SUMMARY_COLUMNS = ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer', 'lifetime',
-                   'complete', 'partial', 'failed', 'unsupported', 'rewritten', 'partial_native')
+                   'forward', 'complete', 'partial', 'failed', 'unsupported', 'rewritten', 'partial_native')
 
 
 def ledger_rows(filename):
@@ -220,6 +220,8 @@ def _function_name(rule, link, record, symbol, seeded_symbol=None):
         # A dispatch slot alone is not evidence for a method name.
         if not role.startswith('method: '):
             return role.split(' 0x', 1)[0].removesuffix(' at').removesuffix(':'), 'scene'
+    if role := record.get('container'):
+        return role, 'container'
     return '', ''
 
 
@@ -231,7 +233,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
               'test', 'independent', 'seeded', 'containing_body', 'interior', 'original_rule', 'runtime_role', 'scene_role',
               'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'startup_role', 'course_context_role',
-              'function_name', 'name_source',
+              'container_role', 'forwarded_from', 'function_name', 'name_source',
               'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
@@ -273,7 +275,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                     summary['zword_partial_' + status] += 1
         for address, record in functions.items():
             origin, zword_status = record['origin'], record['status']
-            if (origin not in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer', 'lifetime')
+            if (origin not in ('sweep', 'additional', 'table', 'alignment', 'manual', 'ghidra', 'runtime', 'initializer', 'lifetime', 'forward')
                     or zword_status not in ('complete', 'partial', 'failed', 'unsupported')):
                 raise ValueError(f'Unrecognized analysis: {module} {address:#x} {record}')
             if zword_status in ('complete', 'partial') and not record['artifact']:
@@ -352,6 +354,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                     summary['startup_only'] += 1
                 elif record.get('course_context'):
                     summary['course_context_only'] += 1
+                elif record.get('container'):
+                    summary['container_only'] += 1
                 else:
                     summary['unclassified'] += 1
             containing_body = ''
@@ -370,7 +374,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                              rule['behavior'] if rule else '', record.get('runtime'),
                              record.get('scene'), record.get('class_slot'), record.get('lifetime'),
                              record.get('receiver'), record.get('scene_hook'), record.get('startup'),
-                             record.get('course_context'), function_name, name_source,
+                             record.get('course_context'), record.get('container'), record.get('forwarded_from'),
+                             function_name, name_source,
                              record.get('artifact'), digest])
         total.update(summary)
         print(module, editions, *(summary[column] for column in SUMMARY_COLUMNS))

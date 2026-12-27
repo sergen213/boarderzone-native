@@ -8,6 +8,33 @@
 #include <stdexcept>
 
 namespace boarder {
+namespace {
+// The view, marker and white-out paths accumulate in different orders. A
+// float store before the end of a row can move a probe onto a clip plane.
+struct FlareProducts {
+    glm::dvec4 x, y, z, w;
+
+    FlareProducts(const glm::mat4& matrix, const glm::vec4& point)
+        : x(glm::dvec4(matrix[0]) * double(point.x)), y(glm::dvec4(matrix[1]) * double(point.y)),
+          z(glm::dvec4(matrix[2]) * double(point.z)), w(glm::dvec4(matrix[3]) * double(point.w)) {}
+
+    glm::vec4 eye() const { // G 1003f380
+        return {float(z.x + y.x + w.x + x.x), float(z.y + y.y + x.y + w.y),
+                float(z.z + y.z + x.z + w.z), float(z.w + y.w + x.w + w.w)};
+    }
+
+    glm::vec4 marker() const { // G 1003bd7a
+        return {float(y.x + z.x + w.x + x.x), float(y.y + x.y + z.y + w.y),
+                float(y.z + x.z + z.z + w.z), float(y.w + x.w + z.w + w.w)};
+    }
+
+    glm::vec2 screen_position() const { // G 1003d261
+        const glm::vec4 clip(w + z + y + x);
+        return {clip.x / clip.w, clip.y / clip.w};
+    }
+};
+} // namespace
+
 void SunFlareOptics::read(const std::vector<Setting>& light) {
     // G 1003ad70–1003bc94 registers seven slots. Count is a length, not a last index.
     const float count = number(light, "sun_flare_count", 0);
@@ -46,20 +73,26 @@ SunFlareOptics::Projection SunFlareOptics::project(const render::SceneParams& ca
     Projection sun{};
     // G 1003c933–1003cad3: use the flare's own direction and 90% of the
     // scenery cube width, independent of the sun light and the camera far plane.
-    const auto position = camera.cameraPosition + direction_ * (.9f * visibility_width);
-    const auto eye = camera.view * glm::vec4(position, 1);
-    const auto clip = camera.projection * eye;
+    const float distance = .9f * visibility_width;
+    const auto& origin = camera.cameraPosition;
+    // Only the Y product survives unrounded until the camera addition.
+    const glm::vec4 position(origin.x + direction_.x * distance,
+                             float(origin.y + double(direction_.y) * distance),
+                             origin.z + direction_.z * distance, 1);
+    const auto eye = FlareProducts(camera.view, position).eye();
+    const FlareProducts projected(camera.projection, eye);
+    const auto clip = projected.marker();
     if (std::abs(clip.z) >= clip.w) return sun;
     sun.depth = -eye.z;
     sun.basis = glm::transpose(glm::mat3(camera.view));
     sun.axis = camera.cameraPosition + sun.basis[2] * eye.z;
-    sun.offset = sun.basis[0] * eye.x + sun.basis[1] * eye.y;
+    sun.offset = {eye.x, eye.y};
     // G 1003d680: half extents size/640 and size/480 in clip space. Keep
     // the original vertical scale and square pixels in a wider or taller view.
     sun.half_extent = clip.w / (480 * camera.projection[1][1]);
-    const float x = clip.x / clip.w, y = clip.y / clip.w;
-    const float original_x = x * (.75f * width / height), original_y = y * .75f;
-    sun.radius_squared = std::min(1.f, original_x * original_x + original_y * original_y);
+    const auto screen = projected.screen_position();
+    const double original_x = screen.x * (.75 * width / height), original_y = screen.y * .75;
+    sun.radius_squared = std::min(1.0, original_x * original_x + original_y * original_y);
 
     // G 1003cb0f–1003cdfc: centre, four cardinal offsets, four .7 diagonals.
     // Test each anchor independently: some may survive beyond the screen edge.
@@ -79,7 +112,7 @@ SunFlareOptics::Projection SunFlareOptics::project(const render::SceneParams& ca
     // Form each anchor in eye space before projection. Adding separately
     // projected offsets can move an exact clip-plane hit one float inside.
     for (const auto offset : offsets)
-        probe(camera.projection * (eye + glm::vec4(offset, 0, 0)));
+        probe(FlareProducts(camera.projection, eye + glm::vec4(offset, 0, 0)).marker());
     return sun;
 }
 
@@ -100,16 +133,20 @@ float SunFlareOptics::exposure(unsigned visible_samples) {
 
 render::DrawItem SunFlareOptics::sprite(const Projection& sun, unsigned index, float exposure) const {
     const auto& layer = layers_[index];
-    float extent = layer.size * sun.half_extent;
+    float size = layer.size;
     // G 1003d3e1–1003d438: white-out enlarges image one only. The input
     // is squared screen radius, with no square root and a strict threshold.
     if (index == 1 && sun.radius_squared < white_out_)
-        extent *= 1 + (1 - sun.radius_squared / white_out_) * white_out_size_;
+        size = float(size * (1 + (1 - sun.radius_squared / white_out_) * white_out_size_));
+    const float extent = size * sun.half_extent;
+    // G 1003d17e stores the two displaced eye coordinates before projection.
+    const double scale = 1.0 - layer.location;
+    const float x = float(sun.offset.x * scale), y = float(sun.offset.y * scale);
     render::DrawItem item;
     item.model[0] = glm::vec4(sun.basis[0] * extent, 0);
     item.model[1] = glm::vec4(sun.basis[1] * extent, 0);
     item.model[2] = glm::vec4(sun.basis[2], 0);
-    item.model[3] = glm::vec4(sun.axis + sun.offset * (1 - layer.location), 1);
+    item.model[3] = glm::vec4(sun.axis + (sun.basis[0] * x + sun.basis[1] * y), 1);
     item.sortDepth = sun.depth;
     // G 1003d220 restores the primary's unfiltered colour. The shader pair
     // (1003e37f–1003e453, 1003d9c4) is ONE + ONE, LEQUAL then ALWAYS.

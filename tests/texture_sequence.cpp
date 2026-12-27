@@ -39,6 +39,34 @@ void settings() {
     expect(single.start(seed) == 0 && next.start(seed) == 3, "Single texture must consume one draw");
 }
 
+void assignments() {
+    const TextureSequence clip({{"texture_animation_frame_delta", "-1", {}},
+                                {"texture_animation_file_list", "\"ignored,,list\"", {}},
+                                {"texture_animation_frame_delta", "+2.5e-1", {}},
+                                {"texture_animation_file_list", "\"a,b,c\"", {}},
+                                {"Texture_animation_file_list", "\"other\"", {}},
+                                {"texture_animation_FRAME_delta", "2", {}}});
+    expect(clip.files == std::vector<std::string>{"a", "b", "c"} && clip.advance(1, 3) == 1.75f,
+           "Texture fields must independently keep the last exact assignment");
+    const TextureSequence fixed({{"texture_animation_file_list", "\"a,b,c\"", {}}});
+    std::uint32_t seed = 1;
+    expect(fixed.start(seed) == 2 && fixed.advance(2, 17) == 2, "Missing delta lost the random phase");
+    const TextureSequence cleared({{"texture_animation_file_list", "\"a,b\"", {}},
+                                   {"texture_animation_file_list", "\"\"", {}}});
+    const TextureSequence no_list({{"texture_animation_frame_delta", "+1", {}}});
+    seed = 1;
+    expect(cleared.files.empty() && cleared.start(seed) == 0 && no_list.start(seed) == 0 && seed == 1,
+           "Cleared or missing texture list consumed a random draw");
+
+    for (const auto* invalid : {"+-1", "++1", "+", "nan", "1x", "\"1\""}) {
+        try {
+            const TextureSequence bad({{"texture_animation_frame_delta", invalid, {}},
+                                       {"texture_animation_frame_delta", "1", {}}});
+        } catch (const std::runtime_error&) { continue; }
+        throw std::logic_error("Skipped an invalid frame delta before a reassignment");
+    }
+}
+
 void playback() {
     const auto fire = sequence("\"a,b,c,d,e,f,g,h,i\"", "0.1");
     std::uint32_t seed = 1;
@@ -77,6 +105,7 @@ void playback() {
 int main() {
     try {
         settings();
+        assignments();
         playback();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

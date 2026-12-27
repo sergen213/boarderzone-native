@@ -620,34 +620,110 @@ def _course_context_readers(code_sections):
             for start, code in code_sections for match in re.finditer(getter, code)}
 
 
-def scan_image(path):
-    # Only called for the pinned PE32 originals. A run of code pointers picks
-    # up indirect calls (notably the speech vtable) and CRT initializers.
-    # Alignment after a return is weaker evidence; keep it in its own bucket.
+# US image, preferred address, complete byte length through the last return,
+# and the operation visible in the body. All branches stay within the body;
+# these names do not identify a particular container type or caller.
+_CONTAINER_SEEDS = {
+    ('US', 'BoarderZ.exe'): (
+        (0x0041b260, 46, 'Copy a range of 4-byte entries forward, skipping null destinations'),
+        (0x004232e0, 37, 'Repeat a 4-byte value, skipping null destinations'),
+        (0x004235c0, 17, 'Copy 4 bytes if the destination is non-null'),
+        (0x00405380, 19, 'Count 4-byte entries, returning zero for a null start'),
+        (0x00411a00, 38, 'Copy a range of 4-byte entries forward'),
+        (0x0040f520, 21, 'Clear the pointer and call its first virtual method with flag one if present'),
+        (0x00407430, 24, 'Copy the initial byte and clear the three 4-byte fields at offsets 4, 8 and 12'),
+        (0x0040bb00, 14, 'Follow the pointer at offset 4 and copy its first link to the output'),
+        (0x0041b3e0, 15, 'Advance along the first link and write the previous pointer to the output'),
+        (0x00407c40, 19, 'Count 16-byte entries, returning zero for a null start'),
+        (0x004088c0, 29, 'Copy 12 bytes if the destination is non-null'),
+        (0x00461790, 12, 'Copy the 4-byte field at offset 4 to the output'),
+        (0x00407d70, 32, 'Count 12-byte entries, returning zero for a null start'),
+        (0x00422ac0, 50, 'Erase a range of 4-byte entries by shifting the tail and updating the end'),
+        (0x00407de0, 57, 'Repeat a 12-byte value, skipping null destinations'),
+        (0x004276b0, 52, 'Erase one 4-byte entry by shifting the tail and updating the end'),
+    ),
+    ('US', 'HMG_3DE.dll'): (
+        (0x1001d7d0, 23, 'Copy 8 bytes if the destination is non-null'),
+    ),
+}
+
+
+def _container_bodies(pinned, seed_sections):
+    bodies = {}
+    for identity, seeds in _CONTAINER_SEEDS.items():
+        _, code_sections, _ = seed_sections[pinned[identity]]
+        for address, size, role in seeds:
+            body = _section_at(code_sections, address, size)
+            if body is None:
+                raise ValueError(f'{identity}: container operation at {address:#x} outside code')
+            # Keep just the small bodies, not views into the full seed images.
+            prefix, = struct.unpack_from('<I', body)
+            bodies.setdefault(prefix, []).append((bytes(body), role))
+    return bodies
+
+
+def _container_operation(code_sections, address, bodies):
+    start = _section_at(code_sections, address, 4)
+    if start is not None:
+        prefix, = struct.unpack_from('<I', start)
+        for body, role in bodies.get(prefix, ()):
+            if _section_at(code_sections, address, len(body)) == body:
+                return role
+    return None
+
+
+def _forwarded_entries(code_sections, table_targets, records, new_origins):
+    # An aligned near jump skips exactly eleven NOPs. Require the first
+    # non-padding byte at the next boundary in the same executable section.
+    jump = re.compile(rb'\xe9\x0b\x00\x00\x00\x90{11}[^\x90\xcc\x00]')
+    forwarded_from = {}
+    for starts in (records, new_origins):
+        for source in starts:
+            if source % 16:
+                continue
+            target = source + 16
+            # Other indexed jumps can explain an existing pair, but only a
+            # table entry is independent evidence for adding a missing body.
+            if source not in table_targets and target not in records and target not in new_origins:
+                continue
+            entry = _section_at(code_sections, source, 17)
+            if entry is not None and jump.fullmatch(entry):
+                forwarded_from[target] = f'0x{source:08x}'
+    return forwarded_from
+
+
+def _image_sections(path):
     image = memoryview(path.read_bytes())
     pe_offset, = struct.unpack_from('<I', image, 60)
     section_count, = struct.unpack_from('<H', image, pe_offset + 6)
     optional_header_size, = struct.unpack_from('<H', image, pe_offset + 20)
     image_base, = struct.unpack_from('<I', image, pe_offset + 24 + 28)
     section_table = pe_offset + 24 + optional_header_size
-    code_ranges = []
     code_sections = []
     data_sections = []
-    aligned_starts = set()
     for index in range(section_count):
         name, virtual_size, rva, raw_size, file_offset, flags = struct.unpack_from(
             '<8sIIII12xI', image, section_table + 40 * index)
         section = image[file_offset:file_offset + min(virtual_size, raw_size)]
         if flags & 0x20000000:
-            section_start = image_base + rva
-            code_ranges.append((section_start, section_start + len(section)))
-            code_sections.append((section_start, section))
-            for match in re.finditer(rb'(?:\xc3|\xc2.\x00)(?:\x90{2,}|\xcc{2,})(?=[^\x90\xcc\x00])', section, re.S):
-                address = section_start + match.end()
-                if address % 16 == 0:
-                    aligned_starts.add(address)
+            code_sections.append((image_base + rva, section))
         elif name.rstrip(b'\0') in (b'.data', b'.rdata'):
             data_sections.append((image_base + rva, section))
+    return image_base, code_sections, data_sections
+
+
+def scan_image(path, image_base, code_sections, data_sections):
+    # Only called for the pinned PE32 originals. A run of code pointers picks
+    # up indirect calls (notably the speech vtable) and CRT initializers.
+    # Alignment after a return is weaker evidence; keep it in its own bucket.
+    code_ranges = []
+    aligned_starts = set()
+    for section_start, section in code_sections:
+        code_ranges.append((section_start, section_start + len(section)))
+        for match in re.finditer(rb'(?:\xc3|\xc2.\x00)(?:\x90{2,}|\xcc{2,})(?=[^\x90\xcc\x00])', section, re.S):
+            address = section_start + match.end()
+            if address % 16 == 0:
+                aligned_starts.add(address)
     table_targets = set()
     tables = []
     for section_start, section in data_sections:
@@ -704,7 +780,7 @@ def decompile_entry(store, digest, address):
     return address, dict(status=status, artifact=result['artifact_id'])
 
 
-def analyze_image(directory, digest, path, workers, reviewed_starts, refresh):
+def analyze_image(directory, digest, path, workers, reviewed_starts, refresh, sections, container_bodies):
     store = directory / 'store'
     inventory_path = directory / f'{digest}.json'
     if inventory_path.exists() and not refresh:
@@ -719,7 +795,7 @@ def analyze_image(directory, digest, path, workers, reviewed_starts, refresh):
         sweep, records = sweep_image(store, digest, path, workers)
         radare2_candidates = radare2_starts(path)
         radare2_count = len(radare2_candidates)
-    table_targets, aligned_starts, annotations, import_jumps = scan_image(path)
+    table_targets, aligned_starts, annotations, import_jumps = scan_image(path, *sections)
     ghidra_starts = {address for address, (_, is_handler) in independent_results(directory, digest).items()
                      if not is_handler}
     new_origins = {}
@@ -729,8 +805,17 @@ def analyze_image(directory, digest, path, workers, reviewed_starts, refresh):
                               ('lifetime', annotations['lifetime'].keys())]:
         for address in addresses - records.keys():
             new_origins.setdefault(address, origin)
+    forwarded_from = _forwarded_entries(sections[1], table_targets, records, new_origins)
+    annotations['forwarded_from'] = forwarded_from
+    for address in forwarded_from.keys() - records.keys():
+        new_origins.setdefault(address, 'forward')
     annotations['runtime'].update((address, role) for address, role in import_jumps.items()
                                   if address in records or address in new_origins)
+    # Exact copies can name existing starts but never supply discovery evidence.
+    annotations['container'] = {
+        address: role for starts in (records, new_origins) for address in starts
+        if (role := _container_operation(sections[1], address, container_bodies))
+    }
     if not new_origins and inventory_path.exists() and not refresh:
         if all(row.get(key) == roles.get(address) for key, roles in annotations.items()
                for address, row in records.items()):
@@ -777,9 +862,13 @@ def main():
     if manifest.exists() and json.loads(manifest.read_text()) != images:
         parser.error('Image set changed: choose a separate analysis directory')
     manifest.write_text(json.dumps(images, indent=2) + '\n')
-    for digest, path in {digest: path for _, path, digest in modules}.items():
+    paths = {digest: path for _, path, digest in modules}
+    seed_sections = {pinned[key]: _image_sections(paths[pinned[key]]) for key in _CONTAINER_SEEDS}
+    container_bodies = _container_bodies(pinned, seed_sections)
+    for digest, path in paths.items():
         reviewed_starts = {address for image_hash, address in reviewed if image_hash == digest}
-        analyze_image(directory, digest, path, args.workers, reviewed_starts, args.refresh)
+        sections = seed_sections.pop(digest, None) or _image_sections(path)
+        analyze_image(directory, digest, path, args.workers, reviewed_starts, args.refresh, sections, container_bodies)
 
 
 if __name__ == '__main__':

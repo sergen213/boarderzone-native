@@ -49,7 +49,9 @@ Durations are calculated from the supplied files, not timed comparisons with the
 
 ## Format and evidence
 
-All ten files have 1,024-byte blocks. Each starts with `17 42`, the little-endian block size, a checksum byte, `06`, and two three-byte channel states (left first). Each state is a signed little-endian 16-bit predictor and an IMA step index from 0 through 88. The checksum is the sum of the other eleven header bytes modulo 256. No payload checksum was found. Every examined header passed these checks.
+All ten supplied files declare 1,024-byte blocks. The decoder reads the length of each block separately, so custom tracks can vary it. The length includes a 12-byte header and must leave room for at least one stereo frame.
+
+Each block starts with `17 42`, the little-endian block size, a checksum byte, `06`, and two three-byte channel states (left first). Each state is a signed little-endian 16-bit predictor and an IMA step index from 0 through 88. The checksum is the sum of the other eleven header bytes modulo 256. No payload checksum was found. Every examined header passed these checks.
 
 Each payload byte produces one stereo frame: high nibble left, low nibble right. The initial predictors are not extra samples. The IMA differences use separately shifted terms. An independent offline calculation on the first twelve complete blocks of each file matched all 240 next-header channel predictors and indices. A single multiply-and-shift difference matched only six predictors. The original stereo path saturates below −32,768 to −32,767 on the left and −32,768 on the right.
 

@@ -1,21 +1,47 @@
 #include "texture_sequence.hpp"
 #include "career.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <stdexcept>
 #include <string_view>
 
 namespace boarder {
-TextureSequence::TextureSequence(const Settings& spec)
-    : delta_(number(spec, "texture_animation_frame_delta", 0)) {
-    const auto list = text(spec, "texture_animation_file_list", "");
-    std::string_view remaining(list);
+namespace {
+float frame_delta(std::string_view value) {
+    // G 1000bec0 uses formatted float input, which accepts a leading plus.
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first != value.npos) value = value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+    if (value.starts_with('+') && !value.starts_with("+-")) value.remove_prefix(1);
+    const auto* end = value.data() + value.size();
+    float rate;
+    const auto parsed = std::from_chars(value.data(), end, rate);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(rate))
+        throw std::runtime_error("Invalid numeric value for texture_animation_frame_delta");
+    return rate;
+}
+} // namespace
+
+TextureSequence::TextureSequence(const Settings& spec) : delta_(0) {
+    // HTL 10001950 dispatches each exact key in order. G 10011200
+    // assigns the quoted string; only the final list is split at load.
+    std::string_view remaining;
+    for (const auto& field : spec) {
+        if (field.name == "texture_animation_file_list") {
+            const std::string_view value = field.value;
+            if (value.size() < 2 || value.front() != '"' || value.find('"', 1) != value.size() - 1)
+                throw std::runtime_error("Expected a quoted value: " + field.name);
+            remaining = value.substr(1, value.size() - 2);
+        } else if (field.name == "texture_animation_frame_delta") {
+            delta_ = frame_delta(field.value);
+        }
+    }
     // G 100d5b29: only commas separate names. Spaces belong to the path;
     // 100d5bd1 skips an empty tail after the last comma.
     while (!remaining.empty()) {
         const auto comma = remaining.find(',');
         const auto name = remaining.substr(0, comma);
-        if (name.find_first_not_of(" \t\r\n") == name.npos || name.contains('\0') || name.contains('"'))
+        if (name.find_first_not_of(" \t\r\n") == name.npos || name.contains('\0'))
             throw std::runtime_error("Invalid filename in texture_animation_file_list");
         // Bound the number of resources a mod can request from a single list.
         if (files.size() == 65536) throw std::runtime_error("Too many animated textures");
