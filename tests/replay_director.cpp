@@ -103,6 +103,28 @@ void check_rail() {
     check(director.speed() == 1 && director.step(rider).eye == start.eye, "Replay rewind retained shot history");
 }
 
+void check_rider_at_zoomed_eye() {
+    ReplayDirector director(flat, parse_settings("camera crossing", R"(
+        Camera { loc={1,70,2}; offset={1,-5,0}; view_distance={50,50,0}; };
+        Camera { loc={1,70,4}; offset={1,-5,0}; camera_type=5; view_distance={50,50,0}; };
+    )"));
+    for (const auto shot : {CourseShot::Spectator, CourseShot::Finish}) {
+        const float z = shot == CourseShot::Spectator ? 2.f : 4.f;
+        auto rider = stationary({10,-5,z});
+        const auto approach = director.step(rider, shot, 0);
+        check(approach.eye == glm::vec3(6,-5,z) && approach.forward.x > .99f,
+              "Placed camera did not zoom from the terrain-adjusted anchor");
+
+        // G 10011e27 and 10013c77: compare the current rider to the zoomed
+        // eye, not the parent anchor. Unlike Basic_Camera (1000b890), the
+        // displayed view resets to +Z rather than keeping its previous aim.
+        rider.position.x = 6;
+        const auto crossing = director.step(rider, shot, 0);
+        check(crossing.eye == rider.display_position() && crossing.forward == glm::vec3(0,0,1),
+              "Rider crossing the zoomed eye did not reset the displayed aim");
+    }
+}
+
 void check_obstructed_rail() {
     HeightField ridge{20, 10, 1, std::vector<float>(200, 0)};
     // A ridge parallel to the rail peaks at x=11, y=-4 after spline filtering.
@@ -131,6 +153,7 @@ void check_obstructed_rail() {
 }
 
 void check_zoom() {
+    check_rider_at_zoomed_eye();
     ReplayDirector director(flat, parse_settings("zoom", R"(
         Camera { loc={0,6,0}; view_distance={0,200,1}; };
     )"));
@@ -167,5 +190,6 @@ void check_zoom() {
 
 int main() {
     try { check_selection(); check_course_shots(); check_transition(); check_rail(); check_zoom(); check_obstructed_rail(); }
+        check_rail(); check_zoom(); check_obstructed_rail();
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

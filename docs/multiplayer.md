@@ -8,7 +8,7 @@ In the game menus choose **Start Network Game** or **Join Network Game**. **Conn
 2. Host: select the downhill course, lighting and number of rounds. Bind to the address on the network you intend to use. `127.0.0.1` is local to this computer; `0.0.0.0` listens on all IPv4 interfaces. Use an exact list of allowed peer IPs for a private race. Otherwise anyone who can reach the listener can join. Advertising is optional and incompatible with private races.
 3. Guests: enter the host's numeric IP and port. For a virtual LAN or Tailscale, use that interface's address, not the public internet address. Direct connections support IPv4 or IPv6. For LAN discovery the host must enable advertising. Use an IPv4 wildcard bind to receive broadcasts, or search the host's own IPv4 or IPv6 address. Routers need not forward broadcasts.
 4. Check **Ready**. When at least two players are seated and all are ready, the host starts. The countdown waits for everyone to load. Each rider can use the keyboard or a controller. On a controller, A jumps and B combines cant and trick. Backspace recovers. Esc opens the menu without pausing or restarting the race. Your rider coasts while the menu is open. Confirm **Quit network game** to leave; if the host leaves the session ends.
-5. Riders who finish wait for the rest. A missed checkpoint, timeout or disconnect before finishing counts as DNF. Finishers earn 10, 6, 4, 2, 1, then zero points; exact time ties retain lane order. Rematches reuse the same field and track. The final standings sum the rounds without changing single-player saves.
+5. Riders who finish wait for the rest. A missed checkpoint, timeout or disconnect before finishing counts as DNF. Finishers earn 10, 6, 4, 3, 2, 1, then zero points in finish order. Riders who finish on the same simulation tick keep lane order. Rematches reuse the same field and track. The final standings sum the rounds without changing single-player saves.
 
 Allow TCP on the host port (default 27999) and, only for discovery, UDP on that same port. **Use a trusted network.** Traffic is neither encrypted nor authenticated. IP filtering is not an identity check. Do not expose a public listener or forward router ports.
 
@@ -28,7 +28,9 @@ For a local check without a second terminal, run `boarderzone-native --self-test
 
 Network recordings require the same starting lane, player count and protocol. A solo recording or a recording from an older network build cannot reproduce rider contacts. Plain, unversioned input scripts still work.
 
-## Native protocol version 14
+## Native protocol version 15
+
+Version 15 uses the original server's six scoring places and corrects how riders separate from collision meshes. Earlier peers and network input recordings are rejected because both rider positions and round awards can differ. The packet layout is unchanged.
 
 Version 14 applies the installed object's horizontal placement offset to recovery paths. A return to the course could otherwise put peers at different positions. The packet layout is unchanged. All players must use matching data and the same native protocol.
 
@@ -76,4 +78,4 @@ US release static traces, not a paired Windows run. `B` = BoarderZ, `S` = Suprem
 - G `10121f07` selects the marker at the assigned ordinal modulo marker count, starting at the first authored marker. Mode 8 uses no per-lane countdown stagger. S `10006ddd` assigns ordinals by player key; native uses host then guests. G `101217a3` schedules a local four-second deadline before releasing the countdown. The native load barrier does not reproduce that extra delay.
 - G `10121c45` and `10122020` send the display position, compressed rotation and pose immediately and then every seven ticks. G `10083210` and `10082ce0` reconstruct motion from two samples, limiting extrapolation to 30 ticks from the older sample. A changed two-bit recovery count discards both timestamps. G `100831f0` requires both samples for contact. The remote model has mass 100 (`100824c0`) and ignores the return impulse (`10082590`).
 - Native peers still exchange only inputs. Each reconstructs all opponents locally, with delivery fixed to the following tick and a default observer per lane for board animation. Rendering and packet jitter cannot change that schedule. The rendered opponents still show the full simulation. This is not a reproduction of Windows packet loss or latency.
-- B `434eaf` orders standings by descending signed score. B `43bf34` awards the familiar five point values in a temporary result list, not proof of network authority or the treatment of disconnects. B `40a915` returns to a wait page after OK. Native DNF handling and automatic scheduled rematches are not verified Windows behavior.
+- B `434eaf` orders standings by descending signed score. The five awards at B `43bf34` are for a temporary result list. In both editions S `100061b0` awards points once per active rider in finish-report order. Native peers process finishes in tick and lane order rather than receiving separate finish messages. B `40a915` returns to a wait page after OK. Native DNF handling and automatic scheduled rematches are not verified Windows behavior.

@@ -459,14 +459,19 @@ void installed(const char* directory) {
     LiveRide ride(game, "data/levels/village/tracks/easy/resource_config.txt", "data/characters/akiko/plrcnf.txt",
                   "data/boards/board_1/boardcnf.txt", "night");
     const auto start = ride.frame().position;
+    require(ride.audio_input().position == start, "Sound used a display sample before the first capture");
     for (unsigned tick = 0; tick < 325; ++tick) {
         const auto previous = ride.frame().display_position();
         ride.step({});
+        if (tick == 0)
+            require(ride.audio_input().position == ride.frame().display_position(),
+                    "Sound ignored the first countdown pose");
         const float lift = tick < 302 ? .035f : .05f;
         require(ride.frame().display_y == ride.frame().position.y - lift &&
                 ride.frame().previous_display_position == previous, "Akiko's launch lost the initial filter step");
     }
     ride.restart();
+    require(ride.audio_input().position == start, "Sound retained the previous race's captured pose");
     LiveRide goofy(game, "data/levels/village/tracks/easy/resource_config.txt", "data/characters/akiko/plrcnf.txt",
                    "data/boards/board_1/boardcnf.txt", "night", false, RaceDistance::Full, true);
     const auto& reversed = goofy.frame();

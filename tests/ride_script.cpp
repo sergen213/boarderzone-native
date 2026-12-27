@@ -254,6 +254,7 @@ void compatibility(const fs::path& folder) {
     reject_old(log, peer, 11);
     reject_old(log, peer, 12);
     reject_old(log, peer, 13);
+    reject_old(log, peer, 14);
     peer.network = {2, 2};
     rejects([&] { read_ride_script(log, peer); }, "Network input accepted an absent seat");
     auto arcade = selection;

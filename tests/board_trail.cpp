@@ -1,4 +1,5 @@
 #include "board_trail.hpp"
+#include "trajectory.hpp"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -77,6 +78,27 @@ void contacts() {
           trail.strip(0).back().lanes[1].surface.z == 9, "Teleport did not discard just the active strip");
 }
 
+void rotated_board() {
+    BoardTrail trail(config);
+    SnowCover cover;
+    cover.snow_depth[0] = .5f;
+    // Board +Z points east and board +X points south. Reverse travel
+    // with negative lateral slip starts at corner 2, not corner 0.
+    const glm::mat3 axes({0,0,-1}, {0,1,0}, {1,0,0});
+    const auto sample = [&](glm::vec3 velocity) {
+        const auto slip = board_slip(flat, {8,-1,8}, velocity, axes[2]);
+        trail.sample(flat, cover, {8,0,8}, axes, {.25f,.75f}, slip);
+    };
+    sample({-4,0,3});
+    const auto& skid = trail.strip(0).front().lanes;
+    check(skid[0].surface == glm::vec3(7.25f,0,7.75f) && skid[2].surface == glm::vec3(8.75f,0,8.25f),
+          "Reverse skid ignored the rotated board diagonal");
+    sample({0,0,0});
+    const auto& stopped = trail.strip(0).back().lanes;
+    check(stopped[0].surface == glm::vec3(8,0,8.25f) && stopped[2].surface == glm::vec3(8,0,7.75f),
+          "Stationary slip retained the previous skid instead of the two edge midpoints");
+}
+
 void near_cutoff() {
     BoardTrail trail(config);
     move(trail, 8);
@@ -128,6 +150,7 @@ void limits() {
 int main() try {
     cadence();
     contacts();
+    rotated_board();
     near_cutoff();
     interruptions();
     limits();

@@ -29,6 +29,19 @@ void post_race_clocks(std::span<RaceResult> grid);
 // result list, retaining the source lane of each row.
 void classify_race(std::span<RaceResult> grid, std::size_t human_lane, std::uint32_t& seed);
 
+// Measure every lane before assigning speeds. The field extrema are
+// floats, but the individual distance stays unrounded for the gap.
+class RivalHandicap {
+public:
+    RivalHandicap(float reference_speed, float max_slowdown_ai)
+        : reference_speed_(reference_speed), max_slowdown_ai_(max_slowdown_ai) {}
+    double measure(glm::vec3 position, glm::vec3 goal);
+    std::optional<float> speed(double distance, float route_bucket) const;
+private:
+    float reference_speed_, max_slowdown_ai_;
+    float nearest_ = 10'000'000, farthest_ = 0; // G 100945cc..d4
+};
+
 // Handicaps use the pre-tick field. Steering observes earlier riders'
 // movement in the same tick. The human owns the camera and input script.
 class RaceField {

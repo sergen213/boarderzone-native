@@ -100,6 +100,7 @@ struct LiveRide::Data : RiderMotion {
     TrickTracker tricks;
     const std::vector<CourseGate>& gates;
     bool simplified = false;
+    bool has_captured_pose = false;
     bool goofy = false;
     RideSpawn spawn;
     RideStartTuning start;
@@ -185,6 +186,7 @@ struct LiveRide::Data : RiderMotion {
         voice = collision = {};
         if (voice_rules) voice_rules->reset(sound_seconds());
         simplified = false;
+        has_captured_pose = false;
         scene.objects = track->objects.objects();
         frame.checkpoints = checkpoint_count(gates);
         timer = RaceTiming(countdown, frame.checkpoints, distance);
@@ -284,9 +286,19 @@ struct LiveRide::Data : RiderMotion {
         older = frame.position;
     }
 
+    glm::vec3 geometry_position() const {
+        // G 10084e90 at t=1: the primed pose is not a capture. Before
+        // this rider's first update, 10094602 sees the physics origin.
+        return has_captured_pose ? frame.display_position() : frame.position;
+    }
+
     enum class Driver { human, rival, hidden_rival };
 
     void move(Driver driver, bool return_to_track, std::uint32_t& seed, bool leads_field = false) {
+        // G 10084a3d precedes the release gate. Even on countdown,
+        // 10084b9e publishes the primed pose before the next pilot runs.
+        has_captured_pose = true;
+        if (!timer.player_released()) return;
         // G 10084a3d swaps the two pose buffers before 10095f40 dispatches
         // controls. The high-air voice reads the recycled pose (two moves
         // back); a recovery resets physics but does not erase those poses.
@@ -396,10 +408,10 @@ glm::vec3 LiveRide::finish_point() const {
 
 RivalFrame LiveRide::snapshot() const {
     const auto& f = frame();
-    // G 10084de9..4e09 and 10084e90 at alpha 1: previous physics
-    // orientation, but the current animation sample's shifted position.
+    // G 10084de9..4e09 at t=1 returns the previous physics orientation,
+    // unlike the position query which prefers the current capture.
     const auto& basis = data_->scene.previous_rotation;
-    const auto position = f.display_position();
+    const auto position = data_->geometry_position();
     // Both evasion vtables call G 10084f80. An unreleased rider has
     // launch momentum, but no published velocity for another pilot to see.
     return {position, data_->rider.motion.published_velocity, {basis[0], basis[3], basis[6]}, f.speed, f.control_state,
@@ -463,8 +475,8 @@ RideSoundEvent LiveRide::material_voice(const RideAudioUpdate& update) {
 RideAudioInput LiveRide::audio_input() const {
     const auto& frame = data_->frame;
     const auto& axes = data_->scene.board.rotation;
-    // G 100a16f4 samples the current display pose at alpha 1 after movement.
-    return {data_->surface.sample(frame.position.x, frame.position.z).tile, frame.display_position(), published_velocity(),
+    // G 100a16f4 requests Geometry +10 at t=1.
+    return {data_->surface.sample(frame.position.x, frame.position.z).tile, data_->geometry_position(), published_velocity(),
             data_->cant_angle, frame.airborne, glm::vec3(axes[2], axes[5], axes[8])};
 }
 RideAudioInput LiveRide::remote_audio_input(const RemoteRider& remote, unsigned observer) const {
@@ -546,7 +558,7 @@ void LiveRide::collide_with(const RemoteRider& remote, unsigned lane) {
 
 void LiveRide::move(RideActions actions, bool return_to_track, bool leads_field) {
     data_->keys.poll(actions);
-    if (data_->timer.player_released()) data_->move(Data::Driver::human, return_to_track, data_->random_state, leads_field);
+    data_->move(Data::Driver::human, return_to_track, data_->random_state, leads_field);
 }
 
 void LiveRide::end_unfinished_race() {
@@ -589,9 +601,7 @@ void LiveRide::drive(const RivalCommand& command, std::uint32_t& seed) {
     data.simplified = (!command.teleport && command.simplify) || (data.simplified &&
         inside_ride_object(state.body, data.scene.previous_shape, objects, terrain()));
     data.scene.objects = data.simplified ? std::span<const RideObject>{} : objects;
-    // G 10084a11 reads the pilot before the movement gate at 10084a50.
-    if (data.timer.player_released())
-        data.move(command.pose_hidden ? Data::Driver::hidden_rival : Data::Driver::rival, false, seed);
+    data.move(command.pose_hidden ? Data::Driver::hidden_rival : Data::Driver::rival, false, seed);
 }
 
 bool LiveRide::started() const { return data_->timer.phase() != RacePhase::awaiting_start; }

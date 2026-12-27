@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 namespace {
+using boarder::placement_in_sound_range;
 using boarder::rider_in_sound_range;
 
 void check(bool condition, const char* reason) {
@@ -19,6 +20,17 @@ void shared_cells() {
     check(rider_in_sound_range(eye, {std::nextafter(114.f, 0.f), 0, 0}), "missed a thin X overlap");
     check(!rider_in_sound_range(eye, {0, 106.09375f, 0}), "wrong vertical subdivision");
     check(!rider_in_sound_range(eye, {0, 0, -114}), "negative Z cell included its far face");
+}
+
+void placement_cells() {
+    const glm::vec3 eye{};
+    check(placement_in_sound_range(eye, {112.05f, 104.15f, -112.05f}), "missed placement crossing a leaf corner");
+    check(!placement_in_sound_range(eye, {112.1f, 0, 0}), "placement touching a leaf was selected");
+    check(!placement_in_sound_range(eye, {0, 104.25f, 0}), "placement used rider radius on Y");
+    check(!placement_in_sound_range(eye, {0, 0, -112.25f}), "placement used rider radius on Z");
+    check(!placement_in_sound_range({-100, 0, 0}, {.1f, 0, 0}), "touch at the root split counted as overlap");
+    check(placement_in_sound_range({-100, 0, 0}, {std::nextafter(.1f, 0.f), 0, 0}),
+          "missed a thin overlap across the root split");
 }
 
 void observer_faces() {
@@ -40,6 +52,7 @@ void scene_limits() {
 
 int main() try {
     shared_cells();
+    placement_cells();
     observer_faces();
     scene_limits();
 } catch (const std::exception& error) {

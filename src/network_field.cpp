@@ -111,8 +111,9 @@ bool NetworkField::ahead(unsigned lane, unsigned other) const {
     const auto& b = rider(other).frame();
     if (a.phase == RacePhase::finished || b.phase == RacePhase::finished) {
         if (a.phase != b.phase) return a.phase == RacePhase::finished;
-        const float first = time_attack_seconds(a.elapsed), second = time_attack_seconds(b.elapsed);
-        if (first != second) return first < second;
+        // The server awards places as finishes arrive. In lockstep each
+        // lane freezes on its finish tick, processed in ascending lane order.
+        if (a.tick != b.tick) return a.tick < b.tick;
     }
     return lane < other;
 }
@@ -180,7 +181,8 @@ std::uint32_t NetworkField::checksum() const {
 
 nlohmann::json NetworkField::report() const {
     using nlohmann::json;
-    constexpr std::array points{10, 6, 4, 2, 1};
+    // Supreme_Server 100061b0, not the single-player championship table.
+    constexpr std::array points{10, 6, 4, 3, 2, 1};
     std::array<unsigned, max_race_players> lanes;
     for (unsigned lane = 0; lane < size(); ++lane) {
         unsigned place = lane;

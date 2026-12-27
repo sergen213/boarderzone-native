@@ -32,8 +32,9 @@ public:
     ~DownhillSound();
     // Set once before playback. Rider speech has a separate master gain.
     void set_effects_gain(float gain);
-    // New scenery hits use the current observer immediately. Playing sounds
-    // follow it on dispatches only. stop_rider/reset restore the flat mix.
+    // Hits use the current observer immediately. On dispatch, selected
+    // placements follow it and those leaving range stop without rearming.
+    // stop_rider/reset restore the flat mix.
     void update_listener(const RideListener& view, bool dispatch);
     // Slot zero belongs to the listener's rider. All slots share one device,
     // sample cache, gate set and scenery cooldowns, but never voice handles.

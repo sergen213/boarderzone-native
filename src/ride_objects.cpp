@@ -214,22 +214,26 @@ float squared_distance(vec3 center, const RideTriangle& face, vec3 normal) {
 vec3 closest_normal(const RideObject& object, vec3 center, const HeightField& terrain) {
     float nearest = std::numeric_limits<float>::max();
     vec3 sum(0);
-    for (const auto& face : object.triangles) {
+    const auto consider = [&](const RideTriangle& face) {
         const auto normal = cross_at(face[0], face[1], face[2]);
         const float distance = squared_distance(center, face, normal);
         const double difference = double(distance) - nearest;
         const bool tied = difference * difference < .0001f;
-        if (!tied && distance >= nearest) continue;
+        if (!tied && distance >= nearest) return;
         // G 10003238 / 10003338 excludes faces entirely buried in snow.
         if (std::ranges::none_of(face, [&](vec3 point) {
             const auto world = transform_point(object.rotation, point, object.origin);
             return ride_surface_height(terrain, world.x, world.z) > world.y;
-        })) continue;
+        })) return;
         if (!tied) {
             nearest = distance;
             sum = normal;
         } else sum += normal;
-    }
+    };
+    // G 10004130 searches every collision block, even those missed by
+    // the clearance rays, but never faces outside the block list.
+    if (object.blocks.empty()) std::ranges::for_each(object.triangles, consider);
+    else for (const auto& block : object.blocks) std::ranges::for_each(block.triangles, consider);
     const auto direction = rotate(object.rotation, sum);
     const auto length = float(dot_zyx(direction, direction));
     return length > 0 ? vec3(dvec3(direction) * ride_inverse_root(length)) : vec3(0);
@@ -596,9 +600,12 @@ bool separate_ride_objects(RideBody& body, vec3& previous, const RideHull& shape
                            std::span<const RideObject> objects, const HeightField& terrain) {
     vec3 sum(0);
     if (!overlaps_objects(body, shape, objects, terrain, &sum)) return false;
-    const float squared = float(dot_zyx(sum, sum));
-    vec3 shift = squared > std::numeric_limits<float>::epsilon() ?
-                 vec3(dvec3(sum) * ride_inverse_root(squared)) : vec3(1, 0, 0);
+    // G 1009ca47 spills Y² and Z², but keeps X² live through the
+    // fallback test. Only the inverse-root argument rounds the sum.
+    const double xx = double(sum.x) * sum.x;
+    const float yy = sum.y * sum.y, zz = sum.z * sum.z;
+    vec3 shift = xx + yy + zz > std::numeric_limits<float>::epsilon() ?
+                 vec3(dvec3(sum) * ride_inverse_root(float(xx + (double(yy) + zz)))) : vec3(1, 0, 0);
     shift *= .2f;
     // G 1009b2e5 counts only rejected moves. Bound a malformed mesh that
     // never lets the rider leave, rather than hanging the event loop.

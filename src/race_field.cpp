@@ -7,21 +7,30 @@
 #include "board_config.hpp"
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <ranges>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
 namespace boarder {
-namespace {
-double goal_distance(glm::vec3 position, glm::vec3 goal) {
+double RivalHandicap::measure(glm::vec3 position, glm::vec3 goal) {
     const auto d = glm::dvec3(goal) - glm::dvec3(position);
     // G 1009498d..a5 rounds the sum, but not the root before subtraction.
     const float squared = float(d.y * d.y + d.z * d.z + d.x * d.x);
-    return std::sqrt(double(squared));
+    const double distance = std::sqrt(double(squared));
+    nearest_ = std::min(nearest_, float(distance));
+    farthest_ = std::max(farthest_, float(distance));
+    return distance;
 }
 
-} // namespace
+std::optional<float> RivalHandicap::speed(double distance, float route_bucket) const {
+    // G 10094914..ce skips the write on a tie. The 60 m cap is literal.
+    if (farthest_ <= nearest_) return std::nullopt;
+    const float gap = float(std::min(distance - nearest_, 60.) * (1.f / 60));
+    // US 1012a2e0 / EU 1012a240 also copy reference_speed_factor (+8c).
+    // Native tuning already keeps that factor independent of board and speed.
+    const double penalty = route_bucket * double(.01f) * max_slowdown_ai_ * (1. - gap);
+    return float(reference_speed_ - penalty);
+}
 
 void post_race_clocks(std::span<RaceResult> grid) {
     // G 1005281b, 10052c2c and 100853d5 all use 1013daa0's first
@@ -236,12 +245,10 @@ void RaceField::end_round(End how) {
 void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& observe) {
     std::array<RivalFrame, 6> snapshots;
     std::array<double, 6> distances;
-    float nearest = std::numeric_limits<float>::max(), farthest = 0;
+    RivalHandicap handicap(reference_speed_, max_slowdown_ai_);
     for (std::size_t i = 0; i < size(); ++i) {
         snapshots[i] = rider(i).snapshot();
-        distances[i] = goal_distance(snapshots[i].position, goal_);
-        nearest = std::min(nearest, float(distances[i]));
-        farthest = std::max(farthest, float(distances[i]));
+        distances[i] = handicap.measure(snapshots[i].position, goal_);
     }
     const RecoveryView view{observer_->pose.eye, observer_->pose.forward, observer_->cone_depth};
     const bool racing = !human_.frame().terminal();
@@ -254,13 +261,10 @@ void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& obser
     // later pilots see the already updated positions and velocities.
     for (std::size_t i = opponents_.size(); i-- > 0;) {
         auto& cpu = opponents_[i];
-        // G 10094914 skips the write on a tie. Otherwise the pilot
-        // receives this speed before release, steering and any recovery.
-        if (farthest > nearest) {
-            const float gap = float(std::min(distances[cpu.lane] - nearest, 60.) * (1.f / 60));
-            const double penalty = cpu.route.bucket * double(.01f) * max_slowdown_ai_ * (1. - gap);
-            cpu.ride->set_rival_reference_speed(float(reference_speed_ - penalty));
-        }
+        // G 1009482d skips the local +24 list for Race_Controller.
+        // Only rivals (+2c) receive the adjustment before steering.
+        if (const auto speed = handicap.speed(distances[cpu.lane], cpu.route.bucket))
+            cpu.ride->set_rival_reference_speed(*speed);
         // The finish signal stops the clock, not the actor or its list entry.
         std::size_t count = 1;
         for (std::size_t j = opponents_.size(); j-- > 0;) {

@@ -8,7 +8,7 @@
 
 namespace boarder {
 inline constexpr std::uint16_t default_race_port = 27999;
-inline constexpr unsigned race_protocol = 14;
+inline constexpr unsigned race_protocol = 15;
 inline constexpr unsigned max_race_players = 8;
 inline constexpr unsigned race_message_limit = 4096;
 

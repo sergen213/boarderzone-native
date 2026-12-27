@@ -2,9 +2,11 @@
 #include "installation.hpp"
 #include "roster_items.hpp"
 #include "workspace.hpp"
+#include <array>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace boarder;
@@ -72,6 +74,64 @@ void close_grid(const char* directory, const Catalog& catalog) {
     field.step({field.tick(), 2});
     require(trailing.frame().velocity == launch && trailing.report().at("rider_contacts") == 0,
             "Disconnected snapshot still collided at release");
+}
+
+void finish_awards(const char* directory, const Catalog& catalog) {
+    Workspace overlay(std::filesystem::temp_directory_path() / "network-awards");
+    const auto folder = overlay.root / "data/levels/village/tracks/easy";
+    std::filesystem::create_directories(folder);
+    // The last pair starts closest to the finish. Separate riders laterally
+    // so contacts do not decide the order within a pair.
+    {
+        std::ofstream course(folder / "object_data.txt");
+        for (unsigned lane = 0; lane < 8; ++lane)
+            course << "Player_Start_Location { loc={" << 724 + 2 * lane << ",0," << 222 + lane / 2 << "}; };";
+        course << "Start_Point { loc={731,0,225.1}; }; Finish_Point { loc={731,0,226.3}; };";
+    }
+    const Installation game(directory, {overlay.root});
+    LobbyState lobby{{catalog.edition, "data/levels/village/tracks/easy/resource_config.txt", "night", 8, 2, 500}, {}, 0};
+    for (unsigned lane = 0; lane < 8; ++lane)
+        lobby.seats.push_back({{"Rider " + std::to_string(lane), "data/characters/akiko/plrcnf.txt",
+                                "data/boards/board_1/boardcnf.txt"}, true});
+    auto local = local_ride(game, lobby);
+    NetworkField field(game, lobby, local);
+    constexpr std::array awards{10, 6, 4, 3, 2, 1, 0, 0};
+    unsigned winner = 0;
+    for (unsigned round = 0; round < 2; ++round) {
+        if (round) field.restart();
+        // Drop the first finisher after crossing, then race the rematch
+        // without that lane. It keeps its first award but earns no new one.
+        std::uint8_t disconnected = round ? 1u << winner : 0;
+        std::vector<unsigned> arrivals;
+        while (!field.finished()) {
+            field.step({field.tick(), disconnected});
+            for (unsigned lane = 0; lane < field.size(); ++lane) {
+                const auto& frame = field.rider(lane).frame();
+                if (frame.phase == RacePhase::finished && frame.tick == field.tick())
+                    arrivals.push_back(lane);
+            }
+            if (!round && !arrivals.empty()) {
+                winner = arrivals.front();
+                disconnected = 1u << winner;
+            }
+        }
+        require(arrivals.size() == 8u - round && arrivals.front() != 0, "Short race did not finish out of lane order");
+        const auto result = field.report();
+        const auto& rows = result.at("riders");
+        for (unsigned place = 0; place < arrivals.size(); ++place) {
+            const auto& row = rows.at(place);
+            require(row.at("lane") == arrivals[place] && row.at("place") == place + 1 &&
+                    row.at("points") == awards[place], "Finish order or network award changed");
+            if (!arrivals[place]) require(field.rank() == place + 1, "Local rank disagrees with finish order");
+        }
+        if (!round) {
+            require(rows.front().at("disconnected") && rows.front().at("points") == 10,
+                    "Disconnect cancelled the winner's finish");
+        } else {
+            require(rows.back().at("lane") == winner && rows.back().at("place").is_null() && rows.back().at("points") == 0,
+                    "Absent rider kept a place or points on rematch");
+        }
+    }
 }
 
 void play(const Installation& game, const Catalog& catalog, unsigned count) {
@@ -186,6 +246,7 @@ int main(int argc, char** argv) {
         const Installation game(argv[i]);
         const auto catalog = inspect_installation(game);
         close_grid(argv[i], catalog);
+        finish_awards(argv[i], catalog);
         play(game, catalog, 2);
         play(game, catalog, 8);
     }

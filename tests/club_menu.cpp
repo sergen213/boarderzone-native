@@ -1,7 +1,9 @@
 #include "club_menu.hpp"
 #include "club_session.hpp"
+#include "profile_menu.hpp"
 #include "race_menu.hpp"
 #include <QApplication>
+#include <QKeyEvent>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <algorithm>
@@ -56,6 +58,40 @@ void check_club(const Installation& game, MenuFont& font, MenuSprites& sprites, 
             choose("ID_QUALIFICATION_SKIP") == Action::skip, "Wrong qualifying method");
 }
 
+void check_player_draft(const Installation& game, const fs::path& root, const PlayerProfiles& profiles,
+                        const fs::path& folder, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings) {
+    require(profiles.remember(folder), "Could not list the test player");
+    ProfileMenu chooser(game, root, font, sprites, strings, Discipline::Downhill);
+    require(chooser.initial_focus() == control(chooser, "ID_OK") &&
+            !chooser.focus_bounds(control(chooser, "ID_DELETE_PLAYER")).isEmpty(),
+            "Player chooser did not select the native profile");
+
+    RaceMenu draft(game, root, font, sprites, strings, "ID_CREATE_PLAYER_SEQUENCE", false, chooser.names());
+    const int forward = control(draft, "ID_OK");
+    const int field = control(draft, "ID_PLAYER_1_NAME");
+    draft.choose(field);
+    QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+    for (int i = 0; i < 9; ++i) draft.edit(erase);
+    require(draft.new_player().name.empty() && draft.choose(forward) == RaceMenu::Action::update,
+            "Empty player name reached equipment selection");
+    draft.choose(field);
+    QKeyEvent duplicate(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, "Probe");
+    require(draft.edit(duplicate) == RaceMenu::KeyAction::typed &&
+            draft.choose(forward) == RaceMenu::Action::update, "Accepted a listed player's exact name");
+    draft.choose(field);
+    draft.edit(erase);
+    QKeyEvent change_case(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, "E");
+    draft.edit(change_case);
+    require(draft.choose(forward) == RaceMenu::Action::page && draft.back() == RaceMenu::Action::page &&
+            draft.new_player().name == "ProbE", "Case-distinct draft was rejected or lost on Back");
+
+    require(profiles.forget(folder), "Could not remove the test player from the list");
+    chooser.reload();
+    require(!std::ranges::contains(chooser.names(), std::string_view{"Probe"}) &&
+            profiles.read(folder).career.human.name == "Probe",
+            "Forgetting a player kept the name reserved or removed the saved career");
+}
+
 void check_installation(const fs::path& root, const fs::path& folder) {
     const Installation game(root);
     MenuSprites sprites;
@@ -65,6 +101,7 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     auto profile = new_championship(game, root, 26, "Probe", "data/characters/akiko/plrcnf.txt",
                                     "data/boards/board_1/boardcnf.txt");
     save_championship(folder, profile);
+    check_player_draft(game, root, profiles, folder, font, sprites, strings);
     for (auto discipline : {Discipline::Downhill, Discipline::BigAir, Discipline::Halfpipe}) {
         auto player = profile;
         for (int club = 1; club <= 3; ++club) {

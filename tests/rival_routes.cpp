@@ -1,4 +1,5 @@
 #include "installation.hpp"
+#include "race_field.hpp"
 #include "rival_routes.hpp"
 
 #include <array>
@@ -29,6 +30,32 @@ struct Fixture {
         output.write(point, sizeof point);
     }
 };
+
+void handicap() {
+    RivalHandicap field(20, 13);
+    const glm::vec3 goal{0, 0, 0};
+    field.measure({1000, 0, 0}, goal);
+    const double tied = field.measure({0, 0, 1000}, goal);
+    if (field.speed(tied, 100))
+        throw std::runtime_error("A tied field overwrote the previous rival speed");
+
+    // The second rider's extra metre is vertical. Rounding the root before
+    // subtracting 1000 would give 7.00010586 instead.
+    const double close = field.measure({0, 1, 1000}, goal);
+    const double behind = field.measure({0, 0, 1080}, goal);
+    if (field.speed(close, 100) != 7.00010872f || field.speed(behind, 100) != 20 ||
+        field.speed(tied, 50) != 13.5f || field.speed(tied, 0) != 20)
+        throw std::runtime_error("Rival handicap lost the route scale, distance precision or catch-up cap");
+
+    // The manager starts its nearest search at ten million, not infinity.
+    // Two equally distant riders beyond that limit still receive a speed.
+    // Custom slowdown can exceed the base speed; the result isn't clamped.
+    RivalHandicap distant(17, 50);
+    distant.measure({10'000'030, 0, 0}, goal);
+    const double far = distant.measure({0, 0, 10'000'030}, goal);
+    if (distant.speed(far, 100) != -8.16803551f)
+        throw std::runtime_error("Distant goal lost the nearest-distance limit or clamped custom slowdown");
+}
 
 void synthetic() {
     Fixture files;
@@ -170,6 +197,7 @@ void installed(const fs::path& root) {
 } // namespace
 
 int main(int argc, char** argv) try {
+    handicap();
     synthetic();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 } catch (const std::exception& error) {

@@ -21,11 +21,11 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 
 | Original image | Candidate starts | Zword complete | Zword partial | Native rule rewritten | Native slice only |
 |---|---:|---:|---:|---:|---:|
-| US BoarderZ.exe | 1,485 | 457 | 1,028 | 18 | 85 |
-| EU Supreme.exe | 1,620 | 303 | 1,317 | 14 | 85 |
-| US Supreme_Game.dll | 10,478 | 2,872 | 7,606 | 318 | 435 |
-| EU Supreme_Game.dll | 10,476 | 2,870 | 7,606 | 318 | 435 |
-| All 60 distinct images, including the four above | 47,113 | 13,683 | 33,430 | 741 | 1,282 |
+| US BoarderZ.exe | 1,485 | 457 | 1,028 | 18 | 91 |
+| EU Supreme.exe | 1,620 | 303 | 1,317 | 14 | 91 |
+| US Supreme_Game.dll | 10,478 | 2,872 | 7,606 | 323 | 445 |
+| EU Supreme_Game.dll | 10,476 | 2,870 | 7,606 | 323 | 445 |
+| All 60 distinct images, including the four above | 47,113 | 13,683 | 33,430 | 753 | 1,312 |
 
 **How the counts were obtained.** The Zword sweep found 14,645 candidates. A radare2 scan added 19,159 starts, data tables added 5,503 (including 11 single-slot tables identified by class metadata), and aligned code after padded returns added 5,930. Another 31 starts came from manual review and 1,845 from independent Ghidra discovery. Each Zword result is keyed by image hash, address and artifact ID. Reading it back checks retrieval, not correctness.
 
@@ -35,11 +35,11 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 
 All 60 Zword discovery indexes remain partial. An indirect target can be missed; a pointer, thunk or aligned branch target can look like a distinct function. “Complete” is the tool's status, not proof of the original signature or semantics. Even within the initial sweep, 2,126 of its 4,813 complete results used assumptions. Neither the candidate count nor code size is a valid denominator for percentage of the game ported.
 
-**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 2,023 entries to specific behavior across 112 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. A test path is not a differential comparison.
+**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 2,065 entries to specific behavior across 117 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. A test path is not a differential comparison.
 
-Of the 45,090 entries without a native link, 1,990 have [original behavior notes](../tools/original_rules.tsv), 2,174 jump through import slots, 3,784 handle stream lifetimes and 6,894 have a scene registration, factory or method identity. Class metadata and code identify another 2,694 teardown routines, 1,478 calls through base interfaces and 146 scene callbacks. Startup and exit registrations account for 1,432 more entries. The remaining 24,498 are unclassified. This is not a count of missing features.
+Of the 45,048 entries without a native link, 2,220 have [original behavior notes](../tools/original_rules.tsv), 2,174 jump through import slots, 3,784 handle stream lifetimes and 6,894 have a scene registration, factory or method identity. Class metadata and code identify another 2,694 teardown routines, 1,478 calls through base interfaces and 146 scene callbacks. Startup and exit registrations account for 1,432 more entries. The remaining 24,226 are unclassified. This is not a count of missing features.
 
-**Names and behavior are separate.** The report has names for 28,000 entries, including 6,325 from Ghidra. Another 19,113 still lack names. An import or class name does not establish the full behavior of a function. Conversely, a verified method slot can still lack a name.
+**Names and behavior are separate.** The report has names for 28,272 entries, including 6,325 from Ghidra. Another 18,841 still lack names. An import or class name does not establish the full behavior of a function. Conversely, a verified method slot can still lack a name.
 
 The startup tables identify 430 additional initialization and cleanup pairs. In 266 cases both ends refer to the same static string buffer, and in 24 they share a circular list sentinel. For the others, the table proves the call and exit registration but not what the callbacks do. Eight dispatch and registration entries already have reviewed playlist rules.
 
@@ -51,7 +51,9 @@ Of 1,486 verified calls through base interfaces, 1,378 lead to destruction. In b
 
 The scene loader appends each recognized initializer to its list before reading its configuration and calling its load routine. Shutdown takes initializers from the tail. Five of the six lists call a cleanup routine before unlinking and deleting each object; the sixth skips that call. Of 1,560 identified load and cleanup callbacks, 550 return immediately.
 
-The original ledger records 2,198 rules, 208 of which also have native links. It keeps open questions on 380 rules. For example, the original solo rival selector first looks for an unused path with a recorded time of at least 600 seconds. The network server awards 10, 6, 4, 3, 2 and 1 points in finish-report order; native races currently sort by elapsed time and award 10, 6, 4, 2 and 1. The original empty replay contact query returns `0x38`; native playback rejects empty recordings.
+The original ledger records 2,470 rules, 250 of which also have native links. It keeps open questions on 396 rules. The original solo rival selector first looks for an unused path with a recorded time of at least 600 seconds. The original empty replay contact query returns `0x38`; native playback rejects empty recordings.
+
+The original network server awards 10, 6, 4, 3, 2 and 1 points in finish-report order. Native [network races](multiplayer.md) use the same awards, processing finishes by simulation tick and then lane. They do not receive separate Windows finish packets. The single-player championship still uses five scoring places.
 
 For scene objects, the base geometry and physics queries report a missing interface. Concrete implementations instead return an adjusted pointer while preserving null. The triangle intersection routine at `10001730` in both gameplay images keeps the first two hits for counts two and four. With three hits it keeps the first and chooses between the next two by distance from the first. The first distance is rounded to float before the comparison; equality selects the second hit.
 

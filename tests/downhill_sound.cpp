@@ -382,6 +382,60 @@ void optional_playback() {
     check(sound.collision(tree), "Placement failed to rearm two seconds after restart");
 }
 
+void placement_selection() {
+    Fixture files;
+    files.au("impact.au", 44100, 0x90);
+    const Installation game(files.root);
+    Monitor monitor;
+    static std::uint64_t now;
+    now = 0;
+    DownhillSound sound(game, [] { return now; });
+    monitor.attach(sound);
+    const RideSoundEvent hit{"impact.au", 1, 1, 7, {.125f, 0, 0}};
+    constexpr float left_eye = -1.875f, right_eye = 2.125f; // Exactly two units from the source.
+    auto listen = [&](float x, bool dispatch) {
+        sound.update_listener({{x, 0, 0}, {0, 0, 1}, {}}, dispatch);
+    };
+    auto expect = [&](float left, float right, const char* reason) {
+        monitor.capture(sound, 30);
+        monitor.expect(15, left, right, reason);
+    };
+
+    // The placement is indexed before the first impact. The query at
+    // x=-100 ends at the root split, just short of the placement's leaf.
+    listen(left_eye, true);
+    now = 2000;
+    check(sound.collision(hit), "First selected hit did not start");
+    listen(-100, false);
+    expect(0, 1, "Non-dispatch camera movement dropped the impact");
+    listen(-100, true);
+    listen(left_eye, true);
+    expect(0, 0, "Leaving range retained a tail or re-entry replayed the impact");
+    now = 3999;
+    check(!sound.collision(hit), "Observer loss rearmed the collision timer");
+
+    // A trigger doesn't add a placement to the observer's previous list.
+    // Two misses must neither release the new voice nor update its mix.
+    listen(-100, true);
+    listen(left_eye, false);
+    now = 4000;
+    check(sound.collision(hit), "Out-of-list hit did not start at the timeout");
+    listen(-100, true);
+    listen(-100, true);
+    expect(0, 1, "Missed placement was treated as previously selected");
+    listen(right_eye, true);
+    expect(1, 0, "Entry did not refresh the playing placement");
+    listen(-100, true);
+    listen(right_eye, true);
+    expect(0, 0, "Placement survived loss after entry");
+
+    sound.stop_rider();
+    now = 6000;
+    check(sound.collision(hit), "Hit after observer shutdown did not start");
+    listen(-100, true);
+    expect(1, 1, "Observer shutdown retained placement membership");
+}
+
 void unavailable_material_cues() {
     Fixture files;
     files.au("ride.au", 441, 0x90, 0xff);
@@ -702,6 +756,7 @@ int main(int argc, char** argv) {
         spatial_playback();
         moving_sources();
         optional_playback();
+        placement_selection();
         unavailable_material_cues();
         independent_riders();
         category_gains();

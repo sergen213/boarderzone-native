@@ -149,6 +149,19 @@ void separation_projection() {
           body.position.x < -.95f && body.position.y == 0 && previous == body.position,
           "first-edge extension must direct separation along the vertical face normal");
 
+    const std::array blocks{RideFaceBlock({faces.data(), 1}), RideFaceBlock({&faces[1], 1})};
+    auto indexed = objects;
+    indexed.front().blocks = {blocks.data(), 1};
+    body.position = previous = {};
+    check(separate_ride_objects(body, previous, hull, indexed, flat) &&
+          body.position.y < -4 && body.position.x == 0,
+          "A face outside the collision blocks must not redirect separation");
+    indexed.front().blocks = blocks;
+    body.position = previous = {};
+    check(separate_ride_objects(body, previous, hull, indexed, flat) &&
+          body.position.x < -.95f && body.position.y == 0,
+          "A block missed by the rays must still participate in the nearest-face search");
+
     // Same triangle, same winding. With BC first, the projection is
     // rejected and the closest vertex is farther than the horizontal face.
     faces[1] = {faces[1][1], faces[1][2], faces[1][0]};
@@ -156,6 +169,31 @@ void separation_projection() {
     check(separate_ride_objects(body, previous, hull, objects, flat) &&
           body.position.y < -4 && body.position.x == 0 && previous == body.position,
           "outside projection must fall back to finite edges and vertices");
+}
+
+void nearly_opposing_normals() {
+    const HeightField flat{8, 8, 1, std::vector<float>(64, 1)};
+    const auto front = plane(0);
+    const RideTriangle back{front[1], front[0], front[2]};
+    const auto separate = [&](float tilt) {
+        const float x = 0x1p-13f + tilt, z = 0x1p-13f - tilt;
+        const RideBasis left{1,-x,0, x,1,z, 0,-z,1}, right{1,x,0, -x,1,-z, 0,z,1};
+        const glm::vec3 origin{0, .25f, 0};
+        const std::array objects{RideObject{origin, 3, origin, left, 1, {&front, 1}},
+                                 RideObject{origin, 3, origin, right, 1, {&back, 1}}};
+        RideBody body{};
+        body.rotation = identity;
+        glm::vec3 previous{};
+        check(separate_ride_objects(body, previous, {}, objects, flat) && previous == body.position,
+              "Both faces must overlap the hull and shift its previous position");
+        return body.position;
+    };
+    // The Y components cancel. Both squared sums round to float epsilon,
+    // but the second retains a positive excess in X² before the comparison.
+    const auto equal = separate(0);
+    check(equal.x > .5f && equal.z == 0, "Exactly epsilon must separate along the fallback X axis");
+    const auto above = separate(0x1p-26f);
+    check(above.x > .5f && above.z > .5f, "A barely longer sum must preserve the diagonal escape direction");
 }
 
 void sweep_sound() {
@@ -264,6 +302,7 @@ int main() try {
     endpoint_depth();
     block_activation();
     separation_projection();
+    nearly_opposing_normals();
     sweep_sound();
     fence_models();
     fence_placement();

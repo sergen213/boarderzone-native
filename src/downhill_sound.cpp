@@ -6,6 +6,7 @@
 #include "ride_forces.hpp"
 #include "ride_sound_event.hpp"
 #include "sound.hpp"
+#include "sound_bounds.hpp"
 #include "world_config.hpp"
 
 #include <SDL3/SDL.h>
@@ -371,6 +372,7 @@ struct DownhillSound::State {
     const float player_floor;
     float effects_gain = 1;
     std::optional<Listener> listener;
+    std::optional<glm::vec3> last_dispatch_eye;
     std::vector<RiderChannels> riders; // Fixed size; callbacks retain slot addresses.
     std::optional<Wind> wind;
     std::optional<Sample> beep;
@@ -501,7 +503,17 @@ void DownhillSound::update_listener(const RideListener& view, bool dispatch) {
     // G 100a1c7d, 100a41b4: both use the published rider velocity. Only
     // board effects get the player's attenuation floor.
     position_rider(0, view.rider, view.velocity);
-    for (auto& [id, hit] : state.collisions) hit.follow(listener, true);
+    // G US 1010a0e7 / EU 1010a047: entry doesn't start a voice. A hit
+    // can start between scans, so recover the previous membership from
+    // the last query, even for placements that had no stream then.
+    for (auto& [id, hit] : state.collisions) {
+        if (!hit.voice.stream) continue;
+        if (placement_in_sound_range(view.eye, hit.position))
+            hit.follow(listener, true);
+        else if (state.last_dispatch_eye && placement_in_sound_range(*state.last_dispatch_eye, hit.position))
+            hit.voice.stream.reset(); // Leave the placement's timer running.
+    }
+    state.last_dispatch_eye = view.eye;
     for (auto& [id, gate] : state.gates) gate.follow(listener, false);
 }
 
@@ -599,5 +611,6 @@ void DownhillSound::stop_rider() {
     for (auto& rider : state_->riders) rider.stop();
     for (auto& [id, hit] : state_->collisions) hit.voice.stream.reset();
     state_->listener.reset();
+    state_->last_dispatch_eye.reset();
 }
 } // namespace boarder
