@@ -1,8 +1,10 @@
 #include "network_session.hpp"
 #include "roster_items.hpp"
+#include "world_config.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <stdexcept>
 
 namespace boarder {
@@ -17,6 +19,23 @@ constexpr auto name_reserved = "Player name already in use";
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+// G 10092e40/10093130: the first directory match in each list wins.
+// The native race carries full keys, so a later alias must not select a
+// different config for the same character or board on another machine.
+using Roster = std::map<std::string, std::string>;
+
+Roster read_roster(const Installation& game, std::string_view list, std::string_view kind, std::string_view field) {
+    Roster configs;
+    for (const auto& entry : read_settings(game.require(list))) {
+        if (entry.name != kind) continue;
+        auto key = resource_key(text(entry.children, field));
+        configs.try_emplace(roster_item_id(key), std::move(key));
+    }
+    return configs;
+}
+
+enum class SessionPhase { lobby, loading, waiting, racing, finishing, flushing, confirmed };
 
 struct Peer {
     std::optional<RaceLink> link;
@@ -43,13 +62,15 @@ struct Peer {
 struct NetworkSession::Data {
     const Installation& game;
     NetworkOptions options;
+    const Roster characters = read_roster(game, "data/characters/player_types.txt", "player", "player_config_file");
+    const Roster boards = read_roster(game, "data/boards/board_types.txt", "board", "board_config_file");
     LobbyState lobby;
     std::optional<RaceListener> listener;
     std::optional<RaceBeacon> beacon;
     std::vector<Peer> peers;
     std::optional<RaceLink> server;
     Clock::time_point progress = Clock::now();
-    bool loading = false, started = false, close_sent = false;
+    SessionPhase phase = SessionPhase::lobby;
     std::uint8_t disconnected = 0;
     unsigned tick = 0, submitted = 0;
     std::array<RiderInput, window> inputs{};
@@ -77,7 +98,12 @@ struct NetworkSession::Data {
     }
 
     void validate(const Racer& rider) const {
-        require(std::ranges::contains(playable_riders, roster_item_id(rider.player)), "Select a playable network rider");
+        const auto character = roster_item_id(rider.player);
+        require(std::ranges::contains(playable_riders, character), "Select a playable network rider");
+        const auto player = characters.find(character);
+        require(player != characters.end() && player->second == rider.player, "Character not in the network roster");
+        const auto board = boards.find(roster_item_id(rider.board));
+        require(board != boards.end() && board->second == rider.board, "Board not in the network roster");
         game.require(rider.player);
         game.require(rider.board);
     }
@@ -181,7 +207,7 @@ struct NetworkSession::Data {
         if (std::holds_alternative<LoadRace>(*message)) {
             require(lobby.seats.size() >= 2 && std::ranges::all_of(lobby.seats, &LobbySeat::ready),
                     "Race started without ready players");
-            loading = true;
+            phase = SessionPhase::loading;
             return;
         }
         auto state = std::get_if<LobbyState>(&*message);
@@ -283,16 +309,16 @@ const LobbyState& NetworkSession::lobby() const { return data_->lobby; }
 
 bool NetworkSession::poll_lobby() {
     auto& data = *data_;
-    if (!data.loading) {
+    if (data.phase == SessionPhase::lobby) {
         if (data.server) data.guest_lobby();
         else data.host_lobby();
     }
-    return data.loading;
+    return data.phase != SessionPhase::lobby;
 }
 
 void NetworkSession::ready(bool value) {
     auto& data = *data_;
-    require(!data.loading && !data.lobby.seats.empty(), "No open lobby seat");
+    require(data.phase == SessionPhase::lobby && !data.lobby.seats.empty(), "No open lobby seat");
     if (data.server) data.server->send(encode_message(SetReady{value}));
     else {
         data.lobby.seats.front().ready = value;
@@ -311,13 +337,15 @@ void NetworkSession::start() {
     data.listener.reset();
     std::erase_if(data.peers, [](const Peer& peer) { return !peer.seat; });
     data.broadcast(LoadRace{});
-    data.loading = true;
+    data.phase = SessionPhase::loading;
 }
 
 void NetworkSession::loaded(std::uint32_t checksum) {
     auto& data = *data_;
+    require(data.phase == SessionPhase::loading || data.phase == SessionPhase::confirmed,
+            "No new starting grid to load");
     data.tick = data.submitted = 0;
-    data.started = data.expect_check = data.close_sent = false;
+    data.expect_check = false;
     data.progress = Clock::now();
     data.checksum = checksum;
     for (auto& peer : data.peers) {
@@ -325,11 +353,14 @@ void NetworkSession::loaded(std::uint32_t checksum) {
         peer.loaded = peer.done = false;
     }
     if (data.server) data.server->send(encode_message(RaceLoaded{checksum}));
+    data.phase = SessionPhase::waiting;
 }
 
 bool NetworkSession::racing() {
     auto& data = *data_;
-    if (data.started) return true;
+    // The host is a participant too. Do not consume anyone else's load
+    // acknowledgement until the local grid (including its checksum) exists.
+    if (data.phase != SessionPhase::waiting) return data.phase == SessionPhase::racing;
     if (data.server) {
         auto message = data.receive_server(120s);
         if (!message) return false;
@@ -357,12 +388,13 @@ bool NetworkSession::racing() {
         data.broadcast(RaceStart{});
         for (auto& peer : data.peers) peer.last_message = Clock::now();
     }
-    data.started = true;
+    data.phase = SessionPhase::racing;
     return true;
 }
 
 bool NetworkSession::can_submit() const {
-    return data_->started && data_->submitted < std::min(lobby().rules.ticks, data_->tick + window);
+    return data_->phase == SessionPhase::racing &&
+           data_->submitted < std::min(lobby().rules.ticks, data_->tick + window);
 }
 unsigned NetworkSession::next_input() const { return data_->submitted; }
 void NetworkSession::submit(RiderInput input) {
@@ -375,6 +407,7 @@ void NetworkSession::submit(RiderInput input) {
 
 std::optional<FieldTick> NetworkSession::advance() {
     auto& data = *data_;
+    if (data.phase != SessionPhase::racing) return {};
     auto frame = data.server ? data.guest_tick() : data.host_tick();
     if (frame) ++data.tick;
     return frame;
@@ -382,6 +415,7 @@ std::optional<FieldTick> NetworkSession::advance() {
 
 void NetworkSession::check(std::uint32_t checksum) {
     auto& data = *data_;
+    require(data.phase == SessionPhase::racing, "No active race to check");
     data.checksum = checksum;
     if (data.server) data.expect_check = true;
     else data.broadcast(StateCheck{data.tick, checksum});
@@ -389,24 +423,29 @@ void NetworkSession::check(std::uint32_t checksum) {
 
 void NetworkSession::finish(std::uint32_t checksum) {
     auto& data = *data_;
+    require(data.phase == SessionPhase::racing, "No active race to finish");
     data.checksum = checksum;
     if (data.server) data.server->send(encode_message(RaceDone{data.tick, checksum}));
+    data.phase = SessionPhase::finishing;
 }
 
 bool NetworkSession::confirmed() {
     auto& data = *data_;
+    if (data.phase != SessionPhase::finishing && data.phase != SessionPhase::flushing)
+        return data.phase == SessionPhase::confirmed;
     if (data.server) {
         auto message = data.receive_server(25s);
         if (!message) return false;
         const auto result = std::get_if<RaceDone>(&*message);
         require(result && result->tick == data.tick && result->checksum == data.checksum, "Network result mismatch");
+        data.phase = SessionPhase::confirmed;
         return true;
     }
-    if (!data.close_sent) {
+    if (data.phase == SessionPhase::finishing) {
         for (auto& peer : data.peers) data.collect(peer, true);
         for (const auto& peer : data.peers) if (peer.link && !peer.done) return false;
         data.broadcast(RaceDone{data.tick, data.checksum});
-        data.close_sent = true;
+        data.phase = SessionPhase::flushing;
         data.progress = Clock::now();
     }
     for (auto& peer : data.peers) if (peer.link) {
@@ -418,6 +457,7 @@ bool NetworkSession::confirmed() {
             peer.link.reset();
         }
     }
+    data.phase = SessionPhase::confirmed;
     return true;
 }
 

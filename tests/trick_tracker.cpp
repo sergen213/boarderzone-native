@@ -89,6 +89,41 @@ void grab_tie() {
           "first longest grab, stance sampled on contact and technical takeoff sample");
 }
 
+void retained_grab() {
+    TrickTracker tracker;
+    TrickJudge judge;
+    tracker.takeoff(0, false, upright, 0, 1, {});
+    // Releasing and pressing Mute again keeps the first 85-tick hold.
+    // Indy ties it; neither the score nor the winning name needs a second flag.
+    for (int i = 0; i < 170; ++i) {
+        const int gesture = i == 0 || i == 40 ? 1 : i == 85 ? 8 : 0;
+        tracker.begin_tick(judge, gesture, false);
+        tracker.air(0, upright, false, {});
+    }
+    tracker.landing(1);
+    check(tracker.hits().back().grab_ratio == 170.f / 171 &&
+          tracker.caption() == "Mute " && tracker.speech().size() == 1 &&
+          tracker.speech().front().rule == "END_technical",
+          "same-key hold must count toward both technical merit and the winning caption");
+
+    tracker.clear();
+    check(tracker.hits().empty() && tracker.caption() == "Mute ",
+          "discarding hit history must not publish an empty HUD line");
+    tracker.takeoff(0, false, upright, 0, 1, {});
+    check(tracker.caption().empty(), "accepted takeoff must clear the previous landing");
+    tracker.fall();
+    ticks(tracker, 50);
+    tracker.landing(1);
+    tracker.takeoff(1, false, upright, 0, 1, {});
+    check(tracker.hits().size() == 1 && tracker.caption() == "FALL!",
+          "rejected contact and takeoff must not replace the airborne fall");
+    ticks(tracker, 1);
+    tracker.landing(1);
+    check(tracker.hits().back().landing == 1 && tracker.hits().back().grab_ratio == 0 &&
+          tracker.caption() == "FALL!" && tracker.speech().size() == 2,
+          "failed landing grades the new hit without inheriting a grab or announcing success");
+}
+
 void lifecycle() {
     TrickTracker tracker;
     tracker.fall();
@@ -286,6 +321,7 @@ int main() try {
     announcements();
     silent_finish();
     grab_tie();
+    retained_grab();
     rotations();
     spin_boundaries();
     ramp_score();

@@ -1,5 +1,6 @@
 #include "installation.hpp"
 #include "trick_judge.hpp"
+#include "trick_tracker.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -92,6 +93,37 @@ void pipe_grade_edges() {
     expect(judge_tricks(judge, boundary), {0, 1, 0, 1}, "Signed spin test, unsigned grade");
 }
 
+void landing_penalties() {
+    constexpr RideBasis upright{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (bool pipe : {false, true}) {
+        TrickJudge judge;
+        judge.halfpipe = pipe;
+        judge.max_height = 10;
+        judge.min_rot_hits = 0;
+        judge.non_rotation = judge.bigair = {.p180 = 0, .alley_oop = 0, .landing = 4};
+
+        auto score = [&](int side, int after_landing) {
+            TrickTracker tracker;
+            tracker.begin_tick(judge, 0, false);
+            tracker.takeoff(side, false, upright, 0, 1, {});
+            for (int i = 0; i < 50; ++i) tracker.air(8, upright, false, {});
+            tracker.landing(1); // 50 accumulated float ticks are still below half a second.
+            tracker.air(8, upright, false, {});
+            tracker.landing(.5f);
+            for (int i = 0; i < after_landing; ++i) tracker.air(0, upright, false, {});
+            tracker.fall();
+            tracker.fall();
+            return judge_tricks(judge, tracker.hits());
+        };
+        // The two-second window follows the takeoff side, even on a ramp.
+        const int side = pipe ? 1 : 0;
+        const int last = pipe ? 200 : 499;
+        expect(score(side, last), {2, pipe ? .5f : 0, 0, .5f}, "Last penalized landing tick");
+        expect(score(side, last + 1), {8, pipe ? 2.f : 0, 0, 2}, "First clean landing tick");
+        if (!pipe) expect(score(1, 201), {8, 0, 0, 2}, "Wall landing uses the shorter window on a ramp");
+    }
+}
+
 void pipe_settings() {
     auto pattern = (fs::temp_directory_path() / "boarder-judge.XXXXXX").string();
     if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create judge fixture");
@@ -143,7 +175,32 @@ void pipe_settings() {
     // The signed addition of the second minimum leaves a technical divisor of three.
     expect(judge_tricks(judge, fallen), {3, 0, 4, 4.f / 3}, "Full-width hit minima and pipe fall factor");
 
-    for (const auto* bad : {"Rotation { flip = +-8; };", "Misc { min_rot_hits = +2.5; };"}) {
+    std::ofstream(ramp / "judge.txt") << R"(
+        // Only a top-level comment is skipped.
+        Bigair { p180 = 1; _unknown42 = whatever; landing = 6; 3bad = 1; landing = 1; };
+        Bigair { flip = 2; // This ends extraction from this block.
+                 landing = 9; };
+        Bigair { offset = 1; };
+        Bigair_Amplitude { max_height = 0; height_offset = -1; };
+        Pipe_Amplitude { max_height = 4; };
+        Misc { bigair_fall_point_factor = .5; pipe_fall_point_factor = .125; fall_point_factor = 0; };
+    )";
+    const auto custom = read_trick_judge(game, "Data/Levels/Village/Ramp/resource_config.txt");
+    TrickHit landing[] = {{.flips = 1, .half_turns = 1, .height = 1, .landing = .5f, .fell = true}};
+    expect(judge_tricks(custom, landing), {0, 0, 0, 3.5f}, "End only the invalid judge segment, zero over zero");
+    landing[0].height = 2;
+    expect(judge_tricks(custom, landing), {5, 0, 0, 3.5f}, "Zero divisor saturates before Big Air discount");
+
+    std::ofstream(course / "judge.txt") << R"(
+        Pipe_Amplitude { max_height = -4; height_offset = -3; };
+        Misc { pipe_fall_point_factor = .5; bigair_fall_point_factor = .125; };
+    )";
+    const auto inverted = read_trick_judge(game, "Data/Levels/Village/Halfpipe/resource_config.txt");
+    const TrickHit low[] = {{.side = 1, .height = 1, .fell = true}};
+    expect(judge_tricks(inverted, low), {2.5f, 0, 0, 0}, "Negative wall divisor before Pipe discount");
+
+    for (const auto* bad : {"Rotation { flip = +-8; };", "Misc { min_rot_hits = +2.5; };",
+                            "Rotation { bad-name = 3; };", "Bigair { landing = invalid; };"}) {
         std::ofstream(course / "judge.txt") << bad;
         try { read_trick_judge(game, "Data/Levels/Village/Halfpipe/resource_config.txt"); }
         catch (const std::runtime_error&) { continue; }
@@ -219,6 +276,7 @@ int main(int argc, char** argv) {
         ramp();
         pipe();
         pipe_grade_edges();
+        landing_penalties();
         pipe_settings();
         for (int i = 1; i < argc; ++i) venues(Installation(argv[i]));
     } catch (const std::exception& error) {

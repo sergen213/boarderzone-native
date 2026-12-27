@@ -148,6 +148,8 @@ The opponent steering file `Data/Characters/ai_steering_tweak_config.txt` is opt
  B `421060`, `424a10` and `41f202–41f243` distinguish scoring from awards. This is static evidence for the original in-memory standings, not an automatic numbered save. The native profile stores each confirmed round as a new generation.
 
 Championship scoring matches riders by exact name. If two riders share a name, the first matching live standings row receives the heat awards. When the game copies the table back to the roster, the last matching row supplies the saved points. The live table and the saved roster can therefore differ.
+
+The ceremony predicts promotion for the first three places and relegation from tenth place on, subject to club limits. Actual relegation uses the bottom three. In a six-rider club, sixth can therefore move down even when the ceremony says the rider stays.
  
 Club ties keep the previous order. Starters are ranked first, then the other heats are merged and ranked again (B `41f275`, `42097f`, `43786e`, `438b83`). The native profile keeps this order across consecutive rounds. Changing series or finishing a club rebuilds the table. If a course is present but its opponent settings are missing, qualifying and exhibition use the original defaults and report the missing filename. Malformed settings are errors.
 

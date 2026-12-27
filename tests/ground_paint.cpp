@@ -76,25 +76,33 @@ void levels() {
     unsigned validated = 0;
     for (unsigned level = 0; level <= 3; ++level) {
         const unsigned width = 48 >> level, height = 80 >> level;
-        const GroundPaint paint(game, path, base, width, height, 5, warnings, validated);
+        const GroundPaint paint(game, path, base, width, height, 1u << level, 5, warnings, validated);
         validated = paint.base_materials();
         expect(validated == 3 && paint.used_materials() == (3u | (1u << (level + 1))),
                "Wrong base/display material union");
         for (unsigned z = 0; z <= height; ++z) {
             for (unsigned x = 0; x <= width; ++x) {
                 const auto blend = paint.sample(x, z);
-                const auto expected = weight(std::min(x, width - 1), std::min(z, height - 1));
+                constexpr unsigned edge_rows[]{2, 1, 0, 0}; // Last tiles of widths 48, 24, 12, 6.
+                unsigned row = std::min(z, height - 1);
+                if (x >= width - 1) row = row / 16 * 16 + (row & edge_rows[level]);
+                const auto expected = weight(std::min(x, width - 1), row);
                 expect(blend.first == level + 1 && blend.second == 0 && blend.first_weight == expected &&
-                       blend.second_weight == 255 - expected, "Wrong level, coordinate or clamped edge");
+                       blend.second_weight == 255 - expected, "Wrong level, coordinate or boundary fill");
             }
         }
     }
-    const GroundPaint fine(game, path, base, 96, 160, 5, warnings);
-    expect(fine.sample(3, 5).first_weight == weight(1, 2) && fine.sample(96, 160).first_weight == weight(47, 79),
-           "Finer vertices did not repeat the base samples");
-    const GroundPaint mixed(game, path, base, 24, 20, 5, warnings);
-    expect(mixed.sample(1, 3).first_weight == weight(2, 12) && mixed.used_materials() == 3,
-           "Unequal strides selected a filtered map");
+    const GroundPaint fine(game, path, base, 96, 160, 1, 5, warnings);
+    expect(fine.sample(3, 5).first_weight == weight(1, 2) && fine.sample(94, 160).first_weight == weight(47, 79) &&
+           fine.sample(95, 160).first_weight == weight(47, 66) && fine.sample(96, 160).first_weight == weight(47, 66),
+           "Base boundary fill did not begin at the final repetition");
+    const GroundPaint repeated(game, path, base, 48, 80, 2, 5, warnings);
+    expect(repeated.sample(45, 7).first == 2 && repeated.sample(45, 7).first_weight == weight(22, 3) &&
+           repeated.sample(46, 79).first_weight == weight(23, 39) && repeated.sample(47, 79).first_weight == weight(23, 33),
+           "World step must select a filtered map even when mesh and base have equal dimensions");
+    const GroundPaint mixed(game, path, base, 24, 20, 2, 5, warnings);
+    expect(mixed.sample(1, 3).first_weight == weight(1, 6) && mixed.used_materials() == 7,
+           "Row density changed the horizontal paint level");
     expect(warnings.empty() && base.sample(47, 79).first == 1, "Display selection disturbed the base map");
 }
 
@@ -107,7 +115,7 @@ void malformed() {
     std::set<std::string> warnings;
     const auto load = [&] {
         const MaterialMap base(file);
-        const GroundPaint paint(game, path, base, 8, 8, 3, warnings);
+        const GroundPaint paint(game, path, base, 8, 8, 2, 3, warnings);
     };
     write(level, word(2) + word(1) + word(0) + word(0));
     rejects(load, "dimensions");
@@ -132,7 +140,7 @@ void overlays() {
     const auto fallback = [&](const Installation& game) {
         std::set<std::string> warnings;
         const MaterialMap base(game.require(path));
-        const GroundPaint paint(game, path, base, 24, 40, 5, warnings);
+        const GroundPaint paint(game, path, base, 24, 40, 2, 5, warnings);
         expect(paint.used_materials() == 3 && paint.sample(1, 3).first_weight == weight(2, 6) &&
                paint.sample(24, 40).first_weight == weight(47, 79), "Lost the edited base paint");
         expect(warnings.size() == 1 && warnings.begin()->contains(key + "1"), "Missing paint fallback diagnostic");
@@ -151,11 +159,11 @@ void overlays() {
     const Installation game(root, {mod, project});
     const MaterialMap base(game.require(path));
     std::set<std::string> warnings;
-    const GroundPaint paint(game, path, base, 8, 8, 5, warnings);
+    const GroundPaint paint(game, path, base, 8, 8, 2, 5, warnings);
     expect(paint.sample(0, 0).first == 2 && paint.used_materials() == 6 && warnings.empty(),
            "Failed to use matching overlay level or included a zero-weight ID");
     write(level, solid(2, 0));
-    rejects([&] { GroundPaint invalid(game, path, base, 8, 8, 5, warnings); }, "weights");
+    rejects([&] { GroundPaint invalid(game, path, base, 8, 8, 2, 5, warnings); }, "weights");
 }
 } // namespace
 

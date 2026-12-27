@@ -1,5 +1,4 @@
 #include "ground_paint.hpp"
-#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -33,7 +32,7 @@ std::string_view owner(const fs::path& file, std::size_t key_length) {
     return path;
 }
 
-unsigned base_index(unsigned vertex, unsigned cells, unsigned samples) {
+unsigned sample_index(unsigned vertex, unsigned cells, unsigned samples) {
     if (vertex >= cells) return samples - 1;
     if (cells == samples) return vertex;
     return std::uint64_t(vertex) * samples / cells;
@@ -41,17 +40,19 @@ unsigned base_index(unsigned vertex, unsigned cells, unsigned samples) {
 } // namespace
 
 GroundPaint::GroundPaint(const Installation& game, const std::string& path, const MaterialMap& base,
-                         unsigned mesh_columns, unsigned mesh_rows, unsigned palette_size,
+                         unsigned mesh_columns, unsigned mesh_rows, float world_step, unsigned palette_size,
                          std::set<std::string>& warnings, unsigned validated_base_materials)
-    : base_(base), columns_(mesh_columns), rows_(mesh_rows), base_materials_(validated_base_materials) {
+    : base_(base), columns_(mesh_columns), rows_(mesh_rows), sample_columns_(base.columns()),
+      sample_rows_(base.rows()), base_materials_(validated_base_materials) {
     if (!columns_ || !rows_) throw std::runtime_error("Invalid ground mesh dimensions");
     if (!base_materials_) base_materials_ = checked_materials(base_, base_.columns(), base_.rows(), palette_size);
     used_ = base_materials_;
 
-    // G 100afdd0 dispatches exact strides 1, 2, 4, 8 to levels 0..3.
-    if (base_.columns() % columns_ || base_.rows() % rows_) return;
-    const unsigned stride = base_.columns() / columns_;
-    if (stride != base_.rows() / rows_ || (stride != 2 && stride != 4 && stride != 8)) return;
+    // G 100af2eb truncates the world step before 100afdd0 selects a level.
+    // Paint density affects how samples repeat, not which file is read.
+    if (!(world_step >= 2 && world_step < 9)) return;
+    const unsigned stride = static_cast<unsigned>(world_step);
+    if (stride != 2 && stride != 4 && stride != 8) return;
     auto key = resource_key(path);
     key += stride == 2 ? '1' : stride == 4 ? '2' : '3';
     const auto level = game.files().find(key);
@@ -67,15 +68,22 @@ GroundPaint::GroundPaint(const Installation& game, const std::string& path, cons
     // G 100c5620 rounds storage up to tiles but halves the logical sample
     // dimensions independently. Padding is neither drawn nor palette data.
     const auto padded = [](unsigned samples) { return (samples + 15) / 16 * 16; };
+    sample_columns_ = base_.columns() / stride;
+    sample_rows_ = base_.rows() / stride;
     const auto& map = filtered_.emplace(level->second);
-    if (map.columns() != padded(columns_) || map.rows() != padded(rows_))
+    if (map.columns() != padded(sample_columns_) || map.rows() != padded(sample_rows_))
         throw std::runtime_error("Ground paint level dimensions do not match base map: " + key);
-    used_ |= checked_materials(map, columns_, rows_, palette_size);
+    used_ |= checked_materials(map, sample_columns_, sample_rows_, palette_size);
 }
 
 MaterialBlend GroundPaint::sample(unsigned x, unsigned z) const {
-    // G 100c5790 fetches discrete samples and repeats the last one at the edge.
-    if (filtered_) return filtered_->sample(std::min(x, columns_ - 1), std::min(z, rows_ - 1));
-    return base_.sample(base_index(x, columns_, base_.columns()), base_index(z, rows_, base_.rows()));
+    const unsigned column = sample_index(x, columns_, sample_columns_);
+    unsigned row = sample_index(z, rows_, sample_rows_);
+    // G 100c5790 switches to the fill at the last repetition, not the
+    // start of the last sample. 100c56c0 ANDs the absolute column with
+    // (local row << 4) | 15, leaving the tile itself unchanged.
+    if (columns_ >= sample_columns_ && x >= columns_ - 1)
+        row &= ~15u | (column >> 4);
+    return (filtered_ ? *filtered_ : base_).sample(column, row);
 }
 } // namespace boarder

@@ -16,13 +16,16 @@ struct GroundPair {
         // Unused palette bytes are not necessarily valid material IDs.
         const unsigned base = current.first_weight ? current.first : current.second;
         if (current.first_weight && current.second_weight) return {base, current.second};
-        for (const auto& sample : {next, previous_next, previous}) {
-            if (!sample.first_weight || !sample.second_weight) continue;
-            if (sample.first == base) return {base, sample.second};
-            if (sample.second == base) return {base, sample.first};
-            return {base, sample.first_weight >= 128 ? sample.first : sample.second};
-        }
-        return {base, base};
+        const auto partner = [base](MaterialBlend sample) {
+            if (!sample.first_weight || !sample.second_weight) return base;
+            if (sample.first == base) return sample.second;
+            if (sample.second == base) return sample.first;
+            return sample.second_weight >= 128 ? sample.second : sample.first;
+        };
+        // G 100b1690..177c: a mixed right corner blocks the diagonal even
+        // if both IDs equal the base. In that case try the previous left.
+        const unsigned overlay = partner(next.first_weight && next.second_weight ? next : previous_next);
+        return {base, overlay == base ? partner(previous) : overlay};
     }
 
     // G 100b3020. If only the overlay occurs at the corner, don't invent

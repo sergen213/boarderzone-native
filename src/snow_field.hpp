@@ -1,6 +1,7 @@
 #pragma once
 
 #include "installation.hpp"
+#include "lamp_grid.hpp"
 #include <glm/glm.hpp>
 #include <span>
 
@@ -9,6 +10,28 @@ namespace boarder {
 // replaces it. Neither changes the course's authored count.
 unsigned snowfall_count(float authored, float detail, int percent);
 glm::vec3 flake_illumination(glm::vec3 light, glm::vec3 position, glm::vec3 color, float intensity, float radius);
+glm::vec3 clamp_snow_light(glm::vec3 color);
+
+// G 10048670/100486c0: store sky RGB before adding the selected lamps.
+// Keep the scene's lamp storage outside the particle simulation.
+template<class Contribution>
+class SnowLighting {
+public:
+    SnowLighting(const LampGrid& grid, glm::vec3 ambient, glm::vec3 sunlight, Contribution contribution)
+        : grid_(grid), sky_(sunlight + ambient), contribution_(contribution) {}
+
+    glm::vec3 sample(glm::vec3 position) const {
+        auto light = sky_;
+        for (const auto id : grid_.at(position.x, position.z))
+            light += contribution_(id, position);
+        return clamp_snow_light(light);
+    }
+
+private:
+    const LampGrid& grid_;
+    glm::vec3 sky_;
+    Contribution contribution_;
+};
 
 struct SnowParticle {
     glm::vec3 position;

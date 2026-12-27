@@ -117,11 +117,12 @@ ClubEventResult finish_club_event(QWidget* parent, const Installation& game, Dis
         if (!report.contains("round")) return result;
 
         const auto& round = report.at("round");
+        const int previous_club = round.at("previous_club").get<int>();
+        const int standing = round.at("standing").get<int>();
         result.message = QString("Club %1  •  Finish: %2  •  Points: %3  •  Standing: %4")
-            .arg(round.at("previous_club").get<int>()).arg(round.at("place").get<int>())
-            .arg(round.at("points").get<int>()).arg(round.at("standing").get<int>());
+            .arg(previous_club).arg(round.at("place").get<int>())
+            .arg(round.at("points").get<int>()).arg(standing);
         const bool exhibition = discipline != Discipline::Downhill;
-        const bool big_air = discipline == Discipline::BigAir;
         ceremony = round.at("ceremony").get<bool>();
         if (exhibition) {
             if (report.contains("defaulted_file"))
@@ -134,11 +135,8 @@ ClubEventResult finish_club_event(QWidget* parent, const Installation& game, Dis
             }
             if (!ceremony) ExhibitionResults(parent, game, menu_strings(game), discipline, report).exec();
         }
-        if (ceremony) {
-            const auto& career = report.at("championship");
-            const auto& series = exhibition ? career.at("exhibitions").at(big_air ? "air" : "pipe") : career;
-            show_club_ceremony(parent, game, round, exhibition, series.at("club").get<int>());
-        }
+        if (ceremony)
+            show_club_ceremony(parent, game, round, exhibition, ceremony_club(previous_club, standing));
     } catch (const json::exception& error) {
         show_club_warning(parent, QString("Cannot read event report: %1").arg(QString::fromUtf8(error.what())));
     } catch (const std::exception& error) {

@@ -18,12 +18,40 @@ bool matches(std::string_view a, std::string_view b) {
 }
 
 const Settings& sequence(const Settings& morph, std::string_view name) {
+    // HMG 10018d70 requires settings first. The sequence table uses
+    // HTL 10009a00 byte equality, unlike HX mesh lookup.
     for (const auto& item : morph) {
-        if (matches(item.name, "sequence") && matches(text(block(item.children, "settings"), "name"), name))
-            return item.children;
+        if (item.name != "sequence") continue;
+        if (item.children.empty() || item.children.front().name != "settings")
+            throw std::runtime_error("Missing initial banner sequence settings");
+        const Setting* key = nullptr;
+        for (const auto& field : item.children.front().children)
+            if (field.name == "name") key = &field;
+        if (key && text(*key) == name) return item.children;
     }
     throw std::runtime_error("Missing banner sequence: " + std::string(name));
 }
+
+struct FrameKey {
+    const Setting* mesh_name = nullptr;
+    float weight = 1;
+
+    // HMG US 10019ae0 / EU 10019a90 starts every frame at unit weight.
+    // Object and general segments can recur, in either order.
+    FrameKey(const Settings& frame, std::string_view object) {
+        for (const auto& part : frame) {
+            if (part.name == object) {
+                for (const auto& field : part.children)
+                    if (field.name == "mesh_name") mesh_name = &field;
+            }
+            if (part.name == "general") {
+                for (const auto& field : part.children)
+                    if (field.name == "weight") weight = number(field);
+            }
+        }
+        if (!mesh_name) throw std::runtime_error("Missing banner frame mesh: " + std::string(object));
+    }
+};
 
 const surrender::Mesh& mesh(const surrender::Database& database, const std::string& name) {
     for (const auto& candidate : database.meshes)
@@ -116,10 +144,10 @@ void BannerSequence::build(const Morph& morph, const surrender::Database& defaul
     }
 
     // Bound expansion independently of HX size: many frames may refer to one mesh.
-    std::vector<const Settings*> keys;
+    std::vector<FrameKey> keys;
     for (const auto& item : morph.animation) {
-        if (!matches(item.name, "frame")) continue;
-        keys.push_back(&item.children);
+        if (item.name != "frame") continue;
+        keys.emplace_back(item.children, morph.object);
         if (keys.size() > 256 || keys.size() * uv.size() > 2'000'000)
             throw std::runtime_error("Banner sequence too large: " + morph.object);
     }
@@ -129,7 +157,7 @@ void BannerSequence::build(const Morph& morph, const surrender::Database& defaul
     times_.resize(keys.size());
     double total = 0;
     for (std::size_t i = 1; i < keys.size(); ++i) {
-        const float weight = number(block(*keys[i-1], "general"), "weight");
+        const float weight = keys[i-1].weight;
         if (weight < 0) throw std::runtime_error("Negative banner weight: " + morph.object);
         times_[i] = times_[i-1] + weight;
         total += weight;
@@ -168,9 +196,8 @@ void BannerSequence::build(const Morph& morph, const surrender::Database& defaul
     center = bounds.center();
     radius = scenery_radius(points_, center);
     points_.clear();
-    for (const auto* key : keys) {
-        const auto frame_name = text(block(*key, morph.object), "mesh_name");
-        const auto& frame = mesh(frames, frame_name);
+    for (const auto& key : keys) {
+        const auto& frame = mesh(frames, text(*key.mesh_name));
         if (&frame == &base) append(frame, indices);
         else append(frame, render_indices(frame));
     }

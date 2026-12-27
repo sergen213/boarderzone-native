@@ -17,6 +17,8 @@ struct TrickRow {
     std::string rider, light, date;
     // Native judge order: amplitude, non-rotation, rotation, technical.
     std::array<float, 4> components{};
+    enum class SumOrder { result, saved };
+    SumOrder sum_order = SumOrder::result;
     float total() const;
 };
 

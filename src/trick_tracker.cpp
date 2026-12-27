@@ -39,7 +39,6 @@ int half_turns(float angle, bool odd, bool reversed) {
 void TrickTracker::clear() {
     hits_.clear();
     speech_.clear();
-    caption_.clear();
 }
 
 void TrickTracker::begin_tick(const TrickJudge& judge, int gesture, bool goofy) {
@@ -85,17 +84,17 @@ void TrickTracker::air(float clearance, const RideBasis& rotation, bool grabbing
     auto& hit = hits_.back();
     ++hit.samples;
     hit.height = std::max(hit.height, clearance);
-    // G 100aa71a only replaces the cached grab name with a nonempty name.
-    if (grabbing || flight_.grab_samples) ++flight_.grab_samples;
-    // G 100aa69e, 100abd85: an empty name keeps the previous segment
-    // running. Repeated names after a change are not pooled. First wins ties.
+    // G 100aa69e: only a different nonempty name starts a new segment.
     if (gesture_ && gesture_ != flight_.gesture) {
         flight_.gesture = gesture_;
         flight_.held = 0;
     }
+    // G 100aa761: score the same retained name used for the caption.
+    // Physics-only callers can report a grab without identifying the gesture.
+    if (flight_.gesture || grabbing || flight_.grab_samples) ++flight_.grab_samples;
     if (flight_.gesture && ++flight_.held > flight_.longest) {
         flight_.longest = flight_.held;
-        flight_.description.gesture = flight_.gesture;
+        flight_.description.gesture = flight_.gesture; // G 100abdab: first wins ties.
     }
     const bool inverted = head_down(rotation);
     if (inverted && !flight_.head_down) ++flight_.inversions;

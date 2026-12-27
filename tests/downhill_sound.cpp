@@ -574,6 +574,82 @@ void installed_field(const Installation& game) {
     check(run(false) == audible, "Rider sound selection changed lockstep state");
 }
 
+void sample_priorities() {
+    Fixture files;
+    files.wind();
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 2;\nstream_channel_num = 8;\n";
+    files.au("left.au", 44100, 0x90, 0xff);
+    files.au("right.au", 44100, 0xff, 0x90);
+    files.au("short.au", 1764, 0x10, 0xff);
+    files.au("Data/snd/beep.au", 44100, 0x90);
+    const Installation game(files.root);
+    Monitor monitor;
+    static std::uint64_t now;
+    now = 0;
+    DownhillSound sound(game, [] { return now; });
+    monitor.attach(sound);
+    now = 2000;
+    check(sound.collision({"left.au", 1, 1, 1}) && sound.collision({"right.au", 1, 1, 2}),
+          "Two free sample channels did not accept two impacts");
+    check(sound.collision({"short.au", 0.5f, 0, 3}), "Equal-priority replacement was refused");
+    monitor.capture(sound, 110);
+    monitor.expect(15, -0.5f, 1, "Equal priorities did not steal the first channel");
+    monitor.expect(100, 0, 1, "Zero stationary rate did not select the AU rate");
+    check(sound.rider_voice({"left.au", 0.25f}), "Finished channel was not reusable");
+    RideAudioUpdate event{};
+    event.riding = {"left.au", 0.5f, 1, true};
+    sound.update(event);
+    monitor.capture(sound, 30);
+    monitor.expect(15, 0.5f, 1, "Loop did not steal the earliest low-priority voice");
+    // Wind displaces the remaining impact, never the board. The second
+    // wind request can replace the first before either stream is bound.
+    sound.update_wind({}, 0);
+    check(!sound.rider_voice({"right.au"}), "Speech displaced a wind or board loop");
+    event.riding.start = false;
+    event.canting = {"right.au", 0.25f, 1, true};
+    sound.update(event);
+    sound.update_wind({}, 4);
+    monitor.capture(sound, 30);
+    monitor.expect(15, 0.5f, 0.25f, "Second board loop did not displace wind");
+    LiveFrame frame;
+    frame.tick = 1;
+    auto gate = [&] { return sound.update_race(frame, std::array{0}, {}); };
+    check(!gate() && !sound.collision({"left.au", 1, 1, 4}), "Protected loops admitted a priority-zero shot");
+    sound.stop_board();
+    check(!gate() && !sound.collision({"left.au", 1, 1, 4}), "Refused sample did not consume the trigger timer");
+    now += 2000;
+    check(gate() && sound.collision({"left.au", 1, 1, 4}), "Refused samples did not rearm after two seconds");
+}
+
+void single_sample_channel() {
+    Fixture files;
+    fs::create_directories(files.root / "Data");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 1;\n";
+    files.au("left.au", 44100, 0x90, 0xff);
+    files.au("right.au", 44100, 0xff, 0x90);
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game);
+    monitor.attach(sound);
+    RideAudioUpdate event{};
+    event.edge = RideAudioEdge::landing;
+    event.impact = {"left.au", 1, 1, true};
+    event.full_stop = {"right.au", 1, 1, true};
+    check(sound.update(event) == 1, "Stolen simultaneous shot counted as a start");
+    monitor.capture(sound, 30);
+    monitor.expect(15, 0, 1, "Same-dispatch replacement kept a stolen shot");
+    event = {};
+    event.riding = {"left.au", 1, 1, true};
+    event.canting = {"right.au", 0.5f, 1, true};
+    sound.update(event);
+    event.riding = {};
+    event.canting.start = false;
+    sound.update(event);
+    check(!sound.rider_voice({"left.au"}), "Stopping the old owner cleared the replacement channel");
+    monitor.capture(sound, 30);
+    monitor.expect(15, 0, 0.5f, "Later loop did not win the equal-priority channel");
+}
+
 void category_gains() {
     Fixture files;
     files.wind();
@@ -759,6 +835,8 @@ int main(int argc, char** argv) {
         placement_selection();
         unavailable_material_cues();
         independent_riders();
+        sample_priorities();
+        single_sample_channel();
         category_gains();
         race_playback();
         wind_playback();

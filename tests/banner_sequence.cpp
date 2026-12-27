@@ -35,9 +35,9 @@ void banners() {
     )");
     auto morph = parse_settings("morph", R"(
         settings { cloth { mesh { default_mesh_name = "base"; scale = {9,9,9}; }; }; };
-        sequence { settings { name = "unused"; }; };
+        sequence { settings { name = "Wave"; }; };
         sequence {
-            settings { name = "Wave"; };
+            settings { name = "wave"; };
             frame { cloth { mesh_name = "a"; }; general { weight = 1; }; };
             frame { cloth { mesh_name = "b"; }; general { weight = 3; }; };
             frame { cloth { mesh_name = "c"; }; general { weight = 100; }; };
@@ -82,6 +82,38 @@ void banners() {
     const BannerSequence instant(spec, cut, defaults, frames);
     instant.sample(0, p, n);
     expect(p[0].x == 2, "An instantaneous first key must select the following frame");
+
+    const auto ordered = parse_settings("ordered", R"(
+        settings { cloth { mesh { default_mesh_name = "base"; }; }; };
+        sequence {
+            settings { name = "other"; name = "wave"; };
+            Frame { cloth { mesh_name = "missing"; }; };
+            frame { cloth { mesh_name = "a"; }; };
+            frame {
+                general { weight = 9; };
+                cloth { mesh_name = "unused"; };
+                general { weight = 2; weight = 3; Weight = 12; };
+                Cloth { mesh_name = "wrong"; };
+                cloth { mesh_name = "b"; };
+            };
+            frame { cloth { mesh_name = "c"; }; };
+        };
+    )");
+    const BannerSequence weighted(spec, ordered, defaults, frames);
+    weighted.sample(.125f, p, n);
+    expect(p[0].x == 1, "Missing weight must start a unit interval");
+    weighted.sample(.625f, p, n);
+    expect(p[0].x == 6, "Repeated segment assignments lost file order or exact spelling");
+
+    const auto misplaced = parse_settings("misplaced", R"(
+        settings { cloth { mesh { default_mesh_name = "base"; }; }; };
+        sequence {
+            frame { cloth { mesh_name = "a"; }; general { weight = 1; }; };
+            settings { name = "wave"; };
+            frame { cloth { mesh_name = "b"; }; };
+        };
+    )");
+    rejects([&] { BannerSequence invalid(spec, misplaced, defaults, frames); });
 
     frames.meshes[1].positions[3][2] = 32;
     BannerSequence(spec, morph, defaults, frames).sample(0, p, n);

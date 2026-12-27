@@ -106,6 +106,45 @@ void ceremony() {
             "Promotion must rebuild the new club in roster order, including riders from both former clubs");
 }
 
+void ceremony_predictions() {
+    for (auto discipline : {Discipline::Downhill, Discipline::BigAir, Discipline::Halfpipe}) {
+        const auto column = std::size_t(discipline);
+        auto career = field(2, 5);
+        career.completed = {2, 0, 2, 2};
+        career.human.standings[column].club = 2;
+        for (auto& rival : career.opponents) rival.standings[column].club = 2;
+        StandingOrder standings;
+        std::uint32_t seed = 1;
+        const auto last = award_race(career, race_grid(career, discipline), seed, standings, discipline);
+        require(last.ceremony && last.standing == 6 && ceremony_club(last.previous_club, last.standing) == 2 &&
+                career.human.standings[column].club == 1,
+                "Sixth of six hears stay even though the short club relegates the rider");
+
+        // The fourth-place rival was relegated too and now starts first.
+        // The last finisher shares the winner's name and inherits that rank.
+        career.human.name = career.opponents[3].name;
+        career.completed = {2, 0, 2, 2};
+        const auto tied = award_race(career, race_grid(career, discipline), seed, standings, discipline);
+        require(tied.standing == 1 && tied.place > 1 && ceremony_club(tied.previous_club, tied.standing) == 2 &&
+                career.human.standings[column].club == 2,
+                "The ceremony uses first matching name in the completed club, not finish place");
+    }
+
+    auto large = field(2, 12);
+    large.completed[0] = 2;
+    large.human.standings[0].points = 11;
+    for (int i = 0; i < 9; ++i) large.opponents[i].standings[0].points = 20;
+    StandingOrder standings;
+    std::uint32_t seed = 1;
+    const auto tenth = award_race(large, race_grid(large), seed, standings);
+    require(tenth.standing == 10 && ceremony_club(tenth.previous_club, tenth.standing) == 1 &&
+            large.human.standings[0].club == 2,
+            "Tenth of thirteen hears drop even though three riders are below");
+    require(ceremony_club(2, 9) == 2 && ceremony_club(2, 4) == 2 && ceremony_club(2, 3) == 3 &&
+            ceremony_club(3, 1) == 3 && ceremony_club(1, 12) == 1,
+            "Ceremony boundaries respect both the podium and club limits");
+}
+
 void independent_series() {
     auto career = field(1, 7);
     career.completed = {2, 7, 2, 1};
@@ -264,6 +303,7 @@ int main() try {
     repeated_names();
     combined_award_overflow();
     ceremony();
+    ceremony_predictions();
     independent_series();
     podium_tie();
     consecutive_ties();

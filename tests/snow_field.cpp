@@ -1,5 +1,8 @@
 #include "snow_field.hpp"
 
+#include <array>
+#include <bit>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -26,6 +29,31 @@ void detail() {
     require(flake_illumination(vec3(0), vec3(0), color, 1, 10) == vec3(1), "Source coincidence must saturate");
     require(flake_illumination(vec3(0), vec3(0), color, .0005f, 10) == color * .5f,
             "Coincident weak lamp ignored the squared-distance floor");
+}
+
+void lighting() {
+    const float nan = std::bit_cast<float>(0x7fc00000u);
+    const auto channels = flake_illumination({1, 0, 0}, vec3(0), {nan, -nan, -0.f}, 1, 1);
+    require(channels == vec3(1, 0, 0) && !std::signbit(channels.b), "Lamp did not saturate by channel sign");
+    require(flake_illumination({nan, 0, 0}, vec3(0), vec3(1), .0005f, 1) == vec3(.5f),
+            "Unordered lamp distance did not use the attenuation floor");
+
+    const std::array<LampGrid::Lamp, 3> lamps{{{6, -14, 2}, {6, -14, 2}, {6, -14, 2}}};
+    const LampGrid grid(lamps);
+    const std::array colors{vec3(2, .25f, -1), vec3(0, 0x1p-25f, .25f), vec3(0, 0x1p-25f, .25f)};
+    const auto contribution = [&](unsigned id, vec3 position) {
+        const auto& lamp = lamps[id];
+        return flake_illumination({lamp.x, 18, lamp.z}, position, colors[id], 1, lamp.range);
+    };
+    const SnowLighting light(grid, {-.5f, 0x1p-25f, -.125f}, {0, .5f, 0}, contribution);
+    // The two half-ULP green additions round away individually after the
+    // first lamp. Summing them first would change the final color.
+    require(light.sample({6, 17, -14}) == vec3(.5f, .75f, .375f),
+            "Snow lighting changed grid axes, lamp order or the per-light clamps");
+    require(light.sample({6, 21, -14}) == vec3(0, .5f, 0), "Lamp selection ignored vertical separation");
+    const SnowLighting sky(grid, {nan, -nan, -0.f}, {0, 0, -0.f}, contribution);
+    const auto outside = sky.sample({-14, 17, 6});
+    require(outside == vec3(1, 0, 0) && !std::signbit(outside.b), "Empty snow cell skipped final clamp");
 }
 
 void motion() {
@@ -102,6 +130,6 @@ void seek() {
 } // namespace
 
 int main() {
-    try { detail(); motion(); recenter(); seek(); }
+    try { detail(); lighting(); motion(); recenter(); seek(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

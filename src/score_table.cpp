@@ -56,6 +56,7 @@ void parse_table(const fs::path& file, auto consume) {
             for (auto& time : row.times) number(time);
         } else {
             for (auto i : judge_order) number(row.components[i]);
+            row.sum_order = TrickRow::SumOrder::saved;
             if (!std::isfinite(row.total())) throw std::runtime_error("Invalid score total");
         }
         delimiter(',');
@@ -135,8 +136,11 @@ std::string encode_table(std::span<const Row> rows) {
 } // namespace
 
 float TrickRow::total() const {
+    // US 43e50c / EU 43e4fc add live grades in file order. The loaders
+    // (43d640 / 43d630) start at the last column and work backwards.
+    constexpr std::array saved_order{3, 1, 2, 0};
     long double sum = 0;
-    for (auto i : judge_order) sum += components[i];
+    for (auto i : sum_order == SumOrder::saved ? saved_order : judge_order) sum += components[i];
     return static_cast<float>(sum);
 }
 

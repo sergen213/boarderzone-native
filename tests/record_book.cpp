@@ -69,7 +69,8 @@ void tables() {
     std::vector<TrickRow> scores{{"Low", "Night", "2001/0/1", {1, 0, 0, 2}},
                                  {"High", "Day", "2001/0/2", {4, 0, 0, 6}},
                                  {"Tied", "Day", "2001/0/3", {7, 0, 0, 3}}};
-    scores.resize(101, {"Middle", "Day", "2001/0/4", {2, 0, 0, 3}});
+    scores.resize(100, {"Middle", "Day", "2001/0/4", {2, 0, 0, 3}});
+    scores.push_back({"High", "Night", "2001/0/5", {3.f, -1e37f, 4.f, 1e37f}});
     write_new(store / "alpine_ramp_easy_high_scores.txt", encode_scores(scores));
     const Installation game(installed);
     RecordBook book(game, downhill, records);
@@ -85,6 +86,8 @@ void tables() {
     require(ranked.size() == 101 && ranked[0].at("rider") == "High" && ranked[0].at("total") == 10 &&
             ranked[1].at("rider") == "Tied" && ranked.back().at("rider") == "Low",
             "Trick totals must sort stably without the time table's 100-row cap");
+    require(ranked[2].at("rider") == "High" && ranked[2].at("light") == "Night" && ranked[2].at("total") == 7,
+            "Reloaded scores must rank every namesake using the saved column order");
     require(!fs::exists(records), "Reading records wrote to disk");
 
     const auto races = scratch.root / "races";

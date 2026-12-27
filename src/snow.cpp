@@ -38,14 +38,14 @@ void prepare_quads(std::vector<render::Vertex>& vertices, std::vector<std::uint3
 }
 
 namespace {
-// G 100486c0 shades flakes at draw time and dust only at birth.
-glm::vec3 snow_light(const CourseScene& scene, glm::vec3 position, glm::vec3 lighting) {
-    for (const auto id : scene.lamp_grid.at(position.x, position.z)) {
+// G 10048670 shades visible flakes, new powder and both ribbon endpoints.
+auto snow_lighting(const CourseScene& scene) {
+    const auto contribution = [&scene](unsigned id, glm::vec3 position) {
         const auto& lamp = scene.lamps[id];
-        lighting += flake_illumination(lamp.light.position, position, lamp.light.color,
-                                       lamp.intensity, lamp.light.range);
-    }
-    return glm::clamp(lighting, 0.f, 1.f);
+        return flake_illumination(lamp.light.position, position, lamp.light.color,
+                                  lamp.intensity, lamp.light.range);
+    };
+    return SnowLighting(scene.lamp_grid, scene.lighting.ambient, scene.lighting.sun.color, contribution);
 }
 } // namespace
 
@@ -89,7 +89,7 @@ void Snowfall::draw(render::IRenderer& renderer, const CourseScene& scene, Scene
     else field_->paint(camera.cameraPosition, -axes[2], time.ticks);
     const SnowClipPlanes clip(camera.projection, camera.view);
     const auto sunlight = particle_color(camera.sun.color, 1);
-    const auto ambient_and_sun = camera.ambient + camera.sun.color;
+    const auto lighting = snow_lighting(scene);
     const auto right = axes[0] * size_;
     const auto down = -axes[1] * size_;
     visible_ = 0;
@@ -98,7 +98,7 @@ void Snowfall::draw(render::IRenderer& renderer, const CourseScene& scene, Scene
         if (absolute && position.y >= flake.ground) continue;
         // G 100429e0 clips the point before lighting it and expanding the quad.
         if (!clip.visible(position)) continue;
-        const auto color = illuminated_ ? particle_color(snow_light(scene, position, ambient_and_sun), 1) : sunlight;
+        const auto color = illuminated_ ? particle_color(lighting.sample(position), 1) : sunlight;
         auto* quad = vertices_.data() + visible_ * 4;
         quad[0].position = position;
         quad[1].position = position + right;
@@ -214,8 +214,7 @@ void BoardEffects::refresh(Sample sample, const HeightField& grid, const SnowCov
         pool_->step();
         return;
     }
-    const auto& light = scene_->lighting;
-    const auto color = trail_->tint(snow_light(*scene_, birth->position, light.ambient + light.sun.color));
+    const auto color = trail_->tint(snow_lighting(*scene_).sample(birth->position));
     birth->velocity.x += crosswind_;
     pool_->step(&*birth, color);
 }
@@ -314,9 +313,9 @@ unsigned BoardEffects::draw_dust(render::IRenderer& renderer) {
 
 unsigned BoardEffects::draw_stream(render::IRenderer& renderer, const SnowStream& stream) {
     const auto& config = stream.config();
-    const auto sky = scene_->lighting.ambient + scene_->lighting.sun.color;
-    const auto tint = [&](glm::vec3 position) {
-        return config.light_weight * snow_light(*scene_, position, sky) + (1 - config.light_weight) * config.color;
+    const auto lighting = snow_lighting(*scene_);
+     const auto tint = [&](glm::vec3 position) {
+        return config.light_weight * lighting.sample(position) + (1 - config.light_weight) * config.color;
     };
     // G 1011a030: ping-pong each axis independently, not a sprite atlas.
     const auto mirror = [](unsigned phase, unsigned length) {

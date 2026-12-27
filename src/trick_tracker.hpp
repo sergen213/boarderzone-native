@@ -8,8 +8,8 @@
 namespace boarder {
 class TrickTracker {
 public:
-    // G 100aa220 clears the list, not the takeoff lock. Construct a new
-    // tracker for a new rider. A live jump is already visible to the judge.
+    // G 100aa220 clears hit history, not the takeoff lock or published HUD
+    // line. Construct a new tracker for a new rider.
     void clear();
     std::span<const TrickHit> hits() const { return hits_; }
     std::string_view caption() const { return caption_; }
@@ -22,7 +22,8 @@ public:
 
     void takeoff(int side, bool reversed, const RideBasis& rotation, float flip,
                  float forward_speed, glm::vec3 reference);
-    // Once per physics tick, including contact. After landing this ages the hit.
+    // Once per physics tick, including contact. A named gesture counts as
+    // a grab even without the physics flag. After landing this ages the hit.
     void air(float clearance, const RideBasis& rotation, bool grabbing, glm::vec3 angular);
     void landing(float alignment);
     void fall();

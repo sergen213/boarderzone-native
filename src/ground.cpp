@@ -394,7 +394,7 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         for (unsigned level = 0; level < scene.ground_detail.levels; ++level) {
             const unsigned validated = paint.empty() ? 0 : paint.front().base_materials();
             used |= paint.emplace_back(source.game, path, *map, columns >> level, rows >> level,
-                                       materials.size(), scene.warnings, validated).used_materials();
+                                       step * (1u << level), materials.size(), scene.warnings, validated).used_materials();
         }
         for (unsigned id = 0; id < materials.size(); ++id)
             if (used & (1u << id)) bind_ground_texture(source, materials[id], scene.snow_bounce);

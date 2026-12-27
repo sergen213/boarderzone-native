@@ -60,6 +60,14 @@ void synthetic(const fs::path& root) {
         throw std::logic_error("Expected six significant digits");
     tricks[0].components[0] = std::numeric_limits<float>::infinity();
     reject([&] { encode_scores(tricks); });
+    // Cancellation exposes the two x87 accumulation orders. Only the
+    // components are stored; a reload recomputes the total in reverse.
+    const std::array live{TrickRow{"A", "Day", "", {1e37f, 3.f, -1e37f, 4.f}}};
+    std::ofstream(scores, std::ios::binary) << encode_scores(live);
+    const auto saved = read_scores(scores);
+    if (live.front().total() != 7.f || saved.size() != 1 || saved.front().components != live.front().components ||
+        saved.front().total() != 0.f || inspect_scores(scores).at("records").at(0).at("total") != 0.f)
+        throw std::logic_error("Live and reloaded grades used the same sum order");
     rows[0].rider = "A\"B";
     reject([&] { encode_times(rows); });
     rows[0].rider = "漢";

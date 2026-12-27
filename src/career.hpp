@@ -60,6 +60,8 @@ struct StandingOrder {
     bool operator==(const StandingOrder&) const = default;
 };
 std::vector<std::size_t> club_ranking(const Career& career, Discipline discipline, const StandingOrder& standings);
+// Club named by the ceremony for a one-based standing, not the saved transfer.
+int ceremony_club(int previous_club, int standing);
 struct RoundResult {
     int place = 0, points = 0, standing = 0, previous_club = 0;
     bool ceremony = false;

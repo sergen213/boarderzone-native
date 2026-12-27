@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 
@@ -26,12 +27,24 @@ unsigned snowfall_count(float authored, float detail, int percent) {
     return unsigned(std::min(count, double(limit)));
 }
 
+glm::vec3 clamp_snow_light(glm::vec3 color) {
+    // HTL 10005310 compares unsigned encodings, so -0 becomes +0 and a
+    // NaN saturates to the endpoint selected by its sign bit.
+    const auto clamp = [](float channel) {
+        const auto bits = std::bit_cast<std::uint32_t>(channel);
+        if (bits >= 0x80000000u) return 0.f;
+        return bits >= 0x3f800000u ? 1.f : channel;
+    };
+    return {clamp(color.r), clamp(color.g), clamp(color.b)};
+}
+
 glm::vec3 flake_illumination(glm::vec3 light, glm::vec3 position, glm::vec3 color, float intensity, float radius) {
     const double squared = squared_length(glm::dvec3(light) - glm::dvec3(position));
     if (squared > double(radius) * radius) return glm::vec3(0);
     // G 1000c7ca: store the scaled channels, not the inverse-square gain.
-    const double gain = intensity / std::max(squared, double(.001f));
-    return glm::clamp(glm::vec3(glm::dvec3(color) * gain), 0.f, 1.f);
+    // The x87 comparison selects the floor for unordered distances too.
+    const double gain = intensity / std::max(double(.001f), squared);
+    return clamp_snow_light(glm::vec3(glm::dvec3(color) * gain));
 }
 
 SnowField::SnowField(const HeightField& terrain, glm::vec3 size, float speed, unsigned count)

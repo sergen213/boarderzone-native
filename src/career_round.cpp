@@ -111,6 +111,14 @@ std::vector<std::size_t> club_ranking(const Career& career, Discipline disciplin
     return members;
 }
 
+int ceremony_club(int previous_club, int standing) {
+    // B 456965 / 45788f, E 456845 / 45776f: the message assumes twelve
+    // riders even when the transfer uses a shorter or longer club table.
+    if (standing <= 3 && previous_club < 3) return previous_club + 1;
+    if (standing >= 10 && previous_club > 1) return previous_club - 1;
+    return previous_club;
+}
+
 RoundResult award_race(Career& career, std::span<const std::size_t> finish_order, std::uint32_t& seed,
                        StandingOrder& standings, Discipline discipline) {
     const auto column = static_cast<std::size_t>(discipline);

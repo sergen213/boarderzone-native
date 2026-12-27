@@ -29,6 +29,8 @@ void rejected(auto work, std::string_view reason) {
     throw std::logic_error("Invalid session state accepted");
 }
 
+    guest.loaded(0);
+    require(!host.racing() && !host.can_submit(), "Default checksum released an unloaded host");
 void run() {
     Workspace scratch(fs::temp_directory_path() / "network-session");
     NetworkOptions settings;
@@ -41,26 +43,54 @@ void run() {
         write_new(scratch.root / key, "");
     }
     write_new(scratch.root / "boarderzone-edition.txt", "Boarder Zone\n");
+    write_new(scratch.root / "data/characters/player_types.txt",
+              "player {player_config_file=\"Data/Characters/AKIKO/plrcnf.txt\";};\n"
+              "player {player_config_file=\"data/characters/ghost_1/plrcnf.txt\";};\n"
+              "player {player_config_file=\"data/characters/keith/plrcnf.txt\";};\n"
+              "preview {player_config_file=\"data/characters/mike/plrcnf.txt\";};\n");
+    write_new(scratch.root / "data/boards/board_types.txt",
+              "board {board_config_file=\"Data/Boards/BOARD_2/boardcnf.txt\";};\n"
+              "board {board_config_file=\"data/boards/board_1/boardcnf.txt\";};\n"
+              "board {board_config_file=\"data/boards/board_3/alternate.txt\";};\n"
+              "board {board_config_file=\"data/boards/board_3/boardcnf.txt\";};\n");
+    for (const auto* key : {"data/characters/keith/plrcnf.txt", "data/characters/mike/plrcnf.txt",
+                            "data/boards/board_2/boardcnf.txt", "data/boards/board_3/alternate.txt",
+                            "data/boards/board_3/boardcnf.txt", "data/boards/board_4/boardcnf.txt"}) {
+        fs::create_directories((scratch.root / key).parent_path());
+        write_new(scratch.root / key, "");
+    }
     auto ghost = settings;
     ghost.rider.player = "data/characters/ghost_1/plrcnf.txt";
     fs::create_directories((scratch.root / ghost.rider.player).parent_path());
     write_new(scratch.root / ghost.rider.player, "");
     const Installation game(scratch.root);
     rejected([&] { NetworkSession invalid(game, ghost); }, "playable network rider");
+    auto unlisted = settings;
+    unlisted.rider.player = "data/characters/mike/plrcnf.txt";
+    rejected([&] { NetworkSession invalid(game, unlisted); }, "Character not in");
+    unlisted = settings;
+    for (const auto* board : {"data/boards/board_3/boardcnf.txt", "data/boards/board_4/boardcnf.txt"}) {
+        unlisted.rider.board = board;
+        rejected([&] { NetworkSession invalid(game, unlisted); }, "Board not in");
+    }
     NetworkSession host(game, settings);
     settings.host = false;
     settings.port = host.port();
     host.ready(true);
     rejected([&] { host.start(); }, "ready");
+    rejected([&] { host.loaded(123); }, "starting grid");
     {
         NetworkSession duplicate(game, settings);
         rejected([&] { until([&] { host.poll_lobby(); return duplicate.poll_lobby(); }); }, "name already in use");
     }
     settings.rider.name = "Guest";
+    settings.rider = {"Guest", "data/characters/keith/plrcnf.txt", "data/boards/board_2/boardcnf.txt", true};
     NetworkSession guest(game, settings);
     const auto pump = [&] { host.poll_lobby(); guest.poll_lobby(); };
     until([&] { pump(); return !guest.lobby().seats.empty(); });
-    require(guest.lobby().local_lane == 1 && guest.lobby().seats[0].rider.name == "Zoë", "Wrong remote roster");
+    require(guest.lobby().local_lane == 1 && guest.lobby().seats[0].rider.name == "Zoë" &&
+            host.lobby().seats[1].rider == settings.rider && guest.lobby().seats == host.lobby().seats,
+            "Character, board or stance changed between lobby seats");
     guest.ready(true);
     until([&] { pump(); return host.can_start() && guest.lobby().seats[1].ready; });
     guest.ready(false);
@@ -76,6 +106,7 @@ void run() {
     until([&] { return host.poll_lobby() && guest.poll_lobby() && other->poll_lobby(); });
     for (unsigned round = 0; round < 2; ++round) {
         host.loaded(123);
+        require(!host.racing(), "A previous round released the guest load barrier");
         guest.loaded(123);
         if (other) {
             require(!host.racing(), "Countdown advanced before final load");
@@ -101,6 +132,7 @@ void run() {
             other.reset();
         }
         host.submit({{.left = true}});
+        rejected([&] { host.loaded(123); }, "starting grid");
         require(!host.advance(), "Host predicted a missing guest input");
         guest.submit({{.trick = true, .jump = true}, true});
         std::optional<FieldTick> frame;
@@ -128,9 +160,12 @@ void run() {
             }
             guest.submit({{.right = true}}); // Already queued when everybody finishes early.
             host.finish(456);
+            require(!host.can_submit() && !host.confirmed(), "A local finish closed the whole round");
+            rejected([&] { host.loaded(123); }, "starting grid");
             guest.finish(456);
             until([&] { return host.confirmed(); });
             until([&] { return guest.confirmed(); });
+            require(host.confirmed() && guest.confirmed(), "Result confirmation was consumed twice");
         } else {
             host.check(123);
             guest.check(124);

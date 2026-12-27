@@ -20,6 +20,13 @@ void layers() {
     check(GroundPair::choose(snow, bank, snow, grass).overlay == 2, "right edge must win");
     check(GroundPair::choose(snow, snow, bank, grass).overlay == 4, "heavier previous right");
     check(GroundPair::choose(snow, rock, bank, snow).overlay == 2, "previous left");
+    constexpr MaterialBlend repeated_snow{1, 1, 128, 127};
+    check(GroundPair::choose(snow, repeated_snow, bank, grass).overlay == 2,
+          "duplicate right pair must skip the diagonal, then try previous left");
+    check(GroundPair::choose(snow, rock, bank, repeated_snow).overlay == 2,
+          "duplicate diagonal pair suppressed the previous left");
+    check(GroundPair::choose(snow, {3, 4, 128, 127}, bank, grass).overlay == 3,
+          "unrelated right pair must favor the first ID below 128 secondary weight");
     const auto solid = GroundPair::choose(snow, snow, snow, snow);
     check(ground_tint(0xff80fa01, solid.weights(snow)[0]) == 0xff80fa01, "solid color was dimmed");
     check(ground_tint(0xff80fa01, 255) == 0xff7ff900 && ground_tint(0xffffffff, 128) == 0xff7f7f7f,
