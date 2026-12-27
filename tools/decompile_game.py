@@ -257,14 +257,24 @@ def _section_at(sections, address, size):
     return None
 
 
-def _primary_class(data_sections, locator):
-    # Require a primary MSVC complete-object locator, its hierarchy and the
+def _class_name(data_sections, type_info):
+    for start, section in data_sections:
+        if start <= type_info and type_info + 8 < start + len(section):
+            # Do not guess the meaning of encoded templates or backreferences.
+            name = re.match(rb'\.\?A[VU]([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@\0', section[type_info + 8 - start:])
+            if name:
+                return '::'.join(reversed(name[1].decode('ascii').split('@')))
+    return None
+
+
+def _table_owner(data_sections, locator):
+    # Require an MSVC complete-object locator, its hierarchy and the
     # self descriptor to agree. A nearby type-name string alone is not enough.
     header = _section_at(data_sections, locator, 20)
     if header is None:
         return None
     signature, offset, displacement, type_info, hierarchy = struct.unpack('<5I', header)
-    if signature or offset or displacement:
+    if signature or displacement:
         return None
     tree = _section_at(data_sections, hierarchy, 16)
     if tree is None:
@@ -277,12 +287,40 @@ def _primary_class(data_sections, locator):
     descriptor = _section_at(data_sections, first_base, 20)
     if descriptor is None or struct.unpack('<5I', descriptor) != (type_info, count - 1, 0, 0xffffffff, 0):
         return None
-    for start, section in data_sections:
-        if start <= type_info and type_info + 8 < start + len(section):
-            # Do not guess the meaning of encoded templates or backreferences.
-            name = re.match(rb'\.\?A[VU]([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@\0', section[type_info + 8 - start:])
-            if name:
-                return '::'.join(reversed(name[1].decode('ascii').split('@')))
+    owner = _class_name(data_sections, type_info)
+    if not owner:
+        return None
+    if not offset:
+        return owner, None, 0, base_array
+    # The first base at this offset precedes its own ancestors in the array.
+    # Virtual bases need a dynamic adjustment and cannot be named this way.
+    for base, in struct.iter_unpack('<I', base_array[4:]):
+        descriptor = _section_at(data_sections, base, 20)
+        if descriptor is None:
+            return None
+        info, _, distance, vbptr, displacement = struct.unpack('<5I', descriptor)
+        if distance == offset and vbptr == 0xffffffff and displacement == 0:
+            base_name = _class_name(data_sections, info)
+            return (owner, base_name, offset, None) if base_name else None
+    return None
+
+
+def _receiver_target(code_sections, address, offset):
+    # sub ecx, imm8/imm32; jmp rel32. Both immediates are signed.
+    code = _section_at(code_sections, address, 8)
+    if code is None:
+        return None
+    if code[:2] == b'\x81\xe9':
+        code = _section_at(code_sections, address, 11)
+        if code is None:
+            return None
+    elif code[:2] != b'\x83\xe9':
+        return None
+    if code[-5] != 0xe9 or int.from_bytes(code[2:-5], 'little', signed=True) != offset:
+        return None
+    target = address + len(code) + int.from_bytes(code[-4:], 'little', signed=True)
+    if _section_at(code_sections, target, 1) is not None:
+        return target
     return None
 
 
@@ -310,13 +348,40 @@ def _deletion_target(code_sections, imports, address):
     return None
 
 
-def _class_methods(code_sections, imports, tables):
+def _scene_initializer(data_sections, bases):
+    for address, in struct.iter_unpack('<I', bases):
+        descriptor = _section_at(data_sections, address, 20)
+        if descriptor is None:
+            return False
+        info, _, distance, vbptr, displacement = struct.unpack('<5I', descriptor)
+        if (distance == 0 and vbptr == 0xffffffff and displacement == 0 and
+                _class_name(data_sections, info) == 'Housemarque::Supreme_Snowboarding::Initialiser'):
+            return True
+    return False
+
+
+def _class_methods(code_sections, data_sections, imports, tables):
     slots = {}
     wrappers = {}
     bodies = {}
-    for owner, table, methods in tables:
+    receivers = {}
+    hooks = {}
+    for (owner, base, offset, bases), table, methods in tables:
+        receiver = f'{owner} via {base} at +{offset:#x}' if base else owner
+        # The level segment reader invokes +4 after deserialization. The
+        # session release pass can call +8 before erasing and deleting.
+        if (not base and owner.endswith('_Initialiser') and len(methods) >= 3 and
+                _scene_initializer(data_sections, bases)):
+            name = owner.rsplit('::', 1)[-1].removesuffix('_Initialiser').removeprefix('MD_')
+            for address, phase in ((methods[1], 'load'), (methods[2], 'cleanup')):
+                hooks.setdefault(address, set()).add((name, phase))
         for index, address in enumerate(methods):
-            slots.setdefault(address, []).append(f'{owner} table {table:#010x} slot +{4 * index:02x}')
+            slots.setdefault(address, []).append(f'{receiver} table {table:#010x} slot +{4 * index:02x}')
+            if base:
+                target = _receiver_target(code_sections, address, offset)
+                if target is not None:
+                    receivers.setdefault(address, set()).add((owner, base, target))
+                continue
             body = _deletion_target(code_sections, imports, address)
             if body is not None:
                 wrappers.setdefault(address, set()).add((owner, body))
@@ -330,7 +395,30 @@ def _class_methods(code_sections, imports, tables):
     for address, owners in bodies.items():
         if len(owners) == 1 and address not in slots:
             lifetimes[address] = f'Destroy {next(iter(owners))}'
-    return {address: '; '.join(roles) for address, roles in slots.items()}, lifetimes
+    adjustments = {}
+    for address, targets in receivers.items():
+        if len(targets) != 1:
+            continue
+        owner, base, target = next(iter(targets))
+        action = f'Forward {base} callback to {owner}'
+        if target in lifetimes and target in wrappers and next(iter(wrappers[target]))[0] == owner:
+            action = f'Destroy {owner} through its {base} interface'
+        adjustments[address] = f'{action} via target {target:#010x}'
+    scene_hooks = {}
+    for address, uses in hooks.items():
+        phases = {phase for _, phase in uses}
+        if len(phases) != 1 or len(uses) != len(slots[address]):
+            continue
+        phase = next(iter(phases))
+        shared = len(uses) > 1
+        label = 'shared' if shared else next(iter(uses))[0]
+        empty = _section_at(code_sections, address, 1) == b'\xc3'
+        if shared and not empty:
+            continue
+        action = 'Return immediately from' if empty else 'Run'
+        scene_hooks[address] = f'{action} the {label} scene {phase} hook'
+    return {'class_slot': {address: '; '.join(roles) for address, roles in slots.items()},
+            'lifetime': lifetimes, 'receiver': adjustments, 'scene_hook': scene_hooks}
 
 
 def scan_image(path):
@@ -375,9 +463,9 @@ def scan_image(path):
                 table_targets.update((previous, pointer))
             elif index:
                 locator, = struct.unpack_from('<I', section, 4 * (index - 1))
-                if owner := _primary_class(data_sections, locator):
+                if identity := _table_owner(data_sections, locator):
                     methods = []
-                    tables.append((owner, section_start + 4 * index, methods))
+                    tables.append((identity, section_start + 4 * index, methods))
             if methods is not None:
                 methods.append(pointer)
             previous = pointer
@@ -392,12 +480,13 @@ def scan_image(path):
                 library, symbol = imports[slot]
                 import_jumps[section_start + match.start()] = f'forward to {library}!{symbol} via {slot:#010x}'
     scene_roles = scene_initializers(code_sections, data_sections, table_targets) if path.name == 'Supreme_Game.dll' else {}
-    class_slots, lifetimes = _class_methods(code_sections, imports, tables)
-    # Single-slot primary tables have no adjacent code pointer, but the
-    # locator and self descriptor provide the missing evidence.
-    table_targets.update(class_slots)
-    return (table_targets, aligned_starts, stream_initializers(imports, code_sections), import_jumps,
-            scene_roles, class_slots, lifetimes)
+    annotations = _class_methods(code_sections, data_sections, imports, tables)
+    # Single-slot tables have no adjacent code pointer, but the locator
+    # and self descriptor provide the missing evidence.
+    table_targets.update(annotations['class_slot'])
+    annotations['scene'] = scene_roles
+    annotations['runtime'] = stream_initializers(imports, code_sections)
+    return table_targets, aligned_starts, annotations, import_jumps
 
 
 def decompile_entry(store, digest, address):
@@ -427,19 +516,18 @@ def analyze_image(directory, digest, path, workers, reviewed_starts, refresh):
         sweep, records = sweep_image(store, digest, path, workers)
         radare2_candidates = radare2_starts(path)
         radare2_count = len(radare2_candidates)
-    table_targets, aligned_starts, stream_roles, import_jumps, scene_roles, class_slots, lifetimes = scan_image(path)
+    table_targets, aligned_starts, annotations, import_jumps = scan_image(path)
     ghidra_starts = {address for address, (_, is_handler) in independent_results(directory, digest).items()
                      if not is_handler}
     new_origins = {}
     for origin, addresses in [('additional', radare2_candidates), ('table', table_targets),
                               ('alignment', aligned_starts), ('manual', reviewed_starts), ('ghidra', ghidra_starts),
-                               ('runtime', stream_roles.keys()), ('initializer', scene_roles.keys()),
-                               ('lifetime', lifetimes.keys())]:
+                              ('runtime', annotations['runtime'].keys()), ('initializer', annotations['scene'].keys()),
+                              ('lifetime', annotations['lifetime'].keys())]:
         for address in addresses - records.keys():
             new_origins.setdefault(address, origin)
-    runtime_roles = stream_roles | {address: role for address, role in import_jumps.items()
-                                    if address in records or address in new_origins}
-    annotations = {'runtime': runtime_roles, 'scene': scene_roles, 'class_slot': class_slots, 'lifetime': lifetimes}
+    annotations['runtime'].update((address, role) for address, role in import_jumps.items()
+                                  if address in records or address in new_origins)
     if not new_origins and inventory_path.exists() and not refresh:
         if all(row.get(key) == roles.get(address) for key, roles in annotations.items()
                for address, row in records.items()):

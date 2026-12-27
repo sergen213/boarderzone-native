@@ -159,13 +159,22 @@ def _function_name(rule, link, record, symbol):
         return link['behavior'], 'native_rule'
     if role := record.get('lifetime'):
         return role.split(' via body ', 1)[0], 'lifetime'
+    if role := record.get('receiver'):
+        return role.split(' via target ', 1)[0], 'receiver'
     if symbol:
         return symbol, 'ghidra'
+    if role := record.get('scene_hook'):
+        return role, 'scene_hook'
     if role := record.get('runtime'):
         if role.startswith('forward to '):
-            target = role.split(' via ')[0]
-            if '!' in target and not target.split('!', 1)[1].startswith(('?', '#')):
-                return target, 'import'
+            library, _, imported = role.split(' via ', 1)[0].partition('!')
+            # Decode only ordinary MSVC scope components, not signatures.
+            # Preserve the complete decorated symbol in runtime_role.
+            method = re.match(r'\?([A-Za-z_]\w*(?:@[A-Za-z_]\w*)*)@@', imported)
+            if method:
+                imported = '::'.join(reversed(method[1].split('@')))
+            if imported and not imported.startswith(('?', '#')):
+                return f'{library}!{imported}', 'import'
         else:
             return role.rsplit(' 0x', 1)[0], 'stream'
     if role := record.get('scene'):
@@ -182,7 +191,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
         raise ValueError('Analysis is not for the reviewed US and EU images')
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
               'test', 'independent', 'seeded', 'containing_body', 'original_rule', 'runtime_role', 'scene_role',
-              'class_slot', 'lifetime_role', 'function_name', 'name_source', 'artifact', 'sha256']
+              'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'function_name', 'name_source',
+              'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
     total = Counter()
@@ -273,8 +283,23 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                 summary['class_lifetime'] += 1
                 if record['status'] == 'partial':
                     summary['class_lifetime_partial'] += 1
+            if record.get('scene_hook'):
+                summary['scene_hook'] += 1
+                if record['scene_hook'].startswith('Return immediately'):
+                    summary['empty_scene_hook'] += 1
+            if record.get('receiver'):
+                summary['receiver'] += 1
+                if record['status'] == 'partial':
+                    summary['receiver_partial'] += 1
             if native_status == 'unmapped' and not rule and not record.get('runtime') and not record.get('scene'):
-                summary['class_lifetime_only' if record.get('lifetime') else 'unclassified'] += 1
+                if record.get('lifetime'):
+                    summary['class_lifetime_only'] += 1
+                elif record.get('receiver'):
+                    summary['receiver_only'] += 1
+                elif record.get('scene_hook'):
+                    summary['scene_hook_only'] += 1
+                else:
+                    summary['unclassified'] += 1
             containing_body = ''
             if address in independent_owners:
                 containing_body = f'independent:0x{independent_owners[address]:08x}'
@@ -288,7 +313,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                              link.get('test'), 'exception_' + independent_status if is_handler else independent_status,
                              seeded.get(address), containing_body, rule['behavior'] if rule else '', record.get('runtime'),
                              record.get('scene'), record.get('class_slot'), record.get('lifetime'),
-                             function_name, name_source, record.get('artifact'), digest])
+                             record.get('receiver'), record.get('scene_hook'), function_name, name_source,
+                             record.get('artifact'), digest])
         total.update(summary)
         print(module, editions, *(summary[column] for column in SUMMARY_COLUMNS))
     return total
