@@ -32,8 +32,9 @@ Point lights contribute through the radius boundary, independent of camera posit
 
 ## Optional terrain shading
 
-**Original** board tracks take their width from `board_trail_config.txt`, not from the material. The length key is spelled `snow_trail_lenght`. Each strip uses `snow_trail_polycount` sections with `snow_trail_tile` texture repeats. `snow_trail_lifetime` limits the number of completed strips, not seconds. The board’s centre samples filtered `snow_depth`; both edges and the centre sample `snow_solidity` independently. The mark fades as the board moves away from the surface. `snow_trail_depth` sets the gap at which the strip ends.
-+
+**Original** board tracks take their width from `board_trail_config.txt`, not from the material. The length key is spelled `snow_trail_lenght`. Each strip uses `snow_trail_polycount` sections with `snow_trail_tile` texture repeats. `snow_trail_lifetime` limits the number of completed strips, not seconds. A move of exactly two section lengths keeps the current strip. A longer move, even slightly diagonal, discards that strip without erasing completed marks.
+
+When riding straight, the two edges of the mark start near the middle of the board. A sideways skid shifts them toward opposite corners. The board’s centre samples filtered `snow_depth`; both edges and the centre sample `snow_solidity` independently. The mark fades as the board moves away from the surface. A centre gap greater than `snow_trail_depth` ends the strip.
 **Persistent** tracks also use the local `snow_trail_width`. Powder00 specifies 1.7, compared with 1.0 on Snow00. This enhanced strip uses the loaded tile's weights and can widen on a skid or landing. Scales are limited to 0–4 for drawing. Neither style changes board contact.
 
 Snow bounce adds one reflection of direct light from nearby snow, weighted by ground slope, texture brightness, material and terrain visibility. It does not account for buildings blocking the bounced light. It is separate from the original baked ground shadows.

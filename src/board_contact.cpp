@@ -1,4 +1,5 @@
 #include "board_contact.hpp"
+#include "ride_forces.hpp"
 #include "trajectory.hpp"
 
 #include <algorithm>
@@ -25,7 +26,8 @@ glm::vec3 offset_point(glm::vec3 position, glm::vec3 normal, float distance) {
 // G 1009c3e0. Each iteration reprojects from the original point, with the
 // original vertical penetration. Only the normal changes, not the height.
 ProbeContact terrain_probe(const HeightField& terrain, glm::vec3 position, const SurfacePoint& surface) {
-    const float clearance = float(surface.height) - position.y;
+    // G 1009c47d..1009c487 stores only after scaling and subtracting.
+    const float clearance = float(surface.height - position.y);
     ProbeContact result{position, position, glm::vec3(surface.normal), clearance, 0, ContactSource::none, false};
     if (clearance > 0) return result;
     result.source = ContactSource::terrain;
@@ -98,7 +100,11 @@ BoardContact evaluate_board_contact(const HeightField& terrain, const RideBody& 
             result.scenery_contact = true;
             if (probe.source == ContactSource::none || scenery[i].depth >= probe.depth) {
                 probe.source = ContactSource::scenery;
-                probe.normal = glm::vec3(glm::normalize(glm::dvec3(scenery[i].normal)));
+                // G 1009c5e8..1009c62d: spill the squared length, not
+                // the inverse root, before scaling all three components.
+                const glm::dvec3 normal(scenery[i].normal);
+                const float squared = float(normal.z * normal.z + normal.y * normal.y + normal.x * normal.x);
+                probe.normal = glm::vec3(normal * ride_inverse_root(squared));
                 probe.depth = scenery[i].depth;
             }
         }

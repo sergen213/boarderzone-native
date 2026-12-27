@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <array>
+#include <cmath>
 #include <span>
 #include <cstdint>
 #include <string>
@@ -12,6 +13,12 @@
 
 namespace boarder {
 struct TrackPoint { float x, y, z; };
+// At 2^20 a float has already lost 1/8 m precision. Larger values are
+// unsafe for the camera, map and 100 Hz speed arithmetic.
+inline bool playable_replay_position(TrackPoint point) {
+    constexpr float limit = 1 << 20;
+    return std::abs(point.x) < limit && std::abs(point.y) < limit && std::abs(point.z) < limit;
+}
 // G 1009efd0: forward difference at 100 Hz. Hold the last position
 // instead of reading a trailing, unused DAT record.
 inline glm::vec3 replay_velocity(std::span<const TrackPoint> points, std::size_t index) {
@@ -27,6 +34,7 @@ struct Trajectory {
     std::array<unsigned, 3> path_tags{};
     std::vector<std::uint8_t> tags; // AI records only
     std::vector<glm::mat3> orientations; // v5, requested separately for 3D playback
+    std::vector<float> cant_angles; // signed control values, requested with orientations
     // Stored by v5 for each physics update. Zero also includes object hits.
     std::vector<std::uint8_t> no_contact; // populated for 3D playback and motion analysis
     std::vector<float> parameters; // AI speed limits or jump magnitudes, indexed like tags

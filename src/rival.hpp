@@ -18,6 +18,7 @@ struct RivalCommand {
     float brake = 0;
     bool simplify = false;
     bool blink_hidden = false;
+    bool pose_hidden = false; // observer culling or blink, independent of solid contacts
 };
 struct EvasionTuning {
     float range_sq, short_sq, too_short_sq, curve_modifier, factor;

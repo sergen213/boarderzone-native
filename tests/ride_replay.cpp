@@ -1,5 +1,6 @@
 #include "ride_replay.hpp"
 #include "live_ride.hpp"
+#include "replay_transform.hpp"
 #include "trajectory.hpp"
 #include <fstream>
 #include <iostream>
@@ -80,8 +81,13 @@ void round_trip(const fs::path& folder) {
     require(saved.left_leg_adjustment == -.125f && saved.right_leg_adjustment == .0625f &&
             saved.flip_output_z && !animations.at(3).flip_output_z, "Incorrect leg corrections or stance");
 
-    // The native loader checks the cant float but does not retain it. Inspect
-    // this unaligned field and the unused slot independently of that loader.
+    require(replay_cant_at(route.cant_angles, 2.25) == -.25f && replay_cant_at(route.cant_angles, 3) == .125f,
+            "Playback lost the signed cant or interpolated into the spare slot");
+    const auto controls = inspect_replay_pose(file, 2);
+    require(controls.at("cant_angle") == -.375f && controls.at("no_contact") == true,
+            "Pose inspection reported the wrong controls for the airborne sample");
+
+    // Inspect the unaligned field and unused slot independently of the loader.
     std::ifstream input(file, std::ios::binary);
     constexpr int start = 24 + 5 + 3 * 4;
     input.seekg(start + 2 * 109 + 104);
@@ -92,6 +98,17 @@ void round_trip(const fs::path& folder) {
     input.seekg(start + 4 * 109);
     input.read(tail.data(), tail.size());
     require(input && tail == std::array<char, 109>{}, "Surplus slot contains stale sample data");
+    input.close();
+
+    // Playback must end on the recorded landing even without the writer's extra slot.
+    constexpr auto sample_end = start + 4 * 109;
+    fs::resize_file(file, sample_end);
+    const auto compact = read_replay_motion(file, true, &animations);
+    require(compact.markers == route.markers && compact.points.size() == 4 && compact.points.back().z == 7 &&
+            compact.no_contact.back() == 0 && !animations.at(3).flip_output_z,
+            "Lost the finish marker or landing when the unused slot was absent");
+    fs::resize_file(file, sample_end - 1);
+    rejects([&] { read_replay_motion(file); }, "Accepted a truncated final landing sample");
 
     replay.clear();
     frame.tick = 1;
@@ -112,6 +129,37 @@ void round_trip(const fs::path& folder) {
     rejects([&] { inspect_trajectory(retry, true); }, "Replay verification approved an unplayable recording");
 }
 
+void unnamed_rider(const fs::path& file) {
+    RideReplay replay;
+    LiveFrame frame;
+    frame.tick = 1;
+    frame.position = {8, -20, 3};
+    frame.display_y = -20.035f;
+    frame.airborne = true;
+    replay.append(frame, pose, -.375f);
+    ++frame.tick;
+    frame.position.x = 12;
+    frame.airborne = false;
+    auto landed = pose;
+    landed.flip_output_z = false;
+    replay.append(frame, landed, .125f);
+    replay.save(file, {}, std::array{0u, 1u});
+
+    // Both editions write a single NUL before the unaligned marker words.
+    std::ifstream input(file, std::ios::binary);
+    std::array<std::uint32_t, 6> header{};
+    input.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+    require(header == std::array{5u, 2u, 1u, 1u, 2u, 4u} && input.get() == 0,
+            "An unnamed rider still needs a one-byte name field");
+    std::vector<ReplayAnimation> animation;
+    const auto route = read_replay_motion(file, false, &animation);
+    require(route.rider.empty() && route.markers == std::vector{0u, 1u} &&
+            route.points.at(0).x == 8 && route.points.at(1).x == 12 &&
+            animation.at(0).flip_output_z && !animation.at(1).flip_output_z &&
+            route.no_contact == std::vector<std::uint8_t>{1, 0},
+            "Empty rider name shifted the markers or adjacent poses");
+}
+
 void invalid(const fs::path& file) {
     RideReplay replay;
     LiveFrame frame;
@@ -125,6 +173,9 @@ void invalid(const fs::path& file) {
     frame.display_y = nan;
     rejects([&] { replay.append(frame, pose, 0); }, "Saved a non-finite display position");
     frame.display_y = 0;
+    frame.position.x = 0x1p20f;
+    rejects([&] { replay.append(frame, pose, 0); }, "Recorded a position that playback cannot use");
+    frame.position.x = 0;
     frame.rotation[1][1] = -1;
     rejects([&] { replay.append(frame, pose, 0); }, "Saved a reflected basis");
     frame.rotation[1][1] = 1;
@@ -144,6 +195,7 @@ void invalid(const fs::path& file) {
 int main() try {
     const Fixture fixture;
     round_trip(fixture.folder);
+    unnamed_rider(fixture.folder / "unnamed.dat");
     invalid(fixture.folder / "invalid.dat");
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

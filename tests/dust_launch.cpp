@@ -48,6 +48,23 @@ void stream() {
             "Component sum fallback or reset phase");
 }
 
+void velocity_precision() {
+    auto emitter = DustEmitter::load(parse_settings("dust", R"(
+        board_direction_amount=1; velocity_direction_amount=1; speed_coefficient=5;
+        canting_stream_percentage=0; number_of_positions=3;
+        minimum_position_speed_coefficient=0; maximum_position_speed_coefficient=1;
+    )"));
+    const float unit = float(1 / std::sqrt(17.0));
+    DustSource source{{}, {1,0,4}, {}, {unit,0,4*unit}, {}, 1, 0, false};
+    require(emitter.launch(source).value().velocity == vec3(0),
+            "Velocity aligned with the board must cancel the backward stream");
+    emitter.reset();
+    source.velocity = {1,0,0};
+    source.direction = {};
+    require(emitter.launch(source).value().velocity.x == 10.f / 3,
+            "Rounding the position fraction changed the first launch velocity");
+}
+
 void flow() {
     auto emitter = DustEmitter::load(parse_settings("dust", R"(
         constant_material_flow=-.25; material_flow_percentage=.5;
@@ -109,6 +126,7 @@ void limits() {
 
 int main() try {
     stream();
+    velocity_precision();
     flow();
     limits();
     return 0;

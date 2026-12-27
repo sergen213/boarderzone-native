@@ -24,6 +24,38 @@ void bounds() {
     require(rejected, "Vertical pair must not produce an infinite wall");
 }
 
+void wall_assist(HalfpipeRide& pipe) {
+    // The unpaired third marker leaves the second wall at (2,0,0)..(3,0,0).
+    const auto launch = pipe.takeoff({2.5f, -8, 3.59f});
+    require(launch.side == 2 && launch.normal == glm::vec3(0,0,1) &&
+            pipe.takeoff({2.5f, -8, 3.6f}).side == 0 && pipe.takeoff({2.5f, -8, -3.6f}).side == 0,
+            "Missing wall pairs retain the finite unit segment with a strict launch band");
+    pipe.reset();
+    constexpr RideBasis identity{1,0,0,0,1,0,0,0,1};
+    RideBody body{{2.5f,-15.5f,-2}, {}, {}, identity, identity, 1.f / 60};
+    RideVelocity velocity{};
+    RideImpulseInputs inputs{};
+    inputs.airborne = true;
+    pipe.before_turn(body, velocity, {}, inputs);
+    require(std::abs(velocity.linear.z - 2) < .0001f && pipe.balance_target({}) == glm::vec3(0,0,-1),
+            "The negative edge must apply a restoring impulse and set the opposite wall target");
+
+    // Vertical flight alone has no landing heading. The previous wall
+    // supplies one even on the first tick outside both wall bands.
+    pipe.takeoff(body.position);
+    pipe.save_motion({});
+    body.position.z = 5;
+    pipe.before_turn(body, velocity, {}, inputs);
+    require(body.angular_momentum.x < 0 && pipe.balance_target({}) == glm::vec3(0),
+            "Landing prediction must use the old wall before releasing it");
+    pipe.landed();
+    body.position.z = 2;
+    body.angular_momentum = {};
+    pipe.before_turn(body, velocity, {}, inputs);
+    require(std::abs(velocity.linear.z + 2) < .0001f && body.angular_momentum == glm::vec3(0),
+            "The positive edge must still center the rider after landing cancels prediction");
+}
+
 void forecast() {
     struct Fixture {
         fs::path root = fs::temp_directory_path() / ("boarderzone-pipe-" + std::to_string(std::random_device{}()));
@@ -36,12 +68,14 @@ void forecast() {
     std::ofstream(fixture.root / "data/characters/plrgencnf.txt") <<
         "hjf_p_factor=-1; hjf_d_factor=-1; hjf_plane_pos_width=2; hjf_plane_neg_width=2;";
     std::ofstream(fixture.root / "object_data.txt") <<
-        "Fixplane_Point { loc={5,0,100}; }; Fixplane_Point { loc={5,0,0}; };";
+        "Fixplane_Point { loc={10,0,100}; }; Fixplane_Point { loc={10,0,0}; };"
+        "Fixplane_Point { loc={40,0,60}; };";
 
     // Use a flat plane away from the wall to isolate the angular impulse.
     // The initial drop reaches the plane at 1.4 s but not 1.2 s.
     const HeightField flat{8, 8, 16, std::vector<float>(64, 0)};
     HalfpipeRide pipe(Installation(fixture.root), "", flat, 60);
+    wall_assist(pipe);
     constexpr RideBasis identity{1,0,0,0,1,0,0,0,1};
     const auto impulse = [&](float y, glm::vec3 velocity) {
         RideBody body{{50,y,50}, velocity * 60.f, {}, identity, identity, 1.f / 60};
@@ -60,6 +94,11 @@ void forecast() {
             "Landing direction rounded the later gravity interval too early");
     require(impulse(-15.5f, {12,0,-11}) == glm::vec3(2.07936192f, -1.60520482f, .914732754f),
             "The opposite stance must normalize its own lateral axis");
+    // Pure lateral travel ties the two quaternion scalars. G 10080aec
+    // selects the second stance for either sign of travel.
+    require(impulse(-15.5f, {10,0,0}) == glm::vec3(1.86092448f, -2.65761399f, 1.86092448f) &&
+            impulse(-15.5f, {-10,0,0}) == glm::vec3(1.86092448f, 2.65761399f, -1.86092448f),
+            "An equal landing angle must favor the opposite stance");
     // At 0.2 s the board can align; all shorter samples are too vertical.
     require(impulse(0, {0,-4,.0001f}) == glm::vec3(5.01024055f, 0, 0),
             "A near-vertical sample erased the last valid landing correction");

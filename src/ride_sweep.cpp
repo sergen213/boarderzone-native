@@ -37,9 +37,7 @@ SweepImpact sweep_impact(const RideBody& trial, glm::vec3 velocity, const SweepH
     const double normal_speed = z * velocity.z + double(y) * velocity.y + double(x) * velocity.x;
     const double magnitude = (normal_speed - .5f) * mass * -1.1f;
     const glm::vec3 impulse{float(x * magnitude), float(y * magnitude), float(z * magnitude)};
-    auto local = ride_local_vector(trial.rotation, impulse);
-    for (int axis = 0; axis < 3; ++axis) local[axis] = float(double(local[axis]) / mass);
-    return {impulse, local};
+    return {impulse, local_impact_velocity(trial.rotation, impulse, mass)};
 }
 
 SweepResult reintegrate_sweep(RideBody& body, RideVelocity& velocity, RideBody& previous,

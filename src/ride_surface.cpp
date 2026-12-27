@@ -75,7 +75,7 @@ auto collision_surface(const HeightField& grid, float x, float z) {
         const double inv = ride_inverse_root(float(dx * dx + dz * dz + 1));
         const glm::vec3 normal(dx * inv, -inv, dz * inv);
         if constexpr (NormalOnly) return normal;
-        else return SurfacePoint{float(combine(downhill.value, values)) * grid.spacing, glm::dvec3(normal)};
+        else return SurfacePoint{double(float(combine(downhill.value, values))) * grid.spacing, glm::dvec3(normal)};
     }
 }
 

@@ -43,6 +43,14 @@ void flat_surface() {
     const auto touching = evaluate_board_contact(terrain, body, {.5f, .49f, .48f}, -down);
     check(!touching.no_contact && !touching.probes[0].corrected && touching.probes[0].source == ContactSource::terrain,
           "equality counts as contact even when separating");
+    // 5/3 stored in the map and scaled by three is just above 5. A
+    // binary32 world-height store would turn the gap into a false contact.
+    const HeightField scaled{8, 8, 3, std::vector<float>(64, 5)};
+    auto over = body;
+    over.position = {12, 5, 12};
+    const auto gap = evaluate_board_contact(scaled, over, {}, down);
+    check(gap.probes[0].source == ContactSource::none && gap.probes[0].terrain_clearance == 0x1p-22f,
+          "World height rounded before the probe clearance subtraction");
     const auto impact = evaluate_board_contact(terrain, body, {.55f, .49f, .8f}, down);
     check(close(impact.probes[0].corrected_position.y, .03f), "shallow penetration uses closing speed");
     check(impact.probes[1].source == ContactSource::none && close(impact.probes[1].position.z, 4.42f), "positive end clear");
@@ -85,6 +93,9 @@ void scenery() {
     check(contact.probes[1].source == ContactSource::terrain, "deeper terrain wins");
     check(contact.probes[2].source == ContactSource::scenery && close(contact.probes[2].corrected_position.x, -.05f),
           "scenery contact above terrain");
+    hits[0] = {.15f, {2, -1, 1}};
+    const auto oblique = evaluate_board_contact(terrain, body, {}, {}, hits);
+    check(oblique.probes[0].normal.x == 0x1.a20bd6p-1f, "Scenery used a different inverse-root approximation");
 }
 } // namespace
 

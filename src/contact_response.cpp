@@ -4,6 +4,7 @@
 #include <cmath>
 #include <glm/geometric.hpp>
 #include <limits>
+#include <stdexcept>
 
 namespace boarder {
 namespace {
@@ -15,8 +16,10 @@ double dot_zyx(vec3 a, vec3 b) {
     return double(a.z) * b.z + double(a.y) * b.y + double(a.x) * b.x;
 }
 
-vec3 unit(vec3 v) {
-    return vec3(dvec3(v) * ride_inverse_root(float(dot_zyx(v, v))));
+vec3 unit(vec3 v, float minimum_squared = 0) {
+    const float squared = float(dot_zyx(v, v));
+    if (minimum_squared && !(squared > minimum_squared)) throw std::runtime_error("Degenerate ride orientation");
+    return vec3(dvec3(v) * ride_inverse_root(squared));
 }
 
 vec3 cross_product(vec3 a, vec3 b) {
@@ -42,8 +45,9 @@ vec3 transform(const RideBasis& basis, vec3 v) {
 // direction. The angle is asin(|cross|), not the angle from a dot product.
 vec3 corrected_forward(vec3 forward, vec3 original, vec3 corrected) {
     const auto from = unit(original), to = unit(corrected);
-    const auto difference = to - from;
-    if (dot_zyx(difference, difference) < .000005f) return forward;
+    // HTL 100054a0 keeps all three differences in registers until squared.
+    const dvec3 delta = dvec3(to) - dvec3(from);
+    if (delta.z * delta.z + delta.y * delta.y + delta.x * delta.x < .000005f) return forward;
     const auto axis = cross_product(from, to);
     const float squared = float(glm::dot(dvec3(axis), dvec3(axis)));
     const float sine = std::min(std::sqrt(squared), 1.f);
@@ -113,16 +117,28 @@ void reconstruct_motion(RideBody& body, RideVelocity& velocity, const RideBody& 
     body.angular_momentum = transform(world_inertia, velocity.angular);
 }
 
-// G 1009acbb–1009ae34. The landing event sees the first loss. The body
+// G 1009acbb–1009aff6. Rate only the initial momentum change; the body
 // receives another squared factor, with the intermediate momentum rounded.
-void reduce_landing_momentum(RideBody& body, vec3 normal, vec3 velocity) {
-    const auto along = cross_product(cross_product(normal, velocity), normal);
+vec3 landing_impact(RideBody& body, vec3 normal, vec3 velocity, float mass) {
+    const auto tangent = [normal](vec3 v) { return cross_product(cross_product(normal, v), normal); };
+    const auto along = tangent(velocity);
     const float tangent_speed = std::sqrt(float(dot_zyx(along, along)));
     const double speed = std::sqrt(double(float(dot_zyx(velocity, velocity))));
     const double ratio = (tangent_speed == 0 ? .01f : tangent_speed) / (speed == 0 ? .01f : speed);
     const double factor = std::clamp(ratio, double(.1f), 1.);
-    body.momentum = vec3(dvec3(body.momentum) * factor);
+    const auto incoming = body.momentum;
+    body.momentum = vec3(dvec3(incoming) * factor);
+    auto change = body.momentum - incoming;
     body.momentum = vec3(dvec3(body.momentum) * (factor * factor));
+
+    // Horizontal loss counts less, but a sideways or steep landing hits
+    // harder. Project the board onto the snow, not the incoming velocity.
+    change.x *= .7f;
+    change.z *= .7f;
+    const auto forward = travel_direction(tangent(column(body.rotation, 2)));
+    const double alignment = dot_zyx(forward, travel_direction(velocity));
+    const double gain = 1. / (alignment * alignment * .4f + .6f);
+    return local_impact_velocity(body.rotation, vec3(dvec3(change) * gain), mass);
 }
 
 void airborne_balance(RideBody& body, const ContactResponseInputs& inputs, bool halfpipe) {
@@ -139,6 +155,11 @@ void airborne_balance(RideBody& body, const ContactResponseInputs& inputs, bool 
 }
 } // namespace
 
+glm::vec3 local_impact_velocity(const RideBasis& rotation, glm::vec3 impulse, float mass) {
+    // G 10099b1e and 1009afb0 keep the reciprocal live across all three axes.
+    return vec3(dvec3(ride_local_vector(rotation, impulse)) * (1. / mass));
+}
+
 void limit_ride_angular_momentum(RideBody& body, float mass) {
     const float limit = mass + mass;
     const double squared = glm::dot(dvec3(body.angular_momentum), dvec3(body.angular_momentum));
@@ -151,7 +172,7 @@ ContactResponse apply_contact_response(RideBody& body, RideVelocity& velocity, c
                                        const ContactResponseInputs& inputs, const GroundControls& controls) {
     const auto& p = contact.probes;
     const bool board = p[0].corrected || p[1].corrected || p[2].corrected;
-    const ContactResponse result{board, board && p[3].corrected, p[3].corrected && !controls.falling};
+    ContactResponse result{board, board && p[3].corrected, p[3].corrected && !controls.falling};
     const bool balanced = !p[3].corrected && allows_direction(controls);
     if (contact.no_contact) {
         if (balanced) {
@@ -179,7 +200,8 @@ ContactResponse apply_contact_response(RideBody& body, RideVelocity& velocity, c
     auto down = relative[0] - relative[3];
     if (balanced || inputs.was_airborne) {
         const auto normal = ride_surface_normal(terrain, body.position.x, body.position.z);
-        if (inputs.was_airborne) reduce_landing_momentum(body, normal, velocity.linear);
+        if (inputs.was_airborne)
+            result.landing_velocity_change = landing_impact(body, normal, velocity.linear, inputs.mass);
         if (balanced) {
             const auto target = target_down(normal, velocity.linear, controls.steering);
             constexpr float keep = .995f;
@@ -217,13 +239,18 @@ ContactResponse apply_contact_response(RideBody& body, RideVelocity& velocity, c
     return result;
 }
 
+void orthonormalize_ride_rows(vec3& first, vec3& second, vec3& third, float minimum_squared) {
+    first = unit(first, minimum_squared);
+    second = unit(vec3(dvec3(second) - dvec3(first) * dot_zyx(first, second)), minimum_squared);
+    // HTL 10007534 spills only the first of the last row's two projections.
+    const auto projection = dvec3(first) * double(float(dot_zyx(first, third))) + dvec3(second) * dot_zyx(second, third);
+    third = unit(vec3(dvec3(third) - projection), minimum_squared);
+}
+
 void finalize_ride_rotation(RideBasis& rotation) {
-    // HTL 10007430 orthogonalizes rows, unlike the column assembly above.
-    const auto first = unit({rotation[0], rotation[1], rotation[2]});
-    const vec3 y(rotation[3], rotation[4], rotation[5]), z(rotation[6], rotation[7], rotation[8]);
-    const auto second = unit(vec3(dvec3(y) - dvec3(first) * dot_zyx(first, y)));
-    const auto projection = dvec3(first) * double(float(dot_zyx(first, z))) + dvec3(second) * dot_zyx(second, z);
-    const auto third = unit(vec3(dvec3(z) - projection));
+    vec3 first(rotation[0], rotation[1], rotation[2]), second(rotation[3], rotation[4], rotation[5]);
+    vec3 third(rotation[6], rotation[7], rotation[8]);
+    orthonormalize_ride_rows(first, second, third);
     rotation = {first.x, first.y, first.z, second.x, second.y, second.z, third.x, third.y, third.z};
 }
 } // namespace boarder

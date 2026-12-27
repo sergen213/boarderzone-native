@@ -13,6 +13,32 @@
 | 7. Studio and mods | [Studio](studio.md) creates downhill variants and edits placements, fences, weather, surface sounds, materials, [height deltas](landscape.md) and [AI controls](route-editor.md) in separate projects. [Profiles](mods.md) support ordering, dependency checks, conflict reporting and safe mode. No from-scratch terrain authoring. |
 | 8. Production | [Build and package](packaging.md) locally. Release requires original-versus-native, hardware, OS, CI, security, license and private-content gates. See [known issues](known-issues.md). |
 
+## Whole-game reconstruction
+
+**Linux builds from source; Windows behavior is not fully reconstructed.** Follow [Build and test](../README.md#build-and-test) to rebuild with CMake and Ninja. Only the game assets are imported. The [private analysis](../handoff/01-workspace.md#whole-image-inventory) is optional and does not generate or link game code.
+
+The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edition: the host, two companion programs and 42 DLLs. Thirty images are byte-identical across the two editions, leaving 60 distinct binaries. This scope includes engine and renderer variants, not installers, uninstallers, Windows redistributables or duplicate copies of the same binary. A preferred address by itself is not an identity.
+
+| Original image | Candidate starts | Zword complete | Zword partial | Native rule rewritten | Native slice only |
+|---|---:|---:|---:|---:|---:|
+| US BoarderZ.exe | 1,438 | 447 | 991 | 3 | 9 |
+| EU Supreme.exe | 1,573 | 296 | 1,277 | 2 | 9 |
+| US Supreme_Game.dll | 9,937 | 2,362 | 7,575 | 223 | 249 |
+| EU Supreme_Game.dll | 9,935 | 2,360 | 7,575 | 223 | 249 |
+| All 60 distinct images, including the four above | 45,230 | 12,083 | 33,147 | 464 | 542 |
+
+**How the counts were obtained.** The Zword sweep found 14,645 candidates. An independent radare2 scan added 19,159 starts. Adjacent code pointers in data tables added 5,492, and aligned code after padded returns added 5,930. Manual review added the replay contact accessor at `1009f1b0` in each gameplay DLL and the two announcer queue updates. The latter are tail jumps from US `100e3853` to `1010c8d0` and EU `100e37b3` to `1010c830`. Each result is keyed by image hash, address and artifact ID. Reading it back checks retrieval, not correctness.
+
+All 60 Zword discovery indexes remain partial. An indirect target can be missed; a pointer, thunk or aligned branch target can look like a distinct function. “Complete” is the tool's status, not proof of the original signature or semantics. Even within the initial sweep, 2,126 of its 4,813 complete results used assumptions. Neither the candidate count nor code size is a valid denominator for percentage of the game ported.
+
+**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 1,006 entries to specific behavior across 67 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. The 44,224 unmatched entries are unclassified, not necessarily missing features. The ledger is incomplete even for existing native code. A test path is not a differential comparison.
+
+**Manual resolution.** The rider controller's eleven-way dispatch table starts at G `10096c48` in both editions. Its helpers return byte decisions or x87 values that the decompiler can leave unknown. The instructions distinguish inclusive stance time from strict reverse speed, tie-breaking toward X on impact, and snapping at the last animation step (US `100d2eb0`, EU `100d2e10`). The ledger records these rules without changing the raw Zword status. Other recovered decisions include [shared route speeds and edition-specific Halfpipe judging](physics.md#exhibition-series), landing names and secondary ghost selection. Original device feedback, replay camera restarts and route statistics are not covered by those rules.
+
+The signed projections at G `1008ed40` and `1008efb0` use the same travel plane but do not round the projected axis at the same point. Landing audio uses the transverse cosine. The board trail uses both signs to choose a diagonal and the forward magnitude to move the corners toward the middle of each edge. This is independent of the [recorded cant angle](replay-animation.md) at `1009f140`.
+
+**Native evidence.** Replay loading accepts the complete declared samples without an unused tail. AI steering and judge settings retain their original defaults for omitted fields. Chase switching uses rider-relative transitions, and first-contact landing speech no longer depends on a known impact gain. The focused Release and ASan/UBSan sets passed 34 tests each. Fresh US and EU data-only imports passed the native checks including dummy audio and loopback; the overall self-test remains `PARTIAL`. All five archived US motion sequences matched for 26,356 ticks. Private software-rendered chase views showed the rider and clock; camera switches were tested numerically. These checks do not establish EU movement parity, exact Windows images or sound, complete AI behavior, or hardware readiness. See [release gates](#release-gate-audit).
+
 ## Local evidence
 
 Release CTest: 16/16 passed, including private Qt offscreen drag-and-drop import, Village Easy route playback and AI path scrub. All 15 synthetic data suites passed under AddressSanitizer and UndefinedBehaviorSanitizer. Development AppImages imported the disc ZIP and the RIP ZIP using `APPIMAGE_EXTRACT_AND_RUN=1`. The managed Boarder Zone installation contained 5,296 files and the Supreme Snowboarding import 6,339, including importer metadata. Checksums of both original ZIPs were unchanged.

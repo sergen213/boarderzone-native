@@ -105,7 +105,9 @@ void snow_materials() {
           std::abs(powder.width_scale - 1.7f) < 1e-6f, "Zero-weight material altered trail");
     cover.snow_depth = {.5f, 2, 3};
     cover.snow_solidity = {.25f, .625f, .75f};
-    check(std::abs(cover.trail_depth(8, 2) - 1.5f) < 1e-6f &&
+    // The two stored weights (85 and 170 times the float reciprocal of
+    // 255) leave snow above a 1.5-unit gap. A float sum erases it.
+    check(cover.trail_depth(8, 2) == 0x1.800000cp+0 &&
           std::abs(cover.trail_solidity(8, 2) - .5f) < 1e-6f,
           "Board trail did not sum raw material properties");
     check(std::abs(cover.trail_depth(15.25f, 15.25f) - 33.f / 32) < 1e-6f &&

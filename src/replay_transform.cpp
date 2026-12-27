@@ -1,4 +1,5 @@
 #include "replay_transform.hpp"
+#include "contact_response.hpp"
 #include "replay_clock.hpp"
 #include <glm/glm.hpp>
 #include <algorithm>
@@ -25,18 +26,11 @@ glm::vec3 interpolate_position(std::span<const TrackPoint> points, std::size_t i
     return {blend(start.x, end.x), blend(start.y, end.y), blend(start.z, end.z)};
 }
 
-// HMG_HTL_2!M3x3_Gram_Schmidt processes successive rows, not GLM columns.
-// A damaged recording can contain two valid but opposite adjacent axes.
 glm::mat3 interpolate_orientation(const glm::mat3& start, const glm::mat3& end, float fraction) {
+    // G 1009f0ea..1009f129 stores both scaled matrices before adding them,
+    // then runs the same row correction as live physics, not a true square root.
     auto rows = glm::transpose(start * (1.f - fraction) + end * fraction);
-    for (int row = 0; row < 3; ++row) {
-        const auto original = rows[row];
-        for (int previous = 0; previous < row; ++previous)
-            rows[row] -= rows[previous] * glm::dot(rows[previous], original);
-        const float squared = glm::dot(rows[row], rows[row]);
-        if (!(squared > 1e-10f)) throw std::runtime_error("Degenerate interpolated replay orientation");
-        rows[row] /= std::sqrt(squared);
-    }
+    orthonormalize_ride_rows(rows[0], rows[1], rows[2], 1e-10f);
     return glm::transpose(rows);
 }
 } // namespace
@@ -45,6 +39,16 @@ glm::vec3 position_at(std::span<const TrackPoint> points, double sample) {
     const auto at = cursor(points.size(), sample);
     const auto index = std::size_t(at);
     return interpolate_position(points, index, float(at - index));
+}
+
+float replay_cant_at(std::span<const float> angles, double sample) {
+    if (angles.empty()) return 0;
+    const auto at = cursor(angles.size(), sample);
+    const auto index = std::size_t(at);
+    const double fraction = at - index;
+    if (fraction == 0) return angles[index];
+    // G 1009f18f..1009f1aa keeps the complement on the x87 stack, unlike position.
+    return float(angles[index] * (1.0 - fraction) + angles[index + 1] * fraction);
 }
 
 glm::mat4 replay_transform(const Trajectory& recording, double sample, bool smooth_heading) {

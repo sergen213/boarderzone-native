@@ -87,25 +87,26 @@ MaterialFilter filter_at(const SnowCover& cover, float x, float z) {
             float(u - std::trunc(u)), v - std::trunc(v)};
 }
 
-float trail_property(const SnowCover& cover, const std::array<float, 16>& values, float x, float z) {
+double trail_property(const SnowCover& cover, const std::array<float, 16>& values, float x, float z) {
     if (!cover.map) return values.front();
     const auto filter = filter_at(cover, x, z);
     const auto amount = [&](unsigned id) {
         const float fraction = filter.fraction(id);
-        return fraction == 0 ? 0.f : values.at(id) * fraction;
+        return fraction == 0 ? 0. : double(values.at(id)) * fraction;
     };
     // G 10050d20 / 10050b40: neighbors can supply a zero-weight first ID.
     // Only the second ID is gated by its origin weight; sum without averaging.
-    const float first = amount(filter.origin.first);
+    // Only the filter weights are stored to floats before the profile calculation.
+    const double first = amount(filter.origin.first);
     return filter.origin.second_weight ? first + amount(filter.origin.second) : first;
 }
 } // namespace
 
-float SnowCover::trail_depth(float x, float z) const {
+double SnowCover::trail_depth(float x, float z) const {
     return trail_property(*this, snow_depth, x, z);
 }
 
-float SnowCover::trail_solidity(float x, float z) const {
+double SnowCover::trail_solidity(float x, float z) const {
     return trail_property(*this, snow_solidity, x, z);
 }
 

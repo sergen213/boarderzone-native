@@ -61,7 +61,10 @@ int nearest(const Buckets& buckets, int target) {
 
 std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view downhill_config,
                                      std::span<const float> ratings, std::uint32_t& seed) {
-    if (course_mode(downhill_config) != CourseMode::Downhill)
+    // Supreme::Enter appends /AI_Paths/ to the course directory (US
+    // 1013f15d, EU 1013f0bd). Use the same resource key as RivalPilot.
+    const auto config = resource_key(downhill_config);
+    if (course_mode(config) != CourseMode::Downhill)
         throw std::invalid_argument("Rival routes require a downhill course");
     if (ratings.empty()) return {};
     for (float rating : ratings)
@@ -69,7 +72,7 @@ std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view 
 
     // G 10126266 probes from zero until the first absent file. Use the
     // installation index so an overlay need not copy every original path.
-    const auto directory = course_content_directory(downhill_config) + "ai_paths/";
+    const auto directory = course_content_directory(config) + "ai_paths/";
     unsigned count = 0;
     while (game.files().contains(directory + "ai_path_" + std::to_string(count) + ".dat")) ++count;
     if (!count) throw std::runtime_error("No rival routes in " + directory);

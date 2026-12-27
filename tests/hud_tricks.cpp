@@ -44,7 +44,7 @@ void caption_lifetime(int side) {
     tracker.fall();
     const auto late = hud_tricks(tracker.caption());
     if (side) {
-        check(late.caption == "Fs Alley Oop Air", "late wall fall replaced a good hit");
+        check(late.caption == "Fs Alley Oop Air ", "late wall fall replaced a good hit");
     } else {
         check(late.caption == "FALL!" && late.x == landing.x && late.y == landing.y && late.alpha == landing.alpha,
               "Ramp fall should replace the landing in place");

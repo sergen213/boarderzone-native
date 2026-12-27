@@ -30,6 +30,25 @@ void detector() {
         boarder::crosses_race_gate(gate, {0, 0, 0}, {1, 0, 0}) ||
         boarder::crosses_race_gate(gate, {0, 0, 1}, {0, 0, 2}))
         throw std::runtime_error("Detector accepted out-of-radius, parallel or same-side travel");
+
+    // Every coordinate is exactly representable in a recorded float. Adding
+    // X first rounds just inside the radius; adding it last gives exactly 90².
+    if (boarder::crosses_race_gate(gate, {0, 0, -1}, {0x1.67fffep+6, 0x1.c74p-11, 0x1.2f7eccp-5}))
+        throw std::runtime_error("Gate radius rounded inward at the strict boundary");
+
+    auto tilted = gate;
+    tilted.normal = {.5, .5, .70710677f};
+    const glm::dvec3 tangent{2, -2, 0x1p-56};
+    if (boarder::crosses_race_gate(tilted, {}, tangent))
+        throw std::runtime_error("Parallel travel survived cancellation in the gate projection");
+    tilted.center = tangent;
+    if (!boarder::crosses_race_gate(tilted, {}, {-1, 0, 0}))
+        throw std::runtime_error("Rounded center products moved a gate endpoint off the plane");
+
+    tilted.center = {0, 0, 1};
+    tilted.normal = {0x1p-80, 0, 1};
+    if (!boarder::crosses_race_gate(tilted, {}, {0x1p-80, 0, 0}))
+        throw std::runtime_error("Projection narrowed before the parallel test");
 }
 
 void countdown() {
@@ -75,6 +94,15 @@ void splits() {
     if (qualifier.phase() != RacePhase::finished || qualifier.elapsed_seconds() != .02f ||
         qualifier.results()[0] != .02f || qualifier.results()[1] != 0 || qualifier.results()[2] != 0)
         throw std::runtime_error("Time qualifier did not end at the first split");
+
+    RaceTiming early({0, 0, 0, 0, 0}, 1, boarder::RaceDistance::FirstCheckpoint);
+    if (early.cross(RaceGate::checkpoint_one)) throw std::runtime_error("Qualified before movement release");
+    early.step();
+    if (early.cross(RaceGate::finish) || !early.cross(RaceGate::checkpoint_one) || early.cross(RaceGate::start))
+        throw std::runtime_error("The qualifier inherited the finish gate's running-clock requirement");
+    early.step();
+    if (early.phase() != RacePhase::finished || early.elapsed_seconds() != 0 || early.after_finish_seconds() != .01f)
+        throw std::runtime_error("A zero-time qualifier did not enter runout");
 
     RaceTiming missed({0, 0, 0, 0, 0}, 2);
     missed.step(std::array{RaceGate::start});
@@ -191,6 +219,17 @@ void recording() {
     if (place.position != 3 || place.replay_slot != 1 || boarder::time_attack_target(table)[2] != .03f ||
         !boarder::RecordBook(game, "data/levels/other/tracks/red/resource_config.txt", {}).clocks().empty())
         throw std::runtime_error("Stored times and replay-enabled scores must rank independently");
+
+    // The second checkpoint is present but the first is missing. The split
+    // clock rejects it; the score entry still takes its last crossing.
+    std::ofstream(fixture.root / fixture.track / "Object_Data.txt") <<
+        "Start_Point { loc={1,0,0.5}; }; Check_Point_2 { loc={1,0,4}; }; Finish_Point { loc={1,0,6.25}; };";
+    const auto missed = boarder::inspect_race_timing(game, fixture.track + "resource_config.txt", fixture.recording);
+    const auto& split = missed.at("comparisons").at("check_point_2");
+    if (missed.at("timer_estimate").at("phase") != "missed_checkpoint" || split.contains("accepted_tick") ||
+        split.at("plane_hits") != 3 || split.at("predicted_score_centiseconds") != 4 ||
+        missed.at("comparisons").at("finish_point").at("predicted_score_centiseconds") != 5)
+        throw std::runtime_error("An invalid finish erased standings writes or accepted an out-of-order split");
 }
 
 void ghost() {

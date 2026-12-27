@@ -68,6 +68,44 @@ void start_push() {
     check(reverse.flip_output_z && reverse.pose.first.first.phase == .5625f, "Reverse stance failed to mirror damped steering");
 }
 
+void stance_handoff() {
+    auto rates = tuning();
+    rates.stance = .996f;
+    Rider r{RideAnimator(rates)};
+    for (int i = 0; i < 4; ++i) r.tick(9);
+    r.input.reversed = true;
+    r.input.steering = 1;
+    r.ride.motion.speed = 10;
+    const auto& boundary = r.tick(1);
+    check(!boundary.flip_output_z && boundary.pose.first.first.index == 15 &&
+          boundary.pose.first.first.phase == .996f, "Stance flipped before finishing its clip");
+    check(r.tick(1).pose.first.first.phase == 1 && r.animator.state() == 9,
+          "Stance released at equality instead of strictly above the threshold");
+    const auto& turn = r.tick(1);
+    check(turn.flip_output_z && turn.pose.first.first.index == 0 && turn.pose.first.first.phase == .625f &&
+          r.animator.state() == 1, "Leaving stance did not immediately steer with the new foot forward");
+}
+
+void empty_pose_slots() {
+    auto rates = tuning();
+    rates.landing = 1;
+    rates.landing_direction = .5f;
+    for (int slot : {0, 12}) {
+        Rider r{RideAnimator(rates)};
+        for (int i = 0; i < 4; ++i) r.tick(8);
+        r.ride.motion.no_contact = false;
+        r.input.previous_state = 8;
+        r.input.steering = 1;
+        r.tick(slot);
+        const auto& destination = r.tick(slot).pose.second.first;
+        check(destination.index == 0 && destination.phase == .5f,
+              "An empty pose slot must return to riding without inheriting landing steering");
+        r.tick(slot);
+        r.tick(slot);
+        check(r.animator.state() == 1, "An empty slot became the active animation");
+    }
+}
+
 void squat() {
     Rider r;
     r.input.squatting = true;
@@ -102,6 +140,25 @@ void phase_precision() {
     for (int i = 0; i < 4; ++i) landing.tick(8);
     check(landing.tick(8).pose.first.first.phase == .299999982f,
           "Landing pose rounded the scaled clearance before subtraction");
+}
+
+void ollie_release() {
+    auto rates = tuning();
+    rates.ollie = .6f;
+    rates.air = .125f;
+    Rider r{RideAnimator(rates)};
+    for (int i = 0; i < 4; ++i) r.tick(4);
+    r.tick(7);
+    check(r.tick(7).pose.first.first.phase == 1, "Ollie released at the exact .6 threshold");
+    const auto& blend = r.tick(7).pose;
+    check(blend.first.first.index == 10 && blend.second.first.index == 14 && blend.second.first.phase == 0,
+          "Ollie did not blend to the start of the airborne pose");
+    r.tick(7);
+    r.tick(7);
+    r.tick(8);
+    const auto& landing = r.tick(8).pose;
+    check(landing.first.first.phase == .125f && landing.second.first.index == 11,
+          "Airborne pose waited for the end of the clip before landing");
 }
 
 void jump() {
@@ -193,8 +250,11 @@ void tumble_and_fall() {
 
 int main() try {
     start_push();
+    stance_handoff();
+    empty_pose_slots();
     squat();
     phase_precision();
+    ollie_release();
     jump();
     release_boundaries();
     tumble_and_fall();

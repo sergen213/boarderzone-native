@@ -143,6 +143,7 @@ void RaceField::line_up(const Installation& game, std::string_view course, std::
     max_slowdown_ai_ = number(handicap, "max_slowdown_ai", 13);
     const auto routes = rival_routes(game, course, ratings, initial_seed_);
     opponents_.reserve(routes.size());
+    paths_.reserve(routes.size()); // Pilots borrow stable references into this grid.
     // G 1007a241 passes board index zero to 10094400. Only the human
     // resolves the board named in the grid (1007a659..1007a6a6).
     const auto cpu_board = routes.empty() ? std::string{} : first_board_config(game);
@@ -158,7 +159,11 @@ void RaceField::line_up(const Installation& game, std::string_view course, std::
         std::unique_ptr<LiveRide> ride(new LiveRide(game, human_, career_character(person), cpu_board,
                                                     starts[slot], slot));
         rider = ride.get();
-        opponents_.emplace_back(slot, ratings[cpu], route, std::move(ride), RivalPilot(game, course, route.number));
+        // G 10127431 -> 1007a512 -> 1012a247: even a second draw of
+        // the same number passes the original point array to the pilot.
+        auto path = std::ranges::find(paths_, route.number, &RivalPath::number);
+        auto& shared = path == paths_.end() ? paths_.emplace_back(game, course, route.number) : *path;
+        opponents_.emplace_back(slot, ratings[cpu], route, std::move(ride), RivalPilot(game, shared));
     }
     human_.simulation_seed() = initial_seed_;
     observer_.emplace(game, human_, course_content_directory(course));
@@ -171,6 +176,7 @@ void RaceField::restart() {
     result_count_ = 0;
     finish_wait_.reset();
     human_.simulation_seed() = initial_seed_;
+    for (auto& path : paths_) path.restart();
     for (auto& cpu : opponents_) {
         cpu.ride->restart();
         cpu.pilot.restart();

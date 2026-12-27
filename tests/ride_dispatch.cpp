@@ -205,6 +205,26 @@ void fall_and_reset() {
     check(rider.step(1).state == 11, "Upper-body fall did not replace queued minor tumble");
 }
 
+void charge_limits() {
+    Rider rider;
+    rider.keys.jump = true;
+    rider.step(1);
+    rider.keys.joystick = true;
+    rider.keys.horizontal = rider.keys.longitudinal = 1.02f;
+    rider.control.first_offset = .995f;
+    rider.control.second_offset = -.995f;
+    auto frame = rider.step(3);
+    check(frame.first_offset == 1 && frame.second_offset == -1, "Charge axes exceeded the spin and flip limits");
+    rider.keys.horizontal = -.25f;
+    rider.keys.longitudinal = .2f;
+    frame = rider.step(3);
+    check(frame.first_offset == 1 - .011f && frame.second_offset == 0,
+          "Reversal snapped or the inclusive neutral threshold kept charging");
+    rider.control.reset();
+    check(rider.control.first_offset == frame.first_offset && !rider.step(3).first_offset,
+          "Recovery should retain the charge until entry to riding, even before animation sync");
+}
+
 void joystick_charge() {
     Rider rider;
     rider.keys.poll({.jump = true, .stick = StickAxes{-8192, -32768}});
@@ -291,7 +311,7 @@ void flight() {
 int main() {
     try {
         push(); jump(); tap_landing(); trick_priority(); charge_over_drop();
-        stance_and_tumble(); fall_and_reset(); joystick_charge(); mouse_charge(); flight(); rider_contact();
+        stance_and_tumble(); fall_and_reset(); charge_limits(); joystick_charge(); mouse_charge(); flight(); rider_contact();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

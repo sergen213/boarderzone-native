@@ -201,6 +201,32 @@ void judge_settings() {
     if (!rejected || seed != 1) throw std::runtime_error("Missing course accepted built-in times");
 }
 
+void halfpipe_excess() {
+    Directory temp;
+    const auto pipe = temp.root / "Data/Levels/Alpine/Halfpipe/Easy";
+    fs::create_directories(pipe);
+    for (const auto* file : {"AI_Qualification_Club_1_Config.txt", "AI_OEE_Club_1_Config.txt"})
+        std::ofstream(pipe / file) << "score_0=36; max=40; variance=0;";
+    Career career;
+    career.opponents.resize(1);
+    for (std::string_view edition : {"Boarder Zone", "Supreme Snowboarding"}) {
+        std::ofstream(temp.root / "boarderzone-edition.txt") << edition << '\n';
+        const Installation game(temp.root);
+        // Draws 216 and 198 put both complementary marks over ten. Only
+        // the US judges transfer the second excess back to non-rotation.
+        const auto expected = edition == "Boarder Zone" ? std::array{8.f, 8.f, 10.f, 10.f}
+                                                       : std::array{8.f, 3.5640001f, 10.f, 14.436f};
+        std::uint32_t seed = 2;
+        const auto round = qualify(game, "data/levels/alpine/tracks/easy/resource_config.txt", career,
+                                   Qualifier::Halfpipe, {}, seed);
+        seed = 2;
+        const auto event = judge_event(game, career, Discipline::Halfpipe, {}, seed);
+        if (round.results.at(0).components != expected || event.results.at(0).components != expected ||
+            round.results[0].score != 36 || event.results[0].score != 36)
+            throw std::runtime_error("Halfpipe excess transfer changed across editions or events");
+    }
+}
+
 void installed(const fs::path& root) {
     const Installation game(root);
     constexpr auto course = "data/levels/alpine/tracks/hard/resource_config.txt";
@@ -232,6 +258,7 @@ int main(int argc, char** argv) try {
     synthetic();
     exhibition();
     judge_settings();
+    halfpipe_excess();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

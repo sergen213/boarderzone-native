@@ -61,8 +61,14 @@ void synthetic() {
     rules.bind("TRICK_NAME", {});
     check(rules.expand("call", seed) == Keys{"data/snd/announcer/start.au", "data/snd/announcer/grab.au",
           "data/snd/announcer/spin.au", "data/snd/announcer/end.au"}, "empty trick dropped other cues or reused the previous trick");
-    rules.bind("EVENT_NAME", Keys{"\"../outside.au\""});
-    check(rules.expand("EVENT_NAME", seed).empty(), "runtime substitution opened a literal");
+    seed = 1;
+    check(rules.expand("\"Spin.AU\"", seed) == Keys{"data/snd/announcer/spin.au"} && seed == 1,
+          "a quoted request did not bypass rule selection");
+    rules.bind("EVENT_NAME", Keys{"\"../outside.au\"", "\"C:\\outside.au\"", "\"bad.wav\"", "\"open.au",
+                                  "\"Direct.AU\"", "hand", "\"end.au\""});
+    check(rules.expand("EVENT_NAME", seed) == Keys{"data/snd/announcer/direct.au", "data/snd/announcer/grab.au",
+          "data/snd/announcer/end.au"} && seed == 0xc823f683,
+          "runtime leaves must stay in the sample directory, preserve order and consume no random draws");
     check(rules.expand("cycle", seed).empty(), "runaway expansion queued a partial line");
     rules.bind("TRICK_NAME", Keys{"TRICK_NAME"});
     check(rules.expand("TRICK_NAME", seed).empty(), "recursive substitution escaped limits");

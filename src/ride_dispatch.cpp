@@ -1,4 +1,5 @@
 #include "ride_dispatch.hpp"
+#include "ride_approach.hpp"
 #include "rider_config.hpp"
 #include <algorithm>
 #include <cmath>
@@ -74,12 +75,11 @@ bool change_stance(RideDispatch& control, const RideDispatchTuning& tuning, cons
 }
 
 float charge_axis(float previous, float axis, float step) {
-    // G 10096592 and 100d2eb0: approach the actual deflection, but
-    // reset immediately on neutral rather than ramping back to zero.
+    // G 10096592..1009666c: neutral clears immediately. The caller
+    // limits each result after stepping, not the requested deflection.
     if (std::abs(axis) <= .2f) return 0;
-    const double difference = double(axis) - previous;
-    if (std::abs(difference) <= step) return axis;
-    return previous + (difference > 0 ? step : -step);
+    approach(previous, axis, step);
+    return std::clamp(previous, -1.f, 1.f);
 }
 
 int air_gesture(const RideInputState& keys) {

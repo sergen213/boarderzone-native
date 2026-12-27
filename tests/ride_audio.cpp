@@ -98,7 +98,8 @@ void events(const RideAudioBank& bank) {
     input.board_axis = glm::vec3(0, 0, 1);
     event = state.update(input, &terrain);
     check(event.edge == RideAudioEdge::landing && event.impact.file == "second_landing.au" &&
-          event.impact.base_volume == 1 && event.full_stop.start && event.full_stop.base_volume == 0.5f,
+          event.impact.base_volume == 1 && event.full_stop.start && event.full_stop.base_volume == 0.5f &&
+          event.hard_landing_speech,
           "landing used current velocity or applied landing multiplier to full stop");
     check(!event.riding.start && event.riding.base_rate == 2 && event.riding.base_volume == 0.703125f &&
           event.canting.start && event.canting.file == "turn_second.au", "shared sample was rebound or new loop ignored");
@@ -179,8 +180,13 @@ void selection(const RideAudioBank& bank) {
 void projections(const RideAudioBank& bank) {
     const HeightField terrain{4, 4, 1, std::vector<float>(16, 6)};
     RideAudioState state(bank);
-    RideAudioInput input{{0, 1, 255, 0}, {1, 5.5f, 1}, {1, 0, 0}, 0, false, glm::vec3(0, 1, 0)};
-    state.update(input, &terrain);
+    RideAudioInput input{{0, 1, 255, 0}, {1, 5.5f, 1}, {1, 0, 0}, 0, false, glm::vec3(0, 0, 1)};
+    const auto first_contact = state.update(input, &terrain);
+    check(first_contact.edge == RideAudioEdge::unknown_previous_velocity && first_contact.unresolved_full_stop &&
+          !first_contact.full_stop.start && first_contact.hard_landing_speech,
+          "unknown first impact gain must not suppress a transverse landing reaction");
+    check(!state.update(input, &terrain).hard_landing_speech, "continued contact repeated the hard landing");
+    input.board_axis = glm::vec3(0, 1, 0);
     input.airborne = true;
     input.velocity = {0, -3, 0};
     // Predicted Y is 4. At this knot the collision spline's stored
@@ -200,6 +206,21 @@ void projections(const RideAudioBank& bank) {
     input.board_axis = glm::vec3(0.8660254f, 0, 0.5f);
     event = state.update(input, &terrain);
     check(!event.full_stop.start && !event.unresolved_full_stop, "full stop at the rounded cosine threshold");
+
+    // The exact sum is just below FLT_EPSILON. Rounding the smaller
+    // component's square to float brings it up to the inclusive speed cutoff.
+    constexpr float larger = 0x1.05p-12f, smaller = 0x1.f5ccfep-13f;
+    const auto land = [&](glm::vec3 velocity, glm::vec3 board_axis) {
+        input.airborne = true;
+        state.update(input, &terrain);
+        input.airborne = false;
+        input.velocity = velocity;
+        input.board_axis = board_axis;
+        return state.update(input, &terrain).full_stop.start;
+    };
+    check(land({0, larger, smaller}, {1, 0, 0}), "full stop missed the rounded Z speed cutoff");
+    check(land({0, smaller, larger}, {1, 0, 0}), "full stop missed the rounded Y speed cutoff");
+    check(!land({smaller, larger, 0}, {0, 0, 1}), "full stop rounded the unspilled X square");
 }
 
 void material_settings() {

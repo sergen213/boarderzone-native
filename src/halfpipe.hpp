@@ -2,7 +2,7 @@
 #include "ride_impulse.hpp"
 
 namespace boarder {
-// Vertical finite plane between two authored Fixplane_Point markers.
+// Vertical finite plane between two halfpipe endpoints.
 struct PipeWall {
     glm::vec3 begin, end, normal;
     float projection, inverse_length;
@@ -27,7 +27,7 @@ struct HalfpipeRide {
 
 private:
     const HeightField& terrain_;
-    std::array<std::optional<PipeWall>, 2> walls_;
+    std::array<PipeWall, 2> walls_;
     std::optional<glm::vec3> active_;
     RideVelocity previous_{};
     float mass_, position_gain_, velocity_gain_, positive_width_, negative_width_;

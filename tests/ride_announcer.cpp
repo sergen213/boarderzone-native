@@ -34,6 +34,7 @@ CHARACTER_NAME { akiko };
 TRICK_NAME { "intro.au" };
 jumping { TRICK_NAME };
 falling { TRICK_NAME };
+silent { 1 };
 verdict { 1 "next.au"
           1 "air.au"
           1 "rider.au" };
@@ -123,6 +124,16 @@ int main() try {
     calls.update(false);
     check(calls.report().at("last_clip") == "data/snd/arena/air.au" && calls.report().at("request_tick") == 426,
           "Clear-only finish blocked idle speech or a rejected jump consumed a draw");
+
+    // Silence consumes a draw but leaves no pending word. A quoted word
+    // in the next binding is queued immediately, blocking the third offer.
+    const TrickSpeech offers[]{{"silent", {}, true}, {"jumping", {"\"GRAB.AU\""}, false, true}, offer};
+    calls.submit(offers, 427);
+    calls.update(false);
+    const auto literal = calls.report();
+    check(literal.at("last_rule") == "jumping" && literal.at("last_clip") == "data/snd/arena/grab.au" &&
+          literal.at("queued") == 0 && literal.at("skipped") == 0,
+          "A silent line blocked speech or a bound sample failed to reserve the announcer");
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

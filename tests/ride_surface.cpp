@@ -1,4 +1,6 @@
 #include "ride_surface.hpp"
+#include "downhill.hpp"
+#include "ride_dispatch.hpp"
 #include "ride_forces.hpp"
 #include "motion_trace.hpp"
 
@@ -47,7 +49,7 @@ struct Fixture {
         word(out, 1); out.put(64); out.put(char(second_weight)); out.put(1); out.put(char(second_id));
     }
 
-    void populate() const {
+    void populate(bool flat = false) const {
         std::ofstream(root / "Course.txt") << R"(
             binary_map_file = "base.bin"; binary_map_scale = 1; height_map_pixel_size = 2;
             height_map_delta_file = "delta.bin"; material_map_scale = {4,2,0};
@@ -71,11 +73,48 @@ struct Fixture {
             word(out, 8); word(out, 8);
             for (int z = 0; z < 8; ++z)
                 for (int x = 0; x < 8; ++x)
-                    word(out, std::bit_cast<std::uint32_t>(delta ? 0.f : float(x * x + 3 * z)));
+                    word(out, std::bit_cast<std::uint32_t>(delta || flat ? 0.f : float(x * x + 3 * z)));
         }
         map(0, 32);
     }
 };
+
+void landing_reactions() {
+    Fixture fixture;
+    fixture.populate(true);
+    const Installation game(fixture.root);
+    const RideSurface surface(game, "course.txt");
+    constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
+    const DownhillSettings settings{
+        {50, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, {10, 20, .5f}}, {1, 1},
+        {10, 0, 16, 0, .5f, 2, .25f, 8, 3, 6, .5f, 700, 200}, {{}, 50, 0, 0, 0}, {}};
+    const auto land = [&](float down, bool reversed, int pending = 12) {
+        DownhillState rider{};
+        const glm::vec3 velocity(0, down, 1);
+        rider.body = {{6, -1, 6}, velocity * 50.f, {}, identity, identity, .02f};
+        rider.velocity.linear = velocity;
+        rider.inertia = identity;
+        rider.motion.no_contact = true;
+        RideAnimation pose{};
+        pose.state = pose.entry_state = 1;
+        pose.reversed = reversed;
+        pose.pending_state = pending;
+        pose.heights = {1, 1, 1};
+        const auto step = step_downhill(rider, settings, surface, {}, pose, {});
+        check(!step.contact.no_contact && !step.response.started_fall, "Did not land on the board");
+        RideDispatch dispatch{};
+        dispatch.pending_state = pending;
+        dispatch.accept(step);
+        return dispatch;
+    };
+    const auto hard = land(15, false);
+    check(hard.falling && hard.pending_state == 2 && hard.recovery_state == 11 && hard.direction == 0,
+          "Hard landing did not queue a forward fall");
+    const auto softer = land(5, true);
+    check(!softer.falling && softer.pending_state == 2 && softer.recovery_state == 1 && softer.direction == 1,
+          "Reversed landing lost the tumble or used the wrong axis sign");
+    check(!land(15, false, 2).falling, "Another impact replaced a queued tumble");
+}
 
 void trace_roundtrip() {
     using nlohmann::json;
@@ -209,6 +248,7 @@ int main(int argc, char** argv) {
     try {
         synthetic();
         material_defaults();
+        landing_reactions();
         trace_roundtrip();
         for (int i = 1; i < argc; ++i) installed(argv[i]);
     } catch (const std::exception& error) {

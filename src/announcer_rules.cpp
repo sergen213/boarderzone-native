@@ -145,9 +145,24 @@ void AnnouncerRules::bind(std::string_view rule, std::span<const std::string> na
 
 std::vector<std::string> AnnouncerRules::expand(std::string_view rule, std::uint32_t& seed) const {
     std::vector<std::string> result;
+    auto append = [&](const std::string& key) {
+        if (result.size() == 256) return false;
+        result.push_back(directory_ + key);
+        return true;
+    };
     unsigned visits = 0;
     auto visit = [&](auto& self, std::string_view name, unsigned depth) -> bool {
         if (depth >= 64 || ++visits > 4096) return false;
+        // G US 1010c71c / EU 1010c67c tests for a literal before looking
+        // up any token, including the ones copied into a runtime binding.
+        if (name.starts_with('"')) {
+            if (name.size() > 255 || name.find_first_of("\"\r\n", 1) != name.size() - 1) return true;
+            try {
+                return append(sample_key(name.substr(1, name.size() - 2)));
+            } catch (const std::runtime_error&) {
+                return true; // Skip unsafe substitutions like other unknown runtime tokens.
+            }
+        }
         const auto found = rules_.find(name);
         if (found == rules_.end()) return true; // G 1010c80e logs and skips an unknown phrase.
         // Even a deterministic rule advances MSVCRT rand; sample leaves do not.
@@ -158,8 +173,7 @@ std::vector<std::string> AnnouncerRules::expand(std::string_view rule, std::uint
         const auto choice = std::ranges::upper_bound(options, roll, {}, &Alternative::cumulative_weight);
         for (const auto& token : choice->tokens) {
             if (token.sample) {
-                if (result.size() == 256) return false;
-                result.push_back(directory_ + token.value);
+                if (!append(token.value)) return false;
             } else if (!self(self, token.value, depth + 1)) return false;
         }
         return true;

@@ -1,4 +1,5 @@
 #include "ride_map.hpp"
+#include "trajectory.hpp"
 #include <cmath>
 #include <stdexcept>
 
@@ -36,6 +37,38 @@ void threshold() {
     check(near(moving.down, {-22.627416f, -22.62742f}), "First moving diagonal was lost");
 }
 
+void ghost_markers() {
+    const auto map = RideMap::Layout::make({128, 128}, 1, {.75f, .75f}, .5f, .0625f);
+    const boarder::TrackPoint path[] = {{10, 20, 30}, {20, 50, 30}, {20, 40, 20}, {15, 10, 20}};
+    const auto end = RideMap::Rider::ghost_end(path);
+    const auto before = map.marker(RideMap::Rider::ghost(3, path, 1, end));
+    check(near(before.center, {-344, -156}) && near(before.down, {0, -32}),
+          "Ghost reached its final segment too early");
+    for (unsigned sample : {2u, 3u, 4u, 10000u}) {
+        const auto ghost = RideMap::Rider::ghost(3, path, sample, end);
+        const auto marker = map.marker(ghost);
+        check(ghost.slot == 3 && near(marker.center, {-344, -136}) && near(marker.down, {32, 0}),
+              "Ghost lost its slot, position or heading at the end of the recording");
+    }
+
+    // A single-sample DAT has no segment. Even coincident markers retain
+    // their own headings and share the projected position without offsets.
+    const boarder::TrackPoint still[] = {{20, 0, 20}};
+    const auto single = map.marker(RideMap::Rider::ghost(7, still, 10, RideMap::Rider::ghost_end(still)));
+    const auto moving = map.marker(RideMap::Rider::ghost(3, path, 2, end));
+    check(near(single.center, moving.center) && near(single.down, {0, 32}),
+          "Stationary ghost displaced or inherited another marker's heading");
+
+    const boarder::TrackPoint early[] = {{0, .001f, 0}, {0, -0.f, 0}, {9, 1, 2}, {20, 40, 20}, {15, 10, 20}};
+    const auto stop = RideMap::Rider::ghost_end(early);
+    check(RideMap::Rider::ghost(3, early, 0, stop).position.y == .001f, "Nonzero height ended the ghost");
+    for (unsigned sample : {1u, 2u}) {
+        const auto marker = map.marker(RideMap::Rider::ghost(3, early, sample, stop));
+        check(near(marker.center, moving.center) && near(marker.down, moving.down),
+              "Zero position did not hold the secondary ghost on its final segment");
+    }
+}
+
 void fit() {
     const auto map = RideMap::Layout::make({128, 128}, 1, {.95f, .95f}, .75f, .05f);
     check(map.fit(1920, 768, 1, 144) == 1, "Wide screen changed map proportions");
@@ -53,5 +86,6 @@ void fit() {
 int main() {
     projection();
     threshold();
+    ghost_markers();
     fit();
 }

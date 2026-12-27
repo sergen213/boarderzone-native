@@ -3,7 +3,9 @@
 #include "rider_config.hpp"
 
 #include <cmath>
+#include <fstream>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 
 namespace {
@@ -16,13 +18,6 @@ void check(bool ok, const char* reason) {
 }
 
 void ground_curve() {
-    bool rejected = false;
-    try {
-        RecoveryPath single({{0, 0, 0}}, 1);
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    check(rejected, "A single knot cannot define a recovery path");
     const GroundSpline pair({{0, 40, 0}, {6, -30, 0}});
     check(pair.sample(-1) == glm::vec3(1, 0, 0) && pair.sample(-.5f) == glm::vec3(5, 0, 0) &&
           pair.sample(pair.end()) == glm::vec3(6, 0, 0), "Negative parameter or repeated end knots");
@@ -100,6 +95,47 @@ void without_spline() {
           std::abs(ride.velocity.linear.x) < .01f, "Manual return before first marker must project world down");
 }
 
+void safety_fences() {
+    struct Fixture {
+        fs::path root = fs::temp_directory_path() / ("boarderzone-recovery-" + std::to_string(std::random_device{}()));
+        Fixture() { check(fs::create_directory(root), "Cannot create recovery fixture"); }
+        ~Fixture() { std::error_code error; fs::remove_all(root, error); }
+    } fixture;
+    fs::create_directories(fixture.root / "Data/General");
+    const auto classes = fixture.root / "Data/General/Object_Classes.txt";
+    std::ofstream(classes) << "Safety_Spline_Class { editor_fence_idx = 100; };";
+    std::ofstream(fixture.root / "object_data.txt") << R"(
+        Fence { safety_spline = 1; };
+        Fence { safety_spline = 1; control_points = {}; };
+        Fence { safety_spline = 1; control_points = {{12,0,2}}; };
+        Object { safety_spline = 1; control_points = {{12,0,2},{12,0,4}}; };
+        Fence { control_points = {{12,0,2},{12,0,4}}; };
+        fEnCe { safety_spline = 1; control_points = {{12,90,8},{16,90,8},{20,90,8},{24,90,8}}; };
+        Fence { safety_spline = 1; control_points = {{12,0,8},{8,0,8},{4,0,8},{0,0,8}}; };
+    )";
+    const Installation game(fixture.root);
+    const HeightField flat{32, 32, 1, std::vector<float>(32 * 32)};
+    const auto recover = [&](const auto& paths, float z) {
+        auto ride = start_downhill(flat, start_body(flat, spawn, tuning));
+        RideRecovery recovery(spawn);
+        recovery.observe(paths, {12, 0, z});
+        recovery.queue(RecoveryCause::fall);
+        recovery.apply(ride, flat, tuning, false);
+        return ride;
+    };
+    check(recover(read_recovery_paths(game, "course.txt"), 8).body.position.x == 3,
+          "Missing scale expanded a zero-width safety strip");
+
+    std::ofstream(classes) << "Safety_Spline_Class { scale = 12; };";
+    const auto paths = read_recovery_paths(game, "course.txt");
+    const auto ride = recover(paths, 2);
+    // Both curves reach (12,8) at parameter -3. The earlier curve faces
+    // +X, despite its higher control points. The isolated knot is closer.
+    check(ride.body.position.x == 12 && ride.body.position.z == 8 && ride.velocity.linear.x > 3.49f,
+          "The lower edge must select the first tied safety fence, ignoring empty bounds and elevation");
+    check(recover(paths, 14).body.position.x == 3, "The upper edge of the safety strip must be excluded");
+}
+
 void history() {
     const HeightField flat{32, 32, 1, std::vector<float>(32 * 32)};
     const RecoveryPath paths[]{
@@ -130,6 +166,9 @@ void history() {
     recovery.observe(paths, ride.body.position);
     recover(RecoveryCause::fall);
     check(ride.body.position == saved, "A failed full search discarded the last safe marker");
+    for (int i = 101; i <= 110; ++i) recovery.observe(paths, {4, 0, 7});
+    recover(RecoveryCause::fall);
+    check(std::abs(ride.body.position.x - 4) < .01f, "A failed full search kept the stale path until tick 150");
 }
 
 void installed(const Installation& game) {
@@ -160,6 +199,7 @@ int main(int argc, char** argv) try {
     panel_advance();
     fence_tail();
     without_spline();
+    safety_fences();
     history();
     for (int i = 1; i < argc; ++i) installed(Installation(argv[i]));
 } catch (const std::exception& error) {

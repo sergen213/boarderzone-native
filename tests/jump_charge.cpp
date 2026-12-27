@@ -40,6 +40,24 @@ void timing() {
     check(release_after(85).pending == 0.99999964f && release_after(86).pending == 1, "Wrong saturation tick");
 }
 
+void charge_rounding() {
+    // At 97 ticks both original charge calculations reach a float midpoint
+    // with 53-bit arithmetic. Extended precision rounds one float lower.
+    constexpr JumpTuning tuning{.008390819f, 1.2f, .049999997f, 250};
+    JumpCharge state;
+    for (int i = 0; i < 97; ++i) state.step(tuning, JumpInput::held);
+    check(!state.step(tuning, JumpInput::released) &&
+          state.load_fraction == .80994105f && state.pending == .80994105f,
+          "Meter or pending jump lost the 53-bit charge rounding");
+
+    // The fifth update exceeds the duration even though its float store
+    // equals the duration. Comparing the stored timer would delay takeoff.
+    for (int i = 0; i < 3; ++i)
+        check(!state.step(tuning, JumpInput::deferred), "Transferred before crossing the move duration");
+    check(state.step(tuning, JumpInput::deferred) == .80994105f && state.move_time == tuning.move_time,
+          "Transfer used the rounded timer or changed the charged pulse");
+}
+
 void impulses() {
     JumpContact contact{{0, 1, 0}, {0, 0.5f, 0}, 0.5f, 0.25f, 1.5f, 1};
     check(jump_impulse(stock, 0, contact) == glm::vec3(0), "Minimum clamp generated an idle impulse");
@@ -105,6 +123,6 @@ void configuration() {
 } // namespace
 
 int main() {
-    try { timing(); impulses(); configuration(); }
+    try { timing(); charge_rounding(); impulses(); configuration(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

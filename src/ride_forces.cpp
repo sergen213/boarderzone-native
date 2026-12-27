@@ -63,6 +63,56 @@ glm::vec3 travel_direction(glm::vec3 velocity) {
     return scaled(velocity, ride_inverse_root(float(x + (double(float(z)) + float(y)))));
 }
 
+namespace {
+double slip_dot(glm::dvec3 a, glm::dvec3 b) {
+    return a.z * b.z + a.y * b.y + a.x * b.x;
+}
+
+double alignment(glm::dvec3 projected, glm::vec3 axis, float squared) {
+    const float length_squared = float(slip_dot(projected, projected));
+    // The unordered branch of the second clamp selects -1 for 0/0.
+    if (length_squared == 0) return -1;
+    const double lengths = std::sqrt(double(length_squared)) * std::sqrt(double(squared));
+    return std::clamp(slip_dot(projected, axis) / lengths, -1., 1.);
+}
+} // namespace
+
+std::optional<BoardSlipPlane> board_slip_plane(const HeightField* grid, glm::vec3 position,
+                                              glm::vec3 velocity, const glm::vec3* board_axis) {
+    // G 1008ed64 and 1008efd4 store Y² and Z² before the strict test,
+    // unlike the travel direction used by resistance.
+    constexpr auto epsilon = std::numeric_limits<float>::epsilon();
+    const double x = double(velocity.x) * velocity.x;
+    const float y = velocity.y * velocity.y, z = velocity.z * velocity.z;
+    if (x + y + z < epsilon) return BoardSlipPlane{};
+    if (!grid) return std::nullopt;
+    const auto travel = scaled(velocity, ride_inverse_root(float(double(z) + y + x)));
+    const auto normal = ride_surface_normal(*grid, position.x, position.z);
+    const glm::vec3 across(glm::cross(glm::dvec3(normal), glm::dvec3(travel)));
+    const double transverse = slip_dot(across, across);
+    if (transverse < epsilon) return BoardSlipPlane{};
+    if (!board_axis) return std::nullopt;
+
+    // The travel denominator stays live, the transverse one is reloaded.
+    // Only X survives both scaled projections without a float store.
+    const auto project = [&](glm::vec3 axis, double squared) {
+        const double scale = slip_dot(*board_axis, axis) / squared;
+        return glm::dvec3(axis.x * scale, float(axis.y * scale), float(axis.z * scale));
+    };
+    const double along = slip_dot(travel, travel);
+    return BoardSlipPlane{travel, across, project(travel, along) + project(across, float(transverse)),
+                          float(along), float(transverse)};
+}
+
+double BoardSlipPlane::forward() const {
+    // G 1008f168..1008f1ec rounds the projected vector; 1008eefc does not.
+    return travel_squared == 0 ? 1 : alignment(glm::vec3(projected), travel, travel_squared);
+}
+
+double BoardSlipPlane::lateral() const {
+    return across_squared == 0 ? 0 : alignment(projected, across, across_squared);
+}
+
 // HTL 10005e90 builds a basis from the spin axis and the cyclic component
 // differences. Keeping its float stores matters: even an algebraically
 // equivalent Rodrigues rotation changes the lateral velocity projection.

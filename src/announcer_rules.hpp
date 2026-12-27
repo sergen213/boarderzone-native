@@ -18,9 +18,9 @@ public:
                             std::string_view sample_directory = default_directory);
     explicit AnnouncerRules(std::string_view source);
 
-    // Replace a phrase until its next binding. Substitutions name rules, never files.
+    // Replace a phrase until its next binding. Each token is a rule name or a quoted .au leaf.
     void bind(std::string_view rule, std::span<const std::string> names);
-    // Return game-relative sample keys in playback order.
+    // Expand a rule or quoted leaf to game-relative sample keys in playback order.
     std::vector<std::string> expand(std::string_view rule, std::uint32_t& seed) const;
 private:
     struct Token {

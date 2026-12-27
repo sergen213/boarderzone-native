@@ -1,5 +1,6 @@
 #include "ride_map.hpp"
 #include "ride_forces.hpp"
+#include "trajectory.hpp"
 #include "world_config.hpp"
 
 #include <algorithm>
@@ -7,6 +8,26 @@
 #include <string>
 
 namespace boarder {
+std::size_t RideMap::Rider::ghost_end(std::span<const TrackPoint> points) {
+    // G 1009ebe4..1009ec26. The cursor rolls back on the first all-zero
+    // position as well as at the last record. Do not truncate the DAT.
+    const auto last = points.size() - 1;
+    for (std::size_t i = 0; i < last; ++i) {
+        const auto& p = points[i];
+        if (p.x == 0 && p.y == 0 && p.z == 0) return i;
+    }
+    return last;
+}
+
+RideMap::Rider RideMap::Rider::ghost(unsigned slot, std::span<const TrackPoint> points,
+                                   std::size_t sample, std::size_t end) {
+    // G 1009ec88..1009ecea: a secondary ghost holds the last segment,
+    // even for an early end. The next point still supplies its heading.
+    const auto index = sample < end ? sample : points.size() == 1 ? 0 : points.size() - 2;
+    const auto& here = points[index];
+    return {slot, {here.x, here.y, here.z}, replay_velocity(points, index)};
+}
+
 RideMap::Layout RideMap::Layout::make(glm::vec2 samples, float spacing, glm::vec2 anchor,
                                       float extent, float item_size) {
     // G 1001fd76–1001fe20 (both editions): the texture spans the sample

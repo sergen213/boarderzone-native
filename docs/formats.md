@@ -54,7 +54,9 @@ VUE 202 text contains frame numbers, named transforms with twelve numbers, named
 
 `--verify-replay FILE` checks every declared sample for playable positions, rotation, animation, cant and contact values. It rejects AI paths. `--inspect FILE` can still summarize the route without validating the pose. Neither command checks whether the rider passed the gates of a specific course.
 
-The measured v5 structure starts with six words (5, sample count, rider name byte count including NUL, 1, marker count, 4), name, marker words, then 109 bytes per sample plus one trailing 109-byte slot. Position is the binary32 triple at sample offset 44. The tail can be nonzero; do not draw it as a final move to the origin. Reported path length sums consecutive 3D sample distances in world units, not an independently timed race. The browser scrubs by sample number.
+The measured v5 structure starts with six words (5, sample count, rider name byte count including NUL, 1, marker count, 4), name, marker words, then 109 bytes per sample. An unnamed rider has a one-byte name containing just the NUL. The writer appends an unused 109-byte slot. Playback also accepts a file ending immediately after the last declared sample, but not a truncated sample. Position is the binary32 triple at sample offset 44. The tail can be nonzero; do not draw it as a final move to the origin. Reported path length sums consecutive 3D sample distances in world units, not an independently timed race. The browser scrubs by sample number.
+
+A secondary ghost's map marker holds the last segment when it reaches the final record or an earlier position with all three coordinates zero. That playback rule does not shorten the saved data or prevent inspection of later samples.
 
 AI path files consist of 16-byte records with integer tag 1, 2 or 3, two binary32 X/Z values and a tag-dependent word. Only X/Z contribute to route length. The [championship controller](physics.md#championship-races) uses the fourth word for speed and jump control. Type 3 prevents simplified collision handling.
 

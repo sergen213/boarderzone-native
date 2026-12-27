@@ -6,7 +6,8 @@ struct HeightField;
 struct TrackPoint;
 
 struct BoardSlip {
-    float forward, lateral;
+    double forward, lateral;
+    unsigned quadrant() const;
 };
 BoardSlip board_slip(const HeightField& grid, const TrackPoint& body, glm::vec3 velocity, glm::vec3 direction);
 

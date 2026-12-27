@@ -107,6 +107,57 @@ void endpoint_depth() {
     check(absent(hits[2]), "plane behind the cast origin");
 }
 
+void block_activation() {
+    RideBody body{};
+    body.rotation = identity;
+    RideTriangle face{{{.001f, .25f, 0}, {1, .25f, 0}, {1, .25f, 1}}};
+    const std::array objects{RideObject{{}, 2, {}, identity, 1, {&face, 1}}};
+    // The center ray lies on the extension of AB. Its first edge cross
+    // vanishes, so only the padded block test can reject the false hit.
+    const auto center = [&] { return ride_object_contacts(body, {.5f, .5f, .5f}, objects)[0]; };
+    check(absent(center()), "a ray tangent to the padded block must stay inactive");
+    face[0].x = .0005f;
+    check(close(center().depth, .25f), "the block padding must admit the collinear ray");
+
+    auto trial = body;
+    trial.position.y = 1;
+    const RideHull hull{};
+    const auto sweep = [&] { return sweep_ride_objects(body, hull, trial, hull, {0,1,0}, objects); };
+    check(sweep().has_value(), "a sweep inside the block padding must reach the face");
+    face[0].x = .001f;
+    check(!sweep(), "a tangent sweep must not activate the object");
+
+    const std::array faces{face, plane(-.125f)};
+    const std::array blocks{RideFaceBlock({&faces[0], 1}), RideFaceBlock({&faces[1], 1})};
+    std::array grouped{RideObject{{}, 2, {}, identity, 1, faces}};
+    grouped.front().blocks = blocks;
+    const auto hit = ride_object_contacts(body, {.5f, .5f, .5f}, grouped);
+    check(close(hit[0].depth, .625f), "a second block must not expand the first block's bounds");
+}
+
+void separation_projection() {
+    const HeightField flat{8, 8, 1, std::vector<float>(64, 1)};
+    RideBody body{};
+    body.rotation = identity;
+    RideHull hull{};
+    glm::vec3 previous{};
+    std::array faces{plane(.25f), RideTriangle{{{.125f,0,1}, {.125f,0,2}, {.125f,1,1}}}};
+    const std::array objects{RideObject{{}, 3, {}, identity, 1, faces}};
+    // G 10002210: projection onto the vertical face lies beyond A but
+    // exactly on line AB. Its plane wins over the horizontal crossing.
+    check(separate_ride_objects(body, previous, hull, objects, flat) &&
+          body.position.x < -.95f && body.position.y == 0 && previous == body.position,
+          "first-edge extension must direct separation along the vertical face normal");
+
+    // Same triangle, same winding. With BC first, the projection is
+    // rejected and the closest vertex is farther than the horizontal face.
+    faces[1] = {faces[1][1], faces[1][2], faces[1][0]};
+    body.position = previous = {};
+    check(separate_ride_objects(body, previous, hull, objects, flat) &&
+          body.position.y < -4 && body.position.x == 0 && previous == body.position,
+          "outside projection must fall back to finite edges and vertices");
+}
+
 void sweep_sound() {
     RideBody previous{};
     previous.rotation = identity;
@@ -211,6 +262,8 @@ int main() try {
     radial_depth();
     crossing_parity();
     endpoint_depth();
+    block_activation();
+    separation_projection();
     sweep_sound();
     fence_models();
     fence_placement();

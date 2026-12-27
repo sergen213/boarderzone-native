@@ -1,10 +1,17 @@
 #pragma once
 #include "board_contact.hpp"
 #include "ride_sweep.hpp"
+#include "scenery_detail.hpp"
 #include <set>
 
 namespace boarder {
 using RideTriangle = std::array<glm::vec3, 3>;
+
+struct RideFaceBlock {
+    explicit RideFaceBlock(std::span<const RideTriangle> faces);
+    std::span<const RideTriangle> triangles;
+    SceneryBounds bounds;
+};
 
 struct RideObject {
     glm::vec3 center; // World-space broad-phase sphere, not necessarily the origin.
@@ -15,6 +22,8 @@ struct RideObject {
     std::span<const RideTriangle> triangles; // Object-local space mesh, in face order.
     RideSoundEvent collision_sound{};
     std::size_t placement = 0; // one-based Object_Data record, zero for unplaced bodies
+    // Indexed subsets of triangles, in collision order. Unindexed bodies use one block.
+    std::span<const RideFaceBlock> blocks{};
     glm::vec3 world_point(glm::vec3 point) const;
 };
 
@@ -51,7 +60,11 @@ public:
     std::span<const RideObject> objects() const { return objects_; }
 
 private:
-    std::vector<std::vector<RideTriangle>> meshes_;
+    struct Mesh {
+        std::vector<RideTriangle> faces;
+        std::vector<RideFaceBlock> blocks;
+    };
+    std::vector<Mesh> meshes_;
     std::set<std::string> collision_files_; // Stable views across insertion and course moves.
     std::vector<RideObject> objects_;
 };

@@ -8,29 +8,32 @@
 
 namespace boarder {
 namespace {
-TrickWeights weights(const Settings& settings) {
-    TrickWeights w;
-    w.p180 = number(settings, "p180", w.p180);
-    w.alley_oop = number(settings, "alley_oop", w.alley_oop);
-    w.flip = number(settings, "flip", w.flip);
-    w.grab = number(settings, "grab", w.grab);
-    w.to_fakie = number(settings, "to_fakie", w.to_fakie);
-    w.offset = number(settings, "offset", w.offset);
-    w.landing = number(settings, "landing", w.landing);
-    w.clamp = number(settings, "clamp", w.clamp);
-    return w;
+const Settings& fields(const Setting& section) {
+    if (!section.value.empty()) throw std::runtime_error("Expected a judge block: " + section.name);
+    return section.children;
 }
 
-unsigned minimum_hits(const Settings& misc, std::string_view name, unsigned fallback) {
-    const auto* setting = find_setting(misc, name);
-    if (!setting) return fallback;
+void read_weights(TrickWeights& w, const Setting& section) {
+    for (const auto& field : fields(section)) {
+        if (field.name == "p180") w.p180 = number(field);
+        else if (field.name == "alley_oop") w.alley_oop = number(field);
+        else if (field.name == "flip") w.flip = number(field);
+        else if (field.name == "grab") w.grab = number(field);
+        else if (field.name == "to_fakie") w.to_fakie = number(field);
+        else if (field.name == "offset") w.offset = number(field);
+        else if (field.name == "landing") w.landing = number(field);
+        else if (field.name == "clamp") w.clamp = number(field);
+    }
+}
+
+unsigned minimum_hits(const Setting& field) {
     // G 100a9a50 registers unsigned integers, not floating-point weights.
-    const auto& value = setting->value;
+    const auto& value = field.value;
     const auto* end = value.data() + value.size();
     unsigned count;
     const auto result = std::from_chars(value.data(), end, count);
     if (result.ec != std::errc{} || result.ptr != end)
-        throw std::runtime_error("Invalid judge hit count: " + std::string(name));
+        throw std::runtime_error("Invalid judge hit count: " + field.name);
     return count;
 }
 
@@ -78,25 +81,35 @@ TrickJudge read_trick_judge(const Installation& game, std::string_view course_co
     const auto settings = read_settings(game.require(directory + "judge.txt"));
     TrickJudge judge;
     judge.halfpipe = mode == CourseMode::Halfpipe;
-    const auto& heights = block(settings, mode == CourseMode::BigAir ? "Bigair_Amplitude" : "Pipe_Amplitude");
-    judge.max_height = number(heights, "max_height", judge.max_height);
-    if (judge.max_height <= 0) throw std::runtime_error("Invalid judge max_height in " + directory);
-    judge.height_offset = number(heights, "height_offset", judge.height_offset);
-    judge.height_max_points = number(heights, "height_max_points", judge.height_max_points);
-    // Practice uses wall amplitude for landing speech, but has no final grade.
-    if (mode == CourseMode::Practice) return judge;
-    const auto& misc = block(settings, "Misc");
-    // Only event-specific fall factors are registered, not the generic key in the shipped files.
-    judge.fall_factor = number(misc, judge.halfpipe ? "pipe_fall_point_factor" : "bigair_fall_point_factor",
-                               judge.fall_factor);
-    if (judge.halfpipe) {
-        judge.rotation = weights(block(settings, "Rotation"));
-        judge.non_rotation = weights(block(settings, "Non_Rotation"));
-        judge.min_rot_hits = minimum_hits(misc, "min_rot_hits", judge.min_rot_hits);
-        judge.min_non_rot_hits = minimum_hits(misc, "min_non_rot_hits", judge.min_non_rot_hits);
-    } else {
-        judge.bigair = weights(block(settings, "Bigair"));
+    // G 100a9e50 and HTL 10001950 apply exact names in file order to
+    // already initialized rules. Missing blocks keep their defaults.
+    const auto heights = mode == CourseMode::BigAir ? "Bigair_Amplitude" : "Pipe_Amplitude";
+    const auto fall_factor = judge.halfpipe ? "pipe_fall_point_factor" : "bigair_fall_point_factor";
+    for (const auto& section : settings) {
+        if (section.name == heights) {
+            for (const auto& field : fields(section)) {
+                if (field.name == "max_height") judge.max_height = number(field);
+                else if (field.name == "height_offset") judge.height_offset = number(field);
+                else if (field.name == "height_max_points") judge.height_max_points = number(field);
+            }
+        } else if (mode == CourseMode::Practice) {
+            // Practice uses wall amplitude for landing speech, but has no final grade.
+            continue;
+        } else if (section.name == "Misc") {
+            for (const auto& field : fields(section)) {
+                if (field.name == fall_factor) judge.fall_factor = number(field);
+                else if (judge.halfpipe && field.name == "min_rot_hits") judge.min_rot_hits = minimum_hits(field);
+                else if (judge.halfpipe && field.name == "min_non_rot_hits") judge.min_non_rot_hits = minimum_hits(field);
+            }
+        } else if (judge.halfpipe && section.name == "Rotation") {
+            read_weights(judge.rotation, section);
+        } else if (judge.halfpipe && section.name == "Non_Rotation") {
+            read_weights(judge.non_rotation, section);
+        } else if (!judge.halfpipe && section.name == "Bigair") {
+            read_weights(judge.bigair, section);
+        }
     }
+    if (judge.max_height <= 0) throw std::runtime_error("Invalid judge max_height in " + directory);
     return judge;
 }
 

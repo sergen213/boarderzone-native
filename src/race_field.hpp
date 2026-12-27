@@ -5,6 +5,7 @@
 
 namespace boarder {
 struct ArcadeRace;
+struct RivalPath;
 
 // B/E 424c1f: applied to scored clocks before records or race awards.
 constexpr bool eligible_race_time(const std::array<float, 3>& times) {
@@ -64,6 +65,7 @@ private:
     float reference_speed_, max_slowdown_ai_;
     std::uint32_t initial_seed_, result_seed_ = 0;
     std::vector<Lane> riders_;
+    std::vector<RivalPath> paths_;
     std::vector<Opponent> opponents_;
     std::array<RaceResult, 6> results_;
     std::size_t human_lane_, result_count_ = 0;

@@ -78,6 +78,21 @@ void update_landing_torque(vec3& torque, vec3 forward, const RideBasis& rotation
     const float gain = float(1 / (1 + double(t) * .5));
     torque = vec3(dvec3(chosen.axis) * (double(mass) * gain * .13f));
 }
+
+std::array<PipeWall, 2> read_pipe_walls(const Installation& game, std::string_view directory) {
+    // G 10097358 seeds four points along X. Only complete pairs overwrite
+    // them (10097404); 100975a9 always installs both finite walls.
+    std::array<vec3, 4> points;
+    unsigned count = 0;
+    for (const auto& entry : read_settings(game.require(std::string(directory) + "object_data.txt"))) {
+        if (entry.name != "Fixplane_Point") continue;
+        points[count++] = vector3(entry.children, "loc") + vector3(entry.children, "offset", vec3(0));
+        if (count == points.size()) break;
+    }
+    for (unsigned i = count - count % 2; i < points.size(); ++i)
+        points[i] = {float(i), 0, 0};
+    return {PipeWall(points[0], points[1]), PipeWall(points[2], points[3])};
+}
 } // namespace
 
 PipeWall::PipeWall(vec3 first, vec3 last) : begin(first), end(last) {
@@ -105,26 +120,12 @@ float PipeWall::distance(vec3 position) const {
 }
 
 HalfpipeRide::HalfpipeRide(const Installation& game, std::string_view directory, const HeightField& surface, float mass)
-    : terrain_(surface), mass_(mass) {
+    : terrain_(surface), walls_(read_pipe_walls(game, directory)), mass_(mass) {
     const auto general = read_settings(game.require("data/characters/plrgencnf.txt"));
     position_gain_ = number(general, "hjf_p_factor", -1);
     velocity_gain_ = number(general, "hjf_d_factor", -1);
     positive_width_ = number(general, "hjf_plane_pos_width", .7f);
     negative_width_ = number(general, "hjf_plane_neg_width", 2);
-    // G 1004d6ed appends markers; 10097404 uses only the first two pairs.
-    // Forest has a fifth marker. It must not move either side.
-    std::optional<vec3> first;
-    unsigned count = 0;
-    for (const auto& entry : read_settings(game.require(std::string(directory) + "object_data.txt"))) {
-        if (entry.name != "Fixplane_Point") continue;
-        const auto position = vector3(entry.children, "loc") + vector3(entry.children, "offset", vec3(0));
-        if (!first) first = position;
-        else {
-            walls_[count++].emplace(*first, position);
-            first.reset();
-            if (count == walls_.size()) break;
-        }
-    }
 }
 
 void HalfpipeRide::reset() {
@@ -141,7 +142,7 @@ PipeLaunch HalfpipeRide::takeoff(vec3 position) {
     forecast_ = 0;
     for (unsigned i = 0; i < walls_.size(); ++i) {
         const auto& wall = walls_[i];
-        if (wall && std::abs(wall->distance(position)) < 3.6f) return {int(i + 1), wall->normal};
+        if (std::abs(wall.distance(position)) < 3.6f) return {int(i + 1), wall.normal};
     }
     return {};
 }
@@ -185,10 +186,9 @@ void HalfpipeRide::before_turn(RideBody& body, RideVelocity& velocity, const Gro
     }
     active_.reset();
     for (const auto& wall : walls_) {
-        if (!wall) continue;
-        const float offset = wall->distance(body.position);
+        const float offset = wall.distance(body.position);
         if (offset < -negative_width_ || offset > positive_width_) continue;
-        const auto n = wall->normal;
+        const auto n = wall.normal;
         const double approach = double(n.z) * velocity.linear.z + double(n.x) * velocity.linear.x;
         const double impulse = (approach * velocity_gain_ + double(position_gain_) * offset) * mass_;
         apply_ride_impulse(body, velocity, vec3(dvec3(n) * impulse), vec3(0));

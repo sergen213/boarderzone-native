@@ -35,6 +35,11 @@ void straight(const HeightField& flat) {
     check(close(backward.position, forward.position), "reverse midpoint");
     const auto stationary = probe(flat, origin, {}, identity);
     check(!stationary.reverse && close(stationary.position, forward.position), "stationary probe");
+    const auto vertical = board_slip(flat, body, {0, 4, 0}, identity[2]);
+    check(vertical.forward == 1 && vertical.lateral == 0, "Vertical travel has no transverse slip");
+    const auto cutoff = board_slip(flat, body, {0x1p-12f, 0, 0x1p-12f}, identity[2]);
+    check(close(cutoff.forward, .70710678f) && close(cutoff.lateral, .70710678f),
+          "An exact epsilon-length square still defines the slip plane");
 }
 
 void tilted(const HeightField& flat) {

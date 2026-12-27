@@ -2,6 +2,7 @@
 #include "career.hpp"
 #include "downhill.hpp"
 #include "replay_animation.hpp"
+#include "ride_approach.hpp"
 #include "world_config.hpp"
 #include <algorithm>
 #include <cmath>
@@ -39,12 +40,6 @@ float penetration(const HeightField& terrain, const RideBody& body, glm::vec3 fo
     return hit ? std::max(float(depth), scenery) : float(depth);
 }
 
-// G 100d2eb0: approach by an absolute step, snapping at or inside it.
-float approach(float current, float target, float step) {
-    const double delta = double(target) - current;
-    if (std::abs(delta) <= step) return target;
-    return current + std::copysign(step, float(delta));
-}
 } // namespace
 
 RideLegs::RideLegs(const Installation& game)
@@ -117,8 +112,8 @@ float RideLegs::step(ReplayAnimation& frame, int probe_state, const RideLegPose&
             right = depth(pose.right_foot, 2, left_leads ? trailing : leading);
             rate = .07f;
         }
-        left_ = approach(left_, left, rate);
-        right_ = approach(right_, right, rate);
+        approach(left_, left, rate);
+        approach(right_, right, rate);
     }
     sample_ = !sample_;
 
@@ -137,7 +132,7 @@ float RideLegs::step(ReplayAnimation& frame, int probe_state, const RideLegPose&
         frame.right_leg_adjustment = float(frame.right_leg_adjustment + offset);
     }
     // G 1008dab7..1008dad7 applies the fall shift even while airborne.
-    fall_shift_ = approach(fall_shift_, result.falling ? .32f : 0.f, .01f);
+    approach(fall_shift_, result.falling ? .32f : 0.f, .01f);
     return terrain_y - fall_shift_;
 }
 } // namespace boarder

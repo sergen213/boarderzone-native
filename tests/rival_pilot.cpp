@@ -80,12 +80,37 @@ struct Fixture {
 
 const HeightField flat{8, 8, 1, std::vector<float>(64)};
 struct Run {
+    RivalPath path;
     RivalPilot pilot;
     RivalFrame frame{{10, 0, 16}, {}, {1, 0, 0}, 0, 1, false, false, {0, 0, 1}};
     std::uint32_t seed = 4;
-    explicit Run(const Installation& game, unsigned route = 0) : pilot(game, course, route) {}
+    explicit Run(const Installation& game, unsigned route = 0) : path(game, course, route), pilot(game, path) {}
+    void restart() { path.restart(); pilot.restart(); }
     RivalCommand tick(RecoveryView view = {}) { return pilot.drive(flat, frame, {}, view, seed); }
 };
+
+void optional_tuning() {
+    const Fixture fixture;
+    fixture.populate();
+    const auto file = fixture.root / "Data/Characters/AI_Steering_Tweak_Config.txt";
+    fs::remove(file);
+    Run untuned{Installation(fixture.root)};
+    untuned.frame.position.x = 9;
+    check(near(untuned.tick().keys.steering, std::atan(.25f)),
+          "Missing steering file should leave small deviations uncompensated");
+
+    std::ofstream(file) << "small_deviation_compensation=0.125;";
+    Run tuned{Installation(fixture.root)};
+    tuned.frame.position.x = 9;
+    tuned.frame.speed = 8;
+    auto other = tuned.frame;
+    other.position.z += 6;
+    const auto turn = tuned.pilot.drive(flat, tuned.frame, {&other, 1}, {}, tuned.seed);
+    check(near(turn.keys.steering, std::atan(.25f) + .125f - .16f * std::exp(-3.6f)),
+          "Sparse steering file lost either the override or the default six-meter passing response");
+    tuned.frame.speed = 20;
+    check(near(tuned.tick().brake, 4.8f), "Sparse steering file changed learned speed compensation");
+}
 
 void steering_and_speed(const Installation& game) {
     Run run(game);
@@ -104,7 +129,7 @@ void steering_and_speed(const Installation& game) {
     const auto braking = run.tick();
     check(near(braking.brake, 4.8f) && braking.keys.steering == -.99f && !braking.keys.push && !braking.keys.crouch,
           "Learned limit failed to brake or saturate the axis");
-    run.pilot.restart();
+    run.restart();
     const auto fresh = run.tick();
     check(fresh.brake == 0 && near(fresh.keys.steering, -std::atan(.5f) - .1f),
           "Restart retained learned limits or applied large correction before point 11");
@@ -117,6 +142,29 @@ void steering_and_speed(const Installation& game) {
     duplicate.frame.position.x = 9;
     check(duplicate.tick().keys.steering == 0 && duplicate.tick().keys.steering > .3f,
           "Duplicate segment did not skip exactly one input tick");
+}
+
+void shared_limits(const Installation& game) {
+    Run leader(game);
+    RivalPilot follower(game, leader.path);
+    leader.frame.speed = 8;
+    leader.tick(); // points 6 and 7 receive 10.4 and 16
+    auto behind = leader.frame;
+    behind.speed = 20;
+    const auto follow = [&] { return follower.drive(flat, behind, {}, {}, leader.seed); };
+    check(near(follow().brake, 4.8f), "Second pilot missed the leader's same-tick speed limit");
+
+    leader.frame.position.z = 21;
+    leader.tick();
+    leader.frame.position.z = 25;
+    leader.tick(); // learn at points 8 and 9, not over the first pair
+    check(near(follow().brake, 4.8f), "Later learning erased a limit still ahead of another pilot");
+    Run separate(game);
+    separate.frame = behind;
+    check(!separate.tick().brake, "Learned speeds leaked into another grid");
+    leader.restart();
+    follower.restart();
+    check(!follow().brake, "Restart did not restore the original route parameters");
 }
 
 void projection_and_limits(const Installation& game) {
@@ -182,13 +230,17 @@ void collision_range(const Installation& game) {
     const RecoveryView distant{{10, 0, -64}};
     check(!run.tick(distant).simplify, "Steering modified contacts in the same tick");
     run.frame.state = 2;
-    check(run.tick(distant).simplify, "Visible rider at exactly 80 m kept full contacts");
+    const auto edge = run.tick(distant);
+    check(edge.simplify && !edge.pose_hidden, "Contact range at 80 m changed the visible pose cadence");
     run.frame.state = 1;
     check(!run.tick(distant).simplify, "State 2 did not restore contacts on the next tick");
     check(!run.tick({{10, 0, -63.9f}}).simplify, "Nearby visible rider passed through scenery");
     check(run.tick({{10, 0, 21}}).simplify, "Off-camera threshold must be strict at 5 m");
-    check(!run.tick({{10, 0, 20.9f}}).simplify, "Close rider behind the camera passed through scenery");
-    run.pilot.restart();
+    const auto behind = run.tick({{10, 0, 20.9f}});
+    check(!behind.simplify && behind.pose_hidden, "Hidden rider within five metres lost full scenery contacts");
+    check(!run.tick({{10, 0, -104}}).pose_hidden && run.tick({{10, 0, -104.01f}}).pose_hidden,
+          "Pre-move pose visibility must include exactly 120 metres");
+    run.restart();
     check(!run.tick(distant).simplify, "Restart retained the previous steering request");
     run.frame.terminal = true;
     run.frame.state = 6;
@@ -259,6 +311,21 @@ void recovery(const Installation& game) {
     const auto rounded = stall(midpoint, 16, {10 + 5.f / 8192, 0, 58});
     check(rounded && rounded->position.z == 64, "Recovery did not round the stored nearest distance");
 
+    // Point zero is at (10, -8). One float step inward puts the squared
+    // distance just below the limit, though it still rounds to 1e10f.
+    Run inside(game);
+    const auto allowed = stall(inside, 16, {60010.f - 1.f / 256, 0, -80008});
+    check(allowed && allowed->position.z == 60 && allowed->direction.z == -60,
+          "Rounded away the only AI recovery candidate within range");
+    Run outside(game);
+    bool rejected = false;
+    try {
+        stall(outside, 16, {60010, 0, -80008});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "Recovered from a route exactly 100000 units away");
+
     Run boundary(game);
     const auto last = stall(boundary, 28, {10, 0, 104});
     check(last && last->position.z == 108, "Recovery rejected the last eligible nearest point");
@@ -287,7 +354,9 @@ int main(int argc, char** argv) {
         const Fixture fixture;
         fixture.populate();
         const Installation game(fixture.root);
+        optional_tuning();
         steering_and_speed(game);
+        shared_limits(game);
         projection_and_limits(game);
         jump_and_trick(game);
         collision_range(game);

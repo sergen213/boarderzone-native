@@ -15,12 +15,14 @@ glm::vec3 scale(glm::vec3 v, double factor) {
     return {float(v.x * factor), float(v.y * factor), float(v.z * factor)};
 }
 
-glm::vec3 unit(glm::vec3 v) {
-    const double x = v.x, y = v.y, z = v.z;
-    const double squared = x * x + (z * z + y * y);
-    if (!(squared > std::numeric_limits<float>::epsilon()))
+glm::vec3 unit(glm::vec3 v, bool projected) {
+    const double x = double(v.x) * v.x, y = double(v.y) * v.y, z = double(v.z) * v.z;
+    // G 10097bad normalizes the supplied direction regardless of scale.
+    // Only the two projected axes have an epsilon gate (10097d51, 10097e2f).
+    const float squared = float((z + y) + x);
+    if (!(squared > 0) || (projected && (x + z) + y <= std::numeric_limits<float>::epsilon()))
         throw std::runtime_error("Degenerate rider start direction");
-    return scale(v, ride_inverse_root(float(squared)));
+    return scale(v, ride_inverse_root(squared));
 }
 
 glm::vec3 cross_product(glm::vec3 a, glm::vec3 b) {
@@ -50,10 +52,10 @@ RideBasis inverse_tensor(const RideBasis& inertia) {
 RideBasis start_rotation(glm::vec3 surface_normal, glm::vec3 direction) {
     // G 10097d4f–10097f30: project onto the slope, then remove roll.
     const auto down = -surface_normal;
-    const auto tangent = unit(cross_product(down, unit(direction)));
+    const auto tangent = unit(cross_product(down, unit(direction, false)), true);
     const auto forward = cross_product(tangent, down);
-    const auto right = unit(cross_product({0, 1, 0}, forward));
-    const auto vertical = unit(cross_product(forward, right));
+    const auto right = unit(cross_product({0, 1, 0}, forward), true);
+    const auto vertical = unit(cross_product(forward, right), false);
     return {right.x, vertical.x, forward.x, right.y, vertical.y, forward.y, right.z, vertical.z, forward.z};
 }
 

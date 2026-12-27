@@ -2,19 +2,23 @@
 #include "world_config.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace boarder {
 RecoveryPath::RecoveryPath(std::vector<glm::vec3> points, float scale) : spline_(std::move(points)) {
-    if (spline_.end() == 0) throw std::runtime_error("Safety spline needs at least two points");
-    // G 10054358: sample the curve itself, not the control polygon. Only
-    // horizontal bounds participate in the subsequent candidate search.
-    const float margin = scale * .5f;
+    // G 10054383 skips sampling when count - 1 <= 0. A single editor
+    // point keeps the empty bounds and cannot win a recovery search.
     left_ = near_ = std::numeric_limits<float>::max();
     right_ = far_ = -left_;
     const float end = spline_.end();
+    if (end == 0) return;
+
+    // Sample the curve itself, not the control polygon. Only horizontal
+    // bounds participate in the subsequent candidate search.
+    const float margin = scale * .5f;
     float u = 0;
     for (;;) {
         const auto p = spline_.sample(u);
@@ -35,13 +39,17 @@ bool RecoveryPath::contains(glm::vec3 p) const {
 
 std::vector<RecoveryPath> read_recovery_paths(const Installation& game, std::string_view course) {
     const auto classes = read_settings(game.require("Data/General/Object_Classes.txt"));
-    const float scale = number(block(classes, "Safety_Spline_Class"), "scale");
+    // G 100e14d0 / 100e1610: scale is a zero-initialized integer.
+    const float scale = std::trunc(number(block(classes, "Safety_Spline_Class"), "scale", 0));
     const auto file = course_content_directory(resource_key(course)) + "object_data.txt";
     std::vector<RecoveryPath> paths;
-    for (const auto& object : read_settings(game.require(file))) {
+    for (auto& object : read_settings(game.require(file))) {
+        for (char& c : object.name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (object.name != "fence") continue;
         const auto& fields = object.children;
-        if (find_setting(fields, "safety_spline") && number(fields, "safety_spline") != 0)
-            paths.emplace_back(vector3_array(fields, "control_points"), scale);
+        if (number(fields, "safety_spline", 0) == 0 || !find_setting(fields, "control_points")) continue;
+        auto points = vector3_array(fields, "control_points");
+        if (!points.empty()) paths.emplace_back(std::move(points), scale);
     }
     return paths;
 }

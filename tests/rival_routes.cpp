@@ -107,6 +107,25 @@ void synthetic() {
     if (rival_routes(Installation(files.root), course, pair, seed) != std::vector<RivalRoute>{{2, 100}, {2, 100}} ||
         seed != 3403800452u)
         throw std::runtime_error("Fallback anti-repeat or shared path bucket differs");
+
+    // In the opposite order, target 98 ranks route 2 first. Target 54
+    // misses and draws (7040 >> 6) % 3 = 2. Only unranked draws update
+    // the repeat guard, and the second rider must keep the first's bucket.
+    constexpr auto original_case = "Data/Levels/Village/Tracks/Easy/Resource_Config.txt";
+    constexpr std::array ranked_first{0.f, 0.5f};
+    seed = 7;
+    if (rival_routes(Installation(files.root), original_case, ranked_first, seed) !=
+            std::vector<RivalRoute>{{2, 100}, {2, 100}} || seed != 461394683u)
+        throw std::runtime_error("Ranked route did not survive a later unranked draw");
+
+    // A new grid reloads path slots. The same unranked route has no
+    // handicap until a ranked rider selects it in this grid.
+    seed = 7;
+    constexpr std::array unranked{0.5f};
+    if (rival_routes(Installation(files.root), course, unranked, seed) != std::vector<RivalRoute>{{2, 0}} ||
+        seed != 3289278137u)
+        throw std::runtime_error("Unranked route inherited a previous grid's handicap");
+
     std::ofstream(files.summary) << "0 100 0\n1 600 0\n2 200 0\n";
     seed = 13;
     if (rival_routes(Installation(files.root), course, quarter, seed) != std::vector<RivalRoute>{{1, 100}})

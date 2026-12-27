@@ -50,6 +50,13 @@ void check_fractional_clock() {
     check(replay_transform(route, 2.1, false)[3].y == 0x1.99998p-4f,
           "Replay fraction was rounded after subtracting the tick index");
 
+    // One third rounds up in the stored cursor. Rounding its complement
+    // separately would double the residual just as the rider changes edges.
+    constexpr float angles[]{-.25f, .5f};
+    check(replay_cant_at(angles, 1. / 3) == 0x1p-27f, "Replay cant used the position weights");
+    check(replay_cant_at({}, 0) == 0 && replay_cant_at(angles, -1) == -.25f && replay_cant_at(angles, 2) == .5f,
+          "Replay cant extrapolated or read outside the recording");
+
     // The pose sampler treats a binary32 timestamp of 0.15 s as tick 15.
     // Do not turn to the next heading before the corresponding stance switch.
     route.orientations[16] = {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
@@ -86,6 +93,9 @@ void check_placement() {
     check(pose[3] == glm::vec4(10.5, -20.5, 31, 1), "Wrong sub-tick position");
     const auto facing = glm::vec3(pose[2]);
     check(glm::distance(facing, glm::normalize(glm::vec3(1, 0, 3))) < 1e-5f, "Board heading transposed");
+    // For squared length .625, the HTL reciprocal estimate and refinement
+    // round the X component one float above division by a rounded sqrt.
+    check(pose[0].x == 0x1.e5b9d2p-1f, "Smoothed heading rounded the row length before normalization");
     check(std::abs(glm::determinant(glm::mat3(pose)) - 1) < 1e-5f, "Blending shrank the rider");
     check(replay_transform(route, -1, false)[3].x == 10 && replay_transform(route, 2, true)[3].z == 34,
           "Sample extrapolated past endpoints");

@@ -15,20 +15,25 @@ namespace boarder {
 bool crosses_race_gate(const CourseGate& gate, glm::dvec3 older, glm::dvec3 current) {
     // G 10051915/10053565: the gate's +d8 is 30 * (1² + 1² + 1²).
     // HTL 100054a0 returns squared distance, not length. The test is strict.
+    // Both HTL helpers sum Z, Y, X. Cancellation can change a plane hit.
+    const auto dot = [](const glm::dvec3& a, const glm::dvec3& b) {
+        return a.z * b.z + a.y * b.y + a.x * b.x;
+    };
     const auto distance = current - gate.center;
-    if (glm::dot(distance, distance) >= 90.0 * 90.0) return false;
+    if (dot(distance, distance) >= 90.0 * 90.0) return false;
 
-    // G 10051d0c uses HTL 100053b0, stores the projection to a float and
-    // compares a numerator against [0, projection] or [projection, 0].
-    // Test both directions and both endpoints. No crossing for parallel motion.
-    const auto normal = gate.normal;
-    const float projection = static_cast<float>(glm::dot(current - older, normal));
-    if (projection == 0) return false;
+    // G 10051d0c..21 tests HTL 100053b0's unrounded result for parallel
+    // travel. The two signed range tests then use the stored projection.
+    const auto& normal = gate.normal;
+    const double travel = dot(current - older, normal);
+    if (travel == 0) return false;
+    const float projection = float(travel);
+    if (projection == 0) return true; // Underflow skips both sign branches.
+
     // G 10051ce9-10051d2f stores each center product separately. Do not
     // subtract the positions first: it can change a near-endpoint decision.
     const glm::vec3 products(gate.center * normal);
-    const double numerator = double(products.x) + products.y + products.z -
-                             (older.z * normal.z + older.y * normal.y + older.x * normal.x);
+    const double numerator = double(products.z) + products.y + products.x - dot(older, normal);
     return projection > 0 ? numerator >= 0 && numerator <= projection
                           : numerator <= 0 && numerator >= projection;
 }
@@ -72,8 +77,9 @@ bool RaceTiming::cross(RaceGate gate) {
         phase_ = RacePhase::running;
         return true;
     }
-    if (phase_ != RacePhase::running || !player_released()) return false;
+    if (race_ended(phase_) || !player_released()) return false;
     if (gate == RaceGate::finish) {
+        if (phase_ != RacePhase::running) return false;
         // G 1007f9d0: even a failed finish stops the clock. The result
         // callback gets zero, not the elapsed value still in the timer.
         if (std::ranges::contains(results().first(checkpoints_), 0.f)) {
@@ -85,12 +91,16 @@ bool RaceTiming::cross(RaceGate gate) {
         }
         return true;
     }
-    // G 1007f950 accepts only the first nonzero split, in order.
+    // Unlike the finish, G 1007f950 checks only the split slots, not the
+    // start flag. A zero split leaves the slot available for another hit.
     const unsigned index = gate == RaceGate::checkpoint_one ? 0 : 1;
     if (index >= checkpoints_ || results_[index] != 0 || (index && results_[0] == 0)) return false;
     results_[index] = elapsed_;
-    // G 1007f995: mode 5 posts the finish callback instead of a split.
-    if (distance_ == RaceDistance::FirstCheckpoint) phase_ = RacePhase::finished;
+    // G 1007f995: mode 5 stops and posts a finish even at time zero.
+    if (distance_ == RaceDistance::FirstCheckpoint) {
+        phase_ = RacePhase::finished;
+        return true;
+    }
     return elapsed_ != 0;
 }
 

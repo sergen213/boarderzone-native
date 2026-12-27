@@ -21,8 +21,8 @@ struct SnowCover {
     static float response(float depth, float player_depth, float solidity);
     float at(float x, float z) const;
     Spray spray_at(float x, float z) const;
-    float trail_depth(float x, float z) const;
-    float trail_solidity(float x, float z) const;
+    double trail_depth(float x, float z) const;
+    double trail_solidity(float x, float z) const;
 
     struct Trail { float softness, width_scale; };
     Trail trail_at(float x, float z) const;

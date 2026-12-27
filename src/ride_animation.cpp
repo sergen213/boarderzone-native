@@ -1,5 +1,6 @@
 #include "ride_animation.hpp"
 #include "downhill.hpp"
+#include "ride_approach.hpp"
 #include "rider_config.hpp"
 #include <algorithm>
 #include <cmath>
@@ -64,11 +65,6 @@ Pair mix(unsigned first, unsigned second, float phase, float weight) {
     return {{first, phase}, {second, phase}, weight};
 }
 
-// G 100d2eb0: fixed phase increment, with a snap to the target on the last tick.
-void approach(float& value, float target, float rate) {
-    if (std::abs(double(target) - value) <= rate) value = target;
-    else value += target > value ? rate : -rate;
-}
 
 // G 1008b5ea and 1008b87e compare before spilling the subtraction.
 // Rounding the threshold to float can reverse a grab or delay landing.
@@ -339,21 +335,24 @@ const ReplayAnimation& RideAnimator::step(RidePoseInput input, const DownhillSta
         }
         return frame_;
     }
-    if (input.state < riding || input.state > fallen || input.trick < 0 || input.trick > 16)
+    // G 10089a59 clears thirteen slots. Slots 0 and 12 stay empty, so
+    // 1008d874 selects riding without changing the controller's own label.
+    if (input.state < 0 || input.state > 12 || input.trick < 0 || input.trick > 16)
         throw std::runtime_error("Unknown ride animation state or trick");
-    leaving_ |= input.state != active_;
+    const int requested = input.state == 0 || input.state == 12 ? riding : input.state;
+    leaving_ |= requested != active_;
     // State updates use the animation's flip; new-state setup reads the
     // control object's stance, which may already have changed.
     const bool reversed = input.reversed;
     input.reversed = frame_.flip_output_z;
     if (advance(input, ride, result)) {
         input.reversed = reversed;
-        if (input.state != active_) {
+        if (requested != active_) {
             outgoing_ = active_ == riding ? (normal_.tilt > 1 ? frame_.pose.second : frame_.pose.first) : pair(active_);
-            destination_ = input.state;
+            destination_ = requested;
             blend_ = 0;
         }
-        enter(input.state, input, ride);
+        enter(requested, input, ride);
     }
     return frame_;
 }

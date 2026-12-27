@@ -75,9 +75,11 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     const std::size_t marker_offset = 24 + name_bytes;
     const std::size_t sample_offset = marker_offset + marker_count * 4;
     constexpr std::size_t stride = 109;
-    // The final record is often all zeros, but not always. It isn't part of the declared sample count.
+    // G 1009fba1..1009fccd reads exactly N samples and stops at N-1.
+    // The writer adds one unused slot. Accept either layout, not a partial record.
+    const auto sample_end = sample_offset + samples * stride;
     require(samples && name_bytes && marker_count <= samples &&
-            sample_offset + (samples + 1) * stride == length, "replay size does not match header");
+            (length == sample_end || length == sample_end + stride), "replay size does not match header");
     const auto* name = bytes.data() + 24;
     require(std::memchr(name, 0, name_bytes) == name + name_bytes - 1, "invalid rider name");
     if (!options.animations_only) result.rider.assign(name, name_bytes - 1);
@@ -98,13 +100,17 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
         const auto offset = sample_offset + index * stride;
         const auto animation = decode_replay_animation({bytes.data() + offset, stride});
         pose->report = {{"rider", result.rider.empty() ? "" : decode_player_text(result.rider)}, {"sample", index}, {"samples", samples},
+                        {"cant_angle", coordinate(offset + 104)},
                         {"no_contact", bool(no_contact(offset))},
                         {"position", {coordinate(offset + 44), coordinate(offset + 48), coordinate(offset + 52)}},
                         {"animation", describe_replay_animation(animation)}};
         return result;
     }
     if (!options.animations_only) result.points.reserve(samples);
-    if (options.with_orientation) result.orientations.reserve(samples);
+    if (options.with_orientation) {
+        result.orientations.reserve(samples);
+        result.cant_angles.reserve(samples);
+    }
     if (options.with_orientation || options.validate_motion) result.no_contact.reserve(samples);
     if (options.animations) options.animations->reserve(samples);
     for (std::size_t index = 0; index < samples; ++index) {
@@ -114,18 +120,13 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
             if (options.animations) options.animations->push_back(animation);
         }
         if (options.animations_only) continue;
-        if (options.validate_motion) coordinate(offset + 104); // recorded cant angle
         const auto position = offset + 44;
         result.points.push_back({coordinate(position), coordinate(position + 4), coordinate(position + 8)});
-        if (options.validate_motion) {
-            // At 2^20 a float has already lost 1/8 m precision. Larger
-            // values are unsafe for camera, map and 100 Hz speed arithmetic.
-            const auto& point = result.points.back();
-            constexpr float limit = 1 << 20;
-            require(std::abs(point.x) < limit && std::abs(point.y) < limit && std::abs(point.z) < limit,
-                    "replay position exceeds playback range");
-        }
+        if (options.validate_motion)
+            require(playable_replay_position(result.points.back()), "replay position exceeds playback range");
         if (options.with_orientation || options.validate_motion) {
+            const float cant = coordinate(offset + 104);
+            if (options.with_orientation) result.cant_angles.push_back(cant);
             result.no_contact.push_back(no_contact(offset));
             glm::mat3 basis;
             for (int row = 0; row < 3; ++row)

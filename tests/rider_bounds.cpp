@@ -50,6 +50,15 @@ void animated_board() {
     check(riders_overlap(a, left, b, right), "rotated tail missed opposite tip");
     right.position.x = .906f;
     check(!riders_overlap(a, left, b, right), "rotated tail too long");
+
+    // The rotated tip reaches just past x=0. Storing .8*.52 before
+    // translation, or rounding the distance to float, makes it tangent.
+    constexpr float rounded_tip = .8f * .52f; // one float below .416f
+    const BoardFrame tilted{{-rounded_tip, 1, 0}, {.6f,0,.8f, 0,1,0, -.8f,0,.6f}};
+    right = {{.385f, 1, .312f - .52f}, identity};
+    check(riders_overlap(a, tilted, b, right), "translated tip lost a grazing contact");
+    right.position.x = std::nextafter(.385f, 1.f);
+    check(!riders_overlap(a, tilted, b, right), "translated tip reached beyond board padding");
 }
 
 void mixed_spheres() {

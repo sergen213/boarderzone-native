@@ -1,4 +1,5 @@
 #include "dust_launch.hpp"
+#include "ride_forces.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -55,7 +56,8 @@ DustEmitter DustEmitter::load(const Settings& settings) {
 std::optional<DustLaunch> DustEmitter::launch(const DustSource& source) {
     // G 10110FB2: the two speed curves blend speed toward its square root.
     const auto v = source.velocity;
-    const double norm = double(v.x) * v.x + double(v.z) * v.z + double(v.y) * v.y;
+    const double xx = double(v.x) * v.x, yy = double(v.y) * v.y, zz = double(v.z) * v.z;
+    const double norm = xx + zz + yy;
     if (!(norm <= std::numeric_limits<float>::max()) || !std::isfinite(source.cant) || !std::isfinite(source.material))
         return std::nullopt;
     const float squared = float(norm);
@@ -71,19 +73,33 @@ std::optional<DustLaunch> DustEmitter::launch(const DustSource& source) {
 
     glm::vec3 stream = side_amount_ * source.side + (source.reverse ? direction_amount_ : -direction_amount_) * source.direction
                      + normal_amount_ * source.normal;
+    double stream_z = stream.z;
     if (velocity_amount_ != 0 && speed != 0) {
-        // G 10111165 tests the component sum, not the squared magnitude.
-        const auto direction = double(v.z) + v.y + v.x == 0 ? glm::vec3(1, 0, 0) : v / speed;
-        stream += velocity_amount_ * direction;
+        // G 10111165 tests the component sum, then uses HTL Inv_Sqrt,
+        // not division by the already rounded speed.
+        const auto direction = double(v.z) + v.y + v.x == 0 ? glm::vec3(1, 0, 0) :
+            glm::vec3(glm::dvec3(v) * ride_inverse_root(float(zz + yy + xx)));
+        stream.x += velocity_amount_ * direction.x;
+        stream.y += velocity_amount_ * direction.y;
+        stream_z += double(velocity_amount_) * direction.z;
     }
     const double length = 1.0 - cant_stream_ + double(stream_length_) * cant_stream_ * cant;
     const double strength = length * (double(speed_coefficient_) * root) * source.material;
     if (std::abs(strength) > std::numeric_limits<float>::max()) return std::nullopt;
-    stream *= float(strength);
     // G 10111320 cycles backwards and never reaches the maximum endpoint.
+    // The phase stays wide. X and Y spill their endpoints and interpolated
+    // offsets; Z keeps both endpoints in registers until the final add.
     const int next = index_ == 0 ? positions_ - 1 : index_ - 1;
-    const auto low = minimum_speed_ * stream;
-    const auto velocity = low + (maximum_speed_ * stream - low) * (float(next) / float(positions_));
+    const double phase = double(next) / positions_;
+    const auto sample = [&](float component) {
+        const float scaled = component * float(strength);
+        const float low = minimum_speed_ * scaled;
+        return low + float((maximum_speed_ * scaled - low) * phase);
+    };
+    const float scaled_z = float(stream_z * float(strength));
+    const double low_z = double(minimum_speed_) * scaled_z;
+    const glm::vec3 velocity{sample(stream.x), sample(stream.y),
+                             float(low_z + (double(maximum_speed_) * scaled_z - low_z) * phase)};
 
     const double scale = 1.0 + material_size_weight_ * (double(material_size_coefficient_) * source.material - 1.0);
     const double initial_size = scale * (double(size_from_speed_) * root + minimum_size_);

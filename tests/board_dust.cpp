@@ -32,10 +32,11 @@ void emission_clock() {
         const auto first = tick(1);
         require(first && first->velocity.x == 2, "First emission or reset phase");
         for (int i = 0; i < 8; ++i) require(!tick(1), "Standing still consumed the distance gate");
-        // Moving just to the boundary does not immediately replace the cached
-        // probe. The next stream refresh must leave the overdue burst intact.
+        // min_distance=.25 is a squared threshold. Let the stream refresh
+        // the cached position at least once inside the half-unit radius.
+        for (int i = 0; i < 6; ++i) require(!tick(1.25f), "Linear distance triggered a burst");
         int delay = 0;
-        while (delay < 7 && !tick(1.25f)) ++delay;
+        while (delay < 7 && !tick(1.5f)) ++delay;
         require(delay > 0 && delay <= 6, "Missing shared probe update or inclusive distance gate");
         for (int i = 0; i < 12; ++i) require(!tick(4, true), "Emission during flight");
         const auto landing = tick(4);
@@ -43,6 +44,15 @@ void emission_clock() {
         require(!tick(4), "Landing left a second full interval");
         trail.reset();
     }
+}
+
+void interval_boundary() {
+    const auto emitter = DustEmitter::load(parse_settings("dust", "emit_time=.16; min_distance=0;"));
+    DustTrail trail(emitter, {});
+    // After warmup the sixteenth sum rounds up to .16f, but the comparison
+    // still sees a value below the interval. The next tick must fire.
+    for (int i = 0; i < 18; ++i) require(!trail.step(false).dust, "Rounded clock fired early");
+    require(trail.step(false).dust, "Clock lost a nearly complete interval");
 }
 
 void shared_probe() {
@@ -110,6 +120,10 @@ void pool_motion() {
     pool.step(&puff);
     pool.reset();
     require(pool.particles().empty(), "Reset left dust from the previous ride");
+    puff.fade_rate = 100.00003f;
+    pool.step(&puff);
+    pool.step();
+    require(pool.particles().empty(), "Rounding the fade before subtraction kept expired dust alive");
 }
 
 void removal() {
@@ -134,6 +148,6 @@ void removal() {
 } // namespace
 
 int main() {
-    try { emission_clock(); shared_probe(); hidden_rider(); pool_motion(); removal(); }
+    try { emission_clock(); interval_boundary(); shared_probe(); hidden_rider(); pool_motion(); removal(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

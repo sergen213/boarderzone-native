@@ -1095,18 +1095,18 @@ std::string guide_character(const Installation& game, const Settings& roster) {
 struct PaceRider {
     Trajectory path;
     std::vector<ReplayAnimation> poses;
+    std::size_t marker_end;
 
     PaceRider(const fs::path& file, bool simulate_only) {
         path = read_replay_motion(file, !simulate_only, simulate_only ? nullptr : &poses);
+        marker_end = simulate_only ? 0 : RideMap::Rider::ghost_end(path.points);
     }
 
     // Record zero follows dispatch zero. LiveFrame::tick counts completed dispatches.
     unsigned sample(const LiveFrame& player) const { return player.tick ? player.tick - 1 : 0; }
     bool visible(const LiveFrame& player) const { return sample(player) < path.points.size(); }
     RideMap::Rider marker(unsigned slot, const LiveFrame& player) const {
-        const auto index = sample(player);
-        const auto& here = path.points[index];
-        return {slot, {here.x, here.y, here.z}, replay_velocity(path.points, index)};
+        return RideMap::Rider::ghost(slot, path.points, sample(player), marker_end);
     }
     void prepare(RiderModel& model, const LiveFrame& player, const CourseScene& scene) const {
         if (visible(player)) model.prepare(path, sample(player), scene, replay_transform(path, sample(player), false));
@@ -1904,12 +1904,10 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 }
             } else {
                 markers[count++] = {0, frame.position, frame.velocity};
+                // The map retains a ghost's last segment after its mesh disappears.
                 unsigned slot = 1;
-                for (const auto& ghost : trials) {
-                    if (ghost.visible(frame)) markers[count++] = ghost.marker(slot, frame);
-                    ++slot;
-                }
-                if (guide && guide->visible(frame)) markers[count++] = guide->marker(slot, frame);
+                for (const auto& ghost : trials) markers[count++] = ghost.marker(slot++, frame);
+                if (guide) markers[count++] = guide->marker(slot, frame);
             }
         }
         if (hud) hud->draw_live(*view.display.renderer, view.width, view.height, options.hud_scale, ride, paused,

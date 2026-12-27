@@ -1,6 +1,7 @@
 #pragma once
 #include "board_contact.hpp"
 #include "ride_forces.hpp"
+#include <optional>
 
 namespace boarder {
 struct ContactResponseInputs {
@@ -18,8 +19,12 @@ struct ContactResponseInputs {
 struct ContactResponse {
     bool board_corrected, both_corrected; // physics +373, +372 (board and upper body)
     bool started_fall; // G 100970b0 requests state 11 on upper-body correction
+    // G 1009aff6 rates even a zero change, but only on first contact.
+    std::optional<glm::vec3> landing_velocity_change{};
 };
 
+// Sweep and landing shocks are rated in the rider's incoming frame.
+glm::vec3 local_impact_velocity(const RideBasis& rotation, glm::vec3 impulse, float mass);
 // G 100994eb: apply immediately after integration, before the swept object test.
 void limit_ride_angular_momentum(RideBody& body, float mass);
 
@@ -30,6 +35,10 @@ void limit_ride_angular_momentum(RideBody& body, float mass);
 ContactResponse apply_contact_response(RideBody& body, RideVelocity& velocity, const RideBody& previous,
                                        const BoardContact& contact, const HeightField& terrain,
                                        const ContactResponseInputs& inputs, const GroundControls& controls);
+
+// HTL 10007430. Playback rejects collapsed rows; live physics uses no cutoff.
+void orthonormalize_ride_rows(glm::vec3& first, glm::vec3& second, glm::vec3& third,
+                              float minimum_squared = 0);
 
 // G 1009b8ad: once per tick, after the later scenery and jump branches.
 void finalize_ride_rotation(RideBasis& rotation);

@@ -84,6 +84,11 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     const ContactResponseInputs response_input{state.inertia, mass, material.blended.friction_factor, animation.suppress_drag,
                                                target, heights, airborne, seconds};
     const auto response = apply_contact_response(body, velocity, previous, contact, terrain, response_input, controls);
+    // G 1009aff6: rate the first landing loss, not the final corrected
+    // velocity. An earlier tumble owns state 2; an upper-body fall wins.
+    if (response.landing_velocity_change && !response.started_fall && !reaction)
+        reaction = rate_ride_impact(*response.landing_velocity_change, settings.impulse, controls,
+                                    animation.reversed, animation.pending_state);
     // G 1009b28d: keep a shift if the mesh still overlaps. A clear query
     // rolls it back and halves it. Only clear queries count toward five.
     if (scene) {

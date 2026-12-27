@@ -161,7 +161,10 @@ void materials(const Installation& game) {
     RideAudioUpdate landing{};
     landing.edge = RideAudioEdge::landing;
     check(r.voice.material(landing, 3, true).file.empty(), "Ordinary landing requested a hard landing");
-    landing.full_stop.start = true;
+    landing.edge = RideAudioEdge::unknown_previous_velocity;
+    landing.unresolved_full_stop = true;
+    check(r.voice.material(landing, 3, true).file.empty(), "Unknown board angle requested a hard landing");
+    landing.hard_landing_speech = true;
     expect(r.voice.material(landing, 3, true), "hard_landing3.au");
     check(r.step(5, 10, 1).file.empty(), "Dispatch bypassed the full-stop cooldown");
     expect(r.step(5.01, 10, 1), "hop3.au");

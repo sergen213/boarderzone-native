@@ -37,6 +37,18 @@ void separation_limits() {
     check(!rider_impulses(near, zero, limit, {0, -1, 0}, 60, 80), "Separating too quickly for a hit");
 }
 
+void grazing() {
+    // Equal normal components: Z and Y cancel before X is added.
+    // Adding X first would lose the closing speed and use the slow push.
+    const vec3 position(.25f), tangent(0, 1, -1);
+    const auto closing = rider_impulses(position, zero, tangent, {0x1p-55f, 0, 0}, 64, 128);
+    check(closing && closing->first.x > 0 && closing->second == -closing->first,
+          "A grazing approach must still exchange equal momentum");
+    const auto sliding = rider_impulses(position, zero, tangent, zero, 64, 128);
+    check(sliding && sliding->first.x > 0 && sliding->second == -2.f * sliding->first,
+          "Exactly tangential motion must use the mass-scaled push");
+}
+
 void oblique() {
     // The stored Y difference is 1, but its separately stored square is just over 1.
     const auto hit = rider_impulses({.5f, 1.2f, -.25f}, {0, .2f, 0}, zero, zero, 60, 80);
@@ -47,6 +59,6 @@ void oblique() {
 } // namespace
 
 int main() {
-    try { closing(); separation_limits(); oblique(); }
+    try { closing(); separation_limits(); grazing(); oblique(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

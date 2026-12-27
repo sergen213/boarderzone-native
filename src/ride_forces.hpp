@@ -42,6 +42,19 @@ struct GroundForces {
 // Shared by directional resistance and post-contact body reconstruction.
 double ride_inverse_root(float squared);
 glm::vec3 travel_direction(glm::vec3 velocity);
+
+// Shared by board marks, powder and landing audio. An absent observation
+// differs from stationary travel, which has a defined alignment.
+struct BoardSlipPlane {
+    glm::vec3 travel{}, across{};
+    glm::dvec3 projected{};
+    float travel_squared = 0, across_squared = 0;
+    double forward() const;
+    double lateral() const;
+};
+std::optional<BoardSlipPlane> board_slip_plane(const HeightField* grid, glm::vec3 position,
+                                              glm::vec3 velocity, const glm::vec3* board_axis);
+
 RideBasis spin_ride_basis(glm::vec3 axis);
 glm::vec3 spin_ride_vector(glm::vec3 axis, glm::vec3 vector);
 bool allows_direction(const GroundControls& controls);

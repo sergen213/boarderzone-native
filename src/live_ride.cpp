@@ -284,7 +284,7 @@ struct LiveRide::Data : RiderMotion {
         older = frame.position;
     }
 
-    enum class Driver { human, rival };
+    enum class Driver { human, rival, hidden_rival };
 
     void move(Driver driver, bool return_to_track, std::uint32_t& seed, bool leads_field = false) {
         // G 10084a3d swaps the two pose buffers before 10095f40 dispatches
@@ -311,7 +311,7 @@ struct LiveRide::Data : RiderMotion {
         frame.probe_heights = heights;
         // Race AI constructor (US 10129bc6, EU 10129b26) raises standard
         // grip and disables single-tip drag. A remote human uses neither.
-        const bool rival = driver == Driver::rival;
+        const bool rival = driver != Driver::human;
         const RideAnimation pose{input.entry_state, input.state, input.pending_state, input.animation_state,
                                  input.state_seconds, input.first_offset, input.second_offset, input.pitch,
                                  rival ? 1.5f : 1.f, input.reversed, input.falling, rival, heights, balance.target, input.jump};
@@ -340,7 +340,9 @@ struct LiveRide::Data : RiderMotion {
         // G 1008d9b9 / 1008eb70: only the raw helper skeleton is cached.
         // Rigid placement and terrain correction run every simulation tick.
         if (pose_phase == 0) refresh_feet();
-        pose_phase = (pose_phase + 1) % 4;
+        // A newly visible rider may already be past phase four. G 1008eb70
+        // resets after this pose; it neither takes a remainder nor resamples now.
+        if (++pose_phase >= (driver == Driver::hidden_rival ? 10u : 4u)) pose_phase = 0;
         scene.board = board_frame(rider.body, feet, sampler.board_offset(), display.flip_output_z);
         frame.display_y = legs.step(display, animator.probe_state(), feet, half_width, surface, rider, result, seed);
         if (frame.terminal()) {
@@ -587,7 +589,8 @@ void LiveRide::drive(const RivalCommand& command, std::uint32_t& seed) {
         inside_ride_object(state.body, data.scene.previous_shape, objects, terrain()));
     data.scene.objects = data.simplified ? std::span<const RideObject>{} : objects;
     // G 10084a11 reads the pilot before the movement gate at 10084a50.
-    if (data.timer.player_released()) data.move(Data::Driver::rival, false, seed);
+    if (data.timer.player_released())
+        data.move(command.pose_hidden ? Data::Driver::hidden_rival : Data::Driver::rival, false, seed);
 }
 
 bool LiveRide::started() const { return data_->timer.phase() != RacePhase::awaiting_start; }

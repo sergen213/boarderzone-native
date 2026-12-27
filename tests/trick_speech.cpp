@@ -33,6 +33,10 @@ void names() {
     check(name({8}) == Words{"alley_oop", "mctwist", "END_indy"}, "named pipe 540");
     hit.half_turns = -5;
     check(name() == Words{"alley_oop", "wetcat"}, "named pipe 900");
+    hit.half_turns = -6;
+    hit.flips = -2;
+    check(name() == Words{"bs", "alley_oop", "1080", "rodeo"},
+          "a multiple backflip keeps the full spin but not a flip multiplier");
     hit.alley_oop = false;
     hit.half_turns = 4;
     hit.flips = -1;
@@ -47,6 +51,8 @@ void names() {
     check(name() == Words{"fs", "360", "triple", "frontflip"}, "spoken multiplier caps at triple");
     hit.half_turns = -3;
     check(name() == Words{"misty_flip"}, "ramp 540 omits degrees");
+    hit.half_turns = -5;
+    check(name() == Words{"900", "misty_flip"}, "a ramp 900 does not become a Wetcat");
     hit.half_turns = -4;
     check(name() == Words{"720", "misty_flip"}, "larger Misty includes degrees");
     hit.flips = 0;
@@ -60,27 +66,27 @@ void captions() {
     auto name = [&](TrickDescription description = {}) {
         return landing_speech(hit, description, 0, &caption).trick;
     };
-    check(name({5}) == Words{"END_melanchollie"} && caption == "Melanchollie",
-          "original grab spelling survives without the speech prefix");
+    check(name({5}) == Words{"END_melanchollie"} && caption == "Melanchollie ",
+          "only the displayed grab has a trailing space, only speech has the terminal prefix");
     hit.side = 2;
     hit.half_turns = -3;
     hit.flips = 1;
     hit.alley_oop = true;
     check(name({12, true}) == Words{"switch", "alley_oop", "mctwist", "END_frontside_shifty"} &&
-              caption == "Switch Alley Oop Mctwist Frontside Shifty",
+              caption == "Switch Alley Oop Mctwist Frontside Shifty ",
           "multiword grab after a switched combination");
     hit = {};
     hit.side = 1;
     hit.fakie = true;
-    check(name({9}) == Words{"japan_air", "to_fakie"} && caption == "Japan Air To Fakie",
+    check(name({9}) == Words{"japan_air", "to_fakie"} && caption == "Japan Air To Fakie ",
           "nonterminal grab keeps spaces in the caption only");
-    check(name() == Words{"air", "to_fakie"} && caption == "Air To Fakie",
+    check(name() == Words{"air", "to_fakie"} && caption == "Air To Fakie ",
           "no grab uses the display fallback before To Fakie");
     hit = {};
     hit.half_turns = 2;
-    check(name({16}) == Words{"fs", "360", "END_candle"} && caption == "Fs 360 Candle",
+    check(name({16}) == Words{"fs", "360", "END_candle"} && caption == "Fs 360 Candle ",
           "degree token precedes the last gesture in the table");
-    check(name() == Words{"fs", "360"} && caption == "Fs 360", "spin has no Air suffix");
+    check(name() == Words{"fs", "360"} && caption == "Fs 360 ", "spin has no Air suffix");
 }
 
 void grades() {

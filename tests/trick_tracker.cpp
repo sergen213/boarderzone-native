@@ -228,9 +228,9 @@ void caption_lifetime() {
     for (int i = 0; i < 60; ++i) tracker.air(1, upright, true, {});
     tracker.landing(1);
     tracker.begin_tick(judge, 0, false);
-    check(tracker.caption() == "Indy" && tracker.speech().empty(), "caption disappeared with speech");
+    check(tracker.caption() == "Indy " && tracker.speech().empty(), "caption disappeared with speech");
     ticks(tracker, 499);
-    check(tracker.caption() == "Indy", "trick name vanished before five seconds");
+    check(tracker.caption() == "Indy ", "trick name vanished before five seconds");
     tracker.fall();
     check(tracker.caption() == "FALL!", "late fall did not replace the trick name");
     ticks(tracker, 1);

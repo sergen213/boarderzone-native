@@ -1,6 +1,6 @@
 # Rider animation in v5 replays
 
-A record describes **a blend of two pairs of sampled clips**, not a move number and elapsed seconds. The four clip phases are independent. `--replay-pose FILE INDEX` reports this recorded recipe for one zero-based sample. It does not choose a rider, read the next sample or return rendered vertices. See [replay layout and cadence](physics.md) and [single-clip poses](poses.md).
+A record describes **a blend of two pairs of sampled clips**, not a move number and elapsed seconds. The four clip phases are independent. `--replay-pose FILE INDEX` reports this recorded recipe for one zero-based sample, including the signed `cant_angle` and the `no_contact` flag. It does not choose a rider, interpolate between samples or return rendered vertices. See [replay layout and cadence](physics.md) and [single-clip poses](poses.md).
 
 ## Record and decoder
 

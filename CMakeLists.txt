@@ -51,7 +51,7 @@ add_library(boarder_data STATIC
     src/live_audio.cpp
     src/race_timing.cpp src/follow_camera.cpp src/replay_director.cpp src/hud_layout.cpp)
 # Preserve separate HTL float stores even when the target enables FMA.
-set_source_files_properties(src/movement.cpp src/ride_forces.cpp src/board_contact.cpp src/ride_surface.cpp
+set_source_files_properties(src/movement.cpp src/jump_charge.cpp src/ride_forces.cpp src/board_contact.cpp src/ride_surface.cpp
     src/surface.cpp src/contact_response.cpp src/ride_audio.cpp src/downhill_sound.cpp src/race_timing.cpp src/follow_camera.cpp src/replay_director.cpp
     src/start_body.cpp src/ride_impulse.cpp src/ride_finish.cpp src/ride_sweep.cpp src/ride_objects.cpp src/downhill.cpp
     src/ground_spline.cpp src/fence_layout.cpp src/banner_sequence.cpp src/texture_sequence.cpp

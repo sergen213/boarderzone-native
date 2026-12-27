@@ -73,6 +73,7 @@ struct RideAudioUpdate {
     RideAudioVoice riding, canting, impact, full_stop;
     RideAudioEdge edge = RideAudioEdge::none;
     bool unresolved_full_stop = false;
+    bool hard_landing_speech = false; // The board angle can be known before the impact gain.
 };
 
 // Per selected rider. Keep the course bank alive and unchanged for the lifetime

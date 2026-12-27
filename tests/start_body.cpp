@@ -42,9 +42,14 @@ void synthetic() {
           std::abs(reset.body.position.y - 5.75f) < 1e-6 && reset.velocity.linear.y == 0 &&
           reset.velocity.linear.x < 0 && std::abs(reset.velocity.linear.z + 2 * reset.velocity.linear.x) < 1e-5,
           "Reset did not reproject the saved forward column onto the new surface");
-    try { start_rotation({0, -1, 0}, {0, 1, 0}); }
-    catch (const std::runtime_error&) { return; }
-    throw std::logic_error("Accepted a direction perpendicular to the course");
+    const glm::vec3 up(0, -1, 0);
+    check(start_rotation(up, {0x1p-14f, 0, 0x1p-13f}) == start_rotation(up, {1, 0, 2}),
+          "Short authored heading rejected before projection");
+    for (const auto direction : {glm::vec3(0), glm::vec3(0, 1, 0), glm::vec3(0, 1, 0x1p-13f)}) {
+        try { start_rotation(up, direction); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::logic_error("Accepted a degenerate projected start direction");
+    }
 }
 
 struct Fixture {

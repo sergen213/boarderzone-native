@@ -12,6 +12,14 @@
 #include <stdexcept>
 
 namespace boarder {
+// G 10003430 pads the referenced vertices, not the visual model.
+RideFaceBlock::RideFaceBlock(std::span<const RideTriangle> faces) : triangles(faces) {
+    for (const auto& face : triangles)
+        for (const auto point : face) bounds.include(point);
+    bounds.low -= .001f;
+    bounds.high += .001f;
+}
+
 namespace {
 using glm::vec3;
 using glm::dvec3;
@@ -50,6 +58,14 @@ vec3 cross_at(vec3 origin, vec3 a, vec3 b) {
     return vec3(glm::cross(dvec3(a) - dvec3(origin), dvec3(b) - dvec3(origin)));
 }
 
+// G 100022da and 1011af66 compare both crosses to the first, not
+// to the face normal. On the extension of edge AB that cross vanishes.
+bool within_face(const RideTriangle& face, vec3 point) {
+    const vec3 edge = cross_at(face[0], face[1], point);
+    return dot_zyx(edge, cross_at(face[1], face[2], point)) >= 0 &&
+           dot_zyx(edge, cross_at(face[2], face[0], point)) >= 0;
+}
+
 // G 1011ae00 (non-3DNow path). Both endpoints and all three edges are
 // inclusive. Adjacent triangles can both count, changing intersection parity.
 bool triangle_hit(const Segment& ray, const RideTriangle& face, vec3 normal, float plane, vec3& point) {
@@ -61,14 +77,46 @@ bool triangle_hit(const Segment& ray, const RideTriangle& face, vec3 normal, flo
     if (denominator > 0 ? (offset < 0 || offset > denominator) : (offset > 0 || offset < denominator)) return false;
     const float t = offset / denominator;
     point = ray.start + vec3(delta * double(t));
-    const vec3 edge = cross_at(face[0], face[1], point);
-    return dot_zyx(edge, cross_at(face[1], face[2], point)) >= 0 &&
-           dot_zyx(edge, cross_at(face[2], face[0], point)) >= 0;
+    return within_face(face, point);
 }
 
-void intersect(Segment& ray, const RideTriangle& face, vec3 normal, float plane) {
-    vec3 point;
-    if (!triangle_hit(ray, face, normal, plane, point)) return;
+constexpr std::size_t faces_per_block = 20;
+
+// G 10002a80 / 10002d50: test each ray against each block before
+// intersecting its faces. HTL 10008f90 excludes even exact box tangency.
+template<std::size_t N, class Hit>
+void visit_hits(const RideObject& object, const std::array<Segment, N>& rays, Hit hit) {
+    std::array<SceneryBounds, N> ray_bounds;
+    for (std::size_t i = 0; i < N; ++i) {
+        const auto& ray = rays[i];
+        ray_bounds[i] = {glm::min(ray.start, ray.end), glm::max(ray.start, ray.end)};
+    }
+    const auto visit = [&](const RideFaceBlock& block) {
+        const auto& box = block.bounds;
+        std::array<std::size_t, N> active;
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            const auto& [low, high] = ray_bounds[i];
+            if (low.x < box.high.x && high.x > box.low.x && low.y < box.high.y && high.y > box.low.y &&
+                low.z < box.high.z && high.z > box.low.z)
+                active[count++] = i;
+        }
+        if (!count) return;
+        for (const auto& face : block.triangles) {
+            const auto normal = cross_at(face[0], face[1], face[2]);
+            const float plane = float(dot_zyx(face[0], normal));
+            for (std::size_t j = 0; j < count; ++j) {
+                const auto i = active[j];
+                vec3 point;
+                if (triangle_hit(rays[i], face, normal, plane, point)) hit(i, normal, point);
+            }
+        }
+    };
+    if (object.blocks.empty()) visit(RideFaceBlock(object.triangles));
+    else for (const auto& block : object.blocks) visit(block);
+}
+
+void intersect(Segment& ray, vec3 normal, vec3 point) {
 
     // G 10002f4d. Count every crossing, including ties, but keep the first
     // normal at the nearest strictly smaller (unrounded) squared distance.
@@ -113,11 +161,7 @@ void query_object(const RideBody& body, const std::array<Probe, 3>& probes, cons
         ray.start = rotate(object.rotation, position, true) * inverse_scale;
         ray.end = ray.start + rotate(object.rotation, direction, true) * inverse_scale;
     }
-    for (const auto& face : object.triangles) {
-        const vec3 normal = cross_at(face[0], face[1], face[2]);
-        const float plane = float(dot_zyx(face[0], normal));
-        for (auto& ray : rays) intersect(ray, face, normal, plane);
-    }
+    visit_hits(object, rays, [&](std::size_t i, vec3 normal, vec3 point) { intersect(rays[i], normal, point); });
     // G 10003c2e checks slot zero even when processing a tip.
     // The depth remains in mesh units. G 1009d359 takes the minimum over
     // objects, before terrain selection or normal normalization.
@@ -136,23 +180,35 @@ vec3 object_point(const RideBody& body, vec3 point, const RideObject& object) {
     return rotate(object.rotation, relative, true) * (1.f / object.scale);
 }
 
-// G 10002210 / 100023a0: perpendicular distance inside the triangle,
-// otherwise the nearest point on any of its three closed edges.
+// G 10002210 projects through a stored plane constant and a stored
+// multiplier. The three edge tests see the rounded projected point.
 float squared_distance(vec3 center, const RideTriangle& face, vec3 normal) {
-    const double area = dot_zyx(normal, normal);
-    double closest = std::numeric_limits<float>::max();
-    bool inside = area > 0;
+    const dvec3 n = normal;
+    const double area = n.x * n.x + n.y * n.y + n.z * n.z;
+    float closest = std::numeric_limits<float>::max();
+    if (area > 0) {
+        const double offset = float(dot_zyx(face[0], n)) -
+                              (center.x * n.x + center.y * n.y + center.z * n.z);
+        const float factor = float(offset / area);
+        if (within_face(face, vec3(dvec3(center) + n * double(factor))))
+            closest = float(offset * offset / area);
+    }
+
+    // G 100030d7 checks all three edges even after a valid projection,
+    // then all three vertices. G 100023a0 admits both edge endpoints.
     for (int i = 0; i < 3; ++i) {
-        const dvec3 delta = center - face[i], edge = face[(i + 1) % 3] - face[i];
+        const auto a = face[i], b = face[(i + 1) % 3];
+        const dvec3 from_a = dvec3(a) - dvec3(center), from_b = dvec3(b) - dvec3(center);
+        closest = std::min(closest, float(dot_zyx(from_a, from_a)));
+        const dvec3 edge = b - a;
+        const double start = edge.x * float(from_a.x) + edge.z * from_a.z + edge.y * from_a.y;
+        if (start * dot_zyx(edge, from_b) > 0) continue;
         const double length = dot_zyx(edge, edge);
         if (length == 0) continue;
-        inside &= dot_zyx(glm::cross(edge, delta), normal) >= 0;
-        const auto to_edge = delta - edge * std::clamp(dot_zyx(delta, edge) / length, 0., 1.);
-        closest = std::min(closest, dot_zyx(to_edge, to_edge));
+        const vec3 cross(glm::cross(dvec3(vec3(from_a)), edge));
+        closest = std::min(closest, float(dot_zyx(cross, cross) / length));
     }
-    if (!inside) return float(closest);
-    const double distance = dot_zyx(center, normal) - float(dot_zyx(face[0], normal));
-    return float(distance * distance / area);
+    return closest;
 }
 
 vec3 closest_normal(const RideObject& object, vec3 center, const HeightField& terrain) {
@@ -192,14 +248,7 @@ bool overlaps_hull(const RideBody& body, const RideHull& shape, const RideObject
         center += rays[i].start;
     }
     center *= .125f;
-    for (const auto& face : object.triangles) {
-        const auto normal = cross_at(face[0], face[1], face[2]);
-        const float plane = float(dot_zyx(face[0], normal));
-        for (auto& ray : rays) {
-            vec3 point;
-            if (triangle_hit(ray, face, normal, plane, point)) ray.odd = !ray.odd;
-        }
-    }
+    visit_hits(object, rays, [&](std::size_t i, vec3, vec3) { rays[i].odd = !rays[i].odd; });
     return std::ranges::any_of(rays, &Segment::odd);
 }
 
@@ -225,6 +274,7 @@ std::string folded(std::string name) {
 struct Geometry {
     vec3 low, high;
     std::span<const RideTriangle> triangles;
+    std::span<const RideFaceBlock> blocks;
 };
 
 struct Part {
@@ -308,6 +358,17 @@ float half_diagonal(vec3 extent) {
     return std::sqrt(float(dot_zyx(half, half)));
 }
 
+// G 10133ebd / 10003db0: polygon models append blocks of twenty to a
+// temporary list, then insert each at the head of the collision list.
+void store_polygon_faces(std::vector<RideTriangle>& ordered, std::size_t count, auto face_at) {
+    ordered.reserve(count);
+    while (count) {
+        const auto begin = (count - 1) / faces_per_block * faces_per_block;
+        for (auto i = begin; i < count; ++i) ordered.push_back(face_at(i));
+        count = begin;
+    }
+}
+
 struct FenceGroup {
     FenceGroupBounds geometry;
     std::vector<RideTriangle> faces;
@@ -332,17 +393,10 @@ struct FenceGroup {
         constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
         const auto& bounds = geometry.bounds;
         const auto origin = bounds.center();
-        // G 10133ebd and 10003db0 insert consecutive blocks at the head
-        // of the collision list. Preserve both face order and winding within.
-        ordered.reserve(faces.size());
-        for (std::size_t end = faces.size(); end;) {
-            const auto begin = (end - 1) / 20 * 20;
-            for (auto i = begin; i < end; ++i) {
-                const auto& p = faces[i];
-                ordered.push_back({p[0] - origin, p[1] - origin, p[2] - origin});
-            }
-            end = begin;
-        }
+        store_polygon_faces(ordered, faces.size(), [&](std::size_t i) {
+            const auto& p = faces[i];
+            return RideTriangle{p[0] - origin, p[1] - origin, p[2] - origin};
+        });
         return {origin, half_diagonal(bounds.high - bounds.low), origin, identity, 1, ordered};
     }
 };
@@ -366,13 +420,15 @@ RideObject bake_object(std::vector<RideTriangle>& faces, std::vector<vec3>& poin
     for (const auto p : part.positions) points.push_back(include(p));
     const vec3 center = (low + high) * .5f;
     for (auto& p : points) p -= center;
-    faces.reserve(part.faces.size());
-    for (const auto& face : part.faces)
-        faces.push_back({points[face[0]], points[face[1]], points[face[2]]});
+    store_polygon_faces(faces, part.faces.size(), [&](std::size_t i) {
+        const auto& face = part.faces[i];
+        return RideTriangle{points[face[0]], points[face[1]], points[face[2]]};
+    });
     return {center, half_diagonal(high - low), center, identity, 1, faces};
 }
 
-Geometry geometry(std::vector<RideTriangle>& triangles, const Part& part, std::span<const vec3> positions) {
+Geometry geometry(auto& mesh, const Part& part, std::span<const vec3> positions) {
+    auto& triangles = mesh.faces;
     vec3 low = positions.front(), high = low;
     for (const auto p : positions) {
         low = glm::min(low, p);
@@ -381,7 +437,9 @@ Geometry geometry(std::vector<RideTriangle>& triangles, const Part& part, std::s
     triangles.reserve(part.faces.size());
     for (const auto& face : part.faces)
         triangles.push_back({positions[face[0]], positions[face[1]], positions[face[2]]});
-    return {low, high, triangles};
+    // G 10003f10: live HX space meshes use a single collision block.
+    mesh.blocks.emplace_back(triangles);
+    return {low, high, triangles, mesh.blocks};
 }
 } // namespace
 
@@ -507,27 +565,21 @@ std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideH
         float earliest = 1;
         std::size_t index = 0;
         vec3 local_normal{};
-        for (const auto& face : object.triangles) {
-            const auto normal = cross_at(face[0], face[1], face[2]);
-            const float plane = float(dot_zyx(face[0], normal));
-            for (std::size_t i = 0; i < rays.size(); ++i) {
-                const auto& ray = rays[i];
-                const auto delta = dvec3(ray.end) - dvec3(ray.start);
-                if (dot_zyx(delta, normal) > 0) continue;
-                vec3 point;
-                if (!triangle_hit(ray, face, normal, plane, point)) continue;
-                // G 10002c41: tiny segments count as immediate hits.
-                const auto to_hit = dvec3(point) - dvec3(ray.start);
-                const double length = dot_zyx(delta, delta);
-                const double fraction = length < .00001f ? 0 :
-                    std::sqrt(double(float(dot_zyx(to_hit, to_hit)))) * ride_inverse_root(float(length));
-                if (fraction < earliest) {
-                    earliest = float(fraction);
-                    local_normal = normal;
-                    index = i;
-                }
+        visit_hits(object, rays, [&](std::size_t i, vec3 normal, vec3 point) {
+            const auto& ray = rays[i];
+            const auto delta = dvec3(ray.end) - dvec3(ray.start);
+            if (dot_zyx(delta, normal) > 0) return;
+            // G 10002c41: tiny segments count as immediate hits.
+            const auto to_hit = dvec3(point) - dvec3(ray.start);
+            const double length = dot_zyx(delta, delta);
+            const double fraction = length < .00001f ? 0 :
+                std::sqrt(double(float(dot_zyx(to_hit, to_hit)))) * ride_inverse_root(float(length));
+            if (fraction < earliest) {
+                earliest = float(fraction);
+                local_normal = normal;
+                index = i;
             }
-        }
+        });
         if (earliest >= (best ? best->fraction : 1.f)) continue;
         const auto normal = rotate(object.rotation, local_normal);
         if (dot_zyx(normal, velocity) > 0) continue;
@@ -589,6 +641,18 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
         object.placement = record;
         objects_.push_back(object);
     };
+    auto append_polygon = [&](RideObject object) {
+        auto& blocks = meshes_.back().blocks;
+        auto faces = object.triangles;
+        blocks.reserve((faces.size() + faces_per_block - 1) / faces_per_block);
+        while (!faces.empty()) {
+            const auto count = 1 + (faces.size() - 1) % faces_per_block;
+            blocks.emplace_back(faces.first(count));
+            faces = faces.subspan(count);
+        }
+        object.blocks = blocks;
+        append(object);
+    };
     for (const auto& placement : read_settings(game.require(directory + "object_data.txt"))) {
         ++record;
         const auto name = folded(placement.name);
@@ -604,14 +668,15 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
                 fence_faces += panel.faces.size();
                 if (fence_faces > 1'000'000) throw std::runtime_error("Course exceeds fence collision limit");
                 if (group.geometry.full()) {
-                    if (!group.faces.empty()) append(group.finish(meshes_.emplace_back()));
+                    if (!group.faces.empty()) append_polygon(group.finish(meshes_.emplace_back().faces));
                     group.geometry = {};
                     group.faces.clear();
                 }
                 group.append(panel, layout, melted);
             }
             // G 1001dbdd drops an unfinished group without visual faces.
-            if (group.geometry.visual_faces && !group.faces.empty()) append(group.finish(meshes_.emplace_back()));
+            if (group.geometry.visual_faces && !group.faces.empty())
+                append_polygon(group.finish(meshes_.emplace_back().faces));
             continue;
         }
         auto [entry, inserted] = prototypes.try_emplace(name);
@@ -650,7 +715,7 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
         for (auto& part : parts) {
             const ModelPlacement transform(terrain, matrix, location, part.offset, scale, part.enable_melt ? height : 0);
             if (part.bake) {
-                append(bake_object(meshes_.emplace_back(), melted, part, transform));
+                append_polygon(bake_object(meshes_.emplace_back().faces, melted, part, transform));
                 objects_.back().collision_sound = sound;
                 continue;
             }
@@ -672,7 +737,7 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
             const dvec3 extent = dvec3(high) - dvec3(center);
             const float radius = std::sqrt(float(dot_zyx(extent, extent)));
             append({transform_point(transform.rotation, center, transform.origin), radius,
-                    transform.origin, transform.rotation, scale, mesh.triangles, sound});
+                    transform.origin, transform.rotation, scale, mesh.triangles, sound, record, mesh.blocks});
         }
     }
 }

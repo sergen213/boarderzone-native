@@ -13,6 +13,11 @@ glm::dvec3 xz(const TrackPoint& point) { return {point.x, 0, point.z}; }
 glm::dvec3 xz(glm::vec3 point) { return {point.x, 0, point.z}; }
 double squared(glm::dvec3 v) { return glm::dot(v, v); }
 
+bool visible_rival(const RecoveryView& view, glm::vec3 rider, float distance_sq) {
+    // G 10129f38..62: independent of the shorter contact and recovery ranges.
+    return distance_sq <= 14400 && view.in_cone(rider);
+}
+
 double path_bend(glm::dvec3 ab, glm::dvec3 bc, double ab_squared) {
     // G 1012b935..ba41: the norms use the original coordinates, but
     // the directions use float deltas. Only the final Z stays unrounded.
@@ -25,20 +30,28 @@ double path_bend(glm::dvec3 ab, glm::dvec3 bc, double ab_squared) {
 }
 } // namespace
 
-RivalPilot::RivalPilot(const Installation& game, std::string_view config, unsigned route)
-    : path_(read_trajectory_data(game.require(course_content_directory(resource_key(config)) +
-                                                "AI_Paths/AI_Path_" + std::to_string(route) + ".dat"))) {
-    if (path_.tags.size() < 3 || !std::ranges::all_of(path_.parameters, [](float v) { return std::isfinite(v); }))
+RivalPath::RivalPath(const Installation& game, std::string_view config, unsigned route)
+    : number(route), track(read_trajectory_data(game.require(course_content_directory(resource_key(config)) +
+                                                            "AI_Paths/AI_Path_" + std::to_string(route) + ".dat"))) {
+    if (track.tags.size() < 3 || !std::ranges::all_of(track.parameters, [](float v) { return std::isfinite(v); }))
         throw std::runtime_error("Invalid AI route " + std::to_string(route));
-    const auto settings = read_settings(game.require("Data/Characters/ai_steering_tweak_config.txt"));
-    evasion_ = {number(settings, "ai_evasion_range_sq"), number(settings, "ai_evasion_short_sq"),
-                number(settings, "ai_evasion_too_short_sq"), number(settings, "ai_evasion_curve_modifier"),
-                number(settings, "ai_evasion_factor")};
-    speed_fudge_ = number(settings, "ai_speed_fudge_factor");
-    max_bend_ = number(settings, "ai_squat_max_path_bend");
-    small_deviation_ = number(settings, "small_deviation_compensation");
-    large_deviation_ = number(settings, "large_deviation_compensation");
-    slant_ = number(settings, "surface_slant_compensation");
+    restart();
+}
+
+RivalPilot::RivalPilot(const Installation& game, RivalPath& path)
+    : path_(path.track), parameters_(path.parameters) {
+    // G 1012a9a0 / EU 1012a900 registers defaults before opening the
+    // optional tweak file. Only supplied fields replace those values.
+    const auto file = game.files().find("data/characters/ai_steering_tweak_config.txt");
+    const auto settings = file == game.files().end() ? Settings{} : read_settings(file->second);
+    evasion_ = {number(settings, "ai_evasion_range_sq", 175), number(settings, "ai_evasion_short_sq", 1.75f),
+                number(settings, "ai_evasion_too_short_sq", .0125f), number(settings, "ai_evasion_curve_modifier", .1f),
+                number(settings, "ai_evasion_factor", .02f)};
+    speed_fudge_ = number(settings, "ai_speed_fudge_factor", .3f);
+    max_bend_ = number(settings, "ai_squat_max_path_bend", .005f);
+    small_deviation_ = number(settings, "small_deviation_compensation", 0);
+    large_deviation_ = number(settings, "large_deviation_compensation", .25f);
+    slant_ = number(settings, "surface_slant_compensation", .2f);
     jump_init_ = initial_jump_fraction(read_settings(game.require("Data/Characters/plrgencnf.txt")));
     if (jump_init_ == 1) throw std::runtime_error("Invalid AI jump magnitude range");
     restart();
@@ -56,25 +69,20 @@ void RivalPilot::restart() {
     command_ = {};
     stalls_ = cooldown_ = blink_phase_ = 0;
     trick_chosen_ = simplify_next_ = false;
-    learned_ = {path_.points.size(), 0, 0};
-}
-
-float RivalPilot::parameter(std::size_t index) const {
-    if (index == learned_.first) return learned_.here;
-    if (index == learned_.first + 1) return learned_.next;
-    return path_.parameters[index];
 }
 
 void RivalPilot::recover(const HeightField& terrain, glm::vec3 position) {
-    // G 1012c36d..382: compare the XZ norm before rounding the new best.
+    // G 1012c30e..398 / EU 1012c26e..2f8: the first candidate must
+    // also beat the search limit. Compare before rounding the new best.
     const auto& points = path_.points;
     const auto rider = xz(position);
-    std::size_t nearest = 0;
-    float best = float(squared(xz(points[0]) - rider));
-    for (std::size_t i = 1; i < points.size(); ++i) {
+    std::size_t nearest = points.size();
+    float best = 1e10f;
+    for (std::size_t i = 0; i < points.size(); ++i) {
         const double distance = squared(xz(points[i]) - rider);
         if (distance < best) { best = float(distance); nearest = i; }
     }
+    if (nearest == points.size()) throw std::runtime_error("No AI route point within recovery range");
     // G 1012c411..441, c514: advance even when too close to the end to warp.
     cursor_ = std::max(cursor_, nearest) + 1;
     while (cursor_ < points.size() && path_.tags[cursor_] == 3) ++cursor_;
@@ -123,9 +131,7 @@ bool RecoveryView::protects(glm::vec3 rider) const {
 }
 
 bool RecoveryView::shows_rival(glm::vec3 rider) const {
-    // G 10129f38..62: the 120 m visibility limit is independent of the
-    // shorter solid-contact and recovery ranges.
-    return float(squared(glm::dvec3(rider) - glm::dvec3(eye))) <= 14400 && in_cone(rider);
+    return visible_rival(*this, rider, float(squared(glm::dvec3(rider) - glm::dvec3(eye))));
 }
 
 bool RecoveryView::in_cone(glm::vec3 rider, float radius) const {
@@ -154,10 +160,12 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
     // G 10129efc..9ff3 reads the *previous* steering decision before
     // dispatching input. Always keep solids within 5 m, or 80 m in view.
     const float distance_sq = float(squared(glm::dvec3(rider.position) - glm::dvec3(view.eye)));
-    command_.simplify = simplify_next_ && distance_sq >= 25 &&
-                        (distance_sq >= 6400 || !view.in_cone(rider.position));
+    const bool visible = visible_rival(view, rider.position, distance_sq);
+    command_.simplify = simplify_next_ && distance_sq >= 25 && (distance_sq >= 6400 || !visible);
     if (cooldown_) blink_phase_ = (blink_phase_ + 1) % 25;
     command_.blink_hidden = cooldown_ && blink_phase_ < 13;
+    // G 10129f38..10129fd7: the pre-move view also controls the pose cache.
+    command_.pose_hidden = !visible || command_.blink_hidden;
     if (rider.terminal) {
         // G 100855cf and 1012b3cd: finish-turn latch, no new steering draws.
         keys = keys.finish_turn();
@@ -216,7 +224,7 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
 
     // Input +05 requests a start push; +04 requests a squat. KeyboardState
     // names those bytes crouch and push respectively.
-    const float speed = rider.speed, limit = parameter(i + 1);
+    const float speed = rider.speed, limit = parameters_[i + 1];
     keys.crouch = speed < 10 && std::abs(steering) < .3;
     keys.push = std::abs(steering) < .2 && (limit < 10 || limit >= speed) &&
                 path_bend(ab, bc, ab_squared) < max_bend_;
@@ -224,9 +232,10 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
         // G 1012ba87: read A/B from before the crossing, but write the
         // learned speeds at the already advanced cursor and its successor.
         if (limit < 10 && tags[i + 1] != 2) {
-            learned_ = {cursor_, float((1. + speed_fudge_) * speed), speed * 2};
-        } else if (speed > 5 && speed > parameter(i)) {
-            command_.brake = (speed - parameter(i)) * .5f;
+            parameters_[cursor_] = float((1. + speed_fudge_) * speed);
+            parameters_[cursor_ + 1] = speed * 2;
+        } else if (speed > 5 && speed > parameters_[i]) {
+            command_.brake = (speed - parameters_[i]) * .5f;
             if (std::abs(steering) > .25) steering = std::copysign(.99f, steering);
         }
     }
@@ -235,7 +244,7 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
     // Advance the jump marker only after passing it, not on the release tick.
     keys.jump = false;
     if (jump_ < points.size()) {
-        const double threshold = (double(parameter(jump_)) - jump_init_) / (1. - jump_init_) * speed * 4;
+        const double threshold = (double(parameters_[jump_]) - jump_init_) / (1. - jump_init_) * speed * 4;
         keys.jump = cursor_ < jump_ && float(squared(xz(points[jump_]) - p)) < threshold;
         if (cursor_ > jump_) jump_ = next_jump(jump_ + 1);
     }

@@ -141,7 +141,7 @@ RideSoundEvent RiderSounds::dispatch(const RideDispatchFrame& input, const RideD
 RideSoundEvent RiderSounds::material(const RideAudioUpdate& update, double now, bool selected) {
     // G 100a1ac5 only on full stop. G 100a1b85 / 100a39c0 rolls before
     // testing the timer; a rejected jump does not consume the cooldown.
-    if (update.full_stop.start) return ordinary(hard_landing_, now, selected);
+    if (update.hard_landing_speech) return ordinary(hard_landing_, now, selected);
     if (update.edge == RideAudioEdge::jump && draw(2) == 1 && ready(now, last_voice_))
         return speak(medium_jump_, selected);
     return {};

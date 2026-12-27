@@ -1,11 +1,18 @@
 #include "board_dust.hpp"
 #include <cmath>
-#include <glm/geometric.hpp>
+#include <glm/common.hpp>
 #include <stdexcept>
 
 namespace boarder {
 namespace {
 constexpr float tick = .01f;
+
+// HTL 100054a0 returns the sum of squares, without a root or float spills.
+double squared_distance(glm::vec3 a, glm::vec3 b) {
+    const auto delta = glm::dvec3(a) - glm::dvec3(b);
+    return delta.z * delta.z + delta.y * delta.y + delta.x * delta.x;
+}
+
 std::uint32_t byte(float value) {
     return static_cast<std::uint32_t>(std::nearbyint(glm::clamp(value, 0.f, 255.f)));
 }
@@ -39,12 +46,13 @@ DustTrail::Probe DustTrail::step(bool airborne, bool emitting) {
         if (stream_) stream_->step(true, nullptr);
         return {};
     }
-    if (airborne) elapsed_ = emitter_.interval;
-    else elapsed_ += tick;
-    // G 10110f30 tests the *previous* probe. A failed distance test
-    // leaves the emitter due. The stream can still move the probe below.
-    const bool due = emitter_.enabled && !airborne && elapsed_ >= emitter_.interval &&
-                     glm::distance(cached_, last_emission_) >= emitter_.minimum_distance;
+    // G 10110eb0 compares the sum before rounding it into the clock.
+    const double elapsed = airborne ? emitter_.interval : double(elapsed_) + tick;
+    elapsed_ = float(elapsed);
+    // G 10110f30 tests the *previous* probe against min_distance directly.
+    // A failed test leaves the emitter due; the stream can still move the probe.
+    const bool due = emitter_.enabled && !airborne && elapsed >= emitter_.interval &&
+                     squared_distance(cached_, last_emission_) >= emitter_.minimum_distance;
     bool refresh = false;
     if (stream_) {
         // G 10119f00: max_distance is a period in seconds. On exact
@@ -77,7 +85,7 @@ std::optional<DustLaunch> DustTrail::refresh(Probe action, DustSource source, co
 }
 
 DustPool::DustPool(unsigned limit, float minimum_alpha, float resistance)
-    : limit_(limit), minimum_alpha_(minimum_alpha), travel_((1.f + .5f * resistance) * tick) {
+    : limit_(limit), minimum_alpha_(minimum_alpha), travel_(float((1.0 + .5 * resistance) * tick)) {
     if (!limit || limit > 16384 || !(minimum_alpha >= 0 && minimum_alpha <= 255) ||
         !(std::abs(resistance) <= 100)) throw std::runtime_error("Invalid dust mover limits");
     particles_.reserve(limit);
@@ -96,8 +104,9 @@ void DustPool::step(const DustLaunch* birth, glm::vec3 color) {
     for (std::size_t i = 0; i < old;) {
         auto& particle = particles_[i];
         auto& motion = particle.motion;
-        motion.size += tick * motion.growth;
-        motion.alpha -= tick * motion.fade_rate;
+        // G 10114dc8 rounds each updated value, not the per-tick change.
+        motion.size = float(motion.size + double(tick) * motion.growth);
+        motion.alpha = float(motion.alpha - double(tick) * motion.fade_rate);
         if (motion.alpha < minimum_alpha_) {
             // G 10114ca0 moves the last motion record, not the slot's
             // vertex colors. A newborn replacement has already advanced.
@@ -111,7 +120,10 @@ void DustPool::step(const DustLaunch* birth, glm::vec3 color) {
             continue;
         }
         particle.rgba = (particle.rgba & 0xffffffu) | (byte(motion.alpha) << 24);
-        motion.position += motion.velocity * travel_;
+        // Only X and Y displacements spill before the position add.
+        motion.position.x += motion.velocity.x * travel_;
+        motion.position.y += motion.velocity.y * travel_;
+        motion.position.z = float(motion.position.z + double(motion.velocity.z) * travel_);
         ++i;
     }
 }

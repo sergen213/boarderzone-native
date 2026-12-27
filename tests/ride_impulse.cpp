@@ -129,6 +129,16 @@ void steering() {
 
 void impact_reaction() {
     Rider rider;
+    auto limits = tuning;
+    limits.tumble_impulse_limit = 60;
+    limits.fall_impulse_limit = 120;
+    check(!rate_ride_impact({0, 1, 0}, limits, rider.controls, false, 12),
+          "A hit on the tumble threshold should leave the rider upright");
+    const auto vertical = rate_ride_impact({0, 2, 0}, limits, rider.controls, true, 12);
+    check(vertical && vertical->direction == 3 && vertical->recovery_state == 1 && !rider.controls.falling,
+          "Vertical hits count toward impact strength but zero lateral speed uses the nonpositive X branch");
+    check(!rate_ride_impact({0, 3, 0}, limits, rider.controls, false, 2) && !rider.controls.falling,
+          "A stronger hit replaced an already queued tumble");
     const auto reaction = rate_ride_impact({.25f, 0, -.25f}, tuning, rider.controls, true, 12);
     check(reaction && reaction->recovery_state == 1 && reaction->direction == 3 && !rider.controls.falling,
           "Tumble should break axis ties toward X, account for stance and leave the rider upright");

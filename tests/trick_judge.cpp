@@ -108,6 +108,13 @@ void pipe_settings() {
         Misc { pipe_fall_point_factor = 0.5; bigair_fall_point_factor = 0.25;
                min_rot_hits = 2147483651; min_non_rot_hits = 2147483648; };
     )";
+    const auto ramp = directory.root / "Data/Levels/Village/Ramp/Easy";
+    fs::create_directories(ramp);
+    std::ofstream(ramp / "judge.txt") << R"(
+        Bigair { landing = 2; flip = 3; };
+        Bigair { flip = 4; flip = 5; offset = 1; Flip = 9; };
+        bigair { landing = 9; };
+    )";
     const auto practice = directory.root / "Data/Levels/Practice/Tracks/Easy";
     fs::create_directories(practice);
     std::ofstream(practice / "judge.txt") << "Pipe_Amplitude { max_height=21; height_offset=1.5; height_max_points=9; };";
@@ -116,6 +123,9 @@ void pipe_settings() {
         fs::copy_file(course / "judge.txt", directory.root / path / "judge.txt");
     }
     const Installation game(directory.root);
+    const auto sparse = read_trick_judge(game, "Data/Levels/Village/Ramp/resource_config.txt");
+    const TrickHit jump[] = {{.flips = 1, .height = 7.5f, .landing = .5f, .fell = true}};
+    expect(judge_tricks(sparse, jump), {1.25f, 0, 0, 1.75f}, "Sparse judge and ordered Big Air overrides");
     const auto wall = read_trick_judge(game, "Data/Levels/Practice/Tracks/Easy/Resource_Config.txt");
     if (wall.max_height != 21 || wall.height_offset != 1.5f || wall.height_max_points != 9)
         throw std::runtime_error("Practice did not load its wall amplitude");

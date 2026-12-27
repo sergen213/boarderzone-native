@@ -35,6 +35,7 @@ void grounded() {
     s.previous.position.y = -.52f;
     const auto hit = s.respond();
     check(hit.board_corrected && !hit.both_corrected && !hit.started_fall, "board-only correction");
+    check(!hit.landing_velocity_change, "continued contact must not repeat the landing reaction");
     check(close(s.body.position.y, -.51f), "position blends 80 percent of the measured lift");
     check(close(s.velocity.linear.y, 1.f) && close(s.body.momentum.y, 100),
           "post-contact velocity follows displacement while momentum retains its magnitude");
@@ -63,6 +64,15 @@ void uneven_board() {
           "forward uses change of span, not the absolute tip angle");
     check(close(s.velocity.angular.x, float(100 * std::sin(pitch)), .0001f), "angular rate from updated rotation");
     check(s.body.position.z < 4, "board centre offset is transformed by the new orientation");
+
+    // Rounding the normalized span difference to float before squaring
+    // crosses the 5e-6 cutoff and gives this rider a spurious pitch.
+    Step level;
+    level.body.position.z = level.previous.position.z = 64;
+    level.inputs.heights = {.5f, .50167668f, .5f};
+    level.velocity.linear.y = 11.202454f;
+    level.respond();
+    check(level.body.rotation == identity, "small change of span must leave forward alone");
 }
 
 void single_tip_drag() {
@@ -82,6 +92,33 @@ void single_tip_drag() {
     suppressed.velocity.linear = {0, 20, 0};
     suppressed.respond();
     check(suppressed.body.rotation[5] > s.body.rotation[5], "suppression removes the secondary tip correction");
+
+    // The extra point on the rear tip sits .21 above the board. Exactly
+    // touching the snow does not count as buried.
+    const auto rear_pitch = [](float height, bool suppress) {
+        Step rear;
+        rear.inputs.heights = {.45f, .45f, height};
+        rear.inputs.suppress_tip_drag = suppress;
+        rear.velocity.linear.y = 20;
+        rear.respond();
+        return rear.body.rotation[5];
+    };
+    check(rear_pitch(.71f, false) == rear_pitch(.71f, true) &&
+          rear_pitch(.7100001f, false) > rear_pitch(.7100001f, true), "rear-tip drag starts strictly below the snow");
+}
+
+void bank_steering() {
+    const auto lean = [](float velocity, float steering) {
+        Step s;
+        for (int i = 0; i < 64; ++i) s.terrain.heights[i] = float(i % 8 - 3) * .25f;
+        s.velocity.linear.z = velocity;
+        s.controls.steering = steering;
+        s.respond();
+        return s.body.rotation[1];
+    };
+    const auto forward = lean(3, 1);
+    check(forward < 0 && lean(0, 1) == forward && lean(-3, -1) == forward && lean(-3, 1) == 0,
+          "only positive lateral travel reverses the steering blend on a bank");
 }
 
 void landing() {
@@ -90,11 +127,39 @@ void landing() {
     s.body.momentum = {0, 200, 150};
     s.velocity.linear = {0, 4, 3};
     s.previous.position.z = 3.97f;
-    s.respond();
+    const auto hit = s.respond();
     // With a 3:4:5 approach, tangential speed is 3/5 of the total speed.
     const auto p = s.body.momentum;
     check(close(std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z), 54, .0001f),
           "first contact applies the tangential speed ratio three times");
+    // The first loss is (0,-80,-60), weighted to (0,-80,-42). Only
+    // forward is projected onto the ground, so the alignment is still .6.
+    check(hit.landing_velocity_change && close(hit.landing_velocity_change->y, -2.1505375f) &&
+          close(hit.landing_velocity_change->z, -1.1290323f), "landing must rate the signed initial loss");
+
+    Step sideways;
+    sideways.inputs.was_airborne = true;
+    sideways.body.rotation = sideways.previous.rotation = {0,0,1, 0,1,0, -1,0,0};
+    sideways.inputs.heights[1] = .7f;
+    sideways.velocity.linear = {0, 4, 3};
+    sideways.body.momentum = {0, 200, 150};
+    const auto lateral = sideways.respond().landing_velocity_change;
+    check(lateral && close(lateral->x, 1.4f) && close(lateral->y, -2.6666665f) && close(lateral->z, 0),
+          "side landing uses full lateral gain and the incoming, not the fitted, orientation");
+
+    Step grazing;
+    grazing.inputs.was_airborne = true;
+    grazing.velocity.linear = {0, 0, 3};
+    grazing.body.momentum = {0, 0, 150};
+    check(grazing.respond().landing_velocity_change == glm::vec3(0),
+          "first contact with no loss is still a landing");
+
+    Step vertical;
+    vertical.inputs.was_airborne = true;
+    vertical.velocity.linear = {0, .02f, 0};
+    vertical.body.momentum = {0, 1, 0};
+    const auto soft = vertical.respond().landing_velocity_change;
+    check(soft && close(soft->y, -1.f / 60), "zero tangential speed substitutes .01 before clamping the ratio");
 }
 
 void falling() {
@@ -151,6 +216,7 @@ int main() try {
     grounded();
     uneven_board();
     single_tip_drag();
+    bank_steering();
     landing();
     falling();
     flight();

@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <glm/geometric.hpp>
 #include <nlohmann/json.hpp>
@@ -75,40 +74,12 @@ float smooth(float previous, double target, float response) {
     return float((1.0 - response) * previous + response * target);
 }
 
-// G 1008ed40 projects the board axis into the velocity / transverse plane,
-// then compares its absolute transverse cosine. Do not infer it from Cant.
+// G 1008ed40 uses the transverse projection, not the Cant control.
 std::optional<double> transverse_cosine(const RideAudioInput& input, const HeightField* terrain) {
-    constexpr auto epsilon = std::numeric_limits<float>::epsilon();
-    // G 1008ed64..1008ede5 spills the Y and Z squares before the strict
-    // cutoff. The loop gain's rounded speed squared is a different calculation.
-    const auto v = input.velocity;
-    const double xx = double(v.x) * v.x, yy = v.y * v.y, zz = v.z * v.z;
-    if (xx + yy + zz < epsilon) return 0;
-    if (!terrain) return std::nullopt;
-    const glm::vec3 direction(glm::dvec3(v) * ride_inverse_root(float(zz + yy + xx)));
-    const auto normal = ride_surface_normal(*terrain, input.position.x, input.position.z);
-    const glm::vec3 transverse(glm::cross(glm::dvec3(normal), glm::dvec3(direction)));
-    const auto dot = [](glm::vec3 a, glm::vec3 b) {
-        return double(a.z) * b.z + double(a.y) * b.y + double(a.x) * b.x;
-    };
-    const double transverse_squared = dot(transverse, transverse);
-    if (transverse_squared < epsilon) return 0;
-    if (!input.board_axis) return std::nullopt;
-
-    // G 1008ee6c..1008ef5c: project separately onto each vector. Their
-    // lengths differ, and only the X products stay unrounded until the sum.
-    const auto project = [&](glm::vec3 basis, double squared) {
-        const double scale = dot(*input.board_axis, basis) / squared;
-        return glm::dvec3(scale * basis.x, float(scale * basis.y), float(scale * basis.z));
-    };
-    const float across_squared = float(transverse_squared);
-    const auto projected = project(direction, dot(direction, direction)) + project(transverse, across_squared);
-    const float length_squared = float(projected.z * projected.z + projected.y * projected.y + projected.x * projected.x);
-    // With a perpendicular board the original 0/0 takes the unordered
-    // branch of the lower clamp at 1008ef78, returning -1 before fabs.
-    if (length_squared == 0) return 1;
-    const double across = projected.z * transverse.z + projected.y * transverse.y + projected.x * transverse.x;
-    return std::min(1.0, std::abs(across) / (std::sqrt(double(length_squared)) * std::sqrt(double(across_squared))));
+    const auto plane = board_slip_plane(terrain, input.position, input.velocity,
+                                        input.board_axis ? &*input.board_axis : nullptr);
+    if (!plane) return std::nullopt;
+    return std::abs(plane->lateral());
 }
 
 // G 100a1aea and HMG_HTL_2 10002150: position + 0.5 * velocity. The
@@ -202,8 +173,10 @@ RideAudioUpdate RideAudioState::update(const RideAudioInput& input, const Height
     // audio update, not the immediately preceding physics call.
     if (grounded && !grounded_) {
         const auto cosine = transverse_cosine(input, terrain);
-        const bool full_stop = cosine && *cosine > tuning.full_stop_threshold;
-        result.unresolved_full_stop = !cosine || (full_stop && !previous_vertical_velocity_);
+        // G 100a1a70..100a1ace: both impact branches reach the same
+        // angle check. Only the effect gain needs the saved velocity.
+        result.hard_landing_speech = cosine && *cosine > tuning.full_stop_threshold;
+        result.unresolved_full_stop = !cosine || (result.hard_landing_speech && !previous_vertical_velocity_);
         // G 100a0efc clears contact but the constructor does not initialize
         // +268. The first defined velocity store is at 100a1bf6, after use.
         if (!previous_vertical_velocity_) {
@@ -219,7 +192,7 @@ RideAudioUpdate RideAudioState::update(const RideAudioInput& input, const Height
                 result.edge = RideAudioEdge::crunch;
                 result.impact = {RideAudioBank::crunch, gain, 1, true};
             }
-            if (full_stop) result.full_stop = {RideAudioBank::full_stop, gain, 1, true};
+            if (result.hard_landing_speech) result.full_stop = {RideAudioBank::full_stop, gain, 1, true};
         }
     } else if (!grounded && grounded_) {
         if (!terrain) {

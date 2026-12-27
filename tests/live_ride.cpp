@@ -213,7 +213,7 @@ void village_air(const Installation& game) {
         ride.step({.jump = tick >= 564 && tick < 639});
         camera.follow(ride);
         if (tick == 800) {
-            require(ride.trick_caption() == "Air", "Ramp landing lost its HUD name");
+            require(ride.trick_caption() == "Air ", "Ramp landing lost its HUD name");
             require(camera.first_person() && glm::distance(camera.pose.eye, frame.display_position()) < 1.5f &&
                     std::abs(glm::length(camera.pose.forward) - 1) < 1e-5f, "First person missed the moving rider");
         }

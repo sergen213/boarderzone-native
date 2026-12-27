@@ -12,8 +12,10 @@ struct Tokens {
 
     void add(std::string_view name, bool final_grab = false) {
         if (caption) {
-            if (!caption->empty()) *caption += ' ';
+            // G 100aaf34..100aaf5f appends word + " " even for the last
+            // word. SR_UIT 1000ed75..1000f31c lays out the full string.
             caption->append(name);
+            *caption += ' ';
         }
         auto& word = speech.emplace_back();
         if (final_grab) word = "END_";

@@ -3,15 +3,22 @@
 #include "world.hpp"
 
 #include <array>
+#include <cstddef>
 #include <span>
 
 namespace boarder {
+struct TrackPoint;
+
 class RideMap {
 public:
     struct Rider {
         unsigned slot; // Creation index (0–7), not race rank.
         glm::vec3 position;
         glm::vec3 velocity;
+
+        // A nonempty comparison or guide DAT, independent of mesh visibility.
+        static std::size_t ghost_end(std::span<const TrackPoint> points);
+        static Rider ghost(unsigned slot, std::span<const TrackPoint> points, std::size_t sample, std::size_t end);
     };
 
     // 1024 x 768 HUD units relative to the bottom right, Y down.

@@ -100,7 +100,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
                                    Compare native steps to a private Boarder Zone observation
     [--record-input NEW.jsonl]     Save original keyboard polls from this observation
   --play-input FILE.jsonl          Replay keyboard polls through the native steering filter
-  --replay-pose FILE INDEX         Inspect recorded clip phases and nested blends
+  --replay-pose FILE INDEX         Inspect recorded clip blends, cant angle and contact
   --menu [--dump-frame NEW.png]    Use the installed game menus
   --play-music FILE                Play an original ADP track
   --play-sound FILE                Play an original AU sample

@@ -26,4 +26,26 @@ These are machine-local paths. If a root is missing, locate the private data or 
 
 **Locate original code.** Read `help://eval/zword`. Resolve the exact artifacts by `sha256sum "$US/Supreme_Game.dll" '.local/DiscEvidence/setup/Supreme_Game.dll'`. The analyzed game DLLs were US `aa8ad500f5eb12f3b1eeca33a6c103ddfe16cacf7ad4a64bba190312ec278c9e`, EU `3ad6128dcf8f258d0ebc1ba4e1579b8cb5c1cf4a217715756517cf986c44a6f3`. Use installed hashes as `binary_id` for already imported artifacts, not project-relative paths as IDs. Use `find_string`, `xrefs`, `function_at`, `instructions_at`, `decompile` and `read_native_bytes` as needed. Page through partial results. Do not assume one address delta across images. B below means US host executable; G means `Supreme_Game.dll`, not host. Never ship the originals.
 
+## Whole-image inventory
+
+The build does not use this analysis. `python3 tools/native_coverage.py` checks the tracked module identities and source/test links without any game data. To reproduce the private report, use the exact [pinned originals](../tools/native_modules.tsv), Python 3.11+, the Zword CLI with `sweep-*` and `decompile-at`, and radare2. The EU `setup` tree contains the DLLs, **not** the host on the disc. Keep the private store under `.local/`, not inside an installation.
+
+```bash
+analysis="$PWD/.local/native-decomp"
+reference="$PWD/.local/DiscEvidence"
+systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 2400 \
+  env PYTHONDONTWRITEBYTECODE=1 python3 tools/decompile_game.py "$US" "$reference/setup" \
+    "$reference/disc/data/Supreme.exe" "$analysis" --workers 3
+systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 cpu-slot -n 3 timeout 1800 \
+  python3 tools/native_coverage.py "$analysis" --verify 3
+```
+
+Rerun the first command to resume interrupted modules. `--refresh` rechecks the sweep and rebuilds module reports, reusing the private Zword artifacts. Omit `--verify 3` on the second command for a quick count without reading every saved artifact. `coverage.tsv` in the private directory lists the module, edition, preferred address, discovery source, decompiler status, native status, source/test paths, artifact ID and image hash. Use the last two with the address to inspect a saved result:
+
+```bash
+zword read-decompilation --store "$analysis/store" "$image_hash" "$address" "$artifact_id" --limit 64
+```
+
+Prioritize `unmapped` gameplay functions and partial links in the relevant subsystem. Check actual boundaries, callers and dispatch slots; an aligned address can be a branch target rather than a function. Record each reviewed function once per distinct image in [native_functions.tsv](../tools/native_functions.tsv). Use `BOTH` only for a byte-identical module. Keep limitations in the evidence column; mark a slice of a larger routine `partial`. A test path is a place to exercise native behavior, not an assertion that the entire original function has been compared.
+
 [Next: race HUD](02-race-hud.md) · [Handoff index](README.md)

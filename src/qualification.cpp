@@ -24,21 +24,26 @@ double random_fraction(std::uint32_t& seed) {
     return static_cast<double>(career_random(seed) % 1000) * 0.001f;
 }
 
-void split_score(Qualifier type, double total, double fraction, float& first, float& second) {
-    // B 421df1 / 439d23: adjust the fraction, not the stored marks. Halfpipe
-    // checks both judges; Big Air stops after transferring the first excess.
+enum class JudgePair { BigAir, Halfpipe, EuropeanHalfpipeSecond };
+
+void split_score(JudgePair pair, double total, double fraction, float& first, float& second) {
+    // Adjust the fraction, not the stored marks. Big Air stops after
+    // transferring the first excess.
     const double part = total * fraction;
     if (part > 10) fraction -= (part - 10) / total;
-    if (part <= 10 || type == Qualifier::Halfpipe) {
+    if (part <= 10 || pair != JudgePair::BigAir) {
+        // EU 421e58 / 439d8a retests the adjusted non-rotation mark
+        // instead of technical merit, so technical merit can exceed ten.
         const double other = total * (1 - fraction);
-        if (other > 10) fraction += (other - 10) / total;
+        const double checked = pair == JudgePair::EuropeanHalfpipeSecond ? total * fraction : other;
+        if (checked > 10) fraction += (other - 10) / total;
     }
     first = static_cast<float>(total * fraction);
     second = static_cast<float>(total * (1 - fraction));
 }
 
 void generate_scores(std::span<QualifyingResult> rivals, const Settings& settings, Qualifier type,
-                     std::uint32_t& seed) {
+                     const Installation& game, std::uint32_t& seed) {
     // B 421807 / 439769 register the same defaults before loading the file.
     const float minimum = number(settings, "min", 0), maximum = number(settings, "max", 10);
     const float variance = number(settings, "variance", 1);
@@ -46,6 +51,8 @@ void generate_scores(std::span<QualifyingResult> rivals, const Settings& setting
     constexpr std::array keys{"score_0", "score_1", "score_2", "score_3", "score_4"};
     std::array<float, keys.size()> bases;
     for (std::size_t i = 0; i < rivals.size(); ++i) bases[i] = number(settings, keys[i], 0);
+    const auto second_pair = type == Qualifier::Halfpipe && game_edition(game) == "Supreme Snowboarding"
+        ? JudgePair::EuropeanHalfpipeSecond : JudgePair::Halfpipe;
 
     for (std::size_t i = 0; i < rivals.size(); ++i) {
         auto& row = rivals[i];
@@ -58,14 +65,14 @@ void generate_scores(std::span<QualifyingResult> rivals, const Settings& setting
 
         auto& parts = row.components;
         if (type == Qualifier::BigAir) {
-            split_score(type, row.score, random_fraction(seed), parts[0], parts[3]);
+            split_score(JudgePair::BigAir, row.score, random_fraction(seed), parts[0], parts[3]);
         } else {
             // Only the first fraction spills to float across the next draw.
             const float first = static_cast<float>(random_fraction(seed));
             const double second = random_fraction(seed);
             const double half = row.score * 0.5;
-            split_score(type, static_cast<float>(half), first, parts[0], parts[2]);
-            split_score(type, half, second, parts[1], parts[3]);
+            split_score(JudgePair::Halfpipe, static_cast<float>(half), first, parts[0], parts[2]);
+            split_score(second_pair, half, second, parts[1], parts[3]);
         }
     }
 }
@@ -132,7 +139,7 @@ Qualification judge(const Installation& game, const Career& career, Discipline d
     }
     auto rivals = std::span(round.results).first(round.results.size() - 1);
     if (type == Qualifier::Time) generate_times(rivals, settings, seed);
-    else generate_scores(rivals, settings, type, seed);
+    else generate_scores(rivals, settings, type, game, seed);
     rank(round, type);
     return round;
 }

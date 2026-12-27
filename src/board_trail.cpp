@@ -73,9 +73,13 @@ void BoardTrail::finish() {
 }
 
 namespace {
+double squared_length(glm::dvec3 v) {
+    return v.z * v.z + v.y * v.y + v.x * v.x;
+}
+
 glm::vec3 unit(glm::vec3 v) {
     const glm::dvec3 direction(v);
-    const float squared = float(glm::dot(direction, direction));
+    const float squared = float(squared_length(direction));
     return squared == 0 ? glm::vec3(0, 0, 1) : glm::vec3(direction * ride_inverse_root(squared));
 }
 
@@ -84,18 +88,22 @@ glm::vec3 unit(glm::vec3 v) {
 std::array<glm::vec3, 3> contact_points(glm::vec3 center, const glm::mat3& orientation,
                                        glm::vec2 half_extent, BoardSlip slip, float width) {
     constexpr unsigned corners[4][4] = {{0,2,3,1}, {1,3,2,0}, {2,0,1,3}, {3,1,0,2}};
-    const unsigned quadrant = slip.forward > 0 ? unsigned(slip.lateral < 0) :
-        slip.forward == 0 || slip.lateral == 0 ? 0 : slip.lateral < 0 ? 2 : 3;
-    const auto& order = corners[quadrant];
+    const auto& order = corners[slip.quadrant()];
     const glm::dvec3 x = glm::dvec3(orientation[0]) * double(half_extent.x);
     const glm::dvec3 z = glm::dvec3(orientation[2]) * double(half_extent.y);
     const glm::dvec3 origin(center);
-    const glm::vec3 board[] = {origin-x+z, origin+x+z, origin+x-z, origin-x-z};
-    center = (board[0] + board[1] + board[2] + board[3]) * .25f;
-    const float blend = std::max(0.f, std::abs(slip.lateral) - .9f) * 5.f;
+    const glm::vec3 board[] = {(-x+z)+origin, (x+z)+origin, (x-z)+origin, (-x-z)+origin};
+    // HTL 10005760 stores the sum of the first three corners before
+    // G 100511cd adds the fourth. The center also drives strip rollover.
+    const glm::vec3 sum{glm::dvec3(board[0]) + glm::dvec3(board[1]) + glm::dvec3(board[2])};
+    center = (sum + board[3]) * .25f;
+    // G 10051242 calls the longitudinal cosine, not the sideways one.
+    const double blend = std::max(0., std::abs(slip.forward) - .9f) * 5;
+    const float keep = float(1 - blend), shift = float(blend);
     const auto edge = [&](unsigned side) {
-        const auto point = board[order[side]] * (1.f - blend) + board[order[side + 2]] * blend;
-        return center + (point - center) * width;
+        const glm::vec3 point(glm::dvec3(board[order[side]]) * double(keep) +
+                              glm::dvec3(board[order[side + 2]]) * double(shift));
+        return center + glm::vec3((glm::dvec3(point) - glm::dvec3(center)) * double(width));
     };
     return {edge(0), center, edge(1)};
 }
@@ -112,38 +120,47 @@ void BoardTrail::sample(const HeightField& grid, const SnowCover& cover, glm::ve
         point.y = height;
     }
     center = points[1];
-    const auto direction = unit((center - previous_[0]) + (center - previous_[1]) + (center - previous_[2]));
-    // G 1004f212: the distance is from the last *committed* row. A
-    // partial step overwrites the moving end, it does not accumulate.
-    const float step = settings_.length / settings_.segments;
-    const float distance = glm::distance(center, previous_[1]);
+    // G 1004f212: distance is from the last committed row. The teleport
+    // test keeps both operands live; only the progress ratio reloads them.
+    const double step = double(settings_.length) / settings_.segments;
+    const double distance = std::sqrt(squared_length(glm::dvec3(center) - glm::dvec3(previous_[1])));
     if (distance > 2 * step) {
         progress_ = 0;
         lengths_[active_] = 0;
     }
-    if (distance >= step) previous_ = points;
-    const float fraction = distance > 0 ? std::min(distance / step, 1.f) : .01f;
-    progress_ = std::floor(progress_) + fraction;
+    const double fraction = double(float(distance)) / float(step);
     const bool out_of_reach = gaps[1] > settings_.depth;
-    if (out_of_reach && !lengths_[active_]) return;
+    progress_ = float(std::floor(progress_) + (fraction > 0 ? std::min(fraction, 1.) : .01f));
+    if (out_of_reach && !lengths_[active_]) {
+        if (fraction >= 1) previous_ = points;
+        return;
+    }
+    const glm::vec3 travel(glm::dvec3(center - previous_[0]) + glm::dvec3(center - previous_[1]) +
+                           glm::dvec3(center - previous_[2]));
+    const glm::dvec3 direction(unit(travel));
+    if (fraction >= 1) previous_ = points;
 
     // G 10050590: a single depth at the center but three independent
     // solidity samples. Lighting changes at the sides, not the mesh shape.
     TrailRow profile{};
-    const float depth = cover.trail_depth(center.x, center.z);
+    const double depth = cover.trail_depth(center.x, center.z);
     for (unsigned i = 0; i < 3; ++i) {
         auto& lane = profile.lanes[i];
         lane.surface = points[i];
         lane.normal = lane.light_normal = ride_surface_normal(grid, points[i].x, points[i].z);
-        const float coverage = depth > 0 ? std::max(0.f, depth - gaps[i]) / depth : 0;
+        // G 100506ac..10050732 spills the first two differences, but
+        // divides the last one directly. Only the first solidity spills.
+        const double penetration = std::max(0., depth - gaps[i]);
+        const float coverage = depth > 0 ? float((i == 2 ? penetration : float(penetration)) / depth) : 0;
         if (i != 1) {
-            auto edge = points[i] - center;
-            edge.y -= coverage;
-            const auto slope = i == 0 ? glm::cross(direction, edge) : glm::cross(edge, direction);
-            lane.light_normal = unit(lane.normal + settings_.impact * slope);
+            const glm::vec3 offset(glm::dvec3(points[i]) + glm::dvec3(0, -coverage, 0) - glm::dvec3(center));
+            const glm::dvec3 edge(offset);
+            const glm::vec3 slope(i == 0 ? glm::cross(direction, edge) : glm::cross(edge, direction));
+            lane.light_normal = unit(glm::vec3(glm::dvec3(lane.normal) + double(settings_.impact) * glm::dvec3(slope)));
         }
-        const float solidity = cover.trail_solidity(points[i].x, points[i].z);
-        lane.alpha = std::clamp((1 - solidity) * coverage * settings_.alpha, 0.f, 1.f);
+        const double solidity = cover.trail_solidity(points[i].x, points[i].z);
+        const double loose = 1 - (i == 0 ? float(solidity) : solidity);
+        lane.alpha = std::clamp(float(loose * coverage * settings_.alpha), 0.f, 1.f);
     }
     const auto begin = [&] {
         progress_ = .01f;

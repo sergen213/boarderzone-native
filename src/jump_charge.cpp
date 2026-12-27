@@ -12,8 +12,10 @@ constexpr float tick = 0.01f;
 constexpr std::string_view general_config = "Data/Characters/plrgencnf.txt";
 
 float fraction(const JumpTuning& tuning, float time) {
-    const long double ratio = time >= tuning.max_load_time ? 1.L : static_cast<long double>(time) / tuning.max_load_time;
-    return float(tuning.initial_fraction + (1.L - tuning.initial_fraction) * ratio);
+    // G 100966b4 and 10096b70: the US motion traces record x87 control
+    // word 0x027f. Round the division, multiply and add to 53 bits each.
+    const double ratio = time >= tuning.max_load_time ? 1.0 : double(time) / tuning.max_load_time;
+    return float(tuning.initial_fraction + (1.0 - tuning.initial_fraction) * ratio);
 }
 } // namespace
 
@@ -52,7 +54,7 @@ float JumpCharge::step(const JumpTuning& tuning, JumpInput input) {
 
     // 10096bb9..10096c03 runs on the release update too. FST (not FSTP)
     // preserves the unrounded sum on the x87 stack for the strict comparison.
-    const long double elapsed = static_cast<long double>(move_time) + tick;
+    const double elapsed = double(move_time) + tick;
     move_time = float(elapsed);
     if (elapsed <= tuning.move_time) return 0;
     const float pulse = pending;

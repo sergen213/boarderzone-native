@@ -49,15 +49,19 @@ void contacts() {
     move(trail, 8, -.25f);
     const auto strip = trail.strip(0);
     const auto& row = strip.front().lanes;
-    check(row[0].surface == glm::vec3(7.75f,0,8.75f) && row[2].surface == glm::vec3(8.25f,0,7.25f),
-          "Wrong pair of world corners");
+    check(row[0].surface == glm::vec3(7.75f,0,8) && row[2].surface == glm::vec3(8.25f,0,8),
+          "Straight travel must bring both trail edges to the board midpoint");
     check(row[1].alpha == .375f && row[1].light_normal == row[1].normal && row[0].light_normal != row[0].normal,
           "Coverage or side lighting ignored the snow depth");
-    move(trail, 8.25f, .25f, {1,-.5f});
+    move(trail, 8.25f, .25f, {-.8,.6});
     check(trail.strip(0).back().lanes[0].surface.x == 8.25f && trail.strip(0).back().lanes[1].alpha == .375f,
-          "Negative side or absolute gap");
+          "Reverse skid or absolute gap");
     move(trail, 8.5f, 0, {0,1});
-    check(std::abs(trail.strip(0).back().lanes[0].surface.z - 8.5f) < 1e-5f, "Broadside edge missed midpoint");
+    check(trail.strip(0).back().lanes[0].surface == glm::vec3(7.75f,0,9.25f),
+          "Broadside travel must retain the first corner");
+    move(trail, 8.625f, 0, {.8,-.6});
+    check(trail.strip(0).back().lanes[0].surface == glm::vec3(7.75f,0,7.875f),
+          "Forward negative-side skid selected the wrong diagonal");
     move(trail, 8.75f, -1);
     move(trail, 9, -1.125f);
     check(trail.strip_count() == 1 && trail.strip(0).back().lanes[1].surface.z == 9 &&
@@ -71,6 +75,19 @@ void contacts() {
     move(trail, 14.25f);
     check(trail.strip_count() == 2 && trail.strip(1).front().lanes[1].surface.z == 14.25f &&
           trail.strip(0).back().lanes[1].surface.z == 9, "Teleport did not discard just the active strip");
+}
+
+void near_cutoff() {
+    BoardTrail trail(config);
+    move(trail, 8);
+    SnowCover cover;
+    cover.snow_depth[0] = .5f;
+    // Distance is strictly over two steps even though it rounds to 2.
+    trail.sample(flat, cover, {8 + 0x1p-12f, -.125f, 10}, glm::mat3(1), {.25f,.75f}, {1,0});
+    const auto row = trail.strip(0).front();
+    check(trail.strip_count() == 1 && row.lanes[1].surface.z == 10,
+          "A short lateral displacement was lost at the strip cutoff");
+    check(row.lanes[1].alpha == 0x1.59999ap-1f, "Trail opacity rounded before applying snow coverage");
 }
 
 void interruptions() {
@@ -111,6 +128,7 @@ void limits() {
 int main() try {
     cadence();
     contacts();
+    near_cutoff();
     interruptions();
     limits();
 } catch (const std::exception& error) {
