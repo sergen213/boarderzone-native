@@ -1595,19 +1595,17 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     // A restart reads the newly published DAT slots. The lock shifts only
     // this race's choices with their recordings, never the menu preferences.
     const auto refresh_ghosts = [&](unsigned inserted) {
-        unsigned selected = 0;
-        for (const auto& trial : trials) if (trial.numbered) selected |= 1u << trial.slot;
-        if (!selected) return;
+        // A comparison set is either numbered, local or a single named replay.
+        if (trials.empty() || !trials.front().numbered) return;
         const bool locked = read_course_defaults(game).lock_ghosts;
-        if (locked) selected = shifted_ghost_mask(selected, inserted);
         std::size_t count = 0;
-        for (auto& trial : trials) {
-            const unsigned slot = trial.slot + unsigned(locked && trial.slot >= inserted);
-            if (!(selected & (1u << slot))) continue;
-            const auto key = directory + "replays/replay_" + std::to_string(slot) + ".dat";
+        for (const auto& trial : trials) {
+            const auto slot = shifted_ghost_slot(trial.slot, inserted, locked);
+            if (!slot) continue;
+            const auto key = directory + "replays/replay_" + std::to_string(*slot) + ".dat";
             auto& next = trials[count];
-            next = TimeTrial(book->ghost(game, slot), false, slot, key, true);
-            clocks[count] = {slot, ride.measure_ghost(next.path)};
+            next = TimeTrial(book->ghost(game, *slot), false, *slot, key, true);
+            clocks[count] = {*slot, ride.measure_ghost(next.path)};
             ++count;
         }
         trials.erase(trials.begin() + count, trials.end());

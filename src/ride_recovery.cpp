@@ -1,4 +1,5 @@
 #include "ride_recovery.hpp"
+#include "scenery_detail.hpp"
 #include "world_config.hpp"
 
 #include <algorithm>
@@ -42,6 +43,7 @@ std::vector<RecoveryPath> read_recovery_paths(const Installation& game, std::str
     // G 100e14d0 / 100e1610: scale is a zero-initialized integer.
     const float scale = std::trunc(number(block(classes, "Safety_Spline_Class"), "scale", 0));
     const auto file = course_content_directory(resource_key(course)) + "object_data.txt";
+    const auto offset = object_location_offset(game);
     std::vector<RecoveryPath> paths;
     for (auto& object : read_settings(game.require(file))) {
         for (char& c : object.name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -49,6 +51,15 @@ std::vector<RecoveryPath> read_recovery_paths(const Installation& game, std::str
         const auto& fields = object.children;
         if (number(fields, "safety_spline", 0) == 0 || !find_setting(fields, "control_points")) continue;
         auto points = vector3_array(fields, "control_points");
+        // US 100e41da / EU 100e413a: translate the individual knots
+        // before sampling bounds or projecting the rider. The separate
+        // visible-panel location_offset is not part of the safety path.
+        if (offset.x != 0 || offset.z != 0) {
+            for (auto& point : points) {
+                point.x += offset.x;
+                point.z += offset.z;
+            }
+        }
         if (!points.empty()) paths.emplace_back(std::move(points), scale);
     }
     return paths;

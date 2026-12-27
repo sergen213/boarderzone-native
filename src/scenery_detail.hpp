@@ -55,6 +55,8 @@ struct CourseQuality {
     GameDetail preset = GameDetail::standard;
 };
 CourseQuality original_course_quality(const Installation& game, const OriginalGraphics& options = {});
+// World-space placement uses installed settings, not renderer overrides.
+glm::vec3 object_location_offset(const Installation& game);
 glm::mat3 billboard_basis(const glm::mat4& view);
 float scenery_radius(std::span<const glm::vec3> positions, glm::vec3 center);
 

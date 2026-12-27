@@ -1,5 +1,9 @@
 # Boarder Zone Native
 
+[Download the Linux x86-64 preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.1.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
+
+The preview archive uses system libraries on current Arch Linux and CachyOS. Install the [dependencies](docs/packaging.md#build-dependencies), check the archive against `SHA256SUMS`, extract it and run `AppRun`. On other systems, build from source. The download does not include game data.
+
 Native Linux development preview for user-owned **Boarder Zone** and **Supreme Snowboarding** installations. Includes experimental solo and championship races, time trials, trick events, an importer, replay viewer and editing tools. This is **not** the complete game. The original program still runs under Wine for developer comparisons only. The native program uses your data, not the Windows executables or DLLs.
 
 Run the AppImage or `build/boarderzone-native`. Choose a game folder, archive, ISO, CUE sheet or the disc's Setup.exe, then **Import**. Use **Storage** to choose a drive or migrate an installation. By default data goes to `$XDG_DATA_HOME/boarderzone-native/game`. Pass `--game-dir PATH` for a specific folder or `--portable` for storage beside the application. Never install over the original game folder. [Supported media, languages and repairs](docs/import.md).

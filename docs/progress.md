@@ -21,17 +21,19 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 
 | Original image | Candidate starts | Zword complete | Zword partial | Native rule rewritten | Native slice only |
 |---|---:|---:|---:|---:|---:|
-| US BoarderZ.exe | 1,438 | 447 | 991 | 7 | 16 |
-| EU Supreme.exe | 1,573 | 296 | 1,277 | 6 | 16 |
-| US Supreme_Game.dll | 9,937 | 2,362 | 7,575 | 281 | 291 |
-| EU Supreme_Game.dll | 9,935 | 2,360 | 7,575 | 281 | 291 |
-| All 60 distinct images, including the four above | 45,230 | 12,083 | 33,147 | 594 | 640 |
+| US BoarderZ.exe | 1,438 | 447 | 991 | 9 | 17 |
+| EU Supreme.exe | 1,573 | 296 | 1,277 | 8 | 17 |
+| US Supreme_Game.dll | 9,937 | 2,362 | 7,575 | 296 | 310 |
+| EU Supreme_Game.dll | 9,935 | 2,360 | 7,575 | 296 | 310 |
+| All 60 distinct images, including the four above | 45,230 | 12,083 | 33,147 | 628 | 682 |
 
 **How the counts were obtained.** The Zword sweep found 14,645 candidates. An independent radare2 scan added 19,159 starts. Adjacent code pointers in data tables added 5,492, and aligned code after padded returns added 5,930. Manual review added the replay contact accessor at `1009f1b0` in each gameplay DLL and the two announcer queue updates. The latter are tail jumps from US `100e3853` to `1010c8d0` and EU `100e37b3` to `1010c830`. Each result is keyed by image hash, address and artifact ID. Reading it back checks retrieval, not correctness.
 
 All 60 Zword discovery indexes remain partial. An indirect target can be missed; a pointer, thunk or aligned branch target can look like a distinct function. “Complete” is the tool's status, not proof of the original signature or semantics. Even within the initial sweep, 2,126 of its 4,813 complete results used assumptions. Neither the candidate count nor code size is a valid denominator for percentage of the game ported.
 
-**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 1,234 entries to specific behavior across 76 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. The 43,996 unmatched entries are unclassified, not necessarily missing features. The ledger is incomplete even for existing native code. A test path is not a differential comparison.
+**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 1,310 entries to specific behavior across 80 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. The 43,920 unmatched entries are unclassified, not necessarily missing features. The ledger is incomplete even for existing native code. A test path is not a differential comparison.
+
+Of the rewritten rules, 409 have partial Zword output. For example, the pilot reset overrides the initial route cursor, the Halfpipe marker count keeps complete pairs within the low 16 bits, and the trick judge clears the caption even without a spoken verdict. The [time-trial restart](physics.md#live-downhill) follows the original distinction between replacing the last recording and pushing it out of the table. The Windows network transport and device clocks remain separate from the recovered pose and timing calculations.
 
 **Manual resolution.** The rider controller's eleven-way dispatch table starts at G `10096c48` in both editions. Its helpers return byte decisions or x87 values that the decompiler can leave unknown. The instructions distinguish inclusive stance time from strict reverse speed, tie-breaking toward X on impact, and snapping at the last animation step (US `100d2eb0`, EU `100d2e10`). The ledger records these rules without changing the raw Zword status. Other recovered decisions include [shared route speeds and edition-specific Halfpipe judging](physics.md#exhibition-series), landing names and secondary ghost selection. Original device feedback, replay camera restarts and route statistics are not covered by those rules.
 

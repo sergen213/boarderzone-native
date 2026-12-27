@@ -102,11 +102,11 @@ void pipe_settings() {
     const auto course = directory.root / "Data/Levels/Village/Halfpipe/Easy";
     fs::create_directories(course);
     std::ofstream(course / "judge.txt") << R"(
-        Pipe_Amplitude { max_height = 10; };
-        Rotation { flip = 8; };
+        Pipe_Amplitude { max_height = +1e+1; };
+        Rotation { flip = +8; };
         Non_Rotation { grab = 6; };
-        Misc { pipe_fall_point_factor = 0.5; bigair_fall_point_factor = 0.25;
-               min_rot_hits = 2147483651; min_non_rot_hits = 2147483648; };
+        Misc { pipe_fall_point_factor = +.5; bigair_fall_point_factor = 0.25;
+               min_rot_hits = +2147483651; min_non_rot_hits = 2147483648; };
     )";
     const auto ramp = directory.root / "Data/Levels/Village/Ramp/Easy";
     fs::create_directories(ramp);
@@ -126,6 +126,8 @@ void pipe_settings() {
     const auto sparse = read_trick_judge(game, "Data/Levels/Village/Ramp/resource_config.txt");
     const TrickHit jump[] = {{.flips = 1, .height = 7.5f, .landing = .5f, .fell = true}};
     expect(judge_tricks(sparse, jump), {1.25f, 0, 0, 1.75f}, "Sparse judge and ordered Big Air overrides");
+    const TrickHit spin[] = {{.half_turns = -3, .grab_ratio = .5f, .landing = 1, .fakie = true}};
+    expect(judge_tricks(sparse, spin), {0, 0, 0, 6.5f}, "Overriding flip leaves spin, grab and fakie weights intact");
     const auto wall = read_trick_judge(game, "Data/Levels/Practice/Tracks/Easy/Resource_Config.txt");
     if (wall.max_height != 21 || wall.height_offset != 1.5f || wall.height_max_points != 9)
         throw std::runtime_error("Practice did not load its wall amplitude");
@@ -140,6 +142,13 @@ void pipe_settings() {
     const TrickHit fallen[] = {{.side = 1, .flips = 1, .height = 6, .fell = true}};
     // The signed addition of the second minimum leaves a technical divisor of three.
     expect(judge_tricks(judge, fallen), {3, 0, 4, 4.f / 3}, "Full-width hit minima and pipe fall factor");
+
+    for (const auto* bad : {"Rotation { flip = +-8; };", "Misc { min_rot_hits = +2.5; };"}) {
+        std::ofstream(course / "judge.txt") << bad;
+        try { read_trick_judge(game, "Data/Levels/Village/Halfpipe/resource_config.txt"); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::runtime_error("Accepted malformed judge value");
+    }
 }
 
 void venues(const Installation& game) {

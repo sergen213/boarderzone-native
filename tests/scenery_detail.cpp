@@ -51,6 +51,27 @@ void shadow_settings() {
     require(quality.player_shadow && !quality.ai_shadow, "custom shadows used standard preset");
 }
 
+void placement_settings() {
+    Directory temp;
+    fs::create_directories(temp.root / "data");
+    fs::create_directories(temp.root / "saved_data");
+    const auto defaults = temp.root / "saved_data/defaults.txt";
+    const auto detail = temp.root / "data/detail_config.txt";
+    std::ofstream(temp.root / "data/high_config.txt")
+        << "object_location_offset_x = 32; object_location_offset_z = -2.25;";
+    std::ofstream(defaults) << "default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_HIGH\";";
+    require(object_location_offset(Installation(temp.root)) == vec3(32, 0, -2.25f),
+            "Missing detail file discarded the installed preset's placement");
+
+    std::ofstream(detail) << "object_location_offset_x = -1.5; object_location_offset_y = 25;";
+    require(object_location_offset(Installation(temp.root)) == vec3(-1.5f, 0, -2.25f),
+            "Gameplay detail reload must replace only the named horizontal component");
+    std::ofstream(defaults) << "default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_CUSTOM\";";
+    std::ofstream(temp.root / "data/medium_config.txt") << "object_location_offset_z = 7;";
+    require(object_location_offset(Installation(temp.root)) == vec3(-1.5f, 0, 0),
+            "Custom placement inherited a named preset");
+}
+
 void graphics_settings() {
     Directory temp;
     const auto data = temp.root / "data";
@@ -255,6 +276,6 @@ void facing() {
 }
 
 int main() {
-    try { shadow_settings(); graphics_settings(); cells(); snow_clipping(); levels(); attachment_frames(); facing(); }
+    try { shadow_settings(); placement_settings(); graphics_settings(); cells(); snow_clipping(); levels(); attachment_frames(); facing(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

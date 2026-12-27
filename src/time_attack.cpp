@@ -14,27 +14,27 @@ bool valid(const TimeAttackRecord& record) {
     return first < second && second < finish; // B 45eb71/82
 }
 
-// B 45ed8c–45eda8 sorts the valid saved times and keeps the fastest 100.
-// Keep indices, not copies: the ghost menu also needs the original row.
+// US 45ed8c / EU 45ec5c: stable finish order, then keep the fastest 100.
+// Merge runs of source indices so the menu can still identify the recording.
 struct HighTimes {
     std::array<std::size_t, 100> rows;
     unsigned count = 0;
 
     explicit HighTimes(std::span<const TimeAttackRecord> records) {
+        unsigned merged = 0;
         for (std::size_t i = 0; i < records.size(); ++i) {
             if (!valid(records[i])) continue;
             const float finish = records[i].times[2];
-            if (count == rows.size()) {
-                if (finish >= records[rows.back()].times[2]) continue;
-                --count;
-            }
-            unsigned index = count;
-            while (index && finish < records[rows[index - 1]].times[2]) {
-                rows[index] = rows[index - 1];
-                --index;
-            }
-            rows[index] = i;
-            ++count;
+            if (count == rows.size() && finish >= records[rows.back()].times[2]) continue;
+
+            // US 45fcfd / EU 45fbcd: consume earlier rows first on ties.
+            // Only a faster arrival starts a new run from the head.
+            if (merged && finish < records[rows[merged - 1]].times[2]) merged = 0;
+            while (merged < count && records[rows[merged]].times[2] <= finish) ++merged;
+
+            if (count < rows.size()) ++count;
+            for (unsigned j = count - 1; j > merged; --j) rows[j] = rows[j - 1];
+            rows[merged++] = i;
         }
     }
 };
@@ -67,12 +67,13 @@ std::optional<std::size_t> time_attack_row(std::span<const TimeAttackRecord> rec
     return std::nullopt;
 }
 
-unsigned shifted_ghost_mask(unsigned mask, unsigned slot) {
-    // B 419d2a and 419fe5 skip both the clear and the shift for a direct
-    // replacement of slot four. Only a move (41a3a4–41a431) clears its source.
-    if (slot >= 4) return mask & 31u;
-    const unsigned earlier = (1u << slot) - 1;
-    return (mask & earlier) | (((mask & ~earlier) << 1) & 31u);
+std::optional<unsigned> shifted_ghost_slot(unsigned current, unsigned inserted, bool locked) {
+    // Both hosts: 419d2a and 419fe5 skip the clear and move for a direct
+    // replacement of slot four. Otherwise 419fae clears four and 41a3a4
+    // moves the locked selections from three down through the insertion.
+    if (!locked || inserted >= 4 || current < inserted) return current;
+    if (current == 4) return std::nullopt;
+    return current + 1;
 }
 
 TimeAttackPlacement time_attack_placement(std::span<const TimeAttackRecord> records, float elapsed_seconds) {

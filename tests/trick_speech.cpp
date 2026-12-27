@@ -87,6 +87,12 @@ void captions() {
     check(name({16}) == Words{"fs", "360", "END_candle"} && caption == "Fs 360 Candle ",
           "degree token precedes the last gesture in the table");
     check(name() == Words{"fs", "360"} && caption == "Fs 360 ", "spin has no Air suffix");
+    hit = {};
+    hit.flips = -1;
+    check(name() == Words{"backflip"} && caption == "Backflip ",
+          "an empty gesture is not an Air suffix on a standalone flip");
+    check(name({1}) == Words{"backflip", "END_mute"} && caption == "Backflip Mute ",
+          "a nonempty gesture still names the grab after a standalone flip");
 }
 
 void grades() {

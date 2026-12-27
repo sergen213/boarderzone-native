@@ -28,7 +28,9 @@ For a local check without a second terminal, run `boarderzone-native --self-test
 
 Network recordings require the same starting lane, player count and protocol. A solo recording or a recording from an older network build cannot reproduce rider contacts. Plain, unversioned input scripts still work.
 
-## Native protocol version 13
+## Native protocol version 14
+
+Version 14 applies the installed object's horizontal placement offset to recovery paths. A return to the course could otherwise put peers at different positions. The packet layout is unchanged. All players must use matching data and the same native protocol.
 
 Version 13 updates terrain contact at the course edges, obstacle fitting and race gate placement. It rejects earlier peers and network input recordings before the race; the packet layout is unchanged.
 

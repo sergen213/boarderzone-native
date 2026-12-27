@@ -79,17 +79,25 @@ void update_landing_torque(vec3& torque, vec3 forward, const RideBasis& rotation
     torque = vec3(dvec3(chosen.axis) * (double(mass) * gain * .13f));
 }
 
+vec3 pipe_marker_position(const Settings& marker) {
+    // G 10097491/1009749d read a static position, not a transformed
+    // offset. Both vectors default to zero; the wall discards terrain Y.
+    return vector3(marker, "loc", vec3(0)) + vector3(marker, "offset", vec3(0));
+}
+
 std::array<PipeWall, 2> read_pipe_walls(const Installation& game, std::string_view directory) {
-    // G 10097358 seeds four points along X. Only complete pairs overwrite
-    // them (10097404); 100975a9 always installs both finite walls.
+    const auto objects = read_settings(game.require(std::string(directory) + "object_data.txt"));
     std::array<vec3, 4> points;
     unsigned count = 0;
-    for (const auto& entry : read_settings(game.require(std::string(directory) + "object_data.txt"))) {
+    for (const auto& entry : objects) {
         if (entry.name != "Fixplane_Point") continue;
-        points[count++] = vector3(entry.children, "loc") + vector3(entry.children, "offset", vec3(0));
-        if (count == points.size()) break;
+        if (count < points.size()) points[count] = pipe_marker_position(entry.children);
+        ++count;
+        if (count == points.size() && objects.size() < 0x10000) break;
     }
-    for (unsigned i = count - count % 2; i < points.size(); ++i)
+    // G 10097404 masks the count to even *and* to 16 bits before
+    // capping it at four. Unfilled pairs retain the seeds from 10097358.
+    for (unsigned i = count & 0xfffeu; i < points.size(); ++i)
         points[i] = {float(i), 0, 0};
     return {PipeWall(points[0], points[1]), PipeWall(points[2], points[3])};
 }

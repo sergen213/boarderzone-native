@@ -43,6 +43,16 @@ struct Rider {
     }
 };
 
+void response_curves() {
+    // The tilt line stores 1/6 as a float but computes -10/6 before
+    // rounding the slope. Using the stored slope for both changes the pose.
+    constexpr AnimationRamp tilt(10, 0, 16, 1);
+    check(tilt(13) == .5 + 7 * 0x1p-26, "Tilt intercept used the rounded slope");
+    constexpr AnimationRamp sensitivity(6, 1, 30, .25f);
+    check(sensitivity(0) == 1 && sensitivity(18) == .625 && sensitivity(40) == .25,
+          "Descending steering sensitivity did not clamp by output value");
+}
+
 void start_push() {
     Rider r;
     r.ride.motion.speed = 5;
@@ -249,6 +259,7 @@ void tumble_and_fall() {
 } // namespace
 
 int main() try {
+    response_curves();
     start_push();
     stance_handoff();
     empty_pose_slots();

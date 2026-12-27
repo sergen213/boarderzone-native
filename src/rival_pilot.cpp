@@ -63,12 +63,14 @@ std::size_t RivalPilot::next_jump(std::size_t from) const {
 }
 
 void RivalPilot::restart() {
-    // G 1012b032, b0b3..b119, b208: only the duplicate branch bypasses +5.
-    cursor_ = squared(xz(path_.points[2]) - xz(path_.points[1])) < 1e-6f ? 2 : 6;
+    // Grid placement (G 1007a5d6) binds the input through 10084380.
+    // Its +8 reset (US 1012c9cc, EU 1012c92c) overwrites the constructor's
+    // provisional point 6 or 2 with zero, but keeps the first jump marker.
+    cursor_ = 0;
     jump_ = next_jump(0);
     command_ = {};
     stalls_ = cooldown_ = blink_phase_ = 0;
-    trick_chosen_ = simplify_next_ = false;
+    trick_chosen_ = simplify_next_ = crowded_ = false;
 }
 
 void RivalPilot::recover(const HeightField& terrain, glm::vec3 position) {
@@ -164,8 +166,11 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
     command_.simplify = simplify_next_ && distance_sq >= 25 && (distance_sq >= 6400 || !visible);
     if (cooldown_) blink_phase_ = (blink_phase_ + 1) % 25;
     command_.blink_hidden = cooldown_ && blink_phase_ < 13;
-    // G 10129f38..10129fd7: the pre-move view also controls the pose cache.
-    command_.pose_hidden = !visible || command_.blink_hidden;
+    // RaceField supplies the human and every other pilot, hence one
+    // entry per CPU. G 10129fc8, 1012a330 and 1012b918 share this cut:
+    // hide the pose and skip rider contacts and evasion, not scenery.
+    crowded_ = others.size() >= 15;
+    command_.pose_hidden = crowded_ || !visible || command_.blink_hidden;
     if (rider.terminal) {
         // G 100855cf and 1012b3cd: finish-turn latch, no new steering draws.
         keys = keys.finish_turn();
@@ -217,7 +222,7 @@ RivalCommand RivalPilot::drive(const HeightField& terrain, const RivalFrame& rid
     float steering = steer(terrain, rider, glm::vec3(b + t * bc) - position, glm::vec3(a + t * ab) - position);
     const auto& tags = path_.tags;
     if (tags[i] == 3 || tags[i + 1] == 3 || tags[i + 2] == 3) simplify_next_ = false;
-    if (!others.empty() && others.size() < 15)
+    if (!others.empty() && !crowded_)
         steering = evade_rivals(rider, others, steering, evasion_, simplify_next_);
     else
         steering = std::clamp(steering, -1.f, 1.f);

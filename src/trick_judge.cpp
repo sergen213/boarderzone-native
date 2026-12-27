@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <stdexcept>
 
 namespace boarder {
@@ -13,28 +14,29 @@ const Settings& fields(const Setting& section) {
     return section.children;
 }
 
-void read_weights(TrickWeights& w, const Setting& section) {
-    for (const auto& field : fields(section)) {
-        if (field.name == "p180") w.p180 = number(field);
-        else if (field.name == "alley_oop") w.alley_oop = number(field);
-        else if (field.name == "flip") w.flip = number(field);
-        else if (field.name == "grab") w.grab = number(field);
-        else if (field.name == "to_fakie") w.to_fakie = number(field);
-        else if (field.name == "offset") w.offset = number(field);
-        else if (field.name == "landing") w.landing = number(field);
-        else if (field.name == "clamp") w.clamp = number(field);
-    }
+// HTL 10001940 dispatches formatted input to G 1000bec0 (float) or
+// 10015270 (unsigned). Both accept a leading plus, unlike from_chars.
+template<class T>
+void read_value(const Setting& field, T& destination) {
+    std::string_view value = field.value;
+    if (value.starts_with('+') && !value.starts_with("+-")) value.remove_prefix(1);
+    const auto* end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, destination);
+    if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(destination))
+        throw std::runtime_error("Invalid judge value: " + field.name);
 }
 
-unsigned minimum_hits(const Setting& field) {
-    // G 100a9a50 registers unsigned integers, not floating-point weights.
-    const auto& value = field.value;
-    const auto* end = value.data() + value.size();
-    unsigned count;
-    const auto result = std::from_chars(value.data(), end, count);
-    if (result.ec != std::errc{} || result.ptr != end)
-        throw std::runtime_error("Invalid judge hit count: " + field.name);
-    return count;
+void read_weights(TrickWeights& w, const Setting& section) {
+    for (const auto& field : fields(section)) {
+        if (field.name == "p180") read_value(field, w.p180);
+        else if (field.name == "alley_oop") read_value(field, w.alley_oop);
+        else if (field.name == "flip") read_value(field, w.flip);
+        else if (field.name == "grab") read_value(field, w.grab);
+        else if (field.name == "to_fakie") read_value(field, w.to_fakie);
+        else if (field.name == "offset") read_value(field, w.offset);
+        else if (field.name == "landing") read_value(field, w.landing);
+        else if (field.name == "clamp") read_value(field, w.clamp);
+    }
 }
 
 // The US judge ran with x87 control word 0x027f (53-bit significand).
@@ -88,18 +90,18 @@ TrickJudge read_trick_judge(const Installation& game, std::string_view course_co
     for (const auto& section : settings) {
         if (section.name == heights) {
             for (const auto& field : fields(section)) {
-                if (field.name == "max_height") judge.max_height = number(field);
-                else if (field.name == "height_offset") judge.height_offset = number(field);
-                else if (field.name == "height_max_points") judge.height_max_points = number(field);
+                if (field.name == "max_height") read_value(field, judge.max_height);
+                else if (field.name == "height_offset") read_value(field, judge.height_offset);
+                else if (field.name == "height_max_points") read_value(field, judge.height_max_points);
             }
         } else if (mode == CourseMode::Practice) {
             // Practice uses wall amplitude for landing speech, but has no final grade.
             continue;
         } else if (section.name == "Misc") {
             for (const auto& field : fields(section)) {
-                if (field.name == fall_factor) judge.fall_factor = number(field);
-                else if (judge.halfpipe && field.name == "min_rot_hits") judge.min_rot_hits = minimum_hits(field);
-                else if (judge.halfpipe && field.name == "min_non_rot_hits") judge.min_non_rot_hits = minimum_hits(field);
+                if (field.name == fall_factor) read_value(field, judge.fall_factor);
+                else if (judge.halfpipe && field.name == "min_rot_hits") read_value(field, judge.min_rot_hits);
+                else if (judge.halfpipe && field.name == "min_non_rot_hits") read_value(field, judge.min_non_rot_hits);
             }
         } else if (judge.halfpipe && section.name == "Rotation") {
             read_weights(judge.rotation, section);

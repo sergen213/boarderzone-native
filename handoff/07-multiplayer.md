@@ -1,6 +1,6 @@
 # 07 · Verify native multiplayer
 
-1. Read [the protocol](../docs/multiplayer.md) and [input versions](../docs/physics.md). Keep tests isolated to local loopback. Native version 13 is not Windows wire-compatible.
+1. Read [the protocol](../docs/multiplayer.md) and [input versions](../docs/physics.md). Keep tests isolated to local loopback. The native protocol is not Windows wire-compatible.
 
 2. Check native version rejection, malformed packets, host/join settings, disconnection, start barrier, synchronized countdown and replay metadata. Use two private profiles. Do not broadcast discovery packets on a real network.
 

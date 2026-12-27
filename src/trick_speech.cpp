@@ -27,14 +27,14 @@ struct Tokens {
     }
 };
 
-// G 1009baee uses the state-6 gesture directly. Record zero at 1016aac0
-// is empty; G 100abd50 substitutes *Air when a plain jump needs a name.
-void grab(Tokens& words, int gesture, bool last) {
-    constexpr std::string_view names[] = {
-        "Air", "Mute", "Slob", "Nosegrab", "Method", "Melanchollie", "Stalefish", "Tailgrab", "Indy",
+// G 1009bafa calls 10095d90 with the state-6 gesture. Record zero at
+// 1016aac0 is empty; the other records are all starred grab names.
+std::string_view grab_name(int gesture) {
+    static constexpr std::string_view names[] = {
+        "", "Mute", "Slob", "Nosegrab", "Method", "Melanchollie", "Stalefish", "Tailgrab", "Indy",
         "Japan Air", "Backside Shifty", "Nosebone", "Frontside Shifty", "Lien", "Roast Beef", "Stiffy", "Candle"
     };
-    words.add(names[gesture], last);
+    return names[gesture];
 }
 
 // G 100abfa0 caps the spoken multiplier at triple.
@@ -79,6 +79,9 @@ void trick_name(Tokens words, const TrickHit& hit, TrickDescription description)
     const int spin = std::abs(hit.half_turns);
     // G 100aabaa: a half-turn off the wall isn't announced as a spin.
     const bool straight_wall = hit.side && spin < 2;
+    // G 100abd50 substitutes Air only when the caller requests a name.
+    auto grab = grab_name(description.gesture);
+    if (grab.empty() && !hit.flips && (!spin || straight_wall)) grab = "Air";
     if (hit.flips) {
         if (!spin || straight_wall) {
             if (spin) words.add(hit.half_turns < 0 ? "Bs" : "Fs");
@@ -87,7 +90,7 @@ void trick_name(Tokens words, const TrickHit& hit, TrickDescription description)
             combination(words, hit, description.switched);
         }
     } else if (straight_wall && hit.fakie) {
-        grab(words, description.gesture, false);
+        words.add(grab);
         words.add("To Fakie");
         return;
     } else if (straight_wall) {
@@ -97,8 +100,7 @@ void trick_name(Tokens words, const TrickHit& hit, TrickDescription description)
         words.add(std::to_string(spin * 180));
         if (description.flip_started) words.add("Corkscrew");
     }
-    if (description.gesture || (!hit.flips && (!spin || straight_wall)))
-        grab(words, description.gesture, true);
+    if (!grab.empty()) words.add(grab, true);
 }
 } // namespace
 

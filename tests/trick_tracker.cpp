@@ -41,6 +41,7 @@ void announcements() {
     tracker.fall();
     tracker.finish(judge, {});
     const auto calls = tracker.speech();
+    check(tracker.caption().empty() && tracker.hits().back().fell, "finish clears the fall caption, not the hit");
     check(calls.size() == 3 && calls[0].rule == "END_high" && calls[0].clear &&
           calls[0].trick == std::vector<std::string>{"indy", "to_fakie"} &&
           calls[1].rule == "falling" && calls[1].clear && calls[2].rule == "pipe_failure",
@@ -54,6 +55,22 @@ void announcements() {
           "airborne wipeout suppresses the landing call");
     tracker.clear();
     check(tracker.speech().empty(), "run reset discards pending calls");
+}
+
+void silent_finish() {
+    TrickTracker tracker;
+    TrickJudge judge;
+    judge.max_height = 10;
+    judge.bigair.landing = 5;
+    tracker.begin_tick(judge, 0, false);
+    tracker.takeoff(0, false, upright, 0, 1, {});
+    tracker.air(10, upright, false, {});
+    ticks(tracker, 50);
+    tracker.landing(1);
+    check(!tracker.caption().empty(), "missing caption before the neutral Big Air finish");
+    tracker.finish(judge, judge_tricks(judge, tracker.hits()));
+    check(tracker.caption().empty() && tracker.speech().back().clear && tracker.speech().back().rule.empty(),
+          "a neutral verdict still clears landing text and interrupts speech");
 }
 
 void grab_tie() {
@@ -104,6 +121,12 @@ void lifecycle() {
     tracker.takeoff(0, false, upright, 0, 1, {});
     check(tracker.hits().size() == 1 && !tracker.hits()[0].fell && tracker.hits()[0].height == 0,
           "clearing removes the old run and its fall");
+    tracker.air(4, upright, true, {});
+    tracker.clear();
+    ticks(tracker, 60);
+    tracker.landing(1);
+    tracker.takeoff(1, true, upright, 0, 1, {});
+    check(tracker.hits().empty(), "discarding an airborne hit must not unlock a new takeoff");
 }
 
 int flips(float impulse, bool reversed) {
@@ -261,6 +284,7 @@ int main() try {
     lifecycle();
     caption_lifetime();
     announcements();
+    silent_finish();
     grab_tie();
     rotations();
     spin_boundaries();

@@ -48,14 +48,14 @@ struct Fixture {
         for (std::size_t i = 0; i < straight.size(); ++i) straight[i] = {1, 10, 4 * float(i) - 8, 0};
         save(0, straight);
         auto jump = straight;
-        jump[7] = {2, 10, 20, 1};
+        jump[1] = {2, 10, -4, 1};
         save(1, jump);
         auto blocked = straight;
         blocked[18].tag = blocked[19].tag = 3;
         save(2, blocked);
         auto duplicate = straight;
         duplicate[2].x = duplicate[3].x = duplicate[4].x = 12;
-        duplicate[1] = duplicate[2];
+        duplicate[0] = duplicate[1] = duplicate[2];
         duplicate[6] = duplicate[7];
         save(3, duplicate);
         auto close = straight;
@@ -63,17 +63,17 @@ struct Fixture {
         close[19].x += 1.f / 2048;
         save(4, close);
         auto short_span = straight;
-        short_span[6] = {1, 0, 0, 0};
-        short_span[7] = {1, .00028f, .00096f, 0};
-        short_span[8] = {1, 0, 4, 0};
+        short_span[0] = {1, 0, 0, 0};
+        short_span[1] = {1, .00028f, .00096f, 0};
+        short_span[2] = {1, 0, 4, 0};
         save(5, short_span);
         auto bend = straight;
-        bend[6] = {1, 0, 16, 0};
-        bend[7] = {1, 0, 20, 10};
-        bend[8] = {1, 1.8218483f, 24, 0};
+        bend[0] = {1, 0, -8, 0};
+        bend[1] = {1, 0, -4, 10};
+        bend[2] = {1, 1.8218483f, 0, 0};
         save(6, bend);
         auto learned_jump = straight;
-        learned_jump[8] = {2, 10, 24, .4f};
+        learned_jump[2] = {2, 10, 0, .4f};
         save(7, learned_jump);
     }
 };
@@ -82,7 +82,7 @@ const HeightField flat{8, 8, 1, std::vector<float>(64)};
 struct Run {
     RivalPath path;
     RivalPilot pilot;
-    RivalFrame frame{{10, 0, 16}, {}, {1, 0, 0}, 0, 1, false, false, {0, 0, 1}};
+    RivalFrame frame{{10, 0, -8}, {}, {1, 0, 0}, 0, 1, false, false, {0, 0, 1}};
     std::uint32_t seed = 4;
     explicit Run(const Installation& game, unsigned route = 0) : path(game, course, route), pilot(game, path) {}
     void restart() { path.restart(); pilot.restart(); }
@@ -121,9 +121,11 @@ void steering_and_speed(const Installation& game) {
           "Half-meter correction, direct axis or start push differs");
     run.frame.reversed = true;
     run.frame.state = 2;
+    // The opening span is behind the default observer. The previous
+    // state-1 request still applies until the next input dispatch.
     const auto reversed = run.tick();
-    check(near(reversed.keys.steering, -start.keys.steering) && !reversed.simplify,
-          "Reversed stance or state-2 collision flag differs");
+    check(near(reversed.keys.steering, -start.keys.steering) && reversed.simplify && !run.tick().simplify,
+          "Reversed stance or delayed state-2 collision flag differs");
     run.frame.position.x = 8;
     run.frame.speed = 20;
     const auto braking = run.tick();
@@ -136,7 +138,9 @@ void steering_and_speed(const Installation& game) {
 
     Run duplicate(game, 3);
     duplicate.frame.position.z = 0;
-    check(near(duplicate.tick().keys.steering, std::atan(.5f) + .1f), "Duplicate start bypassed point 2");
+    check(duplicate.tick().keys.steering == 0 && duplicate.tick().keys.steering == 0 &&
+          near(duplicate.tick().keys.steering, std::atan(.5f) + .1f),
+          "Provisional cursor survived placement or skipped both duplicate spans in one tick");
     duplicate.frame.position.z = 25;
     for (int i = 0; i < 4; ++i) duplicate.tick();
     duplicate.frame.position.x = 9;
@@ -148,16 +152,16 @@ void shared_limits(const Installation& game) {
     Run leader(game);
     RivalPilot follower(game, leader.path);
     leader.frame.speed = 8;
-    leader.tick(); // points 6 and 7 receive 10.4 and 16
+    leader.tick(); // points 0 and 1 receive 10.4 and 16
     auto behind = leader.frame;
     behind.speed = 20;
     const auto follow = [&] { return follower.drive(flat, behind, {}, {}, leader.seed); };
     check(near(follow().brake, 4.8f), "Second pilot missed the leader's same-tick speed limit");
 
-    leader.frame.position.z = 21;
+    leader.frame.position.z = -3;
     leader.tick();
-    leader.frame.position.z = 25;
-    leader.tick(); // learn at points 8 and 9, not over the first pair
+    leader.frame.position.z = 1;
+    leader.tick(); // learn at points 2 and 3, not over the first pair
     check(near(follow().brake, 4.8f), "Later learning erased a limit still ahead of another pilot");
     Run separate(game);
     separate.frame = behind;
@@ -193,10 +197,10 @@ void projection_and_limits(const Installation& game) {
 }
 
 void jump_and_trick(const Installation& game) {
-    // Crossing 6 -> 7 learns at 7 and 8. Point 8 is a jump whose
+    // Crossing 0 -> 1 learns at 1 and 2. Point 2 is a jump whose
     // original parameter gives zero charge range, not the new 2 * speed.
     Run crossing(game, 7);
-    crossing.frame.position.z = 21;
+    crossing.frame.position.z = -3;
     crossing.frame.speed = 8;
     check(crossing.tick().keys.jump, "Jump did not use the speed learned on the crossing tick");
     crossing.frame.speed = 20;
@@ -211,9 +215,9 @@ void jump_and_trick(const Installation& game) {
     run.frame.position.x = 9;
     const auto held = run.tick();
     check(held.keys.jump && near(held.keys.steering, .1f), "Charging did not sight parallel to the path");
-    run.frame.position.z = 20;
+    run.frame.position.z = -4;
     check(run.tick().keys.jump, "Advanced the cursor at t == 1");
-    run.frame.position.z = 21;
+    run.frame.position.z = -3;
     check(!run.tick().keys.jump, "Did not release after crossing the jump marker");
     run.frame.state = 6;
     const auto trick = run.tick();
@@ -223,10 +227,14 @@ void jump_and_trick(const Installation& game) {
     run.frame.state = 1;
     const auto landed = run.tick();
     check(!landed.keys.trick && !landed.keys.horizontal && !landed.keys.longitudinal, "Trick survived landing");
+    run.restart();
+    run.frame.position = {10, 0, -8};
+    check(run.tick().keys.jump, "Restart failed to restore the opening span and its jump marker");
 }
 
 void collision_range(const Installation& game) {
     Run run(game);
+    run.frame.position.z = 16;
     const RecoveryView distant{{10, 0, -64}};
     check(!run.tick(distant).simplify, "Steering modified contacts in the same tick");
     run.frame.state = 2;
@@ -250,10 +258,32 @@ void collision_range(const Installation& game) {
           "Finished rider did not coast under the finish latch");
 }
 
+void crowded_field(const Installation& game) {
+    Run run(game);
+    run.frame.speed = 8;
+    std::array<RivalFrame, 15> others;
+    others.fill(run.frame);
+    for (auto& other : others) other.position.x += 20;
+    others.front().position = {10, 0, -6};
+    const RecoveryView watching{{10, 0, -10}};
+    auto tick = [&](std::size_t count) {
+        return run.pilot.drive(flat, run.frame, std::span(others).first(count), watching, run.seed);
+    };
+    const auto ordinary = tick(14);
+    check(!ordinary.pose_hidden && run.pilot.can_collide() && ordinary.keys.steering < 0,
+          "Fourteen pilots lost visibility, contact or the passing correction");
+    const auto crowded = tick(15);
+    check(crowded.pose_hidden && !crowded.blink_hidden && !crowded.simplify &&
+          !run.pilot.can_collide() && crowded.keys.steering == 0,
+          "Fifteen-pilot gate confused hidden poses and rider contacts with scenery or recovery");
+    run.restart();
+    check(run.pilot.can_collide() && !tick(14).pose_hidden, "Crowded field leaked into the next grid");
+}
+
 void recovery(const Installation& game) {
     Run run(game, 2);
     run.frame.position.z = 100;
-    for (int i = 0; i < 10; ++i) run.tick();
+    for (int i = 0; i < 16; ++i) run.tick();
     run.frame.position.z = 60; // cursor 16, nearest point 17, next two are type 3
     for (int i = 0; i < 200; ++i) check(!run.tick().teleport, "Recovered before the stall threshold");
     const RecoveryView watching{{40, 0, 60}, {-1, 0, 0}};
@@ -290,7 +320,7 @@ void recovery(const Installation& game) {
 
     auto stall = [](Run& rival, int cursor, glm::vec3 position) {
         rival.frame.position.z = 120;
-        for (int i = 6; i < cursor; ++i) rival.tick();
+        for (int i = 0; i < cursor; ++i) rival.tick();
         rival.frame.position = position;
         for (int i = 0; i < 200; ++i) rival.tick();
         return rival.tick().teleport;
@@ -341,11 +371,14 @@ void installed(const Installation& game) {
     const auto spawn = read_solo_spawn(game, course);
     run.frame.position = spawn.position;
     const auto first = run.pilot.drive(terrain, run.frame, {}, {}, run.seed);
-    // Village Easy, route zero, points 6..8: t=-3.16693. The projected
-    // target is 1.66715 m right, 7.85650 m forward of the first start.
+    // Village Easy route zero begins with a duplicate. Points 1..3 then
+    // project the target 1.66809 m left and 2.09119 m ahead of this start.
+    check(first.keys.steering == 0 && !first.keys.crouch && !first.teleport && !first.brake,
+          "Village Easy route zero missed its duplicate opening span");
+    const auto second = run.pilot.drive(terrain, run.frame, {}, {}, run.seed);
     const auto normal = ride_surface_normal(terrain, spawn.position.x, spawn.position.z);
-    check(near(first.keys.steering, .309098f - normal.x * .2f) && !first.teleport && !first.brake,
-          "Village Easy route zero did not steer from the supplied start");
+    check(near(second.keys.steering, -.773323f - normal.x * .2f),
+          "Village Easy route zero did not steer from the first distinct span");
 }
 } // namespace
 
@@ -360,6 +393,7 @@ int main(int argc, char** argv) {
         projection_and_limits(game);
         jump_and_trick(game);
         collision_range(game);
+        crowded_field(game);
         recovery(game);
         for (int i = 1; i < argc; ++i) installed(Installation(argv[i]));
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

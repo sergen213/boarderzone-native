@@ -31,6 +31,7 @@ struct Fixture {
             base_volume=0.125; base_volume=0.5; BASE_VOLUME=0.75;
             medium_hit_file="old.au"; medium_hit_file="new.au"; MEDIUM_HIT_FILE="wrong.au";
             hop_3_file="first.au"; hop_3_file="last.au";
+            hard_hit_file="old.au"; hard_hit_file="";
             VICTORY_3_FILE="wrong.au"; out_of_my_way_3_file="unused.au";
         )";
         std::ofstream cfg(root / "Data/Characters/Test/speech_cfg.txt");
@@ -79,6 +80,27 @@ void bindings(const Installation& game) {
     // A selected, unconfigured line still replaces the previous sample.
     expect(r.voice.victory(6, true), "<not set>", .5f);
     check(r.voice.hit_by_other(8, true).file.empty(), "Blocked speech requested a missing sample");
+    r.control.recovery_state = 11;
+    expect(r.step(9, 2, 11), "<not set>", .5f);
+    check(r.step(10, 10, 1).file.empty(), "Empty clip did not consume its cooldown");
+
+    Rider missing(game, "Data/Characters/NoSpeech/plrcnf.txt");
+    missing.fall();
+    expect(missing.step(3, 11, 11), "<not set>", 1);
+    expect(missing.voice.victory(3, true), "<not set>", 1);
+}
+
+void timer_precision(const Installation& game) {
+    Rider r(game);
+    r.voice.reset(1000);
+    // At 2e9 and 8e9 Linux monotonic ticks the float spacings are 128
+    // and 512 ticks. Exactly half a step rounds down to the even count.
+    check(r.voice.hit_by_other(1002.000000064, true).file.empty(), "Contact rounded a tie up");
+    expect(r.voice.hit_by_other(1002.000000065, true), "hit_by_other3.au");
+    r.origin = {2, 0, 2};
+    r.published_velocity = {0, -21, 0};
+    check(r.step(1008.000000256, 6, 6).file.empty(), "Flight rounded a tie up");
+    expect(r.step(1008.000000257, 7, 7), "scream.au");
 }
 
 void impacts(const Installation& game) {
@@ -229,6 +251,7 @@ int main(int argc, char** argv) {
         fixture.populate();
         const Installation game(fixture.root);
         bindings(game);
+        timer_precision(game);
         impacts(game);
         releases(game);
         flight(game);

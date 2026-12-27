@@ -60,6 +60,8 @@ bool SnowClipPlanes::visible(glm::vec3 anchor) const {
 }
 
 namespace {
+constexpr auto detail_file = "data/detail_config.txt";
+
 GameDetail installed_preset(const Installation& game) {
     const auto saved = game.files().find("saved_data/defaults.txt");
     if (saved == game.files().end()) return GameDetail::standard;
@@ -69,6 +71,13 @@ GameDetail installed_preset(const Installation& game) {
     if (quality == "ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH") return GameDetail::very_high;
     if (quality == "ID_GRAPHICS_QUALITY_SELECTION_CUSTOM") return GameDetail::custom;
     return GameDetail::standard;
+}
+
+const char* preset_file(GameDetail preset) {
+    if (preset == GameDetail::low) return "data/low_config.txt";
+    if (preset == GameDetail::high) return "data/high_config.txt";
+    if (preset == GameDetail::very_high) return "data/very_high_config.txt";
+    return "data/medium_config.txt";
 }
 
 // G 100cec00/100cef60 compare the strings written by 100cec70/100cefe0.
@@ -89,6 +98,24 @@ void load_textures(const Settings& settings, TextureChoice& textures) {
         else textures.depth = TextureDepth::indexed;
     }
 }
+}
+
+glm::vec3 object_location_offset(const Installation& game) {
+    // G 100ccfbd/100ccff9 register two floats, initially zero. After
+    // preset selection, game setup (US 100daaaf / EU 100daa0f) reads
+    // Detail_Config again. Only keys present there replace preset values.
+    glm::vec3 offset(0);
+    const auto load = [&](const char* path) {
+        const auto file = game.files().find(path);
+        if (file == game.files().end()) return;
+        const auto settings = read_settings(file->second);
+        offset.x = number(settings, "object_location_offset_x", offset.x);
+        offset.z = number(settings, "object_location_offset_z", offset.z);
+    };
+    const auto preset = installed_preset(game);
+    if (preset != GameDetail::custom) load(preset_file(preset));
+    load(detail_file);
+    return offset;
 }
 
 CourseQuality original_course_quality(const Installation& game, const OriginalGraphics& options) {
@@ -125,7 +152,7 @@ CourseQuality original_course_quality(const Installation& game, const OriginalGr
         result.player_shadow = number(settings, "player_shadow", result.player_shadow) != 0;
         result.ai_shadow = number(settings, "ai_shadow", result.ai_shadow) != 0;
     };
-    if (game.files().contains("data/detail_config.txt")) load("data/detail_config.txt");
+    if (game.files().contains(detail_file)) load(detail_file);
     if (result.preset == GameDetail::custom) {
         result.textures.resolution = options.resolution.value_or(result.textures.resolution);
         result.textures.depth = options.depth.value_or(result.textures.depth);
@@ -137,16 +164,10 @@ CourseQuality original_course_quality(const Installation& game, const OriginalGr
     } else {
         // B 4434b0 / E 4434a0 set both texture choices before Load_Settings.
         result.textures.depth = TextureDepth::high_color;
-        if (result.preset == GameDetail::low) {
-            result.textures.resolution = TextureResolution::very_low;
-            load("data/low_config.txt");
-        } else if (result.preset == GameDetail::standard) {
-            result.textures.resolution = TextureResolution::low;
-            load("data/medium_config.txt");
-        } else {
-            result.textures.resolution = TextureResolution::medium;
-            load(result.preset == GameDetail::high ? "data/high_config.txt" : "data/very_high_config.txt");
-        }
+        if (result.preset == GameDetail::low) result.textures.resolution = TextureResolution::very_low;
+        else if (result.preset == GameDetail::standard) result.textures.resolution = TextureResolution::low;
+        else result.textures.resolution = TextureResolution::medium;
+        load(preset_file(result.preset));
     }
     return result;
 }

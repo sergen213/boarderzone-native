@@ -253,6 +253,7 @@ void compatibility(const fs::path& folder) {
     reject_old(log, peer, 10);
     reject_old(log, peer, 11);
     reject_old(log, peer, 12);
+    reject_old(log, peer, 13);
     peer.network = {2, 2};
     rejects([&] { read_ride_script(log, peer); }, "Network input accepted an absent seat");
     auto arcade = selection;
@@ -268,8 +269,8 @@ void compatibility(const fs::path& folder) {
     rejects([&] { read_ride_script(race, arcade); }, "Arcade recording played with different opponent routes");
     arcade.arcade_seed = 0u;
     rejects([&] { read_ride_script(career, arcade); }, "Championship recording played against Arcade opponents");
-    for (unsigned version = 3; version <= 17; ++version) reject_old(race, arcade, version);
-    reject_old(career, championship, 17);
+    for (unsigned version = 3; version <= 18; ++version) reject_old(race, arcade, version);
+    reject_old(career, championship, 18);
 
     std::string first, event;
     {
@@ -302,7 +303,7 @@ void compatibility(const fs::path& folder) {
     wrong["version"] = 2.0;
     reject(wrong.dump(), R"({"tick":1,"keys":[],"stick":[0,0]})");
     wrong = metadata;
-    for (unsigned version : {1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
+    for (unsigned version : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
         wrong["simulation_version"] = version;
         reject(wrong.dump(), event);
     }

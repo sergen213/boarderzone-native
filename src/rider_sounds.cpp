@@ -5,11 +5,24 @@
 #include "ride_surface.hpp"
 #include "world_config.hpp"
 
+#include <chrono>
+#include <cmath>
+
 namespace boarder {
 namespace {
-// G 100a3820 / 100a3870: Kernel::Time subtraction returns seconds as a float.
-bool ready(double now, double& last, float interval = 2) {
-    if (float(now - last) <= interval) return false;
+// HMG_Kernel 100039b0 rounds the counter difference to float, not the
+// elapsed seconds. G 100a383e / 100a388e compare the unrounded product.
+// Recover whole ticks from LiveRide's monotonic seconds, using its clock.
+double elapsed(double now, double last) {
+    using Period = std::chrono::steady_clock::period;
+    constexpr double frequency = double(Period::den) / Period::num;
+    constexpr float seconds_per_tick = 1.f / float(frequency);
+    const float ticks = float(std::round((now - last) * frequency));
+    return double(ticks) * seconds_per_tick;
+}
+
+bool ready(double now, double& last) {
+    if (!(elapsed(now, last) > 2)) return false;
     last = now;
     return true;
 }
@@ -28,7 +41,11 @@ RiderSounds::RiderSounds(const Installation& game, std::string_view player_confi
     // rider's recordings, so the directory name is not a sample identifier.
     auto path = resource_key(player_config);
     path.resize(path.rfind('/') + 1);
-    const auto speech = read_settings(game.require(path + "speech_cfg.txt"));
+    // G 100a3231..100a3268 still binds the defaults after a failed open:
+    // HTL 100019b9 exits before assigning any fields on a failed stream.
+    const auto& files = game.files();
+    const auto config = files.find(path + "speech_cfg.txt");
+    const auto speech = config == files.end() ? Settings{} : read_settings(config->second);
     // G 100a1e51..100a3185 initializes the filenames to a literal cache
     // key and gain to 1. HTL 100016c0 / 10001a1b matches exact names and
     // assigns in file order, unlike find_setting's first, caseless match.
@@ -36,9 +53,11 @@ RiderSounds::RiderSounds(const Installation& game, std::string_view player_confi
         for (auto field = speech.rbegin(); field != speech.rend(); ++field) {
             if (field->name != key) continue;
             const auto file = text(*field);
-            return file.empty() ? std::string{} : resource_key(file);
+            if (!file.empty()) return resource_key(file);
+            break;
         }
-        // An unresolved request still replaces the current voice.
+        // Missing and explicitly empty clips still stop the current voice.
+        // An empty event would leave it playing.
         return std::string("<not set>");
     };
     medium_hit_ = clip("medium_hit_file");
@@ -118,7 +137,7 @@ RideSoundEvent RiderSounds::dispatch(const RideDispatchFrame& input, const RideD
     case 7: {
         // The two airborne calls precede animation sync and share a longer timer.
         const bool trick = input.entry_state == 6;
-        if (float(now - last_air_) > 8 && air_clearance(origin, published_velocity, terrain) > (trick ? 10 : 15)) {
+        if (elapsed(now, last_air_) > 8 && air_clearance(origin, published_velocity, terrain) > (trick ? 10 : 15)) {
             last_air_ = now;
             event = speak(trick ? yippee_ : death_scream_, selected);
         }

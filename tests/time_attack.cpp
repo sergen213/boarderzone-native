@@ -5,7 +5,7 @@
 
 namespace {
 using boarder::TimeAttackRecord;
-using boarder::shifted_ghost_mask;
+using boarder::shifted_ghost_slot;
 using boarder::time_attack_gap;
 using boarder::time_attack_placement;
 using boarder::time_attack_row;
@@ -58,13 +58,41 @@ void replay_rows() {
         throw std::runtime_error("Ghost slots must map to original flagged rows in stable score order");
 }
 
+void merged_runs() {
+    constexpr TimeAttackRecord records[]{
+        {{10, 20, 65}, true}, {{10, 20, 80}, true}, {{10, 20, 95}, true},
+        {{10, 20, 60}, true}, {{10, 20, 80}, true}, {{10, 20, 85}, false},
+        {{10, 20, 99}, true}, {{10, 20, 80}, true}
+    };
+    constexpr std::array<unsigned, 7> order{3, 0, 1, 4, 7, 2, 6};
+    for (unsigned slot = 0; slot < order.size(); ++slot)
+        if (time_attack_row(records, slot) != order[slot])
+            throw std::runtime_error("Merging score runs lost a tied ghost or an unpaired tail");
+    const auto place = time_attack_placement(records, 85.f);
+    if (place.position != 7 || place.replay_slot != 5 || place.replay_eligible())
+        throw std::runtime_error("A tied score without a replay counts towards position but not the slot");
+}
+
+unsigned locked_selection(unsigned mask, unsigned inserted) {
+    unsigned selected = 0;
+    for (unsigned current = 0; current < 5; ++current) {
+        if (!(mask & (1u << current))) continue;
+        if (const auto next = shifted_ghost_slot(current, inserted, true)) selected |= 1u << *next;
+    }
+    return selected;
+}
+
 void locked_ghosts() {
-    if (shifted_ghost_mask(0b10101, 0) != 0b01010 || shifted_ghost_mask(0b11101, 2) != 0b11001 ||
-        shifted_ghost_mask(0b11111, 3) != 0b10111 || shifted_ghost_mask(0, 1) != 0 ||
-        shifted_ghost_mask(0b11111, 5) != 0b11111)
+    if (locked_selection(0b10101, 0) != 0b01010 || locked_selection(0b11101, 2) != 0b11001 ||
+        locked_selection(0b11111, 3) != 0b10111 || locked_selection(0, 1) != 0 ||
+        locked_selection(0b11111, 5) != 0b11111)
         throw std::runtime_error("Locked ghosts must follow shifted replays without selecting the vacated slot");
-    if (shifted_ghost_mask(0b11111, 4) != 0b11111 || shifted_ghost_mask(0b00101, 4) != 0b00101)
+    if (locked_selection(0b11111, 4) != 0b11111 || locked_selection(0b00101, 4) != 0b00101)
         throw std::runtime_error("Replacing only the last replay must preserve its locked selection");
+    if (shifted_ghost_slot(4, 4, true) != 4 || shifted_ghost_slot(4, 3, true) ||
+        shifted_ghost_slot(3, 3, true) != 4 || shifted_ghost_slot(4, 3, false) != 4 ||
+        shifted_ghost_slot(3, 3, false) != 3)
+        throw std::runtime_error("Restart must distinguish a replaced selection from an evicted recording");
 }
 
 void table_limit() {
@@ -85,6 +113,7 @@ int main() try {
     live_clock();
     placement();
     replay_rows();
+    merged_runs();
     locked_ghosts();
     table_limit();
 } catch (const std::exception& error) {

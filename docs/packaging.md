@@ -46,6 +46,18 @@ build/boarderzone-native --help
 
 For a debugger, use `-B build-debug -DCMAKE_BUILD_TYPE=Debug`; for optimized development with symbols, use `-B build-dev -DCMAKE_BUILD_TYPE=RelWithDebInfo`. Substitute the same directory in subsequent commands. For an ordinary per-user installation, run `cmake --install build --prefix "$HOME/.local"` and ensure `$HOME/.local/bin` is on the desktop session's `PATH`. The launcher, desktop entry and scalable icon install under `bin`, `share/applications` and `share/icons/hicolor/scalable/apps` respectively. No per-user installation is needed to build either portable package.
 
+## Linux preview download
+
+The [0.1.0 preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.1.0) is a system-linked x86-64 build, not the bundled AppImage described below. On current Arch Linux or CachyOS install `qt6-base qt6-wayland qt6-svg ttf-dejavu sdl3 libarchive unshield openssl vulkan-icd-loader` and a suitable graphics driver. Download the archive and `SHA256SUMS` to the same folder:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar --zstd -xf BoarderZone-Native-0.1.0-x86_64.tar.zst
+./BoarderZone-Native-0.1.0-x86_64/AppRun
+```
+
+Select your own media in the importer. If your system cannot load the executable, use the matching source archive and build locally instead of replacing system libraries.
+
 ## Offline packaging on Arch Linux
 
 Provision the build machine with trusted local copies of `linuxdeploy` and `appimagetool` on `PATH` (the Arch package names used here are `linuxdeploy-appimage` and `appimagetool-bin`, not official repository packages). The script does not fetch them or the runtime. By default it takes the Type 2 runtime from the local `linuxdeploy` AppImage and clears that tool's digest, signatures and update address in the staged copy only. For a standalone `linuxdeploy` binary, set `APPIMAGETOOL_RUNTIME_FILE` to an unpopulated, matching local Type 2 runtime file. Do not point it at a complete AppImage.

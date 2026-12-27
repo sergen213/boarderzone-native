@@ -110,30 +110,39 @@ void safety_fences() {
         Fence { safety_spline = 1; control_points = {{12,0,2}}; };
         Object { safety_spline = 1; control_points = {{12,0,2},{12,0,4}}; };
         Fence { control_points = {{12,0,2},{12,0,4}}; };
-        fEnCe { safety_spline = 1; control_points = {{12,90,8},{16,90,8},{20,90,8},{24,90,8}}; };
+        fEnCe { safety_spline = 1; location_offset = {5,0,-8};
+                control_points = {{12,90,8},{16,90,8},{20,90,8},{24,90,8}}; };
         Fence { safety_spline = 1; control_points = {{12,0,8},{8,0,8},{4,0,8},{0,0,8}}; };
     )";
     const Installation game(fixture.root);
     const HeightField flat{32, 32, 1, std::vector<float>(32 * 32)};
-    const auto recover = [&](const auto& paths, float z) {
+    const auto recover = [&](const auto& paths, float x, float z) {
         auto ride = start_downhill(flat, start_body(flat, spawn, tuning));
         RideRecovery recovery(spawn);
-        recovery.observe(paths, {12, 0, z});
+        recovery.observe(paths, {x, 0, z});
         recovery.queue(RecoveryCause::fall);
         recovery.apply(ride, flat, tuning, false);
         return ride;
     };
-    check(recover(read_recovery_paths(game, "course.txt"), 8).body.position.x == 3,
+    check(recover(read_recovery_paths(game, "course.txt"), 12, 8).body.position.x == 3,
           "Missing scale expanded a zero-width safety strip");
 
     std::ofstream(classes) << "Safety_Spline_Class { scale = 12; };";
     const auto paths = read_recovery_paths(game, "course.txt");
-    const auto ride = recover(paths, 2);
+    const auto ride = recover(paths, 12, 2);
     // Both curves reach (12,8) at parameter -3. The earlier curve faces
     // +X, despite its higher control points. The isolated knot is closer.
     check(ride.body.position.x == 12 && ride.body.position.z == 8 && ride.velocity.linear.x > 3.49f,
           "The lower edge must select the first tied safety fence, ignoring empty bounds and elevation");
-    check(recover(paths, 14).body.position.x == 3, "The upper edge of the safety strip must be excluded");
+    check(recover(paths, 12, 14).body.position.x == 3, "The upper edge of the safety strip must be excluded");
+
+    std::ofstream(fixture.root / "Data/Detail_Config.txt")
+        << "object_location_offset_x = 4.25; object_location_offset_z = 15.5;";
+    const auto shifted = read_recovery_paths(Installation(fixture.root), "course.txt");
+    const auto moved = recover(shifted, 16.25f, 17.5f);
+    check(moved.body.position.x == 16.25f && moved.body.position.z == 23.5f && moved.velocity.linear.x > 3.49f,
+          "Global placement must translate both the safety strip and its projected restart point");
+    check(recover(shifted, 12, 8).body.position.x == 3, "Untranslated safety strip survived the global offset");
 }
 
 void history() {

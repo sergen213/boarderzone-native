@@ -17,7 +17,7 @@ constexpr unsigned max_tick = 1'000'000;
 constexpr std::size_t command_buffer = 512, header_buffer = 4096;
 constexpr unsigned tick_hz = std::chrono::seconds{1} / SimulationClock::tick;
 // Network recordings follow the protocol's simulation version.
-constexpr unsigned solo_simulation = 8, field_simulation = 18;
+constexpr unsigned solo_simulation = 9, field_simulation = 19;
 
 struct Action {
     std::string_view name;

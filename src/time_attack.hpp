@@ -30,9 +30,9 @@ int time_attack_gap(float player, float record);
 // Map a numbered replay to its original input row, skipping scores without recordings.
 std::optional<std::size_t> time_attack_row(std::span<const TimeAttackRecord> records, unsigned replay_slot);
 
-// On a locked restart, follow recordings past a new insertion. Direct
-// replacement of the last slot (4) retains its selection bit.
-unsigned shifted_ghost_mask(unsigned mask, unsigned slot);
+// Map a selected numbered ghost to its restart slot. A locked selection
+// disappears if shifted off the end, but survives direct replacement of 4.
+std::optional<unsigned> shifted_ghost_slot(unsigned current, unsigned inserted, bool locked);
 
 // Single finisher against the course's saved high times, not the ghosts selected to race.
 TimeAttackPlacement time_attack_placement(std::span<const TimeAttackRecord> records, float elapsed_seconds);

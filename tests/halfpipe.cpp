@@ -56,6 +56,32 @@ void wall_assist(HalfpipeRide& pipe) {
             "The positive edge must still center the rider after landing cancels prediction");
 }
 
+void marker_pairs(const fs::path& root, const HeightField& flat) {
+    const auto path = root / "object_data.txt";
+    std::ofstream(path) <<
+        "Fixplane_Point { offset={10,7,10}; };"
+        "Fixplane_Point { loc={8,99,0}; offset={2,0,0}; };"
+        "Fixplane_Point { loc={12,0,0}; }; Fixplane_Point { loc={12,0,10}; };"
+        "Fixplane_Point { loc={40,0,0}; }; Fixplane_Point { loc={40,0,10}; };";
+    const Installation game(root);
+    HalfpipeRide pipe(game, "", flat, 60);
+    const auto overlap = pipe.takeoff({11,0,5});
+    const auto second = pipe.takeoff({15,0,5});
+    require(overlap.side == 1 && overlap.normal.x > .99f && second.side == 2 && second.normal.x < -.99f &&
+            pipe.takeoff({40,0,5}).side == 0,
+            "Offset-only markers must start at zero and the first two ordered pairs must win");
+
+    // 65538 markers leave one complete pair after the original word mask.
+    {
+        std::ofstream extra(path, std::ios::app);
+        for (unsigned i = 6; i < 65538; ++i) extra << "Fixplane_Point{};";
+    }
+    HalfpipeRide wrapped(game, "", flat, 60);
+    require(wrapped.takeoff({11,0,5}).side == 1 && wrapped.takeoff({15,0,5}).side == 0 &&
+            wrapped.takeoff({2.5f,0,0}).side == 2,
+            "The marker count must wrap before selecting complete wall pairs");
+}
+
 void forecast() {
     struct Fixture {
         fs::path root = fs::temp_directory_path() / ("boarderzone-pipe-" + std::to_string(std::random_device{}()));
@@ -76,6 +102,7 @@ void forecast() {
     const HeightField flat{8, 8, 16, std::vector<float>(64, 0)};
     HalfpipeRide pipe(Installation(fixture.root), "", flat, 60);
     wall_assist(pipe);
+    marker_pairs(fixture.root, flat);
     constexpr RideBasis identity{1,0,0,0,1,0,0,0,1};
     const auto impulse = [&](float y, glm::vec3 velocity) {
         RideBody body{{50,y,50}, velocity * 60.f, {}, identity, identity, 1.f / 60};
