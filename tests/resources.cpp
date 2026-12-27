@@ -47,11 +47,13 @@ void database() {
     store(bytes, 444, 456);
     unsigned cursor = data;
     constexpr unsigned kinds[]{1, 2, 4, 6}, lengths[]{12, 36, 2, 64};
+    unsigned starts[4];
     for (unsigned index = 0; index < 4; ++index) {
         const auto node = 456 + index * 28;
         store(bytes, node, kinds[index]);
         store(bytes, node + 4, index);
         if (index < 3) store(bytes, node + 12, node + 28);
+        starts[index] = cursor;
         store(bytes, table + index * 8, cursor);
         store(bytes, table + index * 8 + 4, lengths[index]);
         cursor += lengths[index];
@@ -61,10 +63,62 @@ void database() {
     store(bytes, data + 24, std::bit_cast<unsigned>(1.f));
     store(bytes, data + 40, std::bit_cast<unsigned>(1.f));
     bytes[data + 48] = 'x';
+    store(bytes, starts[3] + 12 * 4, std::bit_cast<unsigned>(-3.5f));
     const auto decoded = surrender::decode_hx(bytes);
     const auto& mesh = decoded.meshes.at(0);
-    expect(mesh.name == "x" && mesh.triangles.at(0)[2] == 2 && mesh.positions.at(2)[1] == 1, "Incorrect HX geometry");
+    expect(mesh.name == "x" && mesh.triangles.at(0)[2] == 2 && mesh.positions.at(2)[1] == 1 &&
+           mesh.transform[12] == -3.5f, "Incorrect HX geometry");
     expect(mesh.smoothing_masks.empty(), "Absent HX smoothing stream acquired explicit masks");
+
+    // Keep the directory indices but reverse physical order, with padding before and between fields.
+    Bytes sparse(bytes.begin(), bytes.begin() + data);
+    sparse.resize(data + 8, 0xcc);
+    for (const auto index : {3u, 2u, 1u, 0u}) {
+        if (index == 1) sparse.insert(sparse.end(), 3, 0xcc);
+        store(sparse, table + index * 8, sparse.size());
+        const auto first = bytes.begin() + starts[index];
+        sparse.insert(sparse.end(), first, first + lengths[index]);
+    }
+    const auto expect_mesh = [&] {
+        const auto result = surrender::decode_hx(sparse);
+        const auto& moved = result.meshes.at(0);
+        expect(moved.name == mesh.name && moved.triangles == mesh.triangles &&
+               moved.positions == mesh.positions && moved.transform == mesh.transform,
+               "HX payload offsets changed mesh content");
+    };
+    expect_mesh();
+    store(sparse, 432, 2); // Root and name chunk share one directory entry.
+    expect_mesh();
+
+    // Use the leading padding for a fifth entry. The root does not interpret its
+    // payload, so no malformed field can mask a missed span check.
+    store(sparse, 104, 5);
+    store(sparse, 432, 4);
+    const auto root_span = [&](unsigned offset, unsigned length) {
+        store(sparse, data, offset);
+        store(sparse, data + 4, length);
+    };
+    constexpr unsigned transform = data + 8;
+    root_span(transform + 1, 0);
+    expect_mesh();
+    root_span(sparse.size(), 0);
+    expect_mesh();
+    const auto reject_span = [&](unsigned offset, unsigned length) {
+        root_span(offset, length);
+        rejects([&] { surrender::decode_hx(sparse); });
+    };
+    reject_span(transform, lengths[3]); // Exact alias, unlike a shared reference.
+    reject_span(transform + lengths[3] + lengths[2] - 1, 2); // Last name byte and first padding byte.
+    reject_span(transform - 1, 1);
+    reject_span(transform - 1, 0);
+    reject_span(sparse.size() + 1, 0);
+    sparse.push_back(0xcc);
+    root_span(sparse.size() - 1, 1);
+    expect_mesh();
+    reject_span(sparse.size() - 1, 2);
+    reject_span(sparse.size() - 1, 0xffffffff);
+    reject_span(sparse.size(), 0); // Empty entry at EOF cannot account for the extra byte.
+
     for (const auto offset : {96u, 104u, 444u, 460u, table, table + 4, data + 8, data + 24}) {
         auto damaged = bytes;
         store(damaged, offset, 0xffffffff);

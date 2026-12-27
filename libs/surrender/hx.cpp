@@ -165,15 +165,39 @@ Database decode_hx(Bytes bytes) {
     database.payload_count = payload_count;
     std::vector<Bytes> payloads;
     payloads.reserve(payload_count);
-    std::size_t cursor = table + payload_count * 8;
+    // HMG_3DE 100019e4 seeks to each absolute offset. Chunk references
+    // index the directory, not the physical order of the payloads.
+    const auto table_end = table + payload_count * 8;
+    auto previous = bytes.subspan(table_end, 0);
+    std::size_t nonempty_count = 0;
+    bool reordered = false;
     for (std::size_t index = 0; index < payload_count; ++index) {
         const auto descriptor = table + index * 8;
+        const auto offset = word(bytes, descriptor);
         const auto length = word(bytes, descriptor + 4);
-        check(word(bytes, descriptor) == cursor && length <= bytes.size() - cursor, "invalid HX payload span");
-        payloads.push_back(bytes.subspan(cursor, length));
-        cursor += length;
+        check(offset >= table_end && offset <= bytes.size() && length <= bytes.size() - offset,
+              "invalid HX payload span");
+        const auto payload = bytes.subspan(offset, length);
+        payloads.push_back(payload);
+        if (payload.empty()) continue;
+        ++nonempty_count;
+        if (payload.data() < previous.data()) reordered = true;
+        else check(payload.data() >= previous.data() + previous.size(), "overlapping HX payloads");
+        previous = payload;
     }
-    check(cursor == bytes.size(), "unaccounted bytes after HX data");
+    if (reordered) {
+        std::vector<Bytes> physical;
+        physical.reserve(nonempty_count);
+        for (const auto payload : payloads)
+            if (!payload.empty()) physical.push_back(payload);
+        std::ranges::sort(physical, {}, [](Bytes payload) { return payload.data(); });
+        previous = physical.front();
+        for (std::size_t index = 1; index < physical.size(); ++index) {
+            check(physical[index].data() >= previous.data() + previous.size(), "overlapping HX payloads");
+            previous = physical[index];
+        }
+    }
+    check(previous.data() + previous.size() == bytes.data() + bytes.size(), "unaccounted bytes after HX data");
 
     // Forward-only absolute links and one incoming link per non-root node
     // prove reachability and acyclicity without recursing on untrusted depth.

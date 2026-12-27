@@ -23,9 +23,9 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 |---|---:|---:|---:|---:|---:|
 | US BoarderZ.exe | 1,486 | 457 | 1,029 | 31 | 168 |
 | EU Supreme.exe | 1,621 | 304 | 1,317 | 27 | 166 |
-| US Supreme_Game.dll | 10,501 | 2,894 | 7,607 | 389 | 647 |
-| EU Supreme_Game.dll | 10,499 | 2,892 | 7,607 | 389 | 647 |
-| All 60 distinct images, including the four above | 47,211 | 13,770 | 33,441 | 945 | 2,136 |
+| US Supreme_Game.dll | 10,501 | 2,894 | 7,607 | 389 | 649 |
+| EU Supreme_Game.dll | 10,499 | 2,892 | 7,607 | 389 | 649 |
+| All 60 distinct images, including the four above | 47,211 | 13,770 | 33,441 | 945 | 2,176 |
 
 **How the counts were obtained.** The Zword sweep found 14,645 candidates. A radare2 scan added 19,159 starts, data tables added 5,503 (including 11 single-slot tables identified by class metadata), and aligned code after padded returns added 5,930. Another 129 starts came from manual review and 1,845 from independent Ghidra discovery. Among the manually reviewed entries are 83 bodies reached by jumps over eleven padding bytes and the two sound stream workers passed to a thread launcher. For example, the high-time sort passes the constructor for 16 temporary lists as an argument (US `0045fb50`, EU `0045fa20`). Both game DLLs pass `1000a990` and `10010950` to the array constructor loop rather than calling them directly. The same pattern exposes three more element constructors in the shared renderer, software driver and Glide driver. Four other images contain the complete array loop with no direct caller identified. Each Zword result is keyed by image hash, address and artifact ID. Reading it back checks retrieval, not correctness.
 
@@ -35,11 +35,11 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 
 All 60 Zword discovery indexes remain partial. An indirect target can be missed; a pointer, thunk or aligned branch target can look like a distinct function. “Complete” is the tool's status, not proof of the original signature or semantics. Even within the initial sweep, 2,126 of its 4,813 complete results used assumptions. Neither the candidate count nor code size is a valid denominator for percentage of the game ported.
 
-**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 3,081 entries to specific behavior across 164 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. A test path is not a differential comparison.
+**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 3,121 entries to specific behavior across 165 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. A test path is not a differential comparison.
 
-Of the 44,130 entries without a native link, 4,822 have [original behavior notes](../tools/original_rules.tsv), 2,174 jump through import slots, 3,784 handle stream lifetimes and 6,886 have a scene registration, factory or method identity. Class metadata and code identify another 3,002 teardown routines, 1,474 calls through base interfaces and 128 scene callbacks. Startup and exit registrations account for 1,424 more entries, and another 152 read the shared course context. Another 695 match reviewed container operations exactly, without identifying the object type. A further 174 identify SurRender class operations and heap helpers. The remaining 19,415 are unclassified. This is not a count of missing features.
+Of the 44,090 entries without a native link, 5,327 have [original behavior notes](../tools/original_rules.tsv), 2,174 jump through import slots, 3,784 handle stream lifetimes and 6,886 have a scene registration, factory or method identity. Class metadata and code identify another 3,002 teardown routines, 1,474 calls through base interfaces and 128 scene callbacks. Startup and exit registrations account for 1,424 more entries, and another 152 read the shared course context. Another 695 match reviewed container operations exactly, without identifying the object type. A further 174 identify SurRender class operations and heap helpers. The remaining 18,870 are unclassified. This is not a count of missing features.
 
-**Names and behavior are separate.** The report has names for 33,309 entries, including 6,385 from Ghidra. Another 13,902 still lack names. An import or class name does not establish the full behavior of a function. Every indexed virtual method in both game executables and both `Supreme_Game.dll` images now has a name. Eleven EU host targets are identified only by matching their 58 table positions against the US executable. Their bodies remain unresolved.
+**Names and behavior are separate.** The report has names for 33,854 entries, including 6,385 from Ghidra. Another 13,357 still lack names. An import or class name does not establish the full behavior of a function. All 10,790 distinct indexed virtual method targets across the 60 images have names. Only 1,067 also have a native link. Eleven EU host targets are identified only by matching their 58 table positions against the US executable. Their bodies remain unresolved.
 
 The startup tables identify 430 additional initialization and cleanup pairs. In 266 cases both ends refer to the same static string buffer, and in 24 they share a circular list sentinel. For the others, the table proves the call and exit registration but not what the callbacks do. Sixteen entries have reviewed playlist, sound configuration or safety editor rules.
 
@@ -51,7 +51,7 @@ Of 1,486 verified calls through base interfaces, 1,438 lead to destruction. In b
 
 The scene loader appends each recognized initializer to its list before reading its configuration and calling its load routine. Shutdown takes initializers from the tail. Five of the six lists call a cleanup routine before unlinking and deleting each object; the sixth skips that call. Of 1,560 identified load and cleanup callbacks, 550 return immediately.
 
-The original ledger records 6,642 rules, 1,820 of which also have native links. It keeps open questions on 805 rules. The original solo rival selector first looks for an unused path with a recorded time of at least 600 seconds. The original empty replay contact query returns `0x38`; native playback rejects empty recordings.
+The original ledger records 7,187 rules, 1,860 of which also have native links. It keeps open questions on 839 rules. The original solo rival selector first looks for an unused path with a recorded time of at least 600 seconds. The original empty replay contact query returns `0x38`; native playback rejects empty recordings.
 
 The original network server awards 10, 6, 4, 3, 2 and 1 points in finish-report order. Native [network races](multiplayer.md) use the same awards, processing finishes by simulation tick and then lane. They do not receive separate Windows finish packets. The single-player championship still uses five scoring places.
 
