@@ -111,6 +111,10 @@ std::string ground_material_name(const Settings& material) {
         if (field.name == "material_name") name = text(field);
     return name;
 }
+glm::vec3 ground_material_scale(const Settings& settings) {
+    // G 100bbeae: samples per terrain control in X and Z.
+    return vector3(settings, "material_map_scale", {2, 2, 0});
+}
 CourseFog course_fog(const Settings& light) {
     // G 100dd913–100dd9d5 registers three independent defaults.
     CourseFog fog{vector3(light, "fog_color", glm::vec3(0)), number(light, "fog_start", 700),

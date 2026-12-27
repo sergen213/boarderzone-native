@@ -303,6 +303,49 @@ double SceneryView::projected_pixels(glm::vec3 center, float radius) const {
     return std::sqrt(double(squared)) * half_height_;
 }
 
+std::vector<BakedPatch> baked_patch_order(std::span<const std::uint32_t> face_slots,
+                                          std::span<const PatchSurface> surfaces) {
+    // G 1013a390 groups adjacent faces, not all uses of a material. G 1013b000
+    // puts shader bit 3 (depth write) first without disturbing either group.
+    // One extra slot is reserved for the untextured SurRender default.
+    std::array<std::uint32_t, BakedPatch::material_limit + 1> parts;
+    std::uint32_t kept = 0;
+    for (std::size_t i = 0; i < surfaces.size(); ++i) {
+        if (surfaces[i] != PatchSurface::absent) parts[i] = kept++;
+    }
+    if (kept < 2) return {};
+
+    std::size_t writes = 0, count = 0;
+    auto previous = surfaces.size();
+    bool in_order = true;
+    for (const auto slot : face_slots) {
+        if (slot == previous || surfaces[slot] == PatchSurface::absent) continue;
+        const bool writes_depth = surfaces[slot] == PatchSurface::depth_write;
+        if (parts[slot] != count || (writes_depth && writes != count)) in_order = false;
+        previous = slot;
+        writes += writes_depth;
+        ++count;
+    }
+    if (in_order) return {};
+    if (count > 65536) throw std::runtime_error("Too many polygon patches in one scenery level");
+
+    std::vector<BakedPatch> order(count);
+    std::array<std::uint32_t, BakedPatch::material_limit + 1> offsets{};
+    std::size_t solid = 0, blended = writes;
+    BakedPatch* run = nullptr;
+    for (const auto slot : face_slots) {
+        if (surfaces[slot] == PatchSurface::absent) continue;
+        if (!run || run->part != parts[slot]) {
+            auto& next = surfaces[slot] == PatchSurface::depth_write ? solid : blended;
+            run = &order[next++];
+            *run = {parts[slot], offsets[slot], 0};
+        }
+        run->index_count += 3;
+        offsets[slot] += 3;
+    }
+    return order;
+}
+
 void SceneryDetail::resize(float projection_pixels) {
     if (!baked) return;
     // G 1013a2b3, 100d33c0, 1013c993. The original plane distance is

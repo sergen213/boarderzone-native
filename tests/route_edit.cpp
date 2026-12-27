@@ -155,7 +155,7 @@ void run() {
     expect(!edit.can_undo() && !fs::exists(project), "A click or sign-only change wrote an overlay");
     rejects([&] { edit.move(2, std::numeric_limits<float>::quiet_NaN(), 0); });
     rejects([&] { edit.move(2, 5, std::numeric_limits<float>::infinity()); });
-    rejects([&] { edit.set_control(0, 2, 1); });
+    rejects([&] { edit.set_control(0, 4, 1); });
     rejects([&] { edit.set_control(1, 0, 1); });
     rejects([&] { edit.set_control(1, 257, 1); });
     rejects([&] { edit.set_control(1, 3, std::numeric_limits<float>::quiet_NaN()); });
@@ -238,6 +238,21 @@ void run() {
     RouteEdit controls(reopened, overlay, key);
     expect(controls.path().tags.at(1) == 1 && controls.path().parameters.at(1) == -13.25f,
            "Reopening lost saved control fields");
+    for (unsigned tag : {2u, 3u}) {
+        const auto before = read(project / key);
+        controls.set_control(0, tag, 1.f);
+        RouteEdit restored(reopened, overlay, key);
+        restored.restore_recovery(controls.recovery_data());
+        restored.save();
+        const auto expected = words({tag}) + before.substr(4, 8) + words({0x3f800000}) + before.substr(16);
+        expect(read(project / key) == expected, "Recovery changed another word while editing the first tag");
+        RouteEdit saved(reopened, overlay, key);
+        expect(saved.path().tags.at(0) == tag && saved.path().parameters.at(0) == 1.f,
+               "Saved first control could not be reopened");
+        restored.undo();
+        restored.save();
+        controls.undo();
+    }
     controls.set_control(0, 1, 12.5f);
     auto concurrent = read(project / key);
     concurrent[15] ^= 1; // A parameter alone is still a conflicting edit.

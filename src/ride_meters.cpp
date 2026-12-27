@@ -1,5 +1,4 @@
 #include "ride_meters.hpp"
-#include "surrender/hx.hpp"
 #include "world_config.hpp"
 
 #include <algorithm>
@@ -41,6 +40,24 @@ glm::vec3 ride_meter_position(glm::vec3 point, float scale, glm::vec3 location) 
     return {(1 + point.x) * 512, (1 + point.y) * 384, point.z};
 }
 
+std::vector<std::pair<float, std::size_t>> ride_meter_face_order(std::span<const glm::vec3> positions,
+                                                                std::span<const surrender::Triangle> faces) {
+    std::vector<std::pair<float, std::size_t>> order;
+    order.reserve(faces.size());
+    for (std::size_t i = 0; i < faces.size(); ++i) {
+        // G 1011d3c1..1011d3f3 (EU 1011d321..1011d353): keep the two
+        // differences wide until the opposite edge midpoint is stored.
+        const auto& face = faces[i];
+        const double z0 = positions[face[0]].z;
+        const double z1 = positions[face[1]].z;
+        const double z2 = positions[face[2]].z;
+        order.emplace_back(float(z0 + ((z1 - z0) + (z2 - z0)) * .5), i);
+    }
+    // Equal keys go right at insertion; reverse traversal draws the last face first.
+    std::ranges::sort(order, std::greater{});
+    return order;
+}
+
 RideMeters::RideMeters(const CourseSource& source) {
     const auto settings = read_settings(source.game.require("data/general/system_classes.txt"));
     const auto& display = block(settings, "on_screen_display");
@@ -72,18 +89,12 @@ RideMeters::RideMeters(const CourseSource& source) {
             positions.push_back(p);
         }
 
-        // Spin and flip are folded ribbons. G 1011d3bc..1011d4e5 paints
-        // faces in reverse order of the depth of the edge opposite vertex 0.
-        std::vector<std::pair<float, std::size_t>> order;
-        order.reserve(mesh->triangles.size());
-        for (std::size_t i = 0; i < mesh->triangles.size(); ++i) {
-            const auto binding = model.material_names.find(mesh->material_ids[i]);
+        for (const auto id : mesh->material_ids) {
+            const auto binding = model.material_names.find(id);
             if (binding == model.material_names.end() || resource_key(binding->second) != label)
                 throw std::runtime_error("Unbound HUD meter material: " + name);
-            const auto& face = mesh->triangles[i];
-            order.emplace_back(positions[face[1]].z + positions[face[2]].z, i);
         }
-        std::ranges::sort(order, std::greater{});
+        const auto order = ride_meter_face_order(positions, mesh->triangles);
         std::vector<render::Vertex> vertices;
         vertices.reserve(order.size() * 3);
         for (const auto& [depth, i] : order) {

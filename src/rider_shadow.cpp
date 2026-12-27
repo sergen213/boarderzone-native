@@ -12,15 +12,10 @@
 
 namespace boarder {
 namespace {
-struct Marker {
-    std::string name, attachment;
-    float radius;
-};
-
 // G 100a5a7d, 100a5dc5 compare complete segment names. In particular,
 // Point_ is disabled, and the board never comes from a Plane segment.
-std::vector<Marker> read_markers(const Settings& settings) {
-    std::vector<Marker> result;
+std::vector<ShadowMarker> read_markers(const Settings& settings) {
+    std::vector<ShadowMarker> result;
     for (const auto& entry : settings) {
         if (entry.name != "Point") continue;
         const auto& point = entry.children;
@@ -54,14 +49,9 @@ void RiderShadow::load(const CourseSource& source, const CourseScene& scene, con
         if (scene.enable_texturing)
             level.mask = source.textures.texture(text(mesh, "texture_name", "testdata/shadows/colorshadow.tga"));
         const auto markers = read_markers(settings);
-        for (unsigned i = 0; i < markers.size(); ++i) {
-            const auto& point = markers[i];
-            level.markers.push_back(rig.info_point(point.name));
-            if (point.attachment.empty()) continue;
-            const auto to = std::ranges::find(markers, point.attachment, &Marker::name);
-            if (to != markers.end())
-                level.links.push_back({i, unsigned(to - markers.begin()), point.radius, to->radius});
-        }
+        level.markers.reserve(markers.size());
+        for (const auto& point : markers) level.markers.push_back(rig.info_point(point.name));
+        level.links = resolve_shadow_links(markers);
         // Bound the whole mesh, not each file separately. Only one detail
         // level is active; the temporary projection holds one light at a time.
         const unsigned quads = unsigned(level.links.size()) + 1;

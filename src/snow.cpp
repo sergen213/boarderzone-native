@@ -2,6 +2,8 @@
 #include "dust_probe.hpp"
 #include "live_ride.hpp"
 #include "ride_objects.hpp"
+#include "ride_surface.hpp"
+#include "shadow_projection.hpp"
 #include "world_config.hpp"
 #include <algorithm>
 #include <cmath>
@@ -62,8 +64,9 @@ void Snowfall::load(const CourseSource& source, CourseScene& scene, const Course
     const auto amount = number(settings, "num_of_snowflakes", 1600);
     const auto flakes = snowfall_count(amount, quality.snowflake_amount, density);
     if (!flakes) return;
+    // G 100425e0: a signed corner offset, not a box extent. Zero leaves
+    // all four corners at the clipped point without disabling snowfall.
     size_ = number(settings, "flake_scale", .15f);
-    if (size_ <= 0) throw std::runtime_error("Invalid flake scale");
     field_.emplace(source.grid, vector3(settings, "box_size", {50, 40, 50}), number(settings, "speed", .03f), flakes);
     if (quality.enable_texturing) {
         const SnowfallTexture texture(settings);
@@ -157,15 +160,15 @@ void BoardEffects::load(const CourseSource& source, const CourseScene& scene, bo
     material.depthWrite = material.lit = false;
     material.cull = render::CullMode::None;
     if (stream.enabled) {
-        ribbon_.material = material;
+        auto& ribbon = ribbon_.item.material;
+        ribbon = material;
+        // G 1011886f: the ribbon uses mip levels by default, its shadow does not.
+        if (!number(stream_settings, "use_mipmap", 1)) ribbon.mipFilter = render::MipFilter::None;
         if (scene.enable_texturing)
-            ribbon_.material.baseTexture = source.textures.texture(text(stream_settings, "texture_file", "testdata/matto.tga"),
-                                                                   text(stream_settings, "texture_format", ""));
-        ribbon_vertices_.resize(stream.max_columns * (stream.rows + 1));
-        ribbon_indices_.resize((stream.max_columns - 1) * stream.rows * 6);
-        ribbon_.mesh = source.renderer.createMesh({.vertices = ribbon_vertices_, .indices = ribbon_indices_,
-                                                  .dynamic = true, .debugName = "Board snow stream"});
-        if (!ribbon_.mesh) throw std::runtime_error("Cannot upload board snow stream");
+            ribbon.baseTexture = source.textures.texture(text(stream_settings, "texture_file", "testdata/matto.tga"),
+                                                         text(stream_settings, "texture_format", "4444"));
+        ribbon_.create(source.renderer, stream.max_columns, stream.rows, "Board snow stream");
+        load_stream_shadow(source, stream);
     }
     if (!emitter.enabled) return;
     const float limit = number(mover, "max_particles", 100);
@@ -252,7 +255,7 @@ BoardEffectStats BoardEffects::draw(render::IRenderer& renderer) {
     BoardEffectStats result;
     if (marks_) result.trail_segments = draw_tracks(renderer);
     if (pool_) result.particles = draw_dust(renderer);
-    if (trail_ && trail_->stream()) result.stream_triangles = draw_stream(renderer, *trail_->stream());
+    if (trail_ && trail_->stream()) draw_stream(renderer, *trail_->stream(), result);
     return result;
 }
 
@@ -312,10 +315,69 @@ unsigned BoardEffects::draw_dust(render::IRenderer& renderer) {
     return count;
 }
 
-unsigned BoardEffects::draw_stream(render::IRenderer& renderer, const SnowStream& stream) {
+void BoardEffects::StripMesh::create(render::IRenderer& renderer, unsigned columns, unsigned cells, const char* label) {
+    rows = cells;
+    vertices.resize(columns * (rows + 1));
+    indices.resize((columns - 1) * rows * 6);
+    item.mesh = renderer.createMesh({.vertices = vertices, .indices = indices, .dynamic = true, .debugName = label});
+    if (!item.mesh) throw std::runtime_error(std::string("Cannot upload ") + label);
+}
+
+void BoardEffects::StripMesh::append(bool first, unsigned row, glm::vec3 position, glm::vec2 uv, std::uint32_t color) {
+    auto& vertex = vertices[used];
+    vertex.position = position;
+    vertex.uv0 = uv;
+    vertex.color = color;
+    // G 10119880 and 10072e10 use the same diagonal. Never bridge strips.
+    if (!first && row != rows) {
+        const auto previous = used - (rows + 1);
+        indices[count++] = previous;
+        indices[count++] = used;
+        indices[count++] = previous + 1;
+        indices[count++] = used;
+        indices[count++] = used + 1;
+        indices[count++] = previous + 1;
+    }
+    ++used;
+}
+
+unsigned BoardEffects::StripMesh::submit(render::IRenderer& renderer) {
+    if (!count) return 0;
+    item.indexCount = count;
+    renderer.updateMesh(item.mesh, std::span(vertices).first(used), std::span(indices).first(count));
+    renderer.draw(item);
+    used = count = 0;
+    return item.indexCount / 3;
+}
+
+void BoardEffects::load_stream_shadow(const CourseSource& source, const StreamConfig& config) {
+    const unsigned rows = stream_shadow_rows(config.rows);
+    if (!rows) return;
+    const auto mesh = read_settings(source.game.require("data/snow_effect/particles/shadows/stream_shadow_mesh_config.txt"));
+    const float limit = number(mesh, "max_items", 400);
+    if (limit < 0 || limit != std::floor(limit)) throw std::runtime_error("Invalid stream shadow vertex budget");
+    // +54 counts vertices, not quads. The stream's own 65,536-vertex
+    // limit bounds the allocation even if the mesh specifies a larger cap.
+    const unsigned columns = unsigned(std::min(limit, float(config.max_columns * (rows + 1)))) / (rows + 1);
+    if (columns < 2) return;
+    const auto settings = read_settings(source.game.require("data/snow_effect/particles/shadows/stream_shadow_config_1.txt"));
+    shadow_blend_ = number(settings, "blend_coef", .5f);
+    shadow_lift_ = number(settings, "height_from_ground", .15f);
+    sun_intensity_ = number(block(source.level, "Light_Class"), "sun_intensity", 1);
+    auto& material = stream_shadow_.item.material;
+    material = powder_.material;
+    material.blend = render::BlendMode::InverseModulate;
+    if (!number(mesh, "use_mipmap", 0)) material.mipFilter = render::MipFilter::None;
+    const auto texture = text(mesh, "texture_file", "");
+    if (scene_->enable_texturing && !texture.empty())
+        material.baseTexture = source.textures.texture(texture, text(mesh, "texture_format", "4444"));
+    stream_shadow_.create(source.renderer, columns, rows, "Projected board snow stream");
+}
+
+void BoardEffects::draw_stream(render::IRenderer& renderer, const SnowStream& stream, BoardEffectStats& stats) {
     const auto& config = stream.config();
     const auto lighting = snow_lighting(*scene_);
-     const auto tint = [&](glm::vec3 position) {
+    const auto tint = [&](glm::vec3 position) {
         return config.light_weight * lighting.sample(position) + (1 - config.light_weight) * config.color;
     };
     // G 1011a030: ping-pong each axis independently, not a sprite atlas.
@@ -323,8 +385,16 @@ unsigned BoardEffects::draw_stream(render::IRenderer& renderer, const SnowStream
         const float fraction = float(phase % length) / length;
         return phase % (length * 2) < length ? fraction : 1.f - fraction;
     };
-    unsigned used = 0, index = 0;
-    stream.visit([&](bool first, unsigned phase, const StreamOpacity& opacity, std::span<const StreamPoint> points) {
+    bool project = stream_shadow_.rows != 0;
+    const auto begin_strip = [&](unsigned columns) {
+        // G 10072e10 stops at the first whole grid that will not fit.
+        // The independent, full-resolution ribbon must continue.
+        if (project && stream_shadow_.used + columns * (stream_shadow_.rows + 1) > stream_shadow_.vertices.size())
+            project = false;
+        return true;
+    };
+    stream.visit_strips(begin_strip, [&](bool first, unsigned phase, const StreamOpacity& opacity,
+                                        std::span<const StreamPoint> points) {
         const float u = mirror(phase, config.texture_columns);
         auto color = tint(points.front().position);
         const auto color_step = (tint(points.back().position) - color) / float(config.rows);
@@ -333,29 +403,29 @@ unsigned BoardEffects::draw_stream(render::IRenderer& renderer, const SnowStream
         // A one-interval custom stream has just its two endpoints.
         const float alpha_step = (opacity.top - alpha) / std::max(1u, config.rows - 1);
         for (unsigned row = 0; row <= config.rows; ++row) {
-            auto& vertex = ribbon_vertices_[used];
-            vertex.position = points[row].position;
-            vertex.uv0 = {u, mirror(row, config.texture_rows)};
             color += color_step;
-            vertex.color = particle_color(color, alpha);
+            ribbon_.append(first, row, points[row].position, {u, mirror(row, config.texture_rows)},
+                           particle_color(color, alpha));
             alpha += alpha_step;
-            if (!first && row != config.rows) {
-                // G 10119880: join only adjacent columns of the same strip.
-                const auto previous = used - (config.rows + 1);
-                ribbon_indices_[index++] = previous;
-                ribbon_indices_[index++] = used;
-                ribbon_indices_[index++] = previous + 1;
-                ribbon_indices_[index++] = used;
-                ribbon_indices_[index++] = used + 1;
-                ribbon_indices_[index++] = previous + 1;
-            }
-            ++used;
         }
+        if (!project) return;
+        const auto top = points.back().position;
+        StreamShadowLight light(top);
+        for (const auto id : scene_->lamp_grid.at(top.x, top.z)) {
+            const auto& lamp = scene_->lamps[id];
+            light.consider(lamp.light.position, lamp.intensity);
+        }
+        const auto toward_light = light.direction(-scene_->lighting.sun.direction, sun_intensity_);
+        const auto& grid = *scene_->shadow_grid;
+        const auto projected = stream_shadow_receiver(grid, top, toward_light);
+        emit_stream_shadow(points, opacity, projected, shadow_blend_, shadow_lift_,
+            [&](double x, double z) { return ride_surface_height(grid, float(x), float(z)); },
+            [&](unsigned row, glm::vec3 position, float shade) {
+                stream_shadow_.append(first, row, position, {u, mirror(row, config.texture_rows)},
+                                      particle_color(glm::vec3(shade), 1));
+            });
     });
-    if (!index) return 0;
-    ribbon_.indexCount = index;
-    renderer.updateMesh(ribbon_.mesh, std::span(ribbon_vertices_).first(used), std::span(ribbon_indices_).first(index));
-    renderer.draw(ribbon_);
-    return index / 3;
+    stats.stream_triangles = ribbon_.submit(renderer);
+    stats.stream_shadow_triangles = stream_shadow_.submit(renderer);
 }
 } // namespace boarder

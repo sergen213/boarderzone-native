@@ -19,6 +19,7 @@ float number(const Settings& settings, std::string_view name, float fallback);
 // The ground material reader assigns exact identifiers in file order.
 std::string ground_material_file(const Settings& config_entry);
 std::string ground_material_name(const Settings& material);
+glm::vec3 ground_material_scale(const Settings& settings);
 bool halfpipe_level(const Settings& level);
 struct CourseFog {
     glm::vec3 color;

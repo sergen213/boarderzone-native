@@ -27,6 +27,15 @@ float vertex_weight(glm::vec3 delta, glm::vec3 normal) {
 }
 } // namespace
 
+std::optional<LampEmission> lamp_emission(const Settings& light) {
+    const float intensity = number(light, "light_intensity", 30);
+    const float limit = number(light, "light_attenuation_limit", .04f);
+    // G 1000c291..1000c2c6 takes the absolute truncated integer only for
+    // the radius. Keep the signed float for shading, even at zero range.
+    if (!(std::abs(intensity) < 0x1p31f) || !(limit > 0) || !std::isfinite(limit)) return {};
+    return LampEmission{intensity, float(std::sqrt(std::abs(std::trunc(double(intensity))) / limit))};
+}
+
 MeshCoefficients mesh_coefficients(const Settings& settings, unsigned lod) {
     // M 1000dae0, 10013f20, 100120b4. The suffix is the authored slot,
     // even if an intermediate mesh is missing.
@@ -39,6 +48,19 @@ std::uint32_t vertex_color(glm::vec3 rgb) {
     // srVP slot 0x27c truncates after scaling by 255 (Generic 100050c0, KNI 10015010).
     const auto channel = [](float value) { return std::uint32_t(255.f * std::clamp(value, 0.f, 1.f)); };
     return 0xff000000u | channel(rgb.r) | (channel(rgb.g) << 8) | (channel(rgb.b) << 16);
+}
+
+std::uint32_t blend_live_color(std::uint32_t packed, glm::vec3 ground, float mesh_weight) {
+    // G 1000dd15..1000de34: unpack with a float reciprocal, round the
+    // weighted sum once, then convert back to bytes with nearest rounding.
+    const float ground_weight = 1.f - mesh_weight;
+    const auto channel = [&](unsigned shift, float light) {
+        const float mesh = float((packed >> shift) & 255u) * (1.f / 255.f);
+        const float value = float(double(mesh) * mesh_weight + double(std::clamp(light, 0.f, 1.f)) * ground_weight);
+        return std::uint32_t(std::lrint(double(value) * 255)) << shift;
+    };
+    // In Hotrod vertex alpha multiplies texture opacity, not lighting.
+    return 0xff000000u | channel(0, ground.r) | channel(8, ground.g) | channel(16, ground.b);
 }
 
 MeshShadowVolume::MeshShadowVolume(const GroundShadows& shadows, const HeightField& grid,
@@ -58,15 +80,21 @@ MeshShadowVolume::MeshShadowVolume(const GroundShadows& shadows, const HeightFie
 }
 
 float MeshShadowVolume::visibility(glm::vec3 position) const {
-    // G 10131540/10131570 (EU 101314a0/101314d0) uses distances
-    // from the high corner and blends each four-value slice by Y then Z.
-    const auto weight = (high_ - position) * inverse_extent_;
+    // G 10131570 (EU 101314d0) spills only the Z distance before
+    // scaling, then stores all three weights as floats.
+    const float x = float((double(high_.x) - position.x) * inverse_extent_.x);
+    const float y = float((double(high_.y) - position.y) * inverse_extent_.y);
+    const float z = (high_.z - position.z) * inverse_extent_.z;
+    // G 10131540 (EU 101314a0) keeps the Y and Z blends on the FPU.
+    // The batch path stores the first slice while computing the second.
     const auto slice = [&](unsigned i) {
-        const float a = corners_[i] + weight.y * (corners_[i + 1] - corners_[i]);
-        const float b = corners_[i + 2] + weight.y * (corners_[i + 3] - corners_[i + 2]);
-        return a + weight.z * (b - a);
+        const long double a = corners_[i], b = corners_[i + 2];
+        const auto first = a + y * (corners_[i + 1] - a);
+        const auto second = b + y * (corners_[i + 3] - b);
+        return first + z * (second - first);
     };
-    return weight.x * slice(0) + (1.f - weight.x) * slice(4);
+    const long double left = float(slice(0));
+    return float(x * left + (1.L - x) * slice(4));
 }
 
 void MeshLighting::reset(Path path, const MeshCoefficients& coefficients, glm::vec3 ambient, glm::vec3 to_sun,

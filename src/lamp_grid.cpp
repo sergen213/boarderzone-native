@@ -44,13 +44,18 @@ LampGrid::LampGrid(std::span<const Lamp> lamps) {
     front_ = bounds.left;
     back_ = bounds.right;
     for (const auto& lamp : lamps) {
-        if (!(lamp.x - lamp.range < lamp.x + lamp.range && lamp.z - lamp.range < lamp.z + lamp.range) ||
-            !std::isfinite(lamp.range)) throw std::runtime_error("Invalid lamp grid bounds");
+        if (!std::isfinite(lamp.range) || !std::isfinite(lamp.x) || !std::isfinite(lamp.z) ||
+            (lamp.range != 0 && !(lamp.x - lamp.range < lamp.x + lamp.range &&
+                                  lamp.z - lamp.range < lamp.z + lamp.range)))
+            throw std::runtime_error("Invalid lamp grid bounds");
         bounds.left = std::min(bounds.left, lamp.x - lamp.range);
         bounds.right = std::max(bounds.right, lamp.x + lamp.range);
         front_ = std::min(front_, lamp.z - lamp.range);
         back_ = std::max(back_, lamp.z + lamp.range);
     }
+    // G 10049e30 enters both loops only for a strictly positive span.
+    // Within a larger grid, point-sized lamps still intersect cells.
+    if (bounds.left == bounds.right || front_ == back_) return;
     const auto columns = boundaries(bounds.left, bounds.right);
     const auto rows = boundaries(front_, back_);
     rows_.resize(rows.size() - 1);

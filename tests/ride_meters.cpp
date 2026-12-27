@@ -1,5 +1,6 @@
 #include "ride_meters.hpp"
 #include "replay_readout.hpp"
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -52,6 +53,21 @@ void load_strips() {
           "unordered half-loads must clear both directions rather than scrolling an invalid UV");
 }
 
+void folded_ribbons() {
+    const std::array<glm::vec3, 5> points{{{0, 0, 0}, {1, 0, 1}, {0, 1, 3}, {1, 1, 2}, {2, 0, 2}}};
+    const std::array<surrender::Triangle, 3> folds{{{0, 1, 2}, {0, 2, 3}, {1, 3, 4}}};
+    const auto order = ride_meter_face_order(points, folds);
+    check(order.size() == 3 && order[0].second == 1 && order[1].second == 2 && order[2].second == 0,
+          "equal opposite-edge depths must retain both faces in reverse source order");
+
+    constexpr float far = std::numeric_limits<float>::max();
+    const std::array<glm::vec3, 4> large{{{0, 0, -far}, {1, 0, far}, {0, 1, far}, {1, 1, far * .5f}}};
+    const std::array<surrender::Triangle, 2> layers{{{0, 1, 2}, {0, 1, 3}}};
+    const auto sorted = ride_meter_face_order(large, layers);
+    check(sorted[0].second == 0 && sorted[0].first == far && sorted[1].first == far * .75f,
+          "large finite depths must not collapse into an infinite tie before sorting");
+}
+
 void placement() {
     const auto corner = ride_meter_position({.25f, -.375f, .5f}, .5f, {-1, -1, .25f});
     check(corner.x == 64 && corner.y == 96 && corner.z == .5f,
@@ -64,6 +80,7 @@ void placement() {
 int main() try {
     speedometer();
     load_strips();
+    folded_ribbons();
     placement();
     return 0;
 } catch (const std::exception& error) {

@@ -19,6 +19,7 @@ struct PoseRequest {
     json report;
 };
 struct LoadOptions {
+    bool ai_only = false;
     bool keep_tags = false;
     bool with_orientation = false;
     bool validate_motion = false;
@@ -50,7 +51,9 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     Trajectory result;
     if (options.animations) options.animations->clear();
     const auto version = word(0);
-    if (version == 1 && !options.pose && !options.validate_motion && !options.animations_only) {
+    // G 1012d5f3 / EU 1012d553 can append a jump before the first periodic sample.
+    // Without an explicit AI context, keep 2 and 3 on the legacy replay path.
+    if (options.ai_only || (version == 1 && !options.pose && !options.validate_motion && !options.animations_only)) {
         require(length % 16 == 0, "incomplete AI path record");
         result.points.reserve(length / 16);
         if (options.keep_tags) {
@@ -151,6 +154,10 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     return result;
 }
 } // namespace
+
+Trajectory read_ai_path(const std::filesystem::path& file, bool keep_controls) {
+    return load(file, {.ai_only = true, .keep_tags = keep_controls});
+}
 
 Trajectory read_trajectory_data(const std::filesystem::path& file, bool with_orientation,
                                 std::vector<ReplayAnimation>* animations) {

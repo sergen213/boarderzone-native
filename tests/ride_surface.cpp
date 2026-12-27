@@ -157,6 +157,27 @@ void trace_roundtrip() {
     reject([&] { verify_motion(game, "course.txt", "rider.txt", trace); }, "incomplete");
 }
 
+void material_scale_defaults() {
+    Fixture fixture;
+    fixture.populate();
+    constexpr auto course = R"(
+        binary_map_file = "base.bin"; height_map_delta_file = "";
+        material_binary_map = "tiles.bin"; materials_file = "layers.txt";
+    )";
+    std::ofstream(fixture.root / "Course.txt") << course;
+    {
+        std::ofstream out(fixture.root / "Tiles.bin", std::ios::binary);
+        word(out, 1); word(out, 1); word(out, 0);
+    }
+    const Installation game(fixture.root);
+    const auto sample = RideSurface(game, "course.txt").sample(12, 20);
+    check(sample.column == 6 && sample.row == 10, "Missing map scale did not give two samples per control");
+    for (const auto* scale : {"{2,2}", "{2,2,nan}"}) {
+        std::ofstream(fixture.root / "Course.txt") << course << "material_map_scale = " << scale << ";";
+        reject([&] { RideSurface(game, "course.txt"); }, "Invalid numeric value for material_map_scale");
+    }
+}
+
 void material_defaults() {
     Fixture fixture;
     fixture.populate();
@@ -275,6 +296,7 @@ int main(int argc, char** argv) {
     try {
         synthetic();
         material_defaults();
+        material_scale_defaults();
         landing_reactions();
         trace_roundtrip();
         for (int i = 1; i < argc; ++i) installed(argv[i]);

@@ -1,4 +1,6 @@
 #include "snow_stream.hpp"
+#include <array>
+#include <cmath>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -85,6 +87,82 @@ void capacity() {
     expect(stream, {{7,7,true},{6,8},{5,9},{4,10}}, "Eviction must drop a three-column strip in full");
 }
 
+void shadow_grid() {
+    std::array<StreamPoint, 9> points{};
+    points.front().position = {2, 100, -1};
+    points.back().position = {93, -50, 81};
+    const auto height = [](double x, double z) { return x * x + z; };
+    for (unsigned rows = 1; rows <= 8; ++rows) {
+        const unsigned cells = rows < 6 ? 0 : rows == 8 ? 4 : 3;
+        const glm::vec3 projected{2.f + 2 * cells, -999, -1.f + cells};
+        unsigned written = 0;
+        emit_stream_shadow(std::span(points).first(rows + 1), {.25f, 1}, projected, .5f, .25f, height,
+                           [&](unsigned row, glm::vec3 p, float shade) {
+            require(row == written++ && row <= cells, "Shadow column order or extent");
+            require(p == glm::vec3(2.f + 2 * row, 2.75f + 21 * row, -1.f + row),
+                    "Shadow must lift the terrain and extrapolate the first three cells");
+            require(shade == (row == cells ? 0.f : .125f + .375f * row / cells),
+                    "Shadow gradient must start at the bottom and end black");
+        });
+        require(written == (cells ? cells + 1 : 0), "Wrong shadow density or unsupported short column");
+    }
+}
+
+void shadow_strip_budget() {
+    auto config = settings();
+    config.max_columns = 10;
+    config.rows = 6;
+    SnowStream stream(config);
+    for (unsigned i = 1; i <= 8; ++i) emit(stream, float(i), i == 2 || i == 5 || i == 7);
+
+    // Newest first: a singleton, then strips of two, three and two.
+    // The second pair would fit if the oversized middle strip were skipped.
+    unsigned remaining = 16;
+    unsigned columns = 0;
+    stream.visit_strips([&](unsigned count) {
+        const unsigned vertices = count * (stream_shadow_rows(config.rows) + 1);
+        if (vertices > remaining) return false;
+        remaining -= vertices;
+        return true;
+    }, [&](bool first, unsigned, const StreamOpacity&, std::span<const StreamPoint> points) {
+        require(first == (columns == 0) && points.front().position.z == 7.f - columns,
+                "Shadow joined separate strips or included the newest singleton");
+        ++columns;
+    });
+    require(columns == 2 && remaining == 8, "Shadow overflow truncated a strip or let an older strip through");
+
+    unsigned visible = 0;
+    stream.visit([&](bool first, unsigned, const StreamOpacity&, std::span<const StreamPoint> points) {
+        require(first == (visible == 0 || visible == 2 || visible == 5) && points.front().position.z == 7.f - visible,
+                "Limited shadow traversal changed ribbon order or strip breaks");
+        ++visible;
+    });
+    require(visible == 7, "Shadow budget clipped the ribbon");
+}
+
+void shadow_lights() {
+    const glm::vec3 sun{0,-1,0};
+    StreamShadowLight light({3,4,5});
+    require(light.direction(sun, 0) == sun, "Empty lamp cell lost the sun direction");
+    light.consider({3,4,7}, 7);
+    light.consider({7,4,5}, 28);
+    const auto mixed = light.direction(sun, 2);
+    require(glm::distance(mixed, glm::vec3(0,-2,1) / std::sqrt(5.f)) < 1e-5f,
+            "Equal inverse-square scores must keep the first lamp and mix with weighted sun");
+    light.consider({4,4,5}, 3.5f);
+    require(glm::distance(light.direction(sun, 2), glm::vec3(1,-1,0) / std::sqrt(2.f)) < 1e-5f,
+            "The closest stronger contribution did not replace the previous shadow direction");
+
+    // The score uses .25, but rounding X² first puts the normalization
+    // input one float above .25. The opposing sun then wins by one ulp
+    // on both axes instead of cancelling the lamp exactly.
+    StreamShadowLight opposed({0,0,0});
+    opposed.consider({.4f,.3f,0}, .25f);
+    const auto residual = opposed.direction({-.8f,-.6f,0}, 4.f / 7);
+    require(glm::distance(residual, glm::vec3(-1,-1,0) / std::sqrt(2.f)) < 1e-5f,
+            "Opposing lamp and sun lost the residual shadow direction");
+}
+
 void expiry() {
     auto config = settings();
     config.top_fade = 25;
@@ -115,6 +193,9 @@ int main() try {
     breaks();
     capacity();
     expiry();
+    shadow_grid();
+    shadow_strip_budget();
+    shadow_lights();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

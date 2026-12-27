@@ -131,8 +131,7 @@ json inspect_path_summary(const fs::path& file) {
     for (std::size_t i = 0; i < paths.size(); ++i) {
         const bool recorded = i < records.size();
         const auto [seconds, teleports] = recorded ? records[i] : PathStatistics{};
-        const auto path = read_trajectory_data(paths[i]);
-        if (path.tags.empty()) throw std::runtime_error("Expected an AI path, not a replay: " + paths[i].string());
+        const auto path = read_ai_path(paths[i], false);
         rows.push_back({{"number", i}, {"file", paths[i].filename().string()}, {"samples", path.points.size()},
                         {"recorded", recorded}, {"seconds", seconds}, {"teleports", teleports}});
     }

@@ -237,13 +237,14 @@ nlohmann::json inspect_course_paths(const Installation& game, std::string_view c
     std::size_t samples = 0;
     for (const auto folder : {"ai_paths/", "replays/"}) {
         const auto prefix = directory + folder;
+        const bool replay = std::string_view(folder) == "replays/";
         auto file = game.files().lower_bound(prefix);
         for (; file != game.files().end() && file->first.starts_with(prefix); ++file) {
             const auto& name = file->first;
             if (!name.ends_with(".dat") || name.find('/', prefix.size()) != name.npos) continue;
             if (paths.size() == 1024) throw std::runtime_error("Too many course paths: " + config);
-            const auto path = read_trajectory_data(file->second);
-            if (path.tags.empty() != (std::string_view(folder) == "replays/"))
+            const auto path = replay ? read_trajectory_data(file->second) : read_ai_path(file->second);
+            if (replay && !path.tags.empty())
                 throw std::runtime_error("Trajectory in wrong course directory: " + name);
             samples += path.points.size();
             if (samples > 4'000'000 || samples * gates.size() > 64'000'000)

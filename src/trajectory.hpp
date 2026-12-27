@@ -39,6 +39,8 @@ struct Trajectory {
     std::vector<std::uint8_t> no_contact; // populated for 3D playback and motion analysis
     std::vector<float> parameters; // AI speed limits or jump magnitudes, indexed like tags
 };
+// Only for known AI paths: the first control tag can overlap a retired replay version.
+Trajectory read_ai_path(const std::filesystem::path& file, bool keep_controls = true);
 // Optional output is replaced with all v5 blend records, or cleared for an AI path.
 Trajectory read_trajectory_data(const std::filesystem::path& file, bool with_orientation = false,
                                 std::vector<ReplayAnimation>* animations = nullptr);

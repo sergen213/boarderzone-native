@@ -66,7 +66,7 @@ void project_test() {
         "Player_Start_Location {loc={11,21,31};quat={1,{0,0,0}};};\r\n"
         "Fence {name=\"Original\";width=1;safety_spline=0;control_points={\r\n{1,0,2},\r\n{3,0,4}\r\n};};\r\n";
     const std::string night = "Light_Class {sun_direction={-1,0,0};fog_start=10;fog_end=80;};\n"
-                              "Global_Snowing_Class {num_of_snowflakes=256;};";
+                              "Global_Snowing_Class {num_of_snowflakes=256;flake_scale=0.15;};";
     write(root / config, "height_map_pixel_size=4;");
     write(base / "Object_Data.txt", original);
     write(base / "Night/Level_Data.txt", night);
@@ -83,6 +83,9 @@ void project_test() {
     rejects([&] { work.edit(0, 3, 3, "{{1,2,3}, {3,4}} "); });
     rejects([&] { work.edit(2, 0, 0, "{0,0,0}"); });
     rejects([&] { work.edit(2, 1, 0, "16385"); });
+    rejects([&] { work.edit(2, 1, 1, "-100.01"); });
+    rejects([&] { work.edit(2, 1, 1, "100.01"); });
+    rejects([&] { work.edit(2, 1, 1, "nan"); });
     rejects([&] { work.clone(1, "{4,5,6}"); });
     rejects([&] { work.clone(0, "{nan,2,1}"); });
     expect(!work.dirty() && !work.can_undo(), "Rejected edits changed history");
@@ -99,15 +102,18 @@ void project_test() {
     expect(!fs::exists(objects), "Bad fog range published partial edits");
     work.undo();
     work.edit(2, 0, 0, "{-1,1,0}");
+    work.edit(2, 1, 1, "0");
     work.save();
     auto expected = original;
     expected.replace(expected.find("{1.00,-2e-3,3}"), std::string_view("{1.00,-2e-3,3}").size(), "{2e+1, -1.2500,4}");
     expect(read(objects) == expected, "Unedited bytes, comments or line endings changed");
-    expect(!fs::exists(overlay / "day") && read(overlay / "night/level_data.txt").contains("{-1,1,0}"),
-           "Wrong weather written");
+    const auto saved_night = read(overlay / "night/level_data.txt");
+    expect(!fs::exists(overlay / "day") && saved_night.contains("{-1,1,0}"), "Wrong weather written");
+    expect(saved_night.contains("num_of_snowflakes=256;flake_scale=0;"), "Zero scale changed the snowfall count");
     expect(read(base / "Object_Data.txt") == original && read(base / "Night/Level_Data.txt") == night,
            "Original resources were modified");
 
+    work.edit(2, 1, 1, "-100");
     work.edit(0, 2, 0, "{-10,-20,-30}");
     work.edit(0, 3, 3, "{\r\n{1,0,2},\r\n{5,6,7}\r\n}");
     work.edit(0, 0, 1, "{0,{0,1,0}}");
@@ -120,6 +126,8 @@ void project_test() {
     work.reload();
     const auto& records = work.documents().front().records;
     expect(!work.can_undo() && records.size() == 5 && records.back().name == "Tree_Fir", "Reload lost clone");
+    expect(number(work.documents().at(2).records.at(1).children, "flake_scale") == -100,
+           "Reload changed the sign of the flake offset at the magnitude limit");
     expect(vector3(records.back().children, "loc").y == 200 && rotation(records.back().children).y == 1 &&
            text(block(records.back().children, "Extra"), "tag") == ";={what}", "Cloning changed unknown or edited data");
     expect(vector3(records[1].children, "loc").x == 10 && vector3(records[2].children, "loc").x == -10,
@@ -189,7 +197,7 @@ void project_test() {
          "Tree {loc={1,2,3};Extra {tag=42;};};\n"
          "Fence {Width_Random_Multiplier=-7.45058e-008;height_random_multiplier=0;"
          "depth_random_multiplier=2;width=2;};\n"
-         "Camera {loc={0,0,0};};\nCheck_Point_1 {loc={0,0,0};};\n"
+         "Camera {loc={0,0,0};camera_type=1;};\nCheck_Point_1 {loc={0,0,0};};\n"
          "Tree {loc={0,0,0};quat {};};\n";
      write(root / config, "height_map_pixel_size=4;");
      write(root / objects, original);
@@ -200,12 +208,15 @@ void project_test() {
      for (const auto* invalid : {"nan", "1e20", "0;width=9"})
          rejects([&] { work.edit(0, 1, 0, invalid); });
      rejects([&] { work.edit(0, 1, 3, "-1"); });
+     for (const auto* invalid : {"nan", "1.5x", "2;time=9"})
+         rejects([&] { work.edit(0, 2, 1, invalid); });
      expect(!work.dirty() && !work.can_undo(), "Rejected placement edits entered history");
  
      work.clone(0, "{4,5,6}");
      work.edit(0, 1, 0, "-0.5");
      work.edit(0, 1, 1, "0.3");
      work.edit(0, 1, 2, "-2");
+     work.edit(0, 2, 1, "-0.25");
      work.autosave();
      CourseProject restored(root, config, project);
      restored.restore_recovery();
@@ -218,10 +229,13 @@ void project_test() {
      expect(number(fence, "width_random_multiplier") == -0.5f && number(fence, "height_random_multiplier") == 0.3f &&
             number(fence, "depth_random_multiplier") == -2, "Signed fence variation lost in recovery");
      restored.save();
-     for (int i = 0; i < 4; ++i) restored.undo();
+     CourseProject reopened(root, config, project);
+     expect(number(reopened.documents().front().records[2].children, "camera_type") == -0.25f,
+            "Camera type lost its signed fraction across recovery and save");
+     for (int i = 0; i < 5; ++i) restored.undo();
      expect(restored.dirty() && restored.documents().front().contents == original,
-            "Undo did not recover the original rotation and variation spelling");
-     for (int i = 0; i < 4; ++i) restored.redo();
+            "Undo did not recover the original placement fields");
+     for (int i = 0; i < 5; ++i) restored.redo();
      expect(!restored.dirty() && read(project / objects) == restored.documents().front().contents &&
             read(root / objects) == original, "Placement redo or overlay isolation failed");
  }

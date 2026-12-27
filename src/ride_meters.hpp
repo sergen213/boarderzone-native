@@ -1,5 +1,10 @@
 #pragma once
+#include "surrender/hx.hpp"
 #include "world.hpp"
+#include <cstddef>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace boarder {
 // Visible strips use the repeating atlas at U + [0.5, 1]; zero means hidden.
@@ -8,6 +13,8 @@ struct RideMeterOffsets {
 };
 RideMeterOffsets ride_meter_offsets(float jump, float spin, float flip);
 glm::vec3 ride_meter_position(glm::vec3 point, float scale, glm::vec3 location);
+std::vector<std::pair<float, std::size_t>> ride_meter_face_order(std::span<const glm::vec3> positions,
+                                                                std::span<const surrender::Triangle> faces);
 
 class RideMeters {
 public:

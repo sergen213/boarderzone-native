@@ -292,6 +292,34 @@ void trimesh_slots() {
     throw std::runtime_error("fractional minimum accepted as a floating switch");
 }
 
+void baked_patches() {
+    using enum PatchSurface;
+    // Village Easy's small bridge starts with the side texture (slot 1),
+    // then returns to it after each section of the base (slot 0).
+    const std::array bridge{depth_write, depth_write};
+    const std::array faces{1u, 1u, 0u, 1u, 0u};
+    const auto parts = baked_patch_order(faces, bridge);
+    require(parts.size() == 4 && parts[0].part == 1 && parts[0].index_count == 6 &&
+            parts[1].part == 0 && parts[1].first_index == 0 && parts[2].part == 1 &&
+            parts[2].first_index == 6 && parts[2].index_count == 3 && parts[3].first_index == 3,
+            "A returning texture lost face order or reused its first triangle");
+    const std::array surfaces{absent, blended, depth_write, blended, depth_write};
+    const std::array mixed{1u, 4u, 0u, 3u, 2u, 1u};
+    const auto order = baked_patch_order(mixed, surfaces);
+    require(order.size() == 5 && order[0].part == 3 && order[1].part == 1 &&
+            order[2].part == 0 && order[3].part == 2 && order[4].part == 0 &&
+            order[4].first_index == 3,
+            "Missing textures or the depth pass changed the order inside a group");
+    std::vector<std::uint32_t> alternating(65537);
+    for (std::size_t i = 1; i < alternating.size(); i += 2) alternating[i] = 1;
+    try {
+        baked_patch_order(alternating, bridge);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("An unbounded patch stream could flood the draw queue");
+}
+
 void levels() {
     // Only the six axis tips exist. A half-diagonal would overstate the radius.
     constexpr std::array tips{vec3(1,0,0), vec3(-1,0,0), vec3(0,1,0), vec3(0,-1,0), vec3(0,0,1), vec3(0,0,-1)};
@@ -378,6 +406,6 @@ void facing() {
 }
 
 int main() {
-    try { shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); levels(); attachment_frames(); facing(); }
+    try { shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); baked_patches(); levels(); attachment_frames(); facing(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

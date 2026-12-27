@@ -118,6 +118,10 @@ void volumes(const boarder::GroundShadows& shadows) {
         volume.visibility({2, -5, 0}) != 0 || volume.visibility({2, -5, 2}) != 1 ||
         volume.visibility({1, -5.5f, 1}) != (near_left + far_left + far_right + .5f) * .25f)
         throw std::runtime_error("Volume lost the original corner order or interpolation");
+    // At these fractional coordinates, rounding both slices or neither
+    // gives 0x1.f5cedap-2 instead of the batch path's first-slice spill.
+    if (volume.visibility({.2f, -5.2f, .3f}) != 0x1.f5ced8p-2f)
+        throw std::runtime_error("Volume rounded the wrong shadow slice before blending across X");
     const boarder::MeshShadowVolume point(shadows, field, std::span(positions).first(1));
     if (point.visibility(positions.front()) != near_left)
         throw std::runtime_error("Collapsed volume axes did not retain the sampled light");

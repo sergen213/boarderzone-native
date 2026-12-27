@@ -36,8 +36,8 @@ double path_bend(glm::dvec3 ab, glm::dvec3 bc, double ab_squared) {
 } // namespace
 
 RivalPath::RivalPath(const Installation& game, std::string_view config, unsigned route, PathStatistics initial)
-    : number(route), track(read_trajectory_data(game.require(course_content_directory(resource_key(config)) +
-                                                            "AI_Paths/AI_Path_" + std::to_string(route) + ".dat"))),
+    : number(route), track(read_ai_path(game.require(course_content_directory(resource_key(config)) +
+                                                    "AI_Paths/AI_Path_" + std::to_string(route) + ".dat"))),
       initial_(initial) {
     if (track.tags.size() < 3 || !std::ranges::all_of(track.parameters, [](float v) { return std::isfinite(v); }))
         throw std::runtime_error("Invalid AI route " + std::to_string(route));

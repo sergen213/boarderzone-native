@@ -1,6 +1,38 @@
 #include "snow_stream.hpp"
+#include "ride_forces.hpp"
 
 namespace boarder {
+void StreamShadowLight::consider(glm::vec3 position, float intensity) {
+    const glm::dvec3 offset = glm::dvec3(position) - glm::dvec3(top_);
+    const float squared = float(glm::dot(offset, offset));
+    if (squared == 0) return;
+    // HTL 100054a0 supplies squared distance, not length. The winner
+    // spills to float, but each candidate competes before rounding.
+    const double score = double(intensity) / squared;
+    if (!selected_ || score > score_) {
+        selected_ = true;
+        lamp_ = position;
+        score_ = float(score);
+    }
+}
+
+glm::vec3 StreamShadowLight::direction(glm::vec3 toward_sun, float sun_intensity) const {
+    if (!selected_) return toward_sun;
+    const auto offset = lamp_ - top_;
+    const double y = double(lamp_.y) - top_.y;
+    // G 10110aab / EU 10110a0b: spill X squared before adding it to Z² + Y².
+    const float x_squared = offset.x * offset.x;
+    const float squared = float(double(offset.z) * offset.z + y * y + x_squared);
+    const double scale = ride_inverse_root(squared);
+    // G 10110ad2: Y and Z round before weighting; X is still live.
+    const glm::vec3 lamp{float(offset.x * scale * score_), float(offset.y * scale) * score_,
+                         float(offset.z * scale) * score_};
+    const glm::vec3 mixed(glm::dvec3(lamp) + glm::dvec3(toward_sun) * double(1.75f * sun_intensity));
+    const glm::dvec3 ray(mixed);
+    const float length_squared = float(glm::dot(ray, ray));
+    if (length_squared == 0) return {};
+    return glm::vec3(ray * ride_inverse_root(length_squared));
+}
 SnowStream::SnowStream(StreamConfig config)
     : config_(config), points_(config.max_columns * (config.rows + 1)),
       columns_(config.max_columns), strips_(config.max_columns / 2) {

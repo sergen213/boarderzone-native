@@ -253,9 +253,7 @@ class RouteDialog final : public QDialog {
         tag->addItem(tr("2 · Jump marker"));
         tag->addItem(tr("3 · Full collisions"));
         tag->setCurrentIndex(path.tags[i] - 1);
-        tag->setEnabled(i != 0);
         form->addRow(tr("&Tag"), tag);
-        if (i == 0) form->addRow(new QLabel(tr("The file must start with tag 1."), &dialog));
         const auto initial = parameter_text(path.parameters[i]);
         auto* parameter = new QLineEdit(initial, &dialog);
         form->addRow(tr("&Parameter"), parameter);

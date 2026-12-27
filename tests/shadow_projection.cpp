@@ -23,6 +23,19 @@ void position(glm::vec3 actual, glm::vec3 expected) {
           std::abs(actual.z - expected.z) < .0001f, "Wrong projected world corner");
 }
 
+void marker_links() {
+    const ShadowMarker markers[]{
+        {"arm", "hand", 2}, {"hand", "", 1}, {"back", "back", 3},
+        {"leg", "foot", 4}, {"hand", "hand", .5f}, {"", "", 0},
+    };
+    const auto links = resolve_shadow_links(markers);
+    check(links.size() == 2, "Missing, empty or self-only attachments created a shadow strip");
+    check(links[0].from == 0 && links[0].to == 4 && links[0].from_radius == 2 && links[0].to_radius == .5f,
+          "A duplicate marker did not use the last matching point and its radius");
+    check(links[1].from == 4 && links[1].to == 1 && links[1].to_radius == 1,
+          "A marker linking to its own name should select the last other point");
+}
+
 void distance_bands() {
     const float limits[]{25, 100, 625};
     check(shadow_distance_band({3, 4, 0}, {}, limits) == 0, "Exact shadow distance dropped the near model");
@@ -100,6 +113,22 @@ void terrain() {
           "Shadow probe left grid space before reaching the receiver");
 }
 
+void stream_receivers() {
+    // A horizontal ray never crosses flat ground. The last two budget
+    // units still buy a full four-unit step, away from the light.
+    position(stream_shadow_receiver(flat, {16, -1, 16}, {0, 0, -1}), {16, 0, 68});
+    position(stream_shadow_receiver(flat, {16, 1, 16}, {1, 0, 0}), {16, 0, 16});
+
+    auto slope = flat;
+    for (unsigned i = 0; i < slope.heights.size(); ++i)
+        slope.heights[i] = (float(i % slope.columns) + 1) * slope.spacing - 16;
+    // On y = x - 16, the first trial at x=16 penetrates by .0075
+    // or .0125 cells. Only the first is within the stream tolerance.
+    position(stream_shadow_receiver(slope, {20, .015f, 16}, {1, 0, 0}), {16, 0, 16});
+    // Trial 13 rolls back to the previous X but keeps the height at 16.
+    position(stream_shadow_receiver(slope, {20, .025f, 16}, {1, 0, 0}), {16.0625f, 0, 16});
+}
+
 void lamps() {
     const glm::vec3 origin(16, 1, 16);
     ShadowLight lamp{{16, -2, 16}, {0, -1, 0}, {.8f, .4f, 3}, 2, 4};
@@ -119,10 +148,12 @@ void lamps() {
 } // namespace
 
 int main() try {
+    marker_links();
     distance_bands();
     board_offsets();
     strips();
     terrain();
+    stream_receivers();
     lamps();
     return 0;
 } catch (const std::exception& error) {

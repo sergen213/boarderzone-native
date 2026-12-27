@@ -18,25 +18,27 @@ glm::vec3 unit(glm::vec3 v, float squared) {
     return {float(v.x * factor), float(v.y * factor), float(v.z * factor)};
 }
 
-// G 100cb7d0. Positive Y is down. The search runs in terrain cells, but
-// the two-unit stride and forty-unit budget are in world coordinates.
-glm::vec3 receiver(const HeightField& grid, glm::vec3 p, glm::vec3 light) {
+// G 100cb7d0. Positive Y is down. March away from the light in terrain
+// cells; the stride and budget are in world units, the tolerance in cells.
+glm::vec3 receiver(const HeightField& grid, glm::vec3 p, glm::vec3 toward_light,
+                   int stride, int budget, float tolerance) {
     const double surface = ride_surface_height(grid, p.x, p.z);
     if (surface < p.y) {
         p.y = float(surface);
         return p;
     }
 
-    const glm::vec3 ray = light - p;
     const float scale = 1.f / grid.spacing;
-    glm::vec3 step = unit(ray, glm::dot(ray, ray)) * (2.f * scale);
+    glm::vec3 step = toward_light * (float(stride) * scale);
     p *= scale;
     double height = 0;
-    for (int remaining = 40; remaining > 0; remaining -= 2) {
+    // G 100cb902 charges the original stride even after halving the
+    // displacement. A positive remainder still buys one complete trial.
+    for (int remaining = budget; remaining > 0; remaining -= stride) {
         p -= step;
         height = ride_surface_cell_height(grid, p.x, p.z);
         if (height < p.y) {
-            if (p.y - height < .02f) break;
+            if (p.y - height < tolerance) break;
             p += step;
             step *= .5f;
         }
@@ -68,6 +70,23 @@ std::uint32_t lighting(const HeightField& grid, const ShadowLight& light, glm::v
 }
 } // namespace
 
+std::vector<ShadowLink> resolve_shadow_links(std::span<const ShadowMarker> markers) {
+    std::vector<ShadowLink> links;
+    for (unsigned from = 0; from < markers.size(); ++from) {
+        const auto& source = markers[from];
+        if (source.attachment.empty()) continue;
+        // G 100a67b1..100a6848 skips the source and overwrites the link
+        // on every match. Search backwards to get the same final target.
+        for (unsigned to = unsigned(markers.size()); to > 0;) {
+            --to;
+            if (to == from || markers[to].name != source.attachment) continue;
+            links.push_back({from, to, source.radius, markers[to].radius});
+            break;
+        }
+    }
+    return links;
+}
+
 std::size_t shadow_distance_band(glm::vec3 eye, glm::vec3 rider, std::span<const float> squared_limits) {
     // G 10014ea0: only the squared distance is stored as a float.
     const auto d = glm::dvec3(eye) - glm::dvec3(rider);
@@ -85,12 +104,18 @@ std::array<glm::vec3, 4> board_shadow_offsets(const BoardFrame& board, glm::vec2
     return corners;
 }
 
+glm::vec3 stream_shadow_receiver(const HeightField& grid, glm::vec3 point, glm::vec3 toward_light) {
+    return receiver(grid, point, toward_light, 4, 50, .01f);
+}
+
 std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, glm::vec3 origin,
                            std::span<const glm::vec3> points, std::span<const ShadowLink> links,
                            const std::array<glm::vec3, 4>& board, std::span<ShadowCorner> output) {
     std::size_t count = 0;
     const auto emit = [&](glm::vec3 offset) {
-        auto p = receiver(grid, origin + offset, light.position);
+        const auto point = origin + offset;
+        const auto ray = light.position - point;
+        auto p = receiver(grid, point, unit(ray, glm::dot(ray, ray)), 2, 40, .02f);
         const auto color = lighting(grid, light, p);
         p.y -= .15f;
         output[count++] = {p, color};

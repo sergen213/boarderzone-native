@@ -76,6 +76,12 @@ struct Fixture {
         auto learned_jump = straight;
         learned_jump[2] = {2, 10, 0, .4f};
         save(7, learned_jump);
+        auto opening = straight;
+        opening[0] = {2, 10, -8, 1};
+        opening[2] = {2, 10, 0, 1};
+        save(8, opening);
+        opening[0].tag = 3;
+        save(9, opening);
     }
 };
 
@@ -280,6 +286,19 @@ void projection_and_limits(const Installation& game) {
 }
 
 void jump_and_trick(const Installation& game) {
+    Run opening(game, 8);
+    opening.frame.speed = 8;
+    check(!opening.tick().keys.jump, "Charged a jump already at the starting cursor");
+    opening.frame.position.z = -3;
+    check(!opening.tick().keys.jump && opening.tick().keys.jump,
+          "Passing a first-sample jump lost the next marker or charged it too early");
+    Run obstacle(game, 9);
+    obstacle.frame.speed = 8;
+    const RecoveryView distant{{10, 0, -100}};
+    obstacle.tick(distant);
+    check(!obstacle.tick(distant).simplify && obstacle.path.parameters[0] == 1,
+          "First-sample obstacle allowed simplified collisions or speed learning");
+
     // Crossing 0 -> 1 learns at 1 and 2. Point 2 is a jump whose
     // original parameter gives zero charge range, not the new 2 * speed.
     Run crossing(game, 7);

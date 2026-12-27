@@ -1,5 +1,6 @@
 #include "world.hpp"
 #include "world_config.hpp"
+#include "banner_sequence.hpp"
 #include "mesh_materials.hpp"
 #include "mesh_normals.hpp"
 #include "placement_mask.hpp"
@@ -64,6 +65,7 @@ struct Model {
     SceneryBounds first_box;
     vec3 offset{};
     std::size_t detail = 0;
+    std::size_t ordered_draws = 0;
     bool fit = false;
     std::optional<std::size_t> animation;
 };
@@ -86,15 +88,11 @@ struct Panel {
 std::optional<CourseLamp> point_light(const Settings& light) {
     // G 100475ca–10047abe initializes these fields before applying the class settings.
     if (!number(light, "light_on", 1) || folded(text(light, "light_type", "point")) != "point") return {};
-    const float intensity = number(light, "light_intensity", 30);
-    const float limit = number(light, "light_attenuation_limit", .04f);
-    if (intensity <= 0 || limit <= 0) return {};
-    // G 1000c291 truncates only when deriving the spatial search radius.
-    const float radius = std::sqrt(std::trunc(intensity) / limit);
-    if (radius == 0) return {};
+    const auto emission = lamp_emission(light);
+    if (!emission) return {};
     const auto offset = vector3(light, "light_offset", {-1.5f, -4.f, 0.f});
     const auto color = vector3(light, "light_color", {0.f, 1.f, 0.f});
-    return CourseLamp{{offset, color, radius}, intensity};
+    return CourseLamp{{offset, color, emission->range}, emission->intensity};
 }
 
 LampHalo lamp_halo(const Settings& light) {
@@ -173,8 +171,9 @@ class Scenery {
     FenceCatalog fence_meshes_;
     std::uint32_t placement_random_ = 1;
     std::map<int, Panel> panels_;
-    std::map<int, std::string> banner_textures_;
+    BannerTextures banner_textures_;
     std::size_t fence_vertices_ = 0;
+    std::size_t ordered_draws_ = 0;
     Batch fitted_;
     MeshLighting light_;
     std::vector<render::Vertex> vertices_;
@@ -188,7 +187,7 @@ class Scenery {
             if (name == "fence_mesh") {
                 fence_meshes_.add(entry.children);
             } else if (name == "animated_mesh_texture") {
-                banner_textures_[index_number(entry.children, "idx")] = text(entry.children, "filename");
+                banner_textures_.define(entry.children);
             } else {
                 auto& blocks = classes_[name];
                 // A weather definition supersedes the shared definition, but
@@ -197,12 +196,6 @@ class Scenery {
                 blocks.push_back(&entry.children);
             }
         }
-    }
-    static int index_number(const Settings& settings, std::string_view key) {
-        const float value = number(settings, key);
-        if (value < 0 || value > 65535 || std::trunc(value) != value)
-            throw std::runtime_error("Invalid scenery index: " + std::string(key));
-        return static_cast<int>(value);
     }
     Settings read(std::string_view path) const { return read_settings(source_.game.require(path)); }
 
@@ -222,13 +215,14 @@ class Scenery {
 
     std::vector<Batch> geometry(const surrender::Database& db, const surrender::Mesh& mesh,
                                 const Settings& materials, bool two_sided, std::span<const vec3> positions,
-                                bool baked, MeshCoefficients coefficients, bool* live_caster = nullptr) {
+                                bool baked, MeshCoefficients coefficients, bool* live_caster = nullptr,
+                                std::vector<BakedPatch>* patches = nullptr) {
         const auto& name = mesh.name;
         if (mesh.triangles.empty() || mesh.texture_coordinates.size() != mesh.triangles.size() ||
             mesh.material_ids.size() != mesh.triangles.size())
             throw std::runtime_error("Incomplete render mesh: " + name);
 
-        const MeshMaterials bindings(db, mesh, materials, 256);
+        const MeshMaterials bindings(db, mesh, materials, BakedPatch::material_limit);
         for (const auto& [id, slot] : bindings.material_by_id)
             if (!bindings.entries[slot])
                 scene_.warnings.insert(name + ": HX material " + std::to_string(id) +
@@ -244,9 +238,11 @@ class Scenery {
         std::vector<std::uint32_t> local;
         local.reserve(corners.indices.size());
         std::optional<std::uint32_t> first_slot;
+        std::size_t surviving_faces = 0;
         for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
             if (corners.indices[3 * i] == MeshCorners::discarded) continue;
             const auto slot = face_materials[i];
+            if (patches) face_materials[surviving_faces++] = slot;
             if (!first_slot) first_slot = slot;
             auto& batch = batches[slot];
             const auto& face = mesh.triangles[i];
@@ -284,6 +280,16 @@ class Scenery {
             const auto& surface = batches[*first_slot].surface;
             *live_caster = surface.base.blend != render::BlendMode::Sum && !surface.reflection.texture;
         }
+        if (patches && batches.size() > 1) {
+            std::array<PatchSurface, BakedPatch::material_limit + 1> surfaces;
+            for (std::size_t i = 0; i < batches.size(); ++i) {
+                const auto& batch = batches[i];
+                surfaces[i] = batch.vertices.empty() ? PatchSurface::absent :
+                              batch.surface.base.depthWrite ? PatchSurface::depth_write : PatchSurface::blended;
+            }
+            *patches = baked_patch_order(std::span(face_materials).first(surviving_faces),
+                                         std::span(surfaces).first(batches.size()));
+        }
         std::erase_if(batches, [](const Batch& batch) { return batch.vertices.empty(); });
         return batches;
     }
@@ -320,15 +326,19 @@ class Scenery {
                 append_positions(model.bounds_vertices, mesh, scale);
                 const auto vertices = std::span(model.bounds_vertices).subspan(start);
                 bool live_caster = false;
+                std::vector<BakedPatch> patches;
                 auto batches = geometry(db, mesh, materials, two_sided, vertices, policy.bake,
                                         mesh_coefficients(config, level),
-                                        source_.shadow_bake && level == first && !policy.bake ? &live_caster : nullptr);
+                                        source_.shadow_bake && level == first && !policy.bake ? &live_caster : nullptr,
+                                        policy.bake ? &patches : nullptr);
                 if (batches.empty()) throw std::runtime_error("No drawable materials for " + name);
                 SceneryBounds bounds;
                 for (const auto vertex : vertices) bounds.include(vertex);
                 if (level == first) model.first_box = bounds;
                 for (auto& batch : batches) model.parts.push_back({std::move(batch), {}});
-                detail.levels.push_back({model.parts.size(), pixels, scenery_radius(vertices, bounds.center())});
+                model.ordered_draws = std::max(model.ordered_draws, patches.size());
+                detail.levels.push_back({model.parts.size(), pixels, scenery_radius(vertices, bounds.center()),
+                                         0, std::move(patches)});
                 if (live_caster) {
                     model.caster = &mesh;
                     model.live_vertices.swap(model.bounds_vertices);
@@ -392,20 +402,28 @@ class Scenery {
             const auto center = moving ? vec3(model[3]) : vec3(model * vec4(part.center, 1));
             const auto path = moving ? MeshLighting::Path::Moving : MeshLighting::Path::Static;
             scene_.light_model(light_, path, batch.coefficients, center, part.radius);
-            const bool world_position = light_.positional() || melt > 0;
-            for (auto& v : batch.vertices) {
-                const vec3 p = world_position ? vec3(model * vec4(v.position, 1)) : vec3(0);
-                auto rgb = light_.sample(p, orientation * v.normal);
-                if (melt > 0) {
-                    // G 10048ce7: blend the light (not the texture) back
-                    // into the spline at the terrain contact.
-                    const float height = float(ride_surface_height(source_.grid, p.x, p.z));
-                    rgb = blend_mesh_ground(rgb, p, height, melt, [&](vec3 contact) {
+            const bool contact_light = moving ? melt != 0 : melt > 0;
+            const bool world_position = light_.positional() || contact_light;
+            const auto shade = [&](vec3 p, vec3 normal) {
+                const auto rgb = light_.sample(p, normal);
+                if (!contact_light) return vertex_color(rgb);
+                const float height = float(ride_surface_height(source_.grid, p.x, p.z));
+                if (moving) {
+                    // G 1000db50 calls 100485a0 without a terrain shadow lookup.
+                    return fitted_live_color(rgb, p, height, [&](vec3 contact) {
                         return ground_light(contact, ride_surface_normal(source_.grid, contact.x, contact.z),
-                                            scene_, scene_.lighting.ambient, source_.ground_shadows);
+                                            scene_, scene_.lighting.ambient, 1.f);
                     });
                 }
-                const auto color = vertex_color(rgb);
+                // G 10048ce7: baked polygons blend before packing the light.
+                return vertex_color(blend_mesh_ground(rgb, p, height, melt, [&](vec3 contact) {
+                    return ground_light(contact, ride_surface_normal(source_.grid, contact.x, contact.z),
+                                        scene_, scene_.lighting.ambient, source_.ground_shadows);
+                }));
+            };
+            for (auto& v : batch.vertices) {
+                const vec3 p = world_position ? vec3(model * vec4(v.position, 1)) : vec3(0);
+                const auto color = shade(p, orientation * v.normal);
                 reuse &= v.color == color;
                 v.color = color;
             }
@@ -532,11 +550,10 @@ class Scenery {
         model[3] = vec4(p, 1);
         auto& motion = scene_.motion;
         if (object.banner) {
-            const int id = index_number(placement, "animated_mesh_texture_id");
-            const auto texture = banner_textures_.find(id);
-            if (texture == banner_textures_.end()) throw std::runtime_error("No banner texture " + std::to_string(id));
-            // G 10009bf8 binds Envi2 even when the morph list names Envi.
-            const auto base = source_.textures.texture(texture->second);
+            const auto name = banner_textures_.lookup(placement);
+            // A vacant slot uses the renderer default, not slot zero. The
+            // independent Envi2 pass at G 10009bf8 still draws.
+            const auto base = name.empty() ? render::TextureHandle{} : source_.textures.texture(name);
             const auto reflection = source_.textures.texture("testdata/envi2.tga");
             auto& clip = motion.banner_clips[*object.banner];
             auto part = clip.place(source_.renderer, scene_, model, base, reflection);
@@ -550,6 +567,10 @@ class Scenery {
         const auto height = number(placement, "melt_height", 0);
         for (auto& mesh : object.models) {
             const auto& detail = scene_.details[mesh.detail];
+            // A rigid placement can reuse an upload but still multiply its draw queue.
+            if (mesh.ordered_draws > 262144 - ordered_draws_)
+                throw std::runtime_error("Course exceeds scenery patch limit");
+            ordered_draws_ += mesh.ordered_draws;
             const bool fit = mesh.fit && height != 0;
             const auto first = scene_.objects.size();
             const ModelPlacement transform(source_.grid, orientation, p, mesh.offset, scale, fit ? height : 0);

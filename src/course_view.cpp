@@ -147,6 +147,8 @@ void nearby_lights(std::span<const CourseLamp> lamps, render::SceneParams& param
     std::array<float, 8> distances;
     distances.fill(std::numeric_limits<float>::infinity());
     for (const auto& lamp : lamps) {
+        // The auxiliary shader divides by radius and has no signed gain.
+        if (lamp.light.range == 0 || lamp.intensity <= 0) continue;
         const auto delta = lamp.light.position - params.cameraPosition;
         const auto distance = glm::dot(delta, delta);
         if (!(distance < distances.back())) continue;
@@ -584,6 +586,7 @@ struct CoursePresentation {
             }
             bool billboard = false;
             auto parts = std::span(scene.objects).subspan(instance.first, instance.count);
+            std::span<const BakedPatch> patches;
             std::size_t level = 0;
             if (instance.detail) {
                 const auto& detail = scene.details[*instance.detail];
@@ -595,21 +598,36 @@ struct CoursePresentation {
                 }
                 const auto start = level ? detail.levels[level - 1].end : 0;
                 parts = parts.subspan(start, detail.levels[level].end - start);
+                patches = detail.levels[level].patches;
             }
             const auto before = visible_objects;
-            for (const auto& part : parts) {
+            // Keep disjoint runs of one baked object together in the backend's
+            // stable blended sort. The material sphere bounds all of its runs.
+            const float patch_depth = patches.empty() ? 0 : glm::dot(instance.center - pose.eye, pose.forward);
+            const auto submit = [&](const ScenePart& part, const BakedPatch* patch) {
                 const auto center = billboard ? glm::vec3(part.draw.model[3]) + facing * part.center : part.center;
                 // Replacing one camera row can stretch a unit vector by at most sqrt(2).
-                if (!frustum.visible(center, billboard ? part.radius * 1.414214f : part.radius)) continue;
+                if (!frustum.visible(center, billboard ? part.radius * 1.414214f : part.radius)) return;
                 auto draw = part.draw;
                 if (billboard) {
                     for (int i = 0; i < 3; ++i) draw.model[i] = glm::vec4(facing[i] * instance.scale, 0);
                 }
-                draw.sortDepth = glm::dot(center - pose.eye, pose.forward);
+                if (patch) {
+                    draw.firstIndex += patch->first_index;
+                    draw.indexCount = patch->index_count;
+                    draw.sortDepth = patch_depth;
+                } else {
+                    draw.sortDepth = glm::dot(center - pose.eye, pose.forward);
+                }
                 renderer.draw(draw);
                 scene.occlusion.submit(draw, center, billboard ? part.radius * 1.414214f : part.radius);
                 if (part.reflection.texture) part.reflection.submit(renderer, draw);
-                ++visible_objects;
+                if (!patch || !patch->first_index) ++visible_objects;
+            };
+            if (patches.empty()) {
+                for (const auto& part : parts) submit(part, nullptr);
+            } else {
+                for (const auto& patch : patches) submit(parts[patch.part], &patch);
             }
             if (visible_objects != before && instance.detail) {
                 ++visible_lods[level];
@@ -885,6 +903,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     report["speed"] = viewer.speed;
     report["powder_particles"] = board_stats.particles;
     report["stream_triangles"] = board_stats.stream_triangles;
+    report["stream_shadow_triangles"] = board_stats.stream_shadow_triangles;
     report["smooth_camera"] = options.quality.smooth_camera && !first_person();
     report["chase_camera"] = std::holds_alternative<RecordedChaseCamera>(cameras[viewer.camera]) && !viewer.free && !first_person();
     report["first_person"] = first_person();
@@ -1106,6 +1125,7 @@ struct RiderEffects {
         output["visible_trace_segments"] = segments;
         output["powder_particles"] = stats.particles;
         output["stream_triangles"] = stats.stream_triangles;
+        output["stream_shadow_triangles"] = stats.stream_shadow_triangles;
     }
 };
 

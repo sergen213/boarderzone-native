@@ -7,14 +7,29 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace boarder {
 namespace {
 bool matches(std::string_view a, std::string_view b) {
     const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : int(c); };
     return std::ranges::equal(a, b, {}, lower, lower);
+}
+
+// G 10015200 reads signed integers. HTL 10001950 dispatches every exact
+// match in file order, so a later assignment replaces the earlier value.
+int banner_index(const Setting& field) {
+    std::string_view value = field.value;
+    if (value.starts_with('+') && !value.starts_with("+-")) value.remove_prefix(1);
+    const auto* end = value.data() + value.size();
+    int id;
+    const auto result = std::from_chars(value.data(), end, id);
+    if (result.ec != std::errc{} || result.ptr != end)
+        throw std::runtime_error("Invalid banner index: " + field.name);
+    return id;
 }
 
 const Settings& sequence(const Settings& morph, std::string_view name) {
@@ -97,20 +112,49 @@ glm::vec3 banner_normal(glm::vec3 sum) {
 }
 } // namespace
 
+void BannerTextures::define(const Settings& fields) {
+    // G US 100e3ab0 / EU 100e3a10 defaults to an empty name and slot zero.
+    int id = 0;
+    std::string name;
+    for (const auto& field : fields) {
+        if (field.name == "idx") id = banner_index(field);
+        else if (field.name == "filename") name = text(field);
+    }
+    // 10009550 constructs 100 strings. Reject invalid definitions rather
+    // than indexing outside that array as the original writer could.
+    if (id < 0 || std::size_t(id) >= names_.size())
+        throw std::runtime_error("Banner texture index out of range: " + std::to_string(id));
+    auto& slot = names_[id];
+    if (!slot.empty())
+        throw std::runtime_error("Banner texture " + std::to_string(id) + " already reserved for " + slot);
+    slot = std::move(name);
+}
+
+std::string_view BannerTextures::lookup(const Settings& placement) const {
+    // G 10023190 seeds the placement ID. 100095a0 passes it by reference
+    // to 1000a480, not the editor's slot-zero name fallback at 1000a970.
+    int id = 0;
+    for (const auto& field : placement)
+        if (field.name == "animated_mesh_texture_id") id = banner_index(field);
+    if (id < 0 || std::size_t(id) >= names_.size()) return {};
+    return names_[id];
+}
+
 struct BannerSequence::Morph {
     std::string object;
     const Settings& topology;
     const Settings& animation;
     float scale;
 
+    // G US 100d4ca0 / EU 100d4c00 seed both scale and speed before loading the class.
     Morph(const Settings& spec, const Settings& data)
         : object(text(spec, "object_name")),
           topology(block(block(block(data, "settings"), object), "mesh")),
-          animation(sequence(data, text(spec, "sequence_name"))), scale(number(spec, "scale")) {}
+          animation(sequence(data, text(spec, "sequence_name"))), scale(number(spec, "scale", .01f)) {}
 };
 
 BannerSequence::BannerSequence(const Installation& game, const Settings& spec)
-    : speed_(number(spec, "speed")) {
+    : speed_(number(spec, "speed", .01f)) {
     const auto data = read_settings(game.require(text(spec, "morph_data_file")));
     const Morph morph(spec, data);
     const auto& base = game.require(text(morph.topology, "hx_name"));
@@ -122,7 +166,7 @@ BannerSequence::BannerSequence(const Installation& game, const Settings& spec)
 
 BannerSequence::BannerSequence(const Settings& spec, const Settings& morph,
                                const surrender::Database& defaults, const surrender::Database& frames)
-    : speed_(number(spec, "speed")) {
+    : speed_(number(spec, "speed", .01f)) {
     build(Morph(spec, morph), defaults, frames);
 }
 

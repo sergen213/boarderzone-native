@@ -1377,10 +1377,9 @@ private:
                     preview = route_preview(local_replay(file), spacing, true);
                 } else {
                     const auto& path = installation_->require(file.toStdString());
-                    Trajectory data;
-                    if (replay_file(file)) data = read_trajectory_data(path);
-                    else data.points = read_trajectory(path);
-                    preview = route_preview(data, spacing, replay_file(file));
+                    const bool replay = replay_file(file);
+                    const auto data = replay ? read_trajectory_data(path) : read_ai_path(path, false);
+                    preview = route_preview(data, spacing, replay);
                 }
             } catch (const std::exception& exception) {
                 error = QString::fromUtf8(exception.what());

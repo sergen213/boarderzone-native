@@ -6,10 +6,17 @@
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace boarder {
 struct HeightField;
 struct BoardFrame;
+
+struct ShadowMarker {
+    std::string name, attachment;
+    float radius;
+};
 
 struct ShadowLink {
     unsigned from, to;
@@ -26,12 +33,18 @@ struct ShadowCorner {
     std::uint32_t color;
 };
 
+std::vector<ShadowLink> resolve_shadow_links(std::span<const ShadowMarker> markers);
+
 // Index among observer distance bands, before clamping to available assets.
 std::size_t shadow_distance_band(glm::vec3 eye, glm::vec3 rider, std::span<const float> squared_limits);
 
 // The board is relative to the rider at the sampled tick, not the
 // interpolated render origin. Corners run in perimeter order.
 std::array<glm::vec3, 4> board_shadow_offsets(const BoardFrame& board, glm::vec2 half_extent, glm::vec3 rider);
+
+// The stream supplies a unit direction, not a light position. Return the
+// world-space terrain receiver without the rider mesh's vertical offset.
+glm::vec3 stream_shadow_receiver(const HeightField& grid, glm::vec3 point, glm::vec3 toward_light);
 
 // Points and board are world-axis offsets from origin. Reserve four corners
 // per link plus four for the board. Returns the number of world-space corners.

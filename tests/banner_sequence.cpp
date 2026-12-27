@@ -29,6 +29,28 @@ surrender::Mesh frame(std::string name, float translation) {
     return m;
 }
 
+void banner_textures() {
+    BannerTextures textures;
+    const auto define = [&](std::string_view fields) { textures.define(parse_settings("definition", fields)); };
+    const auto select = [&](std::string_view fields) { return textures.lookup(parse_settings("placement", fields)); };
+
+    define(R"(filename="zero";)");
+    define("idx=99;");
+    define(R"(idx=4; idx=+99; filename="old"; filename="last";)");
+    expect(select("") == "zero", "Missing banner number did not select the default slot");
+    expect(select("animated_mesh_texture_id=4;").empty(), "An unreserved slot fell back to zero");
+    expect(select("animated_mesh_texture_id=1; animated_mesh_texture_id=99; Animated_Mesh_Texture_Id=0;") == "last",
+           "The last exact banner assignment must select slot 99");
+    expect(select("animated_mesh_texture_id=-1;").empty() && select("animated_mesh_texture_id=100;").empty(),
+           "Out-of-range placements must leave the base texture unbound");
+
+    rejects([&] { define(R"(idx=99; filename="other";)"); });
+    expect(select("animated_mesh_texture_id=99;") == "last", "A duplicate overwrote the reserved texture");
+    rejects([&] { define("idx=-1;"); });
+    rejects([&] { define("idx=100;"); });
+    rejects([&] { select("animated_mesh_texture_id=1.5;"); });
+}
+
 void banners() {
     const auto spec = parse_settings("spec", R"(
         object_name = "cloth"; sequence_name = "wave"; scale = 0.5; speed = 0.125;
@@ -59,6 +81,10 @@ void banners() {
            banner.uv.size() == 5 && banner.uv[4] == glm::vec2(1, -.5f), "Default mesh UV seam");
 
     std::vector<glm::vec3> p(5), n(5);
+    const auto minimal = parse_settings("spec", R"(object_name = "cloth"; sequence_name = "wave";)");
+    const BannerSequence implicit(minimal, morph, defaults, frames);
+    implicit.sample(implicit.advance(0, 25), p, n);
+    expect(p[0].x == .04f && p[2].z == .02f, "Omitted banner speed or scale changed the second key");
     for (const auto& [tick, x] : {std::pair{0, 0}, {1, 1}, {2, 2}, {21, 6}, {16, 10}}) {
         banner.sample(banner.phase_at(tick), p, n);
         expect(p[0].x == x && p[1].x == x + 1 && p[4] == p[1], "Frame selection and HX transform");
@@ -136,7 +162,10 @@ void banners() {
 } // namespace
 
 int main() {
-    try { banners(); }
+    try {
+        banner_textures();
+        banners();
+    }
     catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

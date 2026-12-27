@@ -60,6 +60,26 @@ void terrain_contact() {
     if (samples != 1) throw std::runtime_error("rounded height admitted a sample outside the melt band");
 }
 
+void fitted_live_contact() {
+    const auto contact = [](vec3 p) {
+        if (p != vec3(2, 1, 3)) throw std::runtime_error("live lamp sampled off the terrain surface");
+        return vec3(2, .5f, -1);
+    };
+    if (fitted_live_color(black, {2, 3, 3}, 1, contact) != 0xff0080ffu)
+        throw std::runtime_error("submerged live vertex did not take the saturated ground light");
+
+    const vec3 mesh(.4999f, .375f, 1);
+    if (fitted_live_color(mesh, {2, .25f, 3}, 1, [](vec3) { return black; }) != 0xffbf475fu)
+        throw std::runtime_error("live blend did not use packed mesh bytes and nearest rounding");
+
+    int samples = 0;
+    const auto ground = [&](vec3 p) { ++samples; return contact(p); };
+    if (fitted_live_color(mesh, {2, 0, 3}, 1, ground) != vertex_color(mesh) || samples != 1)
+        throw std::runtime_error("one-unit live contact lost its mesh color or skipped the sample");
+    if (fitted_live_color(mesh, {2, -0x1p-23f, 3}, 1, ground) != vertex_color(mesh) || samples != 1)
+        throw std::runtime_error("live contact sampled beyond the one-unit band");
+}
+
 void lamp_precision() {
     MeshLighting light;
     light.reset(Path::Moving, {}, black, up, black, {}, 0);
@@ -84,6 +104,25 @@ void lamp_precision() {
     const vec3 normal(std::sqrt(1 - incidence * incidence), -incidence, 0);
     if (vertex_color(light.sample({}, normal)) != 0xff808080u)
         throw std::runtime_error("lamp contribution rounded before adding ambient");
+}
+
+void signed_lamps() {
+    const auto negative = lamp_emission(parse_settings("light", "light_intensity=-2.75; light_attenuation_limit=.5;"));
+    if (!negative || negative->range != 2) throw std::runtime_error("negative intensity changed the lamp radius");
+    MeshLighting light;
+    light.reset(Path::Moving, {}, white, up, black, {}, 0);
+    light.add_lamp(up * 2.f, white, negative->range, negative->intensity);
+    expect(light.sample({}, up), vec3(.3125f), "signed lamp contribution was truncated or clamped before addition");
+
+    const auto dim = lamp_emission(parse_settings("light", "light_intensity=0.5;"));
+    const auto dark = lamp_emission(parse_settings("light", "light_intensity=0;"));
+    if (!dim || !dark || dim->range != 0 || dark->range != 0 || dark->intensity != 0)
+        throw std::runtime_error("zero-range lamp lost its attachment");
+    light.reset(Path::Moving, {}, black, up, black, {}, 1);
+    light.add_lamp(up, white, dim->range, dim->intensity);
+    expect(light.sample({}, up), vec3(.5f), "fractional intensity lost at zero-range sphere contact");
+    if (lamp_emission(parse_settings("light", "light_attenuation_limit=0;")))
+        throw std::runtime_error("zero attenuation cutoff admitted an unbounded lamp");
 }
 
 void lamps() {
@@ -112,6 +151,6 @@ void lamps() {
 } // namespace
 
 int main() {
-    try { levels(); lamps(); lamp_precision(); terrain_contact(); }
+    try { levels(); lamps(); lamp_precision(); terrain_contact(); fitted_live_contact(); signed_lamps(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

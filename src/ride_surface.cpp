@@ -140,7 +140,7 @@ RideSurface::RideSurface(const Installation& game, std::string_view config, cons
     : grid_(read_terrain(game, config)), map_(binary_map(game, settings)),
       inverse_width_(1.f / (grid_.columns * grid_.spacing)),
       inverse_depth_(1.f / (grid_.rows * grid_.spacing)) {
-    const auto scale = vector3(settings, "material_map_scale");
+    const auto scale = ground_material_scale(settings);
     if (map_.columns() != grid_.columns * scale.x || map_.rows() != grid_.rows * scale.y)
         throw std::runtime_error("Ground material map dimensions do not match terrain: " + std::string(config));
     for (const auto& entry : read_settings(game.require(text(settings, "materials_file")))) {

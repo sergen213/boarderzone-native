@@ -41,18 +41,15 @@ std::string_view trim(std::string_view text) {
 
 struct Range {
     float black, scale;
+
+    // Both image passes store the scaled difference once, before sampling.
+    Range(float low, float high) : black(low), scale(float((double(high) - low) * (1.f / 255.f))) {}
 };
 
 class TerrainConfig {
     const fs::path& path_;
     std::string text_;
     std::map<std::string_view, std::string_view> values_;
-
-    std::string_view value(std::string_view key) const {
-        const auto entry = values_.find(key);
-        if (entry == values_.end()) invalid(path_, "missing " + std::string(key));
-        return entry->second;
-    }
 
     float number(std::string_view text, std::string_view key) const {
         if (text.empty()) invalid(path_, "missing number in " + std::string(key));
@@ -91,16 +88,23 @@ public:
     }
 
     std::string_view filename(std::string_view key) const {
-        const auto text = value(key);
+        const auto entry = values_.find(key);
+        if (entry == values_.end()) invalid(path_, "missing " + std::string(key));
+        const auto text = entry->second;
         if (text.size() < 2 || text.front() != '"' || text.back() != '"')
             invalid(path_, "expected quoted filename for " + std::string(key));
         return text.substr(1, text.size() - 2);
     }
 
-    float scalar(std::string_view key) const { return number(value(key), key); }
+    float scalar(std::string_view key, float fallback) const {
+        const auto entry = values_.find(key);
+        return entry == values_.end() ? fallback : number(entry->second, key);
+    }
 
-    Range range(std::string_view key) const {
-        auto text = value(key);
+    Range range(std::string_view key, float default_white) const {
+        const auto entry = values_.find(key);
+        if (entry == values_.end()) return {0, default_white};
+        auto text = entry->second;
         if (text.front() != '{' || text.back() != '}') invalid(path_, "expected a range for " + std::string(key));
         text = text.substr(1, text.size() - 2);
         const auto first = text.find(',');
@@ -109,8 +113,7 @@ public:
         const float black = number(trim(text.substr(0, first)), key);
         const float white = number(trim(text.substr(first + 1, last - first - 1)), key);
         number(trim(text.substr(last + 1)), key);
-        // Both image passes store the scaled difference once, before sampling.
-        return {black, float((double(white) - black) * (1.f / 255.f))};
+        return {black, white};
     }
 };
 
@@ -220,8 +223,9 @@ struct ProfileAxis {
 };
 
 void read_images(HeightField& field, const Installation& installation, const TerrainConfig& config) {
-    const auto profile_range = config.range("profile_map_range");
-    const auto detail_range = config.range("height_map_range");
+    // G 100bbdd0 registers independent profile and detail ranges.
+    const auto profile_range = config.range("profile_map_range", -500);
+    const auto detail_range = config.range("height_map_range", -50);
     const auto profile = read_image(installation.require(config.filename("profile_map_file")));
     const auto& detail_path = installation.require(config.filename("height_map_file"));
     const auto detail = read_image(detail_path);
@@ -273,13 +277,13 @@ void apply_delta(HeightField& field, const fs::path& path) {
 
 HeightField read_terrain_base(const Installation& installation, const TerrainConfig& config, const fs::path& path) {
     HeightField field{};
-    field.spacing = config.scalar("height_map_pixel_size");
+    field.spacing = config.scalar("height_map_pixel_size", 4);
     if (field.spacing <= 0) invalid(path, "height_map_pixel_size must be positive");
     const auto binary = config.filename("binary_map_file");
     if (binary.empty()) {
         read_images(field, installation, config);
     } else {
-        const auto scale = config.scalar("binary_map_scale");
+        const auto scale = config.scalar("binary_map_scale", 1);
         BinaryMap base(installation.require(binary));
         field.columns = base.columns;
         field.rows = base.rows;

@@ -6,6 +6,8 @@
 
 The loader reads `key = value;` assignments, quoted filenames, three-component ranges and `//` comments between assignments. All paths resolve from the installation root, with case and slash normalization. A shared file is not necessarily in the selected track's own directory.
 
+If you omit numeric settings, `height_map_pixel_size` defaults to `4`, `binary_map_scale` to `1`, `profile_map_range` to `{0,-500,0}` and `height_map_range` to `{0,-50,0}`. Material maps default to two samples per control on both axes (`material_map_scale = {2,2,0}`). A supplied range or scale vector still needs all three numbers.
+
 - The inspected Boarder Zone Alpine configurations all name the Easy binary map and Easy delta. Village difficulties have separate binary maps. Practice also uses a binary map.
 - Forest difficulties share the Easy profile and detail images but specify their own deltas. Easy has a different profile range from Medium and Hard. Special also uses the image pair. The detail images are 256 × 608; the profiles are 32 × 76 (Forest) and 15 × 60 (Special).
 

@@ -31,10 +31,8 @@ void check_coordinates(float x, float z) {
         throw std::runtime_error("AI route position outside Studio's coordinate range");
 }
 
-void check_tag(std::size_t sample, unsigned tag) {
+void check_tag(unsigned tag) {
     if (tag < 1 || tag > 3) throw std::runtime_error("Unknown AI route tag");
-    // The first word also distinguishes AI routes from other DAT formats.
-    if (sample == 0 && tag != 1) throw std::runtime_error("The first AI route tag must be 1");
 }
 } // namespace
 
@@ -78,8 +76,7 @@ RouteEdit::RouteEdit(const CourseProject& course, const Installation& game, std:
     : course_(course), key_(resource_key(key)) {
     if (!route_key(key_, route_directory(course))) throw std::runtime_error("Not an AI route for this course: " + key_);
     const auto& source = game.require(key_);
-    path_ = read_trajectory_data(source);
-    if (path_.tags.empty()) throw std::runtime_error("Cannot edit a replay as an AI route: " + key_);
+    path_ = read_ai_path(source);
 
     // Check all four words so a concurrent replacement cannot become the edit baseline.
     std::ifstream file(source, std::ios::binary);
@@ -135,7 +132,7 @@ void RouteEdit::move(std::size_t sample, float x, float z) {
 }
 
 void RouteEdit::set_control(std::size_t sample, unsigned tag, float parameter) {
-    check_tag(sample, tag);
+    check_tag(tag);
     if (!std::isfinite(parameter)) throw std::runtime_error("AI control parameter must be finite");
     const auto before = record(sample);
     auto after = before;
@@ -193,7 +190,7 @@ void RouteEdit::restore_recovery(std::string_view data) {
         const auto& [sample, nonfinite, value] = entry;
         check_recovery(sample < path_.points.size() && (!i || sample > previous));
         previous = sample;
-        check_tag(sample, value.tag);
+        check_tag(value.tag);
         check_coordinates(value.x, value.z);
         check_recovery(differs(sample, value));
         const auto before = record(sample);

@@ -232,7 +232,7 @@ CourseProperty property(std::string_view key) {
          "height_random_multiplier", "width_random_multiplier", "depth_random_multiplier",
         "transparent", "safety_spline", "ambient_intensity", "sun_intensity", "attenuation_limit",
         "fog_start", "fog_end", "shadow_intensity", "shadow_height", "flake_scale", "speed",
-        "num_of_snowflakes", "camera_range_start", "camera_range_end", "timeout", "time", "zoom_percent"};
+        "num_of_snowflakes", "camera_type", "camera_range_start", "camera_range_end", "timeout", "time", "zoom_percent"};
     if (std::ranges::contains(vectors, key)) return triple;
     if (std::ranges::contains(numbers, key)) return scalar;
     return read_only;
@@ -259,14 +259,16 @@ void check_field(const Settings& fields, const Setting& field) {
         break;
     }
     case scalar: {
-         const auto value = number(fields, key);
-         // Fence variation is a signed additive range, not a panel dimension.
-         if (key.ends_with("_random_multiplier")) {
-             require(std::abs(value) <= 100);
-             break;
-         }
-         require(value >= 0 && value <= 100000);
-        if (key == "uniform_scale" || key == "width" || key == "height" || key == "depth" || key == "flake_scale")
+        const auto value = number(fields, key);
+        // The camera selector is stored and adjusted as a float, not an enum.
+        if (key == "camera_type") break;
+        // Fence variation and snowflake corner offsets are signed, not dimensions.
+        if (key.ends_with("_random_multiplier") || key == "flake_scale") {
+            require(std::abs(value) <= 100);
+            break;
+        }
+        require(value >= 0 && value <= 100000);
+        if (key == "uniform_scale" || key == "width" || key == "height" || key == "depth")
             require(value >= 0.01f && value <= 100);
         if (key == "transparent" || key == "safety_spline") require(value == 0 || value == 1);
         if (key == "num_of_snowflakes") require(value <= 16384 && std::floor(value) == value);

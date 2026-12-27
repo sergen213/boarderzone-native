@@ -1,3 +1,4 @@
+#include "snow.hpp"
 #include "light_occlusion.hpp"
 
 #include <array>
@@ -9,9 +10,23 @@ namespace render = hr::render;
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+void snow_stream_shadow() {
+    // Include snow.hpp as the renderer does: world.hpp brings in Qt before snow_stream.hpp.
+    std::array<boarder::StreamPoint, 7> points{};
+    points.front().position = {1, 0, 0};
+    std::array<float, 4> vertices{};
+    boarder::emit_stream_shadow(points, {.5f, 1.f}, {7, 0, 0}, .5f, .15f,
+                                [](double, double) { return 0.; },
+                                [&](unsigned row, glm::vec3 position, float) {
+                                    vertices.at(row) = position.x;
+                                });
+    check(vertices == std::array{1.f, 3.f, 5.f, 7.f}, "Snow stream shadow lost projected vertices");
+}
 } // namespace
 
 int main() try {
+    snow_stream_shadow();
     boarder::LightOcclusion depth;
     depth.enabled = true;
     const glm::vec3 eye{12, 4, 10}, forward{0, 0, -1}, marker = eye + forward * 8.f;

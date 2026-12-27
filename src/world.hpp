@@ -31,7 +31,7 @@ struct ReflectionPass {
 };
 
 struct BoardEffectStats {
-    unsigned particles = 0, stream_triangles = 0, trail_segments = 0;
+    unsigned particles = 0, stream_triangles = 0, stream_shadow_triangles = 0, trail_segments = 0;
 };
 
 struct ScenePart {
@@ -202,6 +202,8 @@ struct CourseSource {
 
 glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,
                        const glm::vec3& ambient, const GroundShadows& shadows);
+glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,
+                       const glm::vec3& ambient, float sun_visibility);
 void build_ground(CourseSource& source, CourseScene& scene, bool occlusion);
 void build_scenery(const CourseSource& source, CourseScene& scene);
 void build_sky(const CourseSource& source, CourseScene& scene);

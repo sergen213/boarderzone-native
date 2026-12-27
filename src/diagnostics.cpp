@@ -408,8 +408,12 @@ json self_test(const fs::path& root, SelfTestOptions options) {
                     // The summary reader validates every canonical numbered sibling.
                     if (!replay && !ai_path_digits(leaf).empty() &&
                         game.files().contains(key.substr(0, key.size() - leaf.size()) + "summary.lst")) continue;
-                    const auto trajectory = inspect_trajectory(file);
-                    if (replay != (trajectory.at("format") == "Replay 5")) throw std::runtime_error("Wrong trajectory type");
+                    if (replay) {
+                        if (inspect_trajectory(file).at("format") != "Replay 5")
+                            throw std::runtime_error("Wrong trajectory type");
+                    } else {
+                        read_ai_path(file, false);
+                    }
                     ++counts[replay ? "replays" : "ai_paths"];
                 } else if (key.ends_with(".adp")) {
                     inspect_music(file);

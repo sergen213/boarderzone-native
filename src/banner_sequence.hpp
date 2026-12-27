@@ -2,14 +2,27 @@
 
 #include "world_config.hpp"
 
+#include <array>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace surrender { struct Database; }
 
 namespace boarder {
 class Installation;
+
+class BannerTextures {
+public:
+    void define(const Settings& fields);
+    // An empty name selects the renderer default, not texture number zero.
+    std::string_view lookup(const Settings& placement) const;
+
+private:
+    std::array<std::string, 100> names_;
+};
 
 // Shared geometry and timing. Each placement owns its phase and GPU mesh.
 class BannerSequence {

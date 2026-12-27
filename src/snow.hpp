@@ -43,7 +43,8 @@ public:
     BoardEffectStats draw(render::IRenderer& renderer);
 private:
     unsigned draw_dust(render::IRenderer& renderer);
-    unsigned draw_stream(render::IRenderer& renderer, const SnowStream& stream);
+    void draw_stream(render::IRenderer& renderer, const SnowStream& stream, BoardEffectStats& stats);
+    void load_stream_shadow(const CourseSource& source, const StreamConfig& config);
     unsigned draw_tracks(render::IRenderer& renderer);
     struct Sample {
         DustTrail::Probe powder;
@@ -68,8 +69,18 @@ private:
     float crosswind_ = 0;
     std::vector<render::Vertex> vertices_;
     std::vector<std::uint32_t> indices_;
-    render::DrawItem powder_, ribbon_;
-    std::vector<render::Vertex> ribbon_vertices_;
-    std::vector<std::uint32_t> ribbon_indices_;
+    render::DrawItem powder_;
+
+    struct StripMesh {
+        render::DrawItem item;
+        std::vector<render::Vertex> vertices;
+        std::vector<std::uint32_t> indices;
+        unsigned rows = 0, used = 0, count = 0;
+        void create(render::IRenderer& renderer, unsigned columns, unsigned cells, const char* label);
+        void append(bool first, unsigned row, glm::vec3 position, glm::vec2 uv, std::uint32_t color);
+        unsigned submit(render::IRenderer& renderer);
+    };
+    StripMesh ribbon_, stream_shadow_;
+    float shadow_blend_ = 0, shadow_lift_ = 0, sun_intensity_ = 0;
 };
 } // namespace boarder

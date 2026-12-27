@@ -131,6 +131,35 @@ void binary_cases(const fs::path& root) {
         throw std::runtime_error("Empty displacement filename must skip subtraction but retain spacing");
 }
 
+void map_defaults(const fs::path& root) {
+    const auto config = root / "Defaults.txt";
+    constexpr auto binary_config = R"(binary_map_file = "grid.bin"; height_map_delta_file = "";)";
+    std::ofstream(config) << binary_config;
+    binary(root / "grid.bin", 2, 1, {3, -2});
+    tga(root / "coarse.tga", 2, {0, 255, 128, 0});
+    tga(root / "fine.tga", 2, {255, 0, 64, 32});
+    const boarder::Installation game(root);
+    const auto grid = boarder::read_terrain(game, "defaults.txt");
+    if (grid.spacing != 4 || grid.heights != std::vector<float>{12, -8})
+        throw std::runtime_error("Omitted spacing and binary scale changed control heights");
+    std::ofstream(config) << binary_config << "height_map_pixel_size = 0;";
+    expect_rejected(game, "defaults.txt", "must be positive");
+    std::ofstream(config) << binary_config << "binary_map_scale = nan;";
+    expect_rejected(game, "defaults.txt", "invalid number in binary_map_scale");
+
+    constexpr auto images = R"(binary_map_file = ""; profile_map_file = "coarse.tga";
+                               height_map_file = "fine.tga"; height_map_delta_file = "";)";
+    std::ofstream(config) << images;
+    const auto implicit = boarder::read_terrain(game, "defaults.txt");
+    std::ofstream(config) << images << "profile_map_range = {0,-500,0}; height_map_range = {0,-50,0};";
+    if (implicit.heights != boarder::read_terrain(game, "defaults.txt").heights)
+        throw std::runtime_error("Omitted image ranges changed the profile or detail contribution");
+    std::ofstream(config) << images << "profile_map_range = {0,-500};";
+    expect_rejected(game, "defaults.txt", "expected three values");
+    std::ofstream(config) << images << "height_map_range = {0,-50,nan};";
+    expect_rejected(game, "defaults.txt", "invalid number in height_map_range");
+}
+
 void image_cases(const fs::path& root) {
     std::ofstream(root / "Images.txt") << R"(
         binary_map_file = "";
@@ -193,6 +222,7 @@ int main() try {
     horizon_cases();
     binary_cases(fixture.root);
     image_cases(fixture.root);
+    map_defaults(fixture.root);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

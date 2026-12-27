@@ -45,7 +45,7 @@ std::vector<std::string> palette(const Installation& game, const Settings& setti
 // halfpipes. The heightfield can be authored with either images or floats.
 std::pair<float, float> dimensions(const Installation& game, const std::string& key, const Settings& settings) {
     unambiguous(settings, "material_map_scale");
-    const auto scale = vector3(settings, "material_map_scale");
+    const auto scale = ground_material_scale(settings);
     const auto terrain = read_terrain(game, key);
     return {terrain.columns * scale.x, terrain.rows * scale.y};
 }

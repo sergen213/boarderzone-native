@@ -3,6 +3,7 @@
 
 #include <glm/glm.hpp>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <string>
@@ -89,11 +90,21 @@ private:
     float half_height_;
 };
 
+// Patches address slices of the already welded, lit material batches in one LOD.
+enum class PatchSurface { absent, depth_write, blended };
+struct BakedPatch {
+    static constexpr std::size_t material_limit = 256;
+    std::uint32_t part, first_index, index_count;
+};
+std::vector<BakedPatch> baked_patch_order(std::span<const std::uint32_t> face_slots,
+                                          std::span<const PatchSurface> surfaces);
+
 struct SceneryDetail {
     struct Level {
         std::size_t end; // Cumulative number of material batches, not triangles.
         float pixels, radius;
         float distance_squared = 0;
+        std::vector<BakedPatch> patches{}; // Empty when whole batches are already in order.
     };
     std::vector<Level> levels;
     float minimum_pixels = 0;

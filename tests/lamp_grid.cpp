@@ -33,6 +33,15 @@ void grid_edges() {
     expect(grid, 2.01f, 31, {});
 }
 
+void zero_range() {
+    const Lamp point{10, 1, 0};
+    expect(LampGrid(std::array{point}), 10, 1, {});
+    expect(LampGrid(std::array{point, Lamp{20, 1, 0}}), 10, 1, {});
+    const LampGrid mixed(std::array{Lamp{1, 1, 1}, point, Lamp{12, 1, 1}});
+    expect(mixed, 10, 1, {0, 1});
+    expect(mixed, 11, 1, {1, 2});
+}
+
 void rounded_last_cell() {
     // 10 - 2^-20 is representable, but adding 10 rounds up to 20.
     // The last lamp touches the extra cell starting at that rounded edge.
@@ -65,6 +74,6 @@ void oversized() {
 } // namespace
 
 int main() {
-    try { grid_edges(); rounded_last_cell(); trimmed(); oversized(); }
+    try { grid_edges(); zero_range(); rounded_last_cell(); trimmed(); oversized(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

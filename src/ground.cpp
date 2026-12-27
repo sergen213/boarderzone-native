@@ -101,9 +101,14 @@ void bind_ground_texture(const CourseSource& source, GroundMaterial& material, b
 // Terrain lamps are world-space, independent of camera and shader light limits.
 glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,
                        const glm::vec3& ambient, const GroundShadows& shadows) {
+    return ground_light(p, normal, scene, ambient, shadows.visibility(p.x, p.z));
+}
+
+glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,
+                       const glm::vec3& ambient, float sun_visibility) {
     const auto& light = scene.lighting;
     const float incidence = std::max(0.f, glm::dot(normal, -light.sun.direction));
-    auto rgb = ambient + light.sun.color * (incidence * shadows.visibility(p.x, p.z));
+    auto rgb = ambient + light.sun.color * (incidence * sun_visibility);
     for (const auto id : scene.lamp_grid.at(p.x, p.z)) {
         const auto& lamp = scene.lamps[id];
         const auto delta = lamp.light.position - p;
@@ -386,7 +391,7 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
     std::vector<GroundPaint> paint;
     if (!path.empty()) {
         if (!map) map = &source.replay_materials.emplace(source.game.require(path));
-        const auto scale = vector3(settings, "material_map_scale");
+        const auto scale = ground_material_scale(settings);
         if (map->columns() != grid.columns * scale.x || map->rows() != grid.rows * scale.y)
             throw std::runtime_error("Ground material map dimensions do not match terrain: " + path);
         unsigned used = 0;

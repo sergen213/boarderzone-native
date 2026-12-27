@@ -188,7 +188,6 @@ class TrackChecks {
     void trajectory(const QString& name, const Trajectory& path, bool ai, bool ghost) {
         const auto& points = path.points;
         if (ai) {
-            if (path.tags.empty()) throw std::runtime_error("Expected an AI path, found a replay");
             if (points.size() < 3) throw std::runtime_error("Rival steering needs at least three samples");
             for (std::size_t i = 0; i < path.parameters.size(); ++i)
                 if (!std::isfinite(path.parameters[i]))
@@ -242,7 +241,7 @@ class TrackChecks {
                 } else ++recordings;
                 const bool ghost = !ai && file.size() == 12 && file.starts_with("replay_") && file[7] >= '0' && file[7] <= '4';
                 report_.check(name, [&] {
-                    const auto path = ai ? read_trajectory_data(it->second) : read_replay_motion(it->second);
+                    const auto path = ai ? read_ai_path(it->second) : read_replay_motion(it->second);
                     samples += path.points.size();
                     if (samples <= sample_limit) trajectory(name, path, ai, ghost);
                 });

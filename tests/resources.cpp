@@ -303,6 +303,25 @@ void recordings(const fs::path& directory) {
     expect(replay_sample(41, 1000, 400ms, 0.25) == 51, "Slow replay sampling");
     expect(replay_sample(41, 45, 1s, 4.0) == 45, "Replay passed its declared end");
     const auto file = directory / "Run.dat";
+    Bytes route(32);
+    store(route, 4, std::bit_cast<unsigned>(2.5f));
+    store(route, 12, std::bit_cast<unsigned>(.75f));
+    store(route, 16, 3);
+    for (unsigned tag : {2u, 3u}) {
+        store(route, 0, tag);
+        save(file, route);
+        const auto path = read_ai_path(file);
+        expect(path.tags.at(0) == tag && path.parameters.at(0) == .75f && path.points.at(0).x == 2.5f &&
+               path.path_tags[0] == 0 && path.path_tags[2] == (tag == 3 ? 2u : 1u),
+               "Leading AI control was treated as a replay header");
+        rejects([&] { read_trajectory_data(file); });
+        rejects([&] { read_replay_motion(file); });
+    }
+    for (unsigned tag : {0u, 4u}) {
+        store(route, 0, tag);
+        save(file, route);
+        rejects([&] { read_ai_path(file); });
+    }
     constexpr auto start = 30;
     Bytes bytes(start + 3 * 109);
     store(bytes, 0, 5);

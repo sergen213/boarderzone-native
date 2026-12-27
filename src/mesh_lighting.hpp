@@ -4,9 +4,15 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace boarder {
+struct LampEmission {
+    float intensity, range;
+};
+std::optional<LampEmission> lamp_emission(const Settings& light);
+
 // HMG_3DE Coeff_Info belongs to one visual LOD, not a texture material.
 struct MeshCoefficients {
     float ambient = 1, sun = 1;
@@ -27,6 +33,19 @@ glm::vec3 blend_mesh_ground(glm::vec3 mesh, glm::vec3 position, float ground_y, 
     const auto ground = glm::clamp(sample_ground(position), 0.f, 1.f);
     // HTL 100058a0 stores each sum once, with both weights supplied as floats.
     return glm::vec3(glm::dvec3(mesh) * double(mesh_weight) + glm::dvec3(ground) * double(1.f - mesh_weight));
+}
+
+// G 1000d777/1000db50: the live pass reads back the packed mesh light.
+// Unlike a baked polygon it uses a signed one-unit band, even below ground.
+std::uint32_t blend_live_color(std::uint32_t packed, glm::vec3 ground, float mesh_weight);
+
+template<class Sample>
+std::uint32_t fitted_live_color(glm::vec3 mesh, glm::vec3 position, float ground_y, Sample&& sample_ground) {
+    const auto packed = vertex_color(mesh);
+    const float distance = ground_y - position.y;
+    if (distance > 1) return packed;
+    position.y = ground_y;
+    return blend_live_color(packed, sample_ground(position), distance > 0 ? distance : 0.f);
 }
 
 class GroundShadows;
