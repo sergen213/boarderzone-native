@@ -82,13 +82,22 @@ void check_camera() {
     const auto filtered = follow_recording(across, 1, grid, steady);
     require(filtered.eye.y > 8 && filtered.eye.y < 10, "One-tick spike not filtered");
     require(follow_recording(across, 1, grid, steady).eye == filtered.eye, "Seek changed smoothed camera");
-    const Settings settings{{"Control_Points", "{ {1, -2, 3},\n {4,5,6} }", {}}, {"quat", "{0,{0,1,0}}", {}}};
+    const Settings settings{{"scale", " +1.25e+1 ", {}}, {"loc", "{ +.5, -2, +3E-1 }", {}},
+                            {"Control_Points", "{ {1, -2, 3},\n {4,5,+6} }", {}}, {"quat", "{+0,{0,+1,0}}", {}}};
+    require(number(settings, "scale") == 12.5f, "Signed scalar or exponent misread");
+    require(vector3(settings, "loc") == glm::vec3(.5f, -2, .3f), "Signed vector components misread");
     const auto controls = vector3_array(settings, "control_points");
     require(controls.size() == 2 && controls.front().y == -2 && controls.back().z == 6, "Incorrect control points");
     require((rotation(settings) * glm::vec3(1,0,0)).x == -1, "Quaternion order error");
-    const auto placed = placement_basis({{"quat", "{0.6,{0,0.799999,0}}", {}}});
+    const auto placed = placement_basis({{"quat", "{+0.6,{0,+0.799999,0}}", {}}});
     require(placed[0].x == float(1 - 2. * .799999f * .799999f) && placed[2].x == float(2. * .6f * .799999f),
             "Placed mesh quaternion was renormalized");
+    for (const auto* invalid : {"+", "++1", "+-1", "-+1", "--1", "+ 1", "+ -1", "+1e++2", "+1e-",
+                                "+nan", "+inf", "+1e999", "+1x", "+1 2"}) {
+        try { (void)number(Setting{"scale", invalid, {}}); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::runtime_error(std::string("Accepted invalid scalar: ") + invalid);
+    }
     try { (void)vector3(settings, "control_points"); }
     catch (const std::runtime_error&) { return; }
     throw std::runtime_error("Array accepted as a scalar triple");

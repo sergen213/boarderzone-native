@@ -35,6 +35,8 @@ public:
     bool at(char next) const { return remaining_.starts_with(next); }
     float scalar() {
         if (remaining_.empty()) invalid();
+        // Formatted input accepts a leading plus; from_chars accepts only a leading minus.
+        if (remaining_.starts_with('+') && !remaining_.starts_with("+-")) remaining_.remove_prefix(1);
         float value;
         const auto result = std::from_chars(remaining_.data(), remaining_.data() + remaining_.size(), value);
         if (result.ec != std::errc{} || !std::isfinite(value)) invalid();
