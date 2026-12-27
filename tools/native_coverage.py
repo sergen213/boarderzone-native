@@ -176,6 +176,8 @@ def _function_name(rule, link, record, symbol):
                 return f'{library}!{imported}', 'import'
         else:
             return role.rsplit(' 0x', 1)[0], 'stream'
+    if role := record.get('startup'):
+        return role.rsplit(' via startup slot ', 1)[0], 'startup'
     if role := record.get('scene'):
         # A dispatch slot alone is not evidence for a method name.
         if not role.startswith('method: '):
@@ -190,7 +192,7 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
         raise ValueError('Analysis is not for the reviewed US and EU images')
     fields = ['module', 'edition', 'address', 'discovery', 'decompilation', 'native', 'behavior', 'source',
               'test', 'independent', 'seeded', 'containing_body', 'interior', 'original_rule', 'runtime_role', 'scene_role',
-              'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'function_name', 'name_source',
+              'class_slot', 'lifetime_role', 'receiver_role', 'scene_hook', 'startup_role', 'function_name', 'name_source',
               'artifact', 'sha256']
     writer = csv.writer(output, delimiter='\t', lineterminator='\n')
     writer.writerow(fields)
@@ -278,6 +280,10 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                 summary[scene_kind] += 1
                 if record['status'] == 'partial':
                     summary[scene_kind + '_partial'] += 1
+            if record.get('startup'):
+                summary['startup'] += 1
+                if record['status'] == 'partial':
+                    summary['startup_partial'] += 1
             if record.get('class_slot'):
                 summary['class_method'] += 1
             if record.get('lifetime'):
@@ -299,6 +305,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                     summary['receiver_only'] += 1
                 elif record.get('scene_hook'):
                     summary['scene_hook_only'] += 1
+                elif record.get('startup'):
+                    summary['startup_only'] += 1
                 else:
                     summary['unclassified'] += 1
             containing_body = ''
@@ -315,7 +323,8 @@ def write_coverage_report(directory, image_hashes, links, original_rules, output
                              seeded.get(address), containing_body, interior.get(address),
                              rule['behavior'] if rule else '', record.get('runtime'),
                              record.get('scene'), record.get('class_slot'), record.get('lifetime'),
-                             record.get('receiver'), record.get('scene_hook'), function_name, name_source,
+                             record.get('receiver'), record.get('scene_hook'), record.get('startup'),
+                             function_name, name_source,
                              record.get('artifact'), digest])
         total.update(summary)
         print(module, editions, *(summary[column] for column in SUMMARY_COLUMNS))

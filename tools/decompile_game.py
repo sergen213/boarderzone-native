@@ -100,7 +100,32 @@ def import_slots(path, image_base):
     return imports
 
 
-def stream_initializers(imports, code_sections):
+def _crt_jump(code_sections, imports, address, symbol):
+    jump = _section_at(code_sections, address, 6)
+    if jump is None or jump[:2] != b'\xff\x25':
+        return False
+    library, name = imports.get(int.from_bytes(jump[2:], 'little'), ('', ''))
+    return library.lower() == 'msvcrt.dll' and name == symbol
+
+
+def _exit_registrars(imports, code_sections):
+    """Validate both the process and DLL arms of the CRT exit wrapper."""
+    registrars = set()
+    pattern = re.compile(rb'\x83\x3d(....)\xff\x75\x0c\xff\x74\x24\x04\xff\x15(....)\x59\xc3'
+                         rb'\x68(....)\x68\1\xff\x74\x24\x0c\xe8(....)\x83\xc4\x0c\xc3'
+                         rb'\xff\x74\x24\x04\xe8\xcb\xff\xff\xff\xf7\xd8\x1b\xc0\x59\xf7\xd8\x48\xc3', re.S)
+    for start, code in code_sections:
+        for match in pattern.finditer(code):
+            end, slot, begin, delta = struct.unpack('<IIIi', b''.join(match.groups()))
+            library, symbol = imports.get(slot, ('', ''))
+            wrapper = start + match.start() + 44
+            if (begin + 4 == end and library.lower() == 'msvcrt.dll' and symbol == '_onexit' and
+                    _crt_jump(code_sections, imports, wrapper - 4 + delta, '__dllonexit')):
+                registrars.add(wrapper)
+    return registrars
+
+
+def stream_initializers(imports, code_sections, registrars):
     """Recognize complete MSVC narrow/wide stream lifetime groups, not arbitrary thunks."""
     stream_roles = {}
     # call constructor; tail-jump to registration. Both object methods load
@@ -121,16 +146,7 @@ def stream_initializers(imports, code_sections):
                 continue
             if imports.get(destructor_slot) != (library, '??1' + constructor_name[3:]):
                 continue
-            # Require the CRT registration wrapper and its _onexit import.
-            wrapper_offset = match.start() + 42 + registrar_delta
-            if (wrapper_offset < 44 or wrapper_offset + 9 > len(code) or
-                    code[wrapper_offset:wrapper_offset + 5] != b'\xff\x74\x24\x04\xe8'):
-                continue
-            if (struct.unpack_from('<i', code, wrapper_offset + 5)[0] != -53 or
-                    code[wrapper_offset - 31:wrapper_offset - 29] != b'\xff\x15'):
-                continue
-            onexit_slot, = struct.unpack_from('<I', code, wrapper_offset - 29)
-            if imports.get(onexit_slot, ('', ''))[1] != '_onexit':
+            if entry + 42 + registrar_delta not in registrars:
                 continue
             stream = 'wide' if '_Winit' in constructor_name else 'narrow'
             for index, role in enumerate(('initialize', 'construct', 'register destruction', 'destroy')):
@@ -255,6 +271,96 @@ def _section_at(sections, address, size):
         if 0 <= offset <= len(section) - size:
             return section[offset:offset + size]
     return None
+
+
+def _startup_entries(imports, code_sections, data_sections):
+    # The linker supplies two null sentinels. The DLL prologue also saves
+    # a global between pushing the range and calling _initterm.
+    pattern = re.compile(rb'\x68(....)\x68(....)(?:\xa3....)?\xe8(....)', re.S)
+    for start, code in code_sections:
+        for match in pattern.finditer(code):
+            end, begin, delta = struct.unpack('<IIi', b''.join(match.groups()))
+            if (begin >= end or (end - begin) % 4 or
+                    not _crt_jump(code_sections, imports, start + match.end() + delta, '_initterm')):
+                continue
+            pointers = _section_at(data_sections, begin, end - begin + 4)
+            if pointers is None or pointers[:4] != bytes(4) or pointers[-4:] != bytes(4):
+                continue
+            for index, (address,) in enumerate(struct.iter_unpack('<I', pointers[4:-4]), 1):
+                if address:
+                    yield begin + 4 * index, address
+
+
+def _startup_object(data_sections, constructor, cleanup):
+    # Pair the three adjacent string fields with the buffer pointer loaded
+    # by the exit callback. A static literal is read only from file-backed data.
+    string = re.match(rb'\x51\x8a\x44\x24\x03\x53\x56\x33\xd2\x83\xc9\xff\x57\x33\xf6\xa2(....)'
+                      rb'\x33\xc0\xbf(....)\xf2\xae\xf7\xd1\x49\x8b\xd9\x83\xfb\xfd'
+                      rb'\x89\x15(....)\x89\x15(....)\x89\x35(....)', constructor, re.S)
+    if string:
+        obj, literal, buffer, length, capacity = struct.unpack('<5I', b''.join(string.groups()))
+        if (buffer, length, capacity) != (obj + 4, obj + 8, obj + 12):
+            return None
+        # The guarded versions either save the new flag in DL and load
+        # the buffer into EAX, or write CL back before reusing ECX.
+        release = re.match(rb'(?:\x8a\x0d(....)\xb0.\x84\xc8\x75.'
+                           rb'(?:\x8a\xd1\x0a\xd0|\x0a\xc8\x88\x0d\1))?'
+                           rb'(?:\xa1(....)\x85\xc0|\x8b\x0d(....)\x85\xc9)', cleanup, re.S)
+        if not release or int.from_bytes(release[2] or release[3], 'little') != buffer:
+            return None
+        for start, section in data_sections:
+            offset = literal - start
+            if 0 <= offset < len(section):
+                text = re.match(rb'([ -~]{1,96})\0', section[offset:offset + 97])
+                if text:
+                    return "static string '" + text[1].decode('ascii') + "'"
+        return 'static string'
+    # A newly allocated node links both ways to itself, followed by a zero
+    # count. Guarded and unguarded finalizers reload that same sentinel.
+    ring = re.match(rb'\x51\x8a\x44\x24\x03\x6a\x0c\xa2(....)\xe8....\x89\x00\x89\x40\x04'
+                    rb'\xa3(....)\xc7\x05(....)\0\0\0\0\x83\xc4\x08\xc3', constructor, re.S)
+    if ring:
+        obj, sentinel, count = struct.unpack('<III', b''.join(ring.groups()))
+        release = re.match(rb'(?:\x56\x57|\x8a\x0d....\xb0.\x84\xc8\x75.\x56\x0a\xc8\x57)'
+                           rb'\x8b\x3d(....)(?:\x88\x0d....)?\x8b\x37\x3b\xf7', cleanup, re.S)
+        if sentinel == obj + 4 and count == obj + 8 and release and int.from_bytes(release[1], 'little') == sentinel:
+            return 'static circular list'
+    return None
+
+
+def _startup_roles(imports, code_sections, data_sections, registrars, streams, scenes):
+    roles = {}
+    for slot, entry in _startup_entries(imports, code_sections, data_sections):
+        if entry in streams or entry in scenes:
+            continue
+        # call entry+16; jump to the exit-registration routine. Do not
+        # assume a constructor or callback size from the next aligned entry.
+        head = _section_at(code_sections, entry, 10)
+        if head is None or head[:6] != b'\xe8\x0b\0\0\0\xe9':
+            continue
+        registration = entry + 10 + struct.unpack_from('<i', head, 6)[0]
+        register = _section_at(code_sections, registration, 12)
+        if register is None or not re.fullmatch(rb'\x68....\xe8....\x59\xc3', register, re.S):
+            continue
+        cleanup = struct.unpack_from('<I', register, 1)[0]
+        target = registration + 10 + struct.unpack_from('<i', register, 6)[0]
+        if target not in registrars or cleanup != registration + 16 or registration <= entry + 16:
+            continue
+        constructor = _section_at(code_sections, entry + 16, registration - entry - 16)
+        finalizer = _section_at(code_sections, cleanup, 32)
+        if constructor is None or finalizer is None:
+            continue
+        obj = _startup_object(data_sections, constructor, finalizer)
+        # The table and both CRT arms identify the dispatcher and registrar
+        # even when the concrete object has not been recovered.
+        actions = {entry: f'Initialize {obj} and register cleanup' if obj else 'Call startup routine and register exit callback',
+                   registration: f'Register cleanup for {obj}' if obj else 'Register module exit callback'}
+        if obj:
+            actions[entry + 16] = f'Initialize {obj}'
+            actions[cleanup] = f'Clean up {obj} at exit'
+        for address, action in actions.items():
+            roles[address] = f'{action} via startup slot {slot:#010x}'
+    return roles
 
 
 def _class_name(data_sections, type_info):
@@ -485,7 +591,10 @@ def scan_image(path):
     # and self descriptor provide the missing evidence.
     table_targets.update(annotations['class_slot'])
     annotations['scene'] = scene_roles
-    annotations['runtime'] = stream_initializers(imports, code_sections)
+    registrars = _exit_registrars(imports, code_sections)
+    annotations['runtime'] = stream_initializers(imports, code_sections, registrars)
+    annotations['startup'] = _startup_roles(imports, code_sections, data_sections, registrars,
+                                            annotations['runtime'], scene_roles)
     return table_targets, aligned_starts, annotations, import_jumps
 
 
