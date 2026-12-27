@@ -65,7 +65,9 @@ public:
     std::span<const RaceResult> results() const { return {results_.data(), result_count_}; }
     std::size_t size() const { return riders_.size(); }
     std::size_t human_lane() const { return human_lane_; }
-    LiveRide& rider(std::size_t lane) const { return *riders_.at(lane).ride; }
+    // Every launch row participates in scoring, even without an AI path.
+    bool active(std::size_t lane) const { return riders_.at(lane).ride != nullptr; }
+    LiveRide& rider(std::size_t lane) const;
     const CareerPlayer& player(std::size_t lane) const { return riders_.at(lane).player; }
     nlohmann::json report() const;
     RoundResult commit(Championship& session) const;

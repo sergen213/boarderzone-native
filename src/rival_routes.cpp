@@ -1,11 +1,11 @@
 #include "rival_routes.hpp"
 #include "career.hpp"
 #include "installation.hpp"
-#include "path_summary.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
@@ -76,16 +76,24 @@ std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view 
     for (float rating : ratings)
         if (!std::isfinite(rating)) throw std::invalid_argument("Non-finite rival rating");
 
-    // G 10126266 probes from zero until the first absent file. Use the
-    // installation index so an overlay need not copy every original path.
+    // US 10126375 / EU 101262d5 probe the live stream, not just the
+    // directory entry. Do not read point records until a route is chosen.
     const auto directory = course_content_directory(config) + "ai_paths/";
     unsigned count = 0;
-    while (game.files().contains(directory + "ai_path_" + std::to_string(count) + ".dat")) ++count;
-    if (!count) throw std::runtime_error("No rival routes in " + directory);
+    for (;; ++count) {
+        const auto path = game.files().find(directory + "ai_path_" + std::to_string(count) + ".dat");
+        if (path == game.files().end()) break;
+        const auto status = fs::symlink_status(path->second);
+        if (status.type() == fs::file_type::not_found) break;
+        if (!fs::is_regular_file(status))
+            throw std::runtime_error("Not a regular rival path: " + path->second.string());
+        if (!std::ifstream(path->second, std::ios::binary)) break;
+    }
+    if (!count) return {};
     const auto summary = game.files().find(directory + "summary.lst");
-    const auto buckets = summary == game.files().end()
-        ? group_paths({}, count)
-        : group_paths(read_path_summary(summary->second, count, PathSummaryUse::Race), count);
+    const auto records = summary == game.files().end() ? std::vector<PathStatistics>{}
+        : read_path_summary(summary->second, count, PathSummaryUse::Race);
+    const auto buckets = group_paths(records, count);
 
     std::vector<RivalRoute> result;
     result.reserve(ratings.size());
@@ -109,7 +117,9 @@ std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view 
             } while (count > 2 && number == last_random);
             last_random = number;
         }
-        result.push_back({number, 0});
+        // US 1012761f / EU 1012757f load the selected file's own row,
+        // even if a skipped finish shifted the insertion ordinal.
+        result.push_back({number, 0, number < records.size() ? records[number] : PathStatistics{}});
     }
     // G 10127431 reuses loaded paths. Unranked draws leave the initial zero
     // (1012cbe5) or the shared value read at race time (1012a2fe) untouched.

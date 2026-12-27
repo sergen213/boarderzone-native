@@ -12,6 +12,65 @@ void check(bool condition, const char* reason) {
     if (!condition) throw std::logic_error(reason);
 }
 
+void translated_knots() {
+    HeightField terrain{32, 32, 1, std::vector<float>(32 * 32)};
+    for (unsigned z = 8; z < 24; ++z)
+        for (unsigned x = 6; x < 24; ++x) terrain.heights[z * 32 + x] = 7;
+
+    const glm::vec3 shift{4, 0, 12};
+    const auto empty = parse_settings("fence", "control_points={};");
+    check(!FenceLayout({}, terrain, shift).more() && !FenceLayout(empty, terrain, shift).more(),
+          "An absent or empty knot list must not generate a panel");
+
+    const auto straight = parse_settings("fence", R"(
+        control_points={{0,0,0},{6,0,0},{12,0,0},{18,0,0}};
+        location_offset={2,3,-9};
+    )");
+    const auto bend = parse_settings("fence", R"(
+        control_points={{0,0,0},{6,0,0},{10,0,4},{10,0,10},{10,0,16}};
+        location_offset={2,3,-9};
+    )");
+    for (bool rigid : {false, true}) {
+        for (bool curved : {false, true}) {
+            FenceLayout layout(curved ? bend : straight, terrain, shift);
+            std::uint32_t random = 1;
+            check(layout.more() && layout.place({0, 1, 0, rigid}, random), "Translated panel did not advance");
+            // Only the translated curve lies on the raised patch. The panel
+            // offset moves the finished mesh back off the patch.
+            const auto anchor = layout.transform({0, 0, 0});
+            check(std::abs(anchor.x - (curved ? 35.f / 3 : 12.f)) < .00001f &&
+                  std::abs(anchor.z - (curved ? 11.f / 3 : 3.f)) < .00001f &&
+                  std::abs(anchor.y - 10) < .00001f,
+                  "Global fence translation and local panel offset were applied at the same stage");
+            const auto edge = layout.transform({0, 1, 1});
+            check((curved ? edge.x < anchor.x - .3f : edge.x == anchor.x) &&
+                  edge.z > anchor.z + .8f && std::abs(edge.y - 11) < .00001f,
+                  "Fence depth lost the translated curve normal or sampled the wrong terrain");
+        }
+    }
+}
+
+void panel_extent() {
+    const HeightField flat{32, 32, 1, std::vector<float>(32 * 32)};
+    const auto placement = parse_settings("fence", R"(
+        control_points={{0,0,0},{6,0,0},{12,0,0},{18,0,0}};
+        width=2;
+    )");
+    const glm::vec3 visual[]{{.5f, 2, 0}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    const auto panel = fence_panel(parse_settings("mesh", "spline_length_offset=-.5;"), visual);
+    FenceLayout layout(placement, flat, glm::vec3(0));
+    std::uint32_t random = 1;
+    check(layout.place(panel, random), "First overlapping panel did not advance");
+    // Four world units take 134 steps of .03. Protruding space vertices
+    // extrapolate beyond the visual extent; they do not change that span.
+    const auto edge = layout.transform({1.5f, 0, 0});
+    check(std::abs(edge.x - 11.025f) < .0001f, "Space edge was clipped to the visual span");
+    check(layout.place(panel, random), "Second overlapping panel did not advance");
+    // The scaled negative gap walks 34 steps back from the right edge.
+    check(std::abs(layout.transform(visual[1]).x - 9.f) < .0001f,
+          "Fence placement did not walk the scaled gap separately from the visual width");
+}
+
 void border_height() {
     HeightField terrain{32, 32, 1, std::vector<float>(32 * 32)};
     for (unsigned i = 0; i < 32; ++i) {
@@ -28,7 +87,7 @@ void border_height() {
     )");
     for (bool rigid : {false, true}) {
         for (bool horizontal : {false, true}) {
-            FenceLayout layout(horizontal ? along_x : along_z, terrain);
+            FenceLayout layout(horizontal ? along_x : along_z, terrain, glm::vec3(0));
             std::uint32_t random = 1;
             check(layout.place({0, 1, 0, rigid}, random), "Border panel did not advance");
             // At coordinate zero the two negative taps carry 5/6 of the
@@ -49,7 +108,7 @@ void random_dimensions() {
         width=8; height=4; depth=3;
         width_random_multiplier=8; height_random_multiplier=4; depth_random_multiplier=2;
     )");
-    FenceLayout layout(placement, flat);
+    FenceLayout layout(placement, flat, glm::vec3(0));
     std::uint32_t random = 1;
     check(layout.place({0, 1, 0, false}, random), "Random panel did not advance");
     const auto end = layout.transform({1, 1, 1});
@@ -62,6 +121,8 @@ void random_dimensions() {
 } // namespace
 
 int main() try {
+    translated_knots();
+    panel_extent();
     border_height();
     random_dimensions();
 } catch (const std::exception& error) {

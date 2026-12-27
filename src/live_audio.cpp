@@ -15,7 +15,7 @@ std::vector<LiveAudio::Actor> LiveAudio::grid(LiveRide& local, const RaceField* 
     actors.reserve(count);
     actors.push_back({local, home, std::nullopt});
     for (unsigned lane = 0; lane < count; ++lane) {
-        if (lane == home) continue;
+        if (lane == home || (field && !field->active(lane))) continue;
         actors.push_back({field ? field->rider(lane) : network->rider(lane), lane, std::nullopt});
     }
     return actors;

@@ -31,15 +31,15 @@ FencePanel fence_panel(const Settings& definition, std::span<const glm::vec3> vi
 
 class FenceLayout {
 public:
-    FenceLayout(const Settings& placement, const HeightField& terrain);
-    bool more() const { return next_ < spline_.end(); }
+    FenceLayout(const Settings& placement, const HeightField& terrain, glm::vec3 object_offset);
+    bool more() const { return spline_ && next_ < spline_->end(); }
     int index() const { return sequence_[count_ % sequence_.size()]; }
     bool place(const FencePanel& panel, std::uint32_t& random);
     glm::vec3 transform(glm::vec3 point) const;
 
 private:
     const HeightField& terrain_;
-    GroundSpline spline_;
+    std::optional<GroundSpline> spline_;
     std::vector<int> sequence_;
     glm::vec3 offset_, dimensions_, variation_, scale_;
     unsigned count_ = 0;

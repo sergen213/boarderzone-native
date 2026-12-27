@@ -4,6 +4,9 @@
 #include "model_axes.hpp"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -69,6 +72,100 @@ void model_placement() {
     const ModelPlacement crown(grid, tilted, {}, {}, 1, .5f);
     check(crown.fitted({0, -1, tilt}).x == tilt * tilt,
           "Even vertices above the strip must take the batch inverse transform");
+}
+
+// A trunk, a wider visual detail and a vertex-only space model.
+void write_tree(const fs::path& path) {
+    constexpr unsigned table = 428 + 15 * 28, data = table + 12 * 8;
+    std::array<char, data + 2 * 114 + 102> bytes{};
+    const auto word = [&](unsigned offset, unsigned value) { std::memcpy(bytes.data() + offset, &value, 4); };
+    std::memcpy(bytes.data(), "SurRender database file\x1a", 24);
+    std::memcpy(bytes.data() + 64, "\xde\xad\xba\xbe\xc0\x01\xbe\xef\0\1\0\0", 12);
+    word(92, 428);
+    word(96, 15);
+    word(100, table);
+    word(104, 12);
+    constexpr unsigned kinds[]{1, 2, 4, 6}, sizes[]{12, 36, 2, 64};
+    constexpr float transform[]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    unsigned cursor = data;
+    for (unsigned mesh = 0; mesh < 3; ++mesh) {
+        const unsigned root = 428 + mesh * 5 * 28;
+        word(root + 4, 0xffffffff);
+        if (mesh < 2) word(root + 12, root + 5 * 28);
+        word(root + 16, root + 28);
+        unsigned start = cursor;
+        for (unsigned field = 0; field < 4; ++field) {
+            const unsigned node = root + (field + 1) * 28, index = mesh * 4 + field;
+            word(node, kinds[field]);
+            word(node + 4, index);
+            if (field < 3) word(node + 12, node + 28);
+            const unsigned size = mesh == 2 && field == 0 ? 0 : sizes[field];
+            word(table + index * 8, cursor);
+            word(table + index * 8 + 4, size);
+            cursor += size;
+        }
+        if (mesh < 2) {
+            word(start + 4, 1);
+            word(start + 8, 2);
+            start += 12;
+        }
+        const float vertices[]{0,0,0, mesh ? 4.f : 1.f,0,0, 0,0,1};
+        std::memcpy(bytes.data() + start, vertices, sizeof(vertices));
+        bytes[start + 36] = "sve"[mesh];
+        std::memcpy(bytes.data() + start + 38, transform, sizeof(transform));
+    }
+    std::ofstream(path, std::ios::binary).write(bytes.data(), bytes.size());
+}
+
+void static_tree() {
+    auto pattern = (fs::temp_directory_path() / "boarder-objects-XXXXXX").string();
+    check(mkdtemp(pattern.data()), "Cannot create object fixture");
+    struct Directory {
+        fs::path root;
+        ~Directory() { std::error_code error; fs::remove_all(root, error); }
+    } fixture{pattern};
+    const auto data = fixture.root / "data";
+    fs::create_directories(data / "general/day");
+    std::ofstream(data / "detail_config.txt") << "object_location_offset_x=1; object_location_offset_z=-1;";
+    std::ofstream(data / "general/system_classes.txt") << "resource_handler { object_default_x_angle=0; }";
+    std::ofstream(data / "general/object_classes.txt") << R"(
+        Tree_Class { trimesh_file="data/tree.txt"; collision_sound_file="tree.au"; }
+        Sign_Class { trimesh_file="data/sign.txt"; }
+        Banner_Class { trimesh_file="data/banner.txt"; }
+    )";
+    std::ofstream(data / "general/day/object_classes.txt") << "// no overrides";
+    std::ofstream(data / "object_data.txt") << R"(
+        Sign { loc={0,0,0}; }
+        Tree { loc={1,99,3}; offset={1,2,-1}; uniform_scale=2; quat={0,{0,1,0}}; }
+        Banner { loc={2,2,2}; }
+    )";
+    std::ofstream(data / "tree.txt") << R"(
+        hx_file="data/tree.hx"; scale={1,1,1};
+        hx_mesh_name_space_model="not_defined"; hx_mesh_name_space_model="S";
+        hx_mesh_name_lod0="not_defined"; hx_mesh_name_lod7="missing"; hx_mesh_name_lod7="V";
+    )";
+    std::ofstream(data / "sign.txt") << R"(
+        hx_file="data/tree.hx"; scale={1,1,1}; hx_mesh_name_lod0="v";
+        hx_mesh_name_space_model="s"; hx_mesh_name_space_model="not_defined";
+    )";
+    std::ofstream(data / "banner.txt") << R"(
+        hx_file="data/tree.hx"; scale={1,1,1}; hx_mesh_name_lod0="v"; hx_mesh_name_space_model="e";
+    )";
+    write_tree(data / "tree.hx");
+    HeightField terrain{4, 4, 1, std::vector<float>(16)};
+    for (unsigned z = 0; z < 4; ++z)
+        for (unsigned x = 0; x < 4; ++x) terrain.heights[z * 4 + x] = float(6 * x + 12 * z);
+    const RideObjects scene(Installation(fixture.root), terrain, "data/resource_config.txt", "day");
+    check(scene.objects().size() == 1 && scene.objects().front().placement == 2,
+          "Disabled or vertex-only space models must not create collision bodies");
+    const auto& tree = scene.objects().front();
+    // Sample at (2,2), where the spline gives 18, then shift by (1,2,-1).
+    check(tree.collision_sound.position == glm::vec3(3,20,1) && tree.collision_sound.file == "tree.au",
+          "The emitter must use the shifted terrain sample before the placement offset");
+    check(tree.triangles.size() == 1 && tree.world_point(tree.triangles.front()[1]) == glm::vec3(1,20,1),
+          "The space model must rotate and scale about the grounded parent");
+    check(tree.center == glm::vec3(-1,20,0) && close(tree.radius, std::sqrt(17.f)),
+          "The last assignment to a distant visual level must contribute to the collision bounds");
 }
 
 void radial_depth() {
@@ -244,7 +341,7 @@ void fence_placement() {
         trimesh_idx_list=" 257 ; 258 ";
         location_offset={1,2,3};
     )");
-    FenceLayout layout(placement, flat);
+    FenceLayout layout(placement, flat, glm::vec3(0));
     std::uint32_t random = 1;
     const glm::vec3 local{2, 4, 1};
     check(layout.index() == 1 && layout.place({2, 2, .25f, true}, random) && layout.index() == 2,
@@ -364,6 +461,7 @@ void transforms_and_selection() {
 int main() try {
     model_space();
     model_placement();
+    static_tree();
     radial_depth();
     crossing_parity();
     endpoint_depth();

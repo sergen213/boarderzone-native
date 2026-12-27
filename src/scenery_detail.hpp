@@ -5,10 +5,23 @@
 #include <array>
 #include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace boarder {
 class Installation;
+struct Setting;
+
+// Keep authored indices for per-model settings even when a slot is absent.
+struct TrimeshSlots {
+    std::array<std::string, 8> models;
+    std::string space;
+    std::array<float, 8> pixels{};
+    float minimum_pixels = 0;
+
+    explicit TrimeshSlots(std::span<const Setting> settings);
+    unsigned first_visual() const;
+};
 
 struct SceneryBounds {
     glm::vec3 low{std::numeric_limits<float>::max()};
@@ -60,6 +73,22 @@ glm::vec3 object_location_offset(const Installation& game);
 glm::mat3 billboard_basis(const glm::mat4& view);
 float scenery_radius(std::span<const glm::vec3> positions, glm::vec3 center);
 
+struct ScenerySphere {
+    glm::vec3 center;
+    float radius;
+};
+ScenerySphere live_scenery_sphere(SceneryBounds bounds, glm::vec3 anchor, float scale);
+
+struct SceneryView {
+    SceneryView(glm::vec3 eye, const glm::mat4& view, const glm::mat4& projection, int height);
+    double projected_pixels(glm::vec3 center, float radius) const;
+    glm::vec3 eye;
+private:
+    glm::vec4 right_, down_, forward_;
+    glm::vec2 projection_;
+    float half_height_;
+};
+
 struct SceneryDetail {
     struct Level {
         std::size_t end; // Cumulative number of material batches, not triangles.
@@ -73,6 +102,6 @@ struct SceneryDetail {
 
     void resize(float projection_pixels);
     // Returns levels.size() for a model below its minimum visible size.
-    std::size_t select(glm::vec3 from_camera, glm::vec3 forward, float projected_radius) const;
+    std::size_t select(const SceneryView& camera, glm::vec3 center, float radius) const;
 };
 } // namespace boarder

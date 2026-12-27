@@ -39,6 +39,27 @@ void levels() {
     expect(light.sample({}, up), black, "moving model zero-channel branch");
 }
 
+void terrain_contact() {
+    MeshLighting light;
+    light.reset(Path::Static, {}, black, up, black, {2,0,3}, 0);
+    light.add_lamp({2,-2,3}, white, 3, 2);
+    const auto ground = [&](vec3 p) { return light.sample(p, up); };
+    expect(blend_mesh_ground(black, {2,-.5f,3}, 0, 1, ground), vec3(.25f), "lamp sampled above terrain");
+    expect(blend_mesh_ground(black, {2,.5f,3}, 0, 1, ground), vec3(.25f), "lamp sampled below terrain");
+
+    const auto blended = blend_mesh_ground({2,.25f,0x1.000002p0f}, {0,.75f,0}, 0, 1,
+                                           [](vec3) { return vec3(-1,2,0x1.fffffep-2f); });
+    expect(blended, {1.5f,.4375f,.875f}, "saturate ground only before blending");
+    if (blended.b != .875f + 0x1p-24f) throw std::runtime_error("terrain blend rounded individual products");
+
+    int samples = 0;
+    const auto count_sample = [&](vec3) { ++samples; return white; };
+    blend_mesh_ground(black, {}, 1, 1, count_sample);
+    if (samples != 1) throw std::runtime_error("melt boundary dropped the terrain sample");
+    blend_mesh_ground(black, up * 0x1p-25f, 1, 1, count_sample);
+    if (samples != 1) throw std::runtime_error("rounded height admitted a sample outside the melt band");
+}
+
 void lamp_precision() {
     MeshLighting light;
     light.reset(Path::Moving, {}, black, up, black, {}, 0);
@@ -91,6 +112,6 @@ void lamps() {
 } // namespace
 
 int main() {
-    try { levels(); lamps(); lamp_precision(); }
+    try { levels(); lamps(); lamp_precision(); terrain_contact(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -26,7 +26,7 @@ surrender::Mesh fan() {
 std::vector<glm::vec3> normals(const surrender::Mesh& mesh) {
     std::vector<glm::vec3> positions;
     for (const auto& p : mesh.positions) positions.emplace_back(p[0], p[1], p[2]);
-    return mesh_normals(mesh, positions);
+    return mesh_corners(mesh, mesh.material_ids, positions).normals;
 }
 
 void seams() {
@@ -40,7 +40,7 @@ void seams() {
     check(indices[0] != indices[3] && indices[0] != indices[6] && indices[2] == indices[4],
           "UV and material split only the affected render vertices");
     const glm::vec3 transformed[] = {{0, 0, 0}, {2, 0, 0}, y, z, {0, 0, 0}};
-    const auto n = mesh_normals(mesh, transformed);
+    const auto n = mesh_corners(mesh, mesh.material_ids, transformed).normals;
     check(n.size() == 9 && n[0] == n[3] && n[3] == n[6], "missing masks smooth across seams");
     expect(n[0], x + 2.f * (y + z), "area weighting after nonuniform scale");
     expect(n[1], y + z, "wrong corner ordering at X");
@@ -84,7 +84,7 @@ void proximity() {
     const auto indices = mesh_render_indices(mesh);
     check(indices[0] != indices[3], "nearby positions are not exact render vertices");
     const glm::vec3 transformed[] = {{0, 0, 0}, x, y, z, {.01f, 0, 0}, {10000, 0, 0}};
-    const auto n = mesh_normals(mesh, transformed);
+    const auto n = mesh_corners(mesh, mesh.material_ids, transformed).normals;
     check(n[0] == n[3] && n[0].x > .6f, "shade matching must precede transforms");
     // Radius 1, hash 6172.7998. X crosses into 6173 within tolerance;
     // Y stays in 6172 but exceeds the component threshold.
@@ -104,6 +104,40 @@ void degenerate() {
     for (const auto& sum : normals(mesh)) check(sum == glm::vec3(0), "cancelling faces produced an invalid normal");
 }
 
+void resolved_materials() {
+    auto mesh = fan();
+    mesh.material_ids = {7, 9, 9};
+    mesh.smoothing_masks = {1, 3, 2};
+    const std::uint32_t aliases[] = {4, 4, 4};
+    const glm::vec3 points[] = {{0, 0, 0}, x, y, z, {0, 0, 0}};
+    const auto live = mesh_corners(mesh, aliases, points);
+    check(live.indices[0] == live.indices[3] && live.indices[0] != live.indices[6],
+          "two IDs for one material must reuse the existing vertex without extending its mask");
+    expect(live.normals[0], x + z, "material alias introduced a bridge between smoothing groups");
+    check(live.normals[6] == y, "material alias lost the separate hard edge");
+
+    mesh.triangles[0] = {0, 1, 4};
+    const auto baked = mesh_corners(mesh, aliases);
+    check(baked.indices[0] == MeshCorners::discarded && baked.indices[2] == MeshCorners::discarded &&
+          baked.indices[3] == 0 && baked.indices[6] == 0,
+          "removed faces consumed batch indices or affected vertex matching");
+    const auto banner = mesh_render_indices(mesh);
+    check(banner[0] == 0 && banner[2] == 2 && banner[3] == 3, "discarding scenery changed morph frame indexing");
+}
+
+void face_precision() {
+    constexpr float large = 16777216.f;
+    const glm::vec3 a(-1, 0, 0), b(large, large, 0), c(large, large, 1);
+    surrender::Mesh mesh{};
+    mesh.positions = {{-1, 0, 0}, {large, large, 0}, {large, large, 1}};
+    mesh.triangles = {{0, 1, 2}};
+    expect(normals(mesh)[0], x - y + z, "live face must spill only the second edge X");
+    check(batch_face_vector(a, b, c) == glm::vec3(large, -large, 0), "batch face used live polygon spills");
+    const auto area = batch_face_vector(a, b, {.5f * large, .5f * large, 1});
+    check(area.z == -.5f * large, "batch edge rounded before the cross product");
+    expect(mesh_unit_normal({1e30f, -1e30f, 0}), x - y, "normal length overflowed at float precision");
+}
+
 void split_fan() {
     auto mesh = fan();
     mesh.triangles.resize(4096);
@@ -119,6 +153,6 @@ void split_fan() {
 } // namespace
 
 int main() {
-    try { seams(); masks(); proximity(); degenerate(); split_fan(); }
+    try { seams(); masks(); proximity(); degenerate(); resolved_materials(); face_precision(); split_fan(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

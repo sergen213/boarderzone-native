@@ -154,11 +154,11 @@ RaceField::RaceField(const Installation& game, const ArcadeRace& arcade, LiveRid
 }
 
 void RaceField::line_up(const Installation& game, std::string_view course, std::span<const float> ratings) {
-    const auto starts = read_race_spawns(game, course, size());
+    const auto routes = rival_routes(game, course, ratings, initial_seed_);
+    const auto starts = read_race_spawns(game, course, routes.size() + 1);
     reference_speed_ = rider_reference_speed(read_settings(game.require("data/characters/plrgencnf.txt")));
     const auto handicap = read_settings(game.require("data/characters/handicap_cnf.txt"));
     max_slowdown_ai_ = number(handicap, "max_slowdown_ai", 13);
-    const auto routes = rival_routes(game, course, ratings, initial_seed_);
     opponents_.reserve(routes.size());
     paths_.reserve(routes.size()); // Pilots borrow stable references into this grid.
     // G 1007a241 passes board index zero to 10094400. Only the human
@@ -168,24 +168,33 @@ void RaceField::line_up(const Installation& game, std::string_view course, std::
         auto& [person, rider] = riders_[slot];
         if (rider) {
             human_lane_ = slot;
-            human_.line_up(starts[slot], slot);
+            // G 1007a1fa/215 skips CPUs with no paths before consuming
+            // a start marker. The delay still advances at 1007a7d7.
+            human_.line_up(starts[opponents_.size()], slot);
             continue;
         }
+        if (routes.empty()) continue;
         const auto cpu = opponents_.size();
-        const auto route = routes.at(cpu);
+        const auto& route = routes.at(cpu);
         std::unique_ptr<LiveRide> ride(new LiveRide(game, human_, career_character(person), cpu_board,
                                                     starts[slot], slot));
         rider = ride.get();
         // G 10127431 -> 1007a512 -> 1012a247: even a second draw of
         // the same number passes the original point array to the pilot.
         auto path = std::ranges::find(paths_, route.number, &RivalPath::number);
-        auto& shared = path == paths_.end() ? paths_.emplace_back(game, course, route.number) : *path;
+        auto& shared = path == paths_.end() ? paths_.emplace_back(game, course, route.number, route.initial) : *path;
         opponents_.emplace_back(slot, ratings[cpu], route, std::move(ride), RivalPilot(game, shared));
     }
     human_.simulation_seed() = initial_seed_;
     observer_.emplace(game, human_, course_content_directory(course));
 }
 RaceField::~RaceField() = default;
+
+LiveRide& RaceField::rider(std::size_t lane) const {
+    auto* actor = riders_.at(lane).ride;
+    if (!actor) throw std::logic_error("No rider in an inactive race lane");
+    return *actor;
+}
 
 void RaceField::restart() {
     human_.restart();
@@ -235,9 +244,14 @@ void RaceField::step(RideActions keys, bool recover, const RivalUpdate& observe)
 void RaceField::end_round(End how) {
     if (result_count_) return;
     for (std::size_t i = 0; i < size(); ++i) {
-        const auto& actor = rider(i);
-        results_[i] = {.times = actor.scored_times(), .crossed = actor.frame().terminal(),
-                       .lane = i, .name = player(i).name};
+        // Both hosts 425579..c3 create a blank result for every launch
+        // row. Only a scored exit fills the missing splits (424b45).
+        auto& row = results_[i];
+        row = {.lane = i, .name = player(i).name};
+        if (const auto* actor = riders_[i].ride) {
+            row.times = actor->scored_times();
+            row.crossed = actor->frame().terminal();
+        }
     }
     auto grid = std::span(results_).first(size());
     post_race_clocks(grid);
@@ -255,6 +269,7 @@ void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& obser
     std::array<double, 6> distances;
     FieldHandicap handicap(reference_speed_, max_slowdown_ai_);
     for (std::size_t i = 0; i < size(); ++i) {
+        if (!active(i)) continue;
         snapshots[i] = rider(i).snapshot();
         distances[i] = handicap.measure(snapshots[i].position, goal_);
     }
@@ -280,7 +295,7 @@ void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& obser
             if (j != i) others[count++] = snapshots[rival.lane];
         }
         auto input = cpu.pilot.drive(human_.terrain(), snapshots[cpu.lane], std::span(others).first(count),
-                                     view, seed);
+                                     view, seed, cpu.ride->frame().elapsed);
         cpu.ride->drive(input, seed);
         if (observe) observe(cpu.lane, *cpu.ride, snapshots[cpu.lane].position);
         snapshots[cpu.lane] = cpu.ride->snapshot();
@@ -289,7 +304,8 @@ void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& obser
     if (racing) human_.move(keys, recover, leading);
     else human_.ride_out({});
     shared_start |= human_.started();
-    for (const auto& lane : riders_) if (!lane.ride->frame().terminal()) lane.ride->end_tick(shared_start);
+    for (const auto& lane : riders_)
+        if (lane.ride && !lane.ride->frame().terminal()) lane.ride->end_tick(shared_start);
 
     // G 100949fc..10094ae1 gathers models AFTER the countdown increments.
     // The human goes first here, unlike the order used for movement.
@@ -319,11 +335,16 @@ nlohmann::json RaceField::report() const {
     using nlohmann::json;
     auto rows = json::array();
     for (std::size_t lane = 0; lane < size(); ++lane) {
+        const auto& person = player(lane);
+        if (!active(lane)) {
+            rows.push_back({{"lane", lane}, {"name", person.name}, {"character", person.character},
+                            {"board", person.board}, {"human", false}, {"active", false}});
+            continue;
+        }
         const auto& actor = rider(lane);
         const auto& frame = actor.frame();
         auto row = actor.race_status();
         row["lane"] = lane;
-        const auto& person = player(lane);
         row["name"] = person.name;
         row["character"] = person.character;
         row["board"] = person.board;
@@ -342,6 +363,12 @@ nlohmann::json RaceField::report() const {
         rows.push_back(std::move(row));
     }
     json report{{"rank", rank()}, {"riders", std::move(rows)}};
+    auto& routes = report["finished_routes"] = json::array();
+    for (const auto& path : paths_) {
+        if (!path.published) continue;
+        routes.push_back({{"route", path.number}, {"seconds", path.published->seconds},
+                          {"teleports", path.published->teleports}});
+    }
     auto& classification = report["classification"] = json::array();
     for (const auto& row : results()) {
         classification.push_back({{"place", classification.size() + 1}, {"lane", row.lane},

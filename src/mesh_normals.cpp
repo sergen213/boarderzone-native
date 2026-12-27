@@ -12,7 +12,7 @@ namespace boarder {
 namespace {
 using Corner = std::uint32_t; // The HX file size limit bounds the number of corners.
 constexpr Corner pending = 0xffffffffu;
-constexpr Corner discarded = 0xfffffffeu;
+constexpr Corner discarded = MeshCorners::discarded;
 
 struct Vertex {
     Corner corner;
@@ -26,6 +26,7 @@ struct Node {
 
 struct ShadeGroups {
     const surrender::Mesh& mesh;
+    std::span<const std::uint32_t> materials;
     std::vector<Corner> shade;
     double scale;
 
@@ -38,7 +39,7 @@ struct ShadeGroups {
     }
 
     auto vertex_key(Corner c) const {
-        const auto material = mesh.material_ids.empty() ? 0u : mesh.material_ids[c / 3];
+        const auto material = materials.empty() ? 0u : materials[c / 3];
         const auto uv = [&](unsigned component) {
             return mesh.texture_coordinates.empty() ? 0.f : mesh.texture_coordinates[c / 3][2 * (c % 3) + component];
         };
@@ -160,22 +161,28 @@ struct ShadeGroups {
         for (const auto& v : sources) claim(tree(v.bucket), 0, v.corner);
     }
 };
-} // namespace
 
-std::vector<std::uint32_t> mesh_render_indices(const surrender::Mesh& mesh) {
-    ShadeGroups groups{mesh, std::vector<Corner>(3 * mesh.triangles.size(), discarded), 0};
-    groups.match_vertices();
+void number_vertices(std::span<Corner> indices, bool keep_discarded) {
     Corner next = 0;
-    for (Corner c = 0; c < groups.shade.size(); ++c) {
-        auto& index = groups.shade[c];
-        index = index < c ? groups.shade[index] : next++;
+    for (Corner c = 0; c < indices.size(); ++c) {
+        auto& index = indices[c];
+        if (index == discarded && !keep_discarded) continue;
+        index = index < c ? indices[index] : next++;
     }
-    return std::move(groups.shade);
 }
 
-std::vector<glm::vec3> mesh_normals(const surrender::Mesh& mesh, std::span<const glm::vec3> positions) {
-    ShadeGroups groups{mesh, std::vector<Corner>(3 * mesh.triangles.size(), discarded), 0};
-    groups.match_vertices();
+glm::vec3 polygon_vector(glm::vec3 a, glm::vec3 b, glm::vec3 c) {
+    // sr 10048578..100485ce spills the second edge, but uses its still-wide
+    // Z for the X component before reloading the rounded Z for Y.
+    const glm::dvec3 first = glm::dvec3(b) - glm::dvec3(a);
+    const float x = c.x - a.x, y = c.y - a.y;
+    const double z = double(c.z) - a.z;
+    return {float(first.y * z - first.z * y),
+            float(first.z * x - first.x * float(z)),
+            float(first.x * y - first.y * x)};
+}
+
+std::vector<glm::vec3> shade_normals(ShadeGroups& groups, std::span<const glm::vec3> positions) {
     groups.share_shades();
     auto& shade = groups.shade;
     std::vector<glm::vec3> normals(shade.size(), glm::vec3(0));
@@ -183,8 +190,8 @@ std::vector<glm::vec3> mesh_normals(const surrender::Mesh& mesh, std::span<const
     // order. Every link points backward, so one forward pass resolves chains.
     for (Corner c = 0; c < shade.size(); c += 3) {
         if (shade[c] == discarded) continue;
-        const auto& t = mesh.triangles[c / 3];
-        const auto n = glm::cross(positions[t[1]] - positions[t[0]], positions[t[2]] - positions[t[0]]);
+        const auto& t = groups.mesh.triangles[c / 3];
+        const auto n = polygon_vector(positions[t[0]], positions[t[1]], positions[t[2]]);
         for (Corner i = c; i < c + 3; ++i) {
             shade[i] = shade[shade[i]];
             normals[shade[i]] += n;
@@ -192,15 +199,46 @@ std::vector<glm::vec3> mesh_normals(const surrender::Mesh& mesh, std::span<const
     }
     for (Corner c = 0; c < shade.size(); ++c) {
         if (shade[c] == discarded) continue;
-        auto& n = normals[c];
-        if (shade[c] != c) {
-            n = normals[shade[c]];
-        } else {
-            const double x = n.x, y = n.y, z = n.z;
-            const double length = std::sqrt(x * x + y * y + z * z);
-            n = length > 0 && std::isfinite(length) ? glm::vec3(x / length, y / length, z / length) : glm::vec3(0);
-        }
+        normals[c] = shade[c] == c ? mesh_unit_normal(normals[c]) : normals[shade[c]];
     }
     return normals;
+}
+} // namespace
+
+std::vector<std::uint32_t> mesh_render_indices(const surrender::Mesh& mesh) {
+    ShadeGroups groups{mesh, mesh.material_ids, std::vector<Corner>(3 * mesh.triangles.size(), discarded), 0};
+    groups.match_vertices();
+    number_vertices(groups.shade, true);
+    return std::move(groups.shade);
+}
+
+MeshCorners mesh_corners(const surrender::Mesh& mesh, std::span<const std::uint32_t> material_slots,
+                         std::span<const glm::vec3> positions) {
+    ShadeGroups groups{mesh, material_slots, std::vector<Corner>(3 * mesh.triangles.size(), discarded), 0};
+    groups.match_vertices();
+    MeshCorners result;
+    if (positions.empty()) {
+        result.indices = std::move(groups.shade);
+    } else {
+        // Keep the render topology before sharing shades across its seams.
+        result.indices = groups.shade;
+        result.normals = shade_normals(groups, positions);
+    }
+    number_vertices(result.indices, false);
+    return result;
+}
+
+glm::vec3 batch_face_vector(glm::vec3 a, glm::vec3 b, glm::vec3 c) {
+    // G 10132030 / HTL 10002240 keeps both edge differences wide.
+    const glm::dvec3 origin(a);
+    return glm::vec3(glm::cross(glm::dvec3(b) - origin, glm::dvec3(c) - origin));
+}
+
+glm::vec3 mesh_unit_normal(glm::vec3 sum) {
+    // Generic vertex processor +218, retaining zero for cancelling faces.
+    const double x = sum.x, y = sum.y, z = sum.z;
+    const double length = std::sqrt(x * x + z * z + y * y);
+    if (!(length > 0) || !std::isfinite(length)) return glm::vec3(0);
+    return glm::vec3(glm::dvec3(sum) * (1.0 / length));
 }
 } // namespace boarder

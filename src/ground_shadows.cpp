@@ -11,6 +11,15 @@
 namespace boarder {
 namespace {
 constexpr std::uint64_t max_shadow_samples = 4 * 1024 * 1024;
+
+std::uint32_t receiver_index(float position, float inverse_spacing, std::uint32_t count) {
+    // G 100cb6d8..100cb6fd: store the shifted coordinate as float, then
+    // round to a signed dword. Invalid conversions yield INT_MIN before
+    // clamping, so even positive overflow must select the first control.
+    const auto cell = std::nearbyint(float(double(position) * inverse_spacing - .5));
+    if (!(cell > 0 && cell < 0x1p31f)) return 0;
+    return std::min(std::uint32_t(cell), count - 1);
+}
 }
 
 std::optional<ShadowBake> GroundShadows::begin_bake(const HeightField& grid, glm::vec3 towards_sun) {
@@ -34,13 +43,13 @@ float GroundShadows::visibility(float x, float z) const {
 float GroundShadows::volume_visibility(const HeightField& grid, float x, float y, float z) const {
     // G 10047f70, 100cb6d0: one clamped control, not the spline surface.
     const float scale = 1.f / grid.spacing;
-    const auto control = [scale](float p, std::uint32_t count) {
-        return std::uint32_t(std::clamp(std::nearbyint(p * scale - .5f), 0.f, float(count - 1)));
-    };
-    const float ground = grid.heights[control(z, grid.rows) * grid.columns + control(x, grid.columns)];
+    const auto col = receiver_index(x, scale, grid.columns);
+    const auto row_index = receiver_index(z, scale, grid.rows);
+    const float ground = grid.heights[row_index * grid.columns + col];
     // The original scales Y (not the difference) in this test. Preserve the
     // x87 intermediate at the cutoff and the separate one-byte height test.
-    if (ground - double(.1f) * y < .5) return visibility(x, z);
+    // G 10047fa5 tests C0: an unordered comparison also takes the filter.
+    if (!(ground - double(.1f) * y >= .5)) return visibility(x, z);
     const auto column = std::nearbyint(x * .5f);
     const auto row = std::nearbyint(z * .5f);
     unsigned depth = 0;

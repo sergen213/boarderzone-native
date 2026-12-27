@@ -85,9 +85,10 @@ struct Run {
     RivalPilot pilot;
     RivalFrame frame{{10, 0, -8}, {}, {1, 0, 0}, 0, 1, false, false, {0, 0, 1}};
     std::uint32_t seed = 4;
-    explicit Run(const Installation& game, unsigned route = 0) : path(game, course, route), pilot(game, path) {}
+    explicit Run(const Installation& game, unsigned route = 0, PathStatistics initial = {})
+        : path(game, course, route, initial), pilot(game, path) {}
     void restart() { path.restart(); pilot.restart(); }
-    RivalCommand tick(RecoveryView view = {}) { return pilot.drive(flat, frame, {}, view, seed); }
+    RivalCommand tick(RecoveryView view = {}, float elapsed = 0) { return pilot.drive(flat, frame, {}, view, seed, elapsed); }
 };
 
 void optional_tuning() {
@@ -106,7 +107,7 @@ void optional_tuning() {
     tuned.frame.speed = 8;
     auto other = tuned.frame;
     other.position.z += 6;
-    const auto turn = tuned.pilot.drive(flat, tuned.frame, {&other, 1}, {}, tuned.seed);
+    const auto turn = tuned.pilot.drive(flat, tuned.frame, {&other, 1}, {}, tuned.seed, 0);
     check(near(turn.keys.steering, std::atan(.25f) + .125f - .16f * std::exp(-3.6f)),
           "Sparse steering file lost either the override or the default six-meter passing response");
     tuned.frame.speed = 20;
@@ -158,7 +159,7 @@ void unordered_turns(const Installation& game) {
     run.frame.position.z = -4;
     auto other = run.frame;
     other.position += glm::vec3(-1, 0, 2);
-    const auto passing = run.pilot.drive(flat, run.frame, {&other, 1}, {}, run.seed);
+    const auto passing = run.pilot.drive(flat, run.frame, {&other, 1}, {}, run.seed, 0);
     check(passing.keys.steering == -1 && !passing.keys.crouch && !run.tick().simplify,
           "Coincident sight target lost the passing clamp or skipped contact restoration");
 
@@ -173,7 +174,7 @@ void unordered_turns(const Installation& game) {
     check(braking.brake == 4 && braking.keys.steering == -.99f && !braking.keys.crouch,
           "Out-of-domain sight angle did not reach the lower stop before braking");
     std::array<RivalFrame, 15> crowd{};
-    const auto crowded = rounded.pilot.drive(flat, rounded.frame, crowd, {}, rounded.seed);
+    const auto crowded = rounded.pilot.drive(flat, rounded.frame, crowd, {}, rounded.seed, 0);
     check(crowded.brake == 4 && crowded.keys.steering == -1 && crowded.keys.crouch && crowded.keys.push,
           "Crowded pilot clamped an unordered turn before the push, squat and brake gates");
 }
@@ -185,7 +186,7 @@ void shared_limits(const Installation& game) {
     leader.tick(); // points 0 and 1 receive 10.4 and 16
     auto behind = leader.frame;
     behind.speed = 20;
-    const auto follow = [&] { return follower.drive(flat, behind, {}, {}, leader.seed); };
+    const auto follow = [&] { return follower.drive(flat, behind, {}, {}, leader.seed, 0); };
     check(near(follow().brake, 4.8f), "Second pilot missed the leader's same-tick speed limit");
 
     leader.frame.position.z = -3;
@@ -199,6 +200,36 @@ void shared_limits(const Installation& game) {
     leader.restart();
     follower.restart();
     check(!follow().brake, "Restart did not restore the original route parameters");
+}
+
+void shared_statistics(const Installation& game) {
+    Run first(game, 0, {40, 7});
+    RivalPilot second(game, first.path);
+    auto other = first.frame;
+    auto& path = first.path;
+    const auto& posted = path.published;
+    first.frame.terminal = true;
+    first.tick({}, 45.125f);
+    check(posted && posted->seconds == 45.125f && posted->teleports == 7,
+          "Slower finish did not publish the raw timer and imported warp count");
+
+    other.position.z = 120;
+    for (int i = 0; i < 16; ++i) second.drive(flat, other, {}, {}, first.seed, 46);
+    other.position.z = 56;
+    for (int i = 0; i < 201; ++i) second.drive(flat, other, {}, {}, first.seed, 48);
+    check(path.statistics.seconds == 48 && path.statistics.teleports == 8 &&
+          posted && posted->seconds == 45.125f && posted->teleports == 7,
+          "An unfinished pilot missed its warp or overwrote the reported finish");
+    first.tick({}, 45.125f);
+    check(posted && posted->seconds == 45.125f && posted->teleports == 8,
+          "A latched finish did not republish the other pilot's warp");
+    other.terminal = true;
+    second.drive(flat, other, {}, {}, first.seed, 52.875f);
+    check(posted && posted->seconds == 52.875f && posted->teleports == 8,
+          "Shared route kept the fastest time instead of the last finished pilot");
+    first.restart();
+    check(!posted && path.statistics.seconds == 40 && path.statistics.teleports == 7,
+          "Grid restart did not restore the original summary row");
 }
 
 void projection_and_limits(const Installation& game) {
@@ -308,7 +339,7 @@ void crowded_field(const Installation& game) {
     others.front().position = {10, 0, -6};
     const RecoveryView watching{{10, 0, -10}};
     auto tick = [&](std::size_t count) {
-        return run.pilot.drive(flat, run.frame, std::span(others).first(count), watching, run.seed);
+        return run.pilot.drive(flat, run.frame, std::span(others).first(count), watching, run.seed, 0);
     };
     const auto ordinary = tick(14);
     check(!ordinary.pose_hidden && run.pilot.can_collide() && ordinary.keys.steering < 0,
@@ -436,7 +467,8 @@ void recovery(const Installation& game) {
     const auto last = stall(boundary, 28, {10, 0, 104});
     check(last && last->position.z == 108, "Recovery rejected the last eligible nearest point");
     Run end(game);
-    check(!stall(end, 28, {10, 0, 108}), "Recovered with fewer than four points left");
+    check(!stall(end, 28, {10, 0, 108}) && end.path.statistics.teleports == 0,
+          "Performed or charged a warp with fewer than four points left");
     end.frame.position.x = 9;
     check(end.tick().keys.steering == 0, "Refused recovery did not advance into the coasting span");
 }
@@ -446,12 +478,12 @@ void installed(const Installation& game) {
     Run run(game);
     const auto spawn = read_solo_spawn(game, course);
     run.frame.position = spawn.position;
-    const auto first = run.pilot.drive(terrain, run.frame, {}, {}, run.seed);
+    const auto first = run.pilot.drive(terrain, run.frame, {}, {}, run.seed, 0);
     // Village Easy route zero begins with a duplicate. Points 1..3 then
     // project the target 1.66809 m left and 2.09119 m ahead of this start.
     check(first.keys.steering == 0 && !first.keys.crouch && !first.teleport && !first.brake,
           "Village Easy route zero missed its duplicate opening span");
-    const auto second = run.pilot.drive(terrain, run.frame, {}, {}, run.seed);
+    const auto second = run.pilot.drive(terrain, run.frame, {}, {}, run.seed, 0);
     const auto normal = ride_surface_normal(terrain, spawn.position.x, spawn.position.z);
     check(near(second.keys.steering, -.773323f - normal.x * .2f),
           "Village Easy route zero did not steer from the first distinct span");
@@ -467,6 +499,7 @@ int main(int argc, char** argv) {
         steering_and_speed(game);
         unordered_turns(game);
         shared_limits(game);
+        shared_statistics(game);
         projection_and_limits(game);
         jump_and_trick(game);
         collision_range(game);

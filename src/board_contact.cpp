@@ -3,13 +3,18 @@
 #include "trajectory.hpp"
 
 #include <algorithm>
-#include <glm/geometric.hpp>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
 namespace boarder {
 namespace {
 constexpr float upper_probe_height = -.6f; // G 10097c44 and 10097c83
+
+// G 100984ca and 1009c047 add the two trailing squares first. Reversing
+// this order can change the strict attachment and sphere comparisons.
+double squared_length_zyx(const glm::dvec3& v) {
+    return v.z * v.z + v.y * v.y + v.x * v.x;
+}
 
 // G 1009bc70 / HTL 100021d0. The probes all have local X = 0. Round only
 // after the translation, not between the matrix product and the addition.
@@ -26,10 +31,11 @@ glm::vec3 offset_point(glm::vec3 position, glm::vec3 normal, float distance) {
 // G 1009c3e0. Each iteration reprojects from the original point, with the
 // original vertical penetration. Only the normal changes, not the height.
 ProbeContact terrain_probe(const HeightField& terrain, glm::vec3 position, const SurfacePoint& surface) {
-    // G 1009c47d..1009c487 stores only after scaling and subtracting.
-    const float clearance = float(surface.height - position.y);
+    // G 1009c487 spills the clearance but tests the live difference.
+    const double gap = surface.height - position.y;
+    const float clearance = float(gap);
     ProbeContact result{position, position, glm::vec3(surface.normal), clearance, 0, ContactSource::none, false};
-    if (clearance > 0) return result;
+    if (gap > 0) return result;
     result.source = ContactSource::terrain;
     result.depth = clearance * result.normal.y;
     for (int step = 0; step < 5; ++step) {
@@ -37,7 +43,10 @@ ProbeContact terrain_probe(const HeightField& terrain, glm::vec3 position, const
         const auto projected = offset_point(position, previous, result.depth);
         result.normal = ride_surface_normal(terrain, projected.x, projected.z);
         result.depth = clearance * result.normal.y;
-        if (glm::dot(glm::dvec3(previous), glm::dvec3(result.normal)) >= .95f) break;
+        // G 1009c55e: combine the horizontal components before adding Y.
+        const double alignment = double(previous.z) * result.normal.z + double(previous.x) * result.normal.x +
+                                 double(previous.y) * result.normal.y;
+        if (alignment >= .95f) break;
     }
     return result;
 }
@@ -65,7 +74,7 @@ BoardProbeHeights board_probe_heights(const RideBody& body, glm::vec3 board_posi
                                       const RideBasis& board_rotation, const BoardProbeHeights* previous) {
     // G 10098483–100986ed. The fallback +3b4 is the previous published body position.
     const glm::dvec3 origin(board_position);
-    if (glm::dot(origin, origin) < std::numeric_limits<float>::epsilon()) board_position = body.position;
+    if (squared_length_zyx(origin) < std::numeric_limits<float>::epsilon()) board_position = body.position;
     BoardProbeHeights heights;
     for (std::size_t i = 0; i < heights.size(); ++i) {
         const auto point = world_point(board_position, board_rotation, .1f, board_probe_offsets[i]);
@@ -82,7 +91,7 @@ bool overlaps_board_query(glm::vec3 position, glm::vec3 object_center, float obj
     // G 10099d55 supplies 1.3 to the strict sphere overlap at G 1009c01f.
     const auto delta = glm::dvec3(object_center) - glm::dvec3(position);
     const double reach = double(1.3f) + object_radius;
-    return glm::dot(delta, delta) < reach * reach;
+    return squared_length_zyx(delta) < reach * reach;
 }
 
 BoardContact evaluate_board_contact(const HeightField& terrain, const RideBody& body,
@@ -103,7 +112,7 @@ BoardContact evaluate_board_contact(const HeightField& terrain, const RideBody& 
                 // G 1009c5e8..1009c62d: spill the squared length, not
                 // the inverse root, before scaling all three components.
                 const glm::dvec3 normal(scenery[i].normal);
-                const float squared = float(normal.z * normal.z + normal.y * normal.y + normal.x * normal.x);
+                const float squared = float(squared_length_zyx(normal));
                 probe.normal = glm::vec3(normal * ride_inverse_root(squared));
                 probe.depth = scenery[i].depth;
             }

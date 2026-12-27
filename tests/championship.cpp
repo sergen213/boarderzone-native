@@ -371,6 +371,8 @@ void installed(const char* root) {
     race.restart();
     race.end_round(RaceField::End::scored);
     const auto early = race.results();
+    require(race.report().at("finished_routes").empty(),
+            "Retirement published synthetic standings as completed path times");
     require(early.size() == 6 && early.back().lane == race.human_lane() && early.back().times[2] == 99999 &&
             !early.back().eligible && early[0].eligible && early[0].synthesized[2] && early[0].times[2] >= 240 &&
             race.rider(0).frame().tick == 0, "Retire ran a grace period or skipped the missing-clock scorer");

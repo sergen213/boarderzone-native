@@ -573,6 +573,7 @@ struct CoursePresentation {
         visible_objects = visible_billboards = outside_cells = below_minimum = 0;
         visible_lods.fill(0);
         const auto facing = billboard_basis(lighting.view);
+        const SceneryView scenery_view(pose.eye, lighting.view, lighting.projection, height);
         for (const auto& instance : scene.instances) {
             if (!cells.intersects(instance.cells)) {
                 ++outside_cells;
@@ -584,7 +585,7 @@ struct CoursePresentation {
             if (instance.detail) {
                 const auto& detail = scene.details[*instance.detail];
                 billboard = detail.billboard;
-                level = detail.select(instance.center - pose.eye, pose.forward, instance.radius * scene.projection_pixels);
+                level = detail.select(scenery_view, instance.center, instance.radius);
                 if (level == detail.levels.size()) {
                     ++below_minimum;
                     continue;
@@ -1429,6 +1430,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                            appearance.tracks, appearance.powder, options.wind);
         if (field) {
             for (std::size_t i = 0; i < field->size(); ++i) {
+                if (!field->active(i)) continue;
                 auto& cpu = field->rider(i);
                 if (&cpu != &ride) rivals.at(rival_count++).emplace(cpu, source, i);
             }
@@ -1863,7 +1865,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             if (players || field) {
                 const auto lanes = players ? players->size() : field->size();
                 for (unsigned lane = 0; lane < lanes; ++lane) {
-                    if (players && players->disconnected(lane)) continue;
+                    if (players ? players->disconnected(lane) : !field->active(lane)) continue;
                     const auto& state = (players ? players->rider(lane) : field->rider(lane)).frame();
                     markers[count++] = {lane, state.position, state.velocity};
                 }

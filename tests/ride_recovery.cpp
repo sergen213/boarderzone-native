@@ -55,14 +55,14 @@ void fence_tail() {
         width = 2; height = 2; depth = 1;
         trimesh_idx_list = "28";
     )");
-    check(!FenceLayout(single, flat).more(), "A single editor point generated a fence");
+    check(!FenceLayout(single, flat, glm::vec3(0)).more(), "A single editor point generated a fence");
     auto placement = parse_settings("fence", R"(
         control_points = {{0,0,0},{6,0,0},{12,0,0},{18,0,0}};
         location_offset = {1,2,3};
         width = 1; height = 2; depth = 3;
         trimesh_idx_list = "10,11";
     )");
-    FenceLayout layout(placement, flat);
+    FenceLayout layout(placement, flat, glm::vec3(0));
     std::uint32_t random = 1;
     const FencePanel overlap{0, 1, -1.5f, false};
     check(layout.place(overlap, random) && layout.index() == 11, "A negative gap stopped a multi-panel fence early");

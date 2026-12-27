@@ -197,7 +197,8 @@ void BannerSequence::build(const Morph& morph, const surrender::Database& defaul
     radius = scenery_radius(points_, center);
     points_.clear();
     for (const auto& key : keys) {
-        const auto& frame = mesh(frames, text(*key.mesh_name));
+        const auto name = text(*key.mesh_name);
+        const auto& frame = mesh(frames, name);
         if (&frame == &base) append(frame, indices);
         else append(frame, render_indices(frame));
     }

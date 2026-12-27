@@ -368,7 +368,16 @@ void namesake_finish(const char* directory) {
         require(field.rider(1).frame().phase == RacePhase::finished && !human.frame().terminal() &&
                 field.results().empty(), "Namesake crossing should start the wait, not finish the human");
         const auto crossing = human.frame().tick;
-        for (int tick = 0; tick < 300; ++tick) field.step({}, false);
+        const auto seconds = field.rider(1).frame().elapsed;
+        require(field.report().at("finished_routes").empty(),
+                "Route result survived restart or was published on the crossing tick");
+        field.step({}, false);
+        const auto report = field.report();
+        const auto& routes = report.at("finished_routes");
+        require(routes.size() == 1 && routes.front().at("route") == report.at("riders").at(1).at("route") &&
+                routes.front().at("seconds") == seconds && seconds > 0,
+                "Pilot failed to publish the route ordinal and raw clock on the first runout update");
+        for (int tick = 1; tick < 300; ++tick) field.step({}, false);
         require(field.results().empty() && human.frame().tick == crossing + 300,
                 "Namesake grace period ended early or stopped local input");
         field.step({}, false);

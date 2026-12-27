@@ -388,9 +388,9 @@ struct ObjectPrototype {
     unsigned texture_draws = 0;
 };
 
-surrender::Mesh& model_mesh(surrender::Database& database, const std::string& name) {
+surrender::Mesh& model_mesh(surrender::Database& database, const std::string& name, bool allow_empty = false) {
     const auto it = std::ranges::find_if(database.meshes, [&](const auto& mesh) { return folded(mesh.name) == name; });
-    if (it == database.meshes.end() || it->triangles.empty())
+    if (it == database.meshes.end() || (!allow_empty && it->triangles.empty()))
         throw std::runtime_error("Missing HX model: " + name);
     return *it;
 }
@@ -405,16 +405,17 @@ struct FenceModel {
         const auto config = read_settings(game.require(text(spec, "trimesh_file")));
         const auto scale = vector3(config, "scale");
         auto db = surrender::load_hx(game.require(text(config, "hx_file")));
-        const auto load = [&](std::string_view key, std::vector<vec3>& points) -> surrender::Mesh& {
-            auto& mesh = model_mesh(db, folded(text(config, key)));
+        const auto load = [&](std::string name, std::vector<vec3>& points) -> surrender::Mesh& {
+            auto& mesh = model_mesh(db, folded(std::move(name)));
             points.reserve(mesh.positions.size());
             for (const auto p : mesh.positions) points.push_back(axes.position(mesh, p, scale));
             return mesh;
         };
-        face_count = load("hx_mesh_name_lod0", visual).triangles.size();
+        // 3DE 100118c0 / 10011880 fills slot zero from the first defined model.
+        TrimeshSlots slots(config);
+        face_count = load(std::move(slots.models[slots.first_visual()]), visual).triangles.size();
         dimensions = fence_panel(spec, visual);
-        if (find_setting(config, "hx_mesh_name_space_model"))
-            faces = std::move(load("hx_mesh_name_space_model", collision).triangles);
+        if (!slots.space.empty()) faces = std::move(load(std::move(slots.space), collision).triangles);
     }
 };
 
@@ -426,13 +427,17 @@ void load_parts(std::vector<Part>& parts, const Installation& game, const ModelA
         const auto file = second ? "trimesh_file_2" : "trimesh_file";
         if (!find_setting(spec, file)) continue;
         const auto config = read_settings(game.require(text(spec, file)));
-        if (!find_setting(config, "hx_mesh_name_space_model")) continue;
-        const auto name = folded(text(config, "hx_mesh_name_space_model"));
+        TrimeshSlots slots(config);
+        if (slots.space.empty()) continue;
+        const auto name = folded(std::move(slots.space));
         auto db = surrender::load_hx(game.require(text(config, "hx_file")));
-        auto& mesh = model_mesh(db, name);
+        const auto policy = model_policy(spec, billboard, second);
+        auto& mesh = model_mesh(db, name, policy.bake);
+        // G 10133e00 / 10133d60 tests the space index count, not the
+        // vertex count. A named, vertex-only model has no collision body.
+        if (mesh.triangles.empty()) continue;
         const auto scale = vector3(config, "scale");
         auto& part = parts.emplace_back();
-        const auto policy = model_policy(spec, billboard, second);
         part.offset = policy.offset;
         part.enable_melt = policy.fit;
         part.bake = policy.bake;
@@ -440,9 +445,10 @@ void load_parts(std::vector<Part>& parts, const Installation& game, const ModelA
         part.positions.reserve(mesh.positions.size());
         for (const auto& p : mesh.positions) part.positions.push_back(axes.position(mesh, p, scale));
         if (!part.bake) continue;
-        for (int level = 0; level < 8; ++level) {
-            const auto lod = folded(text(config, "hx_mesh_name_lod" + std::to_string(level), ""));
-            if (lod.empty() || lod == name) continue;
+        for (auto& level : slots.models) {
+            if (level.empty()) continue;
+            const auto lod = folded(std::move(level));
+            if (lod == name) continue;
             const auto& visual = model_mesh(db, lod);
             for (const auto& p : visual.positions)
                 part.visual_positions.push_back(axes.position(visual, p, scale));
@@ -744,6 +750,7 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
     const auto shared = read_settings(game.require("data/general/object_classes.txt"));
     const auto selected = read_settings(game.require("data/general/" + std::string(weather) + "/object_classes.txt"));
     const ModelAxes axes(game);
+    const auto object_offset = object_location_offset(game);
     std::map<std::string, ObjectPrototype> prototypes;
     FenceCatalog catalog;
     for (const auto* definitions : {&shared, &selected})
@@ -776,7 +783,7 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
         const auto name = folded(placement.name);
         if (name == "fence") {
             if (number(placement.children, "safety_spline", 0) != 0) continue;
-            FenceLayout layout(placement.children, terrain);
+            FenceLayout layout(placement.children, terrain, object_offset);
             FenceGroup group;
             while (layout.more()) {
                 const auto id = catalog.resolve(layout.index());
@@ -821,7 +828,9 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
         for (unsigned i = 0; i < texture_draws; ++i) career_random(placement_random);
         if (parts.empty()) continue;
         const auto& settings = placement.children;
-        auto location = vector3(settings, "loc");
+        // G 100d38c0 / 100d3820 shifts the terrain sample, unlike the
+        // per-record offset which moves the already grounded model.
+        auto location = vector3(settings, "loc") + object_offset;
         location.y = float(ride_surface_height(terrain, location.x, location.z));
         location += vector3(settings, "offset", vec3(0));
         const float scale = number(settings, "uniform_scale", 1);

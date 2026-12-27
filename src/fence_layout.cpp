@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace boarder {
 void FenceCatalog::add(const Settings& definition) {
@@ -34,12 +35,26 @@ FencePanel fence_panel(const Settings& definition, std::span<const glm::vec3> vi
     return {left, right, number(definition, "spline_length_offset", 0), number(definition, "disable_melt", 0) != 0};
 }
 
-FenceLayout::FenceLayout(const Settings& placement, const HeightField& terrain)
-    : terrain_(terrain), spline_(vector3_array(placement, "control_points")),
-      offset_(vector3(placement, "location_offset", glm::vec3(0))),
+FenceLayout::FenceLayout(const Settings& placement, const HeightField& terrain, glm::vec3 object_offset)
+    : terrain_(terrain), offset_(vector3(placement, "location_offset", glm::vec3(0))),
       dimensions_(number(placement, "width", 4), number(placement, "height", 1), number(placement, "depth", 1)),
       variation_(number(placement, "width_random_multiplier", 0), number(placement, "height_random_multiplier", 0),
                  number(placement, "depth_random_multiplier", 0)) {
+    // G 1001d419 skips placement unless the knot count exceeds one.
+    if (!find_setting(placement, "control_points")) return;
+    auto points = vector3_array(placement, "control_points");
+    if (points.size() < 2) return;
+
+    // US 100e41da / EU 100e413a translate knots before the visible/safety
+    // split. Only the panel's own location_offset follows terrain sampling.
+    if (object_offset.x != 0 || object_offset.z != 0) {
+        for (auto& point : points) {
+            point.x += object_offset.x;
+            point.z += object_offset.z;
+        }
+    }
+    spline_.emplace(std::move(points));
+
     // G 100e2895 reads an unsigned number followed by one non-space
     // separator, not necessarily a comma. G 1001d4af uses the low byte.
     const auto list = text(placement, "trimesh_idx_list", "0");
@@ -76,8 +91,8 @@ bool FenceLayout::place(const FencePanel& panel, std::uint32_t& random) {
     start_ = next_;
     // G 1001f7ff..f828 walks the mesh and spacing separately. Negative
     // spacing deliberately overlaps panels. Do not stretch the last panel.
-    span_ = spline_.advance(start_, right_ - left_);
-    const auto gap = spline_.advance(start_ + span_, panel.spacing * scale_.x);
+    span_ = spline_->advance(start_, right_ - left_);
+    const auto gap = spline_->advance(start_ + span_, panel.spacing * scale_.x);
     const double advance = double(span_) + gap;
     cycle_advance_ = float(cycle_advance_ + advance);
     // G 1001d5dc: the final negative gap can walk back over the whole
@@ -89,7 +104,7 @@ bool FenceLayout::place(const FencePanel& panel, std::uint32_t& random) {
     next_ = float(start_ + advance);
     shared_height_.reset();
     if (panel.rigid && span_ != 0) {
-        const auto center = spline_.sample(float(start_ + .5 * span_));
+        const auto center = spline_->sample(float(start_ + .5 * span_));
         // G 1001f9a6 and 1001fac6 both call 100c8e30, like the shadow
         // baker: negative terrain taps select the far edge, not the near one.
         shared_height_ = float(ride_surface_height(terrain_, center.x, center.z));
@@ -106,8 +121,8 @@ glm::vec3 FenceLayout::transform(glm::vec3 point) const {
     const double fraction = (double(point.x) * scale_.x - left_) / (double(right_) - left_);
     const float parameter = float(start_ + fraction * span_);
     if (!(std::abs(parameter) < 2147483648.f)) throw std::runtime_error("Invalid fence parameter");
-    const auto position = spline_.sample(parameter);
-    const auto normal = spline_.normal(parameter);
+    const auto position = spline_->sample(parameter);
+    const auto normal = spline_->normal(parameter);
     const double across = point.z * scale_.z;
     const float x = float(position.x + normal.x * across), z = float(position.z + normal.z * across);
     const double ground = shared_height_ ? *shared_height_ : ride_surface_height(terrain_, x, z);

@@ -69,11 +69,16 @@ void adjust_for_drag(std::array<vec3, 4>& relative, const RideBody& body, vec3 v
                      const BoardContact& contact, const HeightField& terrain,
                      const ContactResponseInputs& inputs, bool falling) {
     const auto& probes = contact.probes;
+    if (!falling && (inputs.suppress_tip_drag || probes[0].corrected || probes[1].corrected == probes[2].corrected))
+        return;
+    // G 1009a0dc / 1009a1a8: keep the material blend live through the cap.
+    // HTL 100056c0 takes a float factor but does not round the product.
     const double drag = std::min(inputs.friction_factor * .00175f, double(.0025f));
     if (falling) {
+        const auto displacement = dvec3(velocity) * double(float(drag));
         for (std::size_t i = 0; i < probes.size(); ++i)
-            if (probes[i].corrected) relative[i] = vec3(dvec3(relative[i]) - dvec3(velocity) * double(float(drag)));
-    } else if (!inputs.suppress_tip_drag && !probes[0].corrected && probes[1].corrected != probes[2].corrected) {
+            if (probes[i].corrected) relative[i] = vec3(dvec3(relative[i]) - displacement);
+    } else {
         const int tip = probes[1].corrected ? 1 : 2;
         if (tip_below_terrain(body, terrain, inputs.heights[tip], tip == 1))
             relative[tip] = vec3(dvec3(relative[tip]) - dvec3(velocity) * double(float(drag * .7f)));

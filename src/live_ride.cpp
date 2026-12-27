@@ -361,7 +361,9 @@ struct LiveRide::Data : RiderMotion {
             publish_motion();
             return;
         }
-        recovery.observe(track->paths, rider.body.position);
+        // AI_Player discards the safety tracker (US 10129bb5 / EU 10129b15).
+        // On a fall, 100851b4 relaunches from the body rather than a marker.
+        if (!rival) recovery.observe(track->paths, rider.body.position);
         metrics.observe(frame.tick, rider.body.position, rider.motion.speed, !rider.motion.no_contact,
                         result.input.steering != 0 && !dispatch.falling, keys.longitudinal < 0, input.jump.pulse > 0);
         ++steps;

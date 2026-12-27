@@ -2,6 +2,7 @@
 
 #include "world_config.hpp"
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
@@ -14,6 +15,19 @@ struct MeshCoefficients {
 };
 MeshCoefficients mesh_coefficients(const Settings& settings, unsigned lod);
 std::uint32_t vertex_color(glm::vec3 rgb);
+
+// G 10048ce7..10048e0c: for positive melt distances, light the terrain
+// contact, not the vertex. Only the ground color is saturated before blending.
+template<class Sample>
+glm::vec3 blend_mesh_ground(glm::vec3 mesh, glm::vec3 position, float ground_y, float melt, Sample&& sample_ground) {
+    const double distance = std::abs(double(position.y) - ground_y);
+    if (distance > melt) return mesh;
+    const float mesh_weight = float(distance / melt);
+    position.y = ground_y;
+    const auto ground = glm::clamp(sample_ground(position), 0.f, 1.f);
+    // HTL 100058a0 stores each sum once, with both weights supplied as floats.
+    return glm::vec3(glm::dvec3(mesh) * double(mesh_weight) + glm::dvec3(ground) * double(1.f - mesh_weight));
+}
 
 class GroundShadows;
 struct HeightField;

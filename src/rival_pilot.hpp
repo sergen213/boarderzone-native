@@ -1,4 +1,5 @@
 #pragma once
+#include "path_summary.hpp"
 #include "rival.hpp"
 #include "trajectory.hpp"
 
@@ -17,9 +18,15 @@ struct RivalPath {
     unsigned number;
     Trajectory track;
     std::vector<float> parameters;
+    PathStatistics statistics;
+    // A pilot still on course can overwrite the shared clock but not this result.
+    std::optional<PathStatistics> published;
 
-    RivalPath(const Installation& game, std::string_view config, unsigned route);
-    void restart() { parameters = track.parameters; }
+    RivalPath(const Installation& game, std::string_view config, unsigned route, PathStatistics initial = {});
+    void restart();
+
+private:
+    PathStatistics initial_;
 };
 
 class RivalPilot {
@@ -29,11 +36,11 @@ public:
     // G 1012a330: checked after drive, even on a visible blink frame.
     bool can_collide() const { return !crowded_ && cooldown_ == 0; }
     RivalCommand drive(const HeightField& terrain, const RivalFrame& rider,
-                       std::span<const RivalFrame> others, const RecoveryView& view, std::uint32_t& seed);
+                       std::span<const RivalFrame> others, const RecoveryView& view, std::uint32_t& seed,
+                       float elapsed);
 
 private:
-    const Trajectory& path_;
-    std::vector<float>& parameters_;
+    RivalPath& path_;
     EvasionTuning evasion_;
     float speed_fudge_, max_bend_, small_deviation_, large_deviation_, slant_, jump_init_;
     RivalCommand command_;

@@ -25,6 +25,11 @@ void offsets() {
     const glm::vec3 attachment{1, 2.5f, 3};
     const auto initial = board_probe_heights(body, attachment, quarter_turn);
     check(close(initial[0], .5f) && close(initial[1], .08f) && close(initial[2], .92f), "board-local probe order");
+    // Z² + Y² + X² reaches epsilon exactly; adding X first falls one double
+    // step short and incorrectly substitutes the published body position.
+    const glm::vec3 near_origin{0x1.0000e8p-12f, 0x1.fffe2cp-13f, 0x1.ff95ecp-24f};
+    const auto attached = board_probe_heights(body, near_origin, identity);
+    check(close(attached[0], near_origin.y + .1f - body.position.y), "attachment at epsilon must not reset");
     body.rotation = quarter_turn;
     const auto filtered = board_probe_heights(body, attachment, quarter_turn, &initial);
     check(close(filtered[0], .4f) && close(filtered[1], .085f) && close(filtered[2], .715f), "body projection and history");
@@ -80,6 +85,11 @@ void curved_surface() {
 void scenery() {
     check(!overlaps_board_query({}, {1.3f, 0, 0}, 0) && overlaps_board_query({}, {0, 1.3f, 0}, .01f),
           "sphere tangency is excluded");
+    // The two transverse squares together round the distance up to the
+    // squared reach. Adding them one at a time to X² would report overlap.
+    constexpr float transverse = 0x1.2p-26f;
+    check(!overlaps_board_query({0x1p-52f, 0, 0}, {1.375f, transverse, transverse}, 1.375f - 1.3f),
+          "near-tangent sphere must accumulate transverse distance first");
     const HeightField terrain{8, 8, 1, std::vector<float>(64, 0)};
     RideBody body{};
     body.rotation = identity;

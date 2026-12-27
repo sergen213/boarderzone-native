@@ -73,6 +73,24 @@ void oversized_missing(const Fixture& fixture) {
     throw std::runtime_error("Allowed an oversized generated shadow map");
 }
 
+void receiver_limits(const boarder::GroundShadows& shadows) {
+    boarder::HeightField field{7, 9, 1, std::vector<float>(63, -10.f)};
+    // Only control zero reaches the one-byte test. Off-map depth is zero,
+    // whereas the four-byte filter returns no light beyond the map.
+    field.heights[0] = .5f;
+    constexpr float last_signed = 0x1.fffffep30f;
+    constexpr float overflow = 0x1p31f;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    if (shadows.volume_visibility(field, last_signed, 0, 0) != 0 ||
+        shadows.volume_visibility(field, 0, 0, last_signed) != 0 ||
+        shadows.volume_visibility(field, overflow, 0, 0) != 1 ||
+        shadows.volume_visibility(field, 0, 0, overflow) != 1 ||
+        shadows.volume_visibility(field, nan, 0, 0) != 1)
+        throw std::runtime_error("Volume clamped a control before signed conversion");
+    if (shadows.volume_visibility(field, 0, nan, 0) != 1.f - 447.f / 1024)
+        throw std::runtime_error("Unordered receiver height skipped the ground filter");
+}
+
 void volumes(const boarder::GroundShadows& shadows) {
     boarder::HeightField field{7, 9, 1, std::vector<float>(63, -10.f)};
     // The low part of the course uses the four-byte ground sampler.
@@ -141,6 +159,7 @@ int main() try {
     if (shadows.begin_bake(grid, towards_sun) || shadows.generated())
         throw std::runtime_error("Replaced a valid baked shadow map");
     edges(shadows);
+    receiver_limits(shadows);
     volumes(shadows);
     if (!warnings.empty() || shadows.visibility(-1, 1) != 1.f - 447.f / 1024 ||
         shadows.visibility(1.1f, 0) != 1.f - 322.f / 1024 || shadows.visibility(2, 5) != 1.f / 256)

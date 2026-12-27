@@ -93,6 +93,16 @@ void single_tip_drag() {
     suppressed.respond();
     check(suppressed.body.rotation[5] > s.body.rotation[5], "suppression removes the secondary tip correction");
 
+    Step sticky;
+    sticky.inputs = s.inputs;
+    sticky.inputs.friction_factor = 2;
+    sticky.velocity.linear.y = 20;
+    sticky.respond();
+    // Cap at .0025 before the isolated-tip factor: .35 - .1 - 20 * .0025 * .7.
+    const double capped_delta = std::atan2(.35, .84) - std::atan2(.215, .84);
+    const double capped_pitch = std::atan2(.8 * std::sin(capped_delta), .2 + .8 * std::cos(capped_delta));
+    check(close(sticky.body.rotation[5], float(-std::sin(capped_pitch))), "tip reduction must follow the material cap");
+
     // The extra point on the rear tip sits .21 above the board. Exactly
     // touching the snow does not count as buried.
     const auto rear_pitch = [](float height, bool suppress) {
@@ -169,6 +179,15 @@ void falling() {
     const auto hit = s.respond();
     check(hit.started_fall && !hit.board_corrected && !hit.both_corrected, "upper-body-only correction starts a fall");
     check(close(s.body.position.y, -.5503f), "fall drag shifts the single supporting endpoint");
+
+    Step sticky;
+    sticky.body.rotation = sticky.previous.rotation = s.previous.rotation;
+    sticky.body.position.y = -.5375f;
+    sticky.inputs.friction_factor = 2;
+    sticky.inputs.suppress_tip_drag = true;
+    sticky.respond();
+    // The corrected upper support moves another 2 * .0025 before fitting.
+    check(close(sticky.body.position.y, -.5515f), "fall drag uses the full cap even with tip drag suppressed");
 
     // Midway between two float separations. Rounding before squaring
     // changes the fitted position and the next tick's velocity.

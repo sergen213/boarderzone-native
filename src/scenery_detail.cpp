@@ -156,6 +156,39 @@ void load_quality(const fs::path& file, CourseQuality& quality) {
 }
 }
 
+TrimeshSlots::TrimeshSlots(std::span<const Setting> settings) {
+    // HMG 1000dae0 / EU 1000daa0 registers eight independent names and
+    // float cutoffs. HTL dispatches every occurrence of an exact key.
+    constexpr std::string_view mesh = "hx_mesh_name_lod", size = "_size_in_pixels";
+    for (const auto& field : settings) {
+        const std::string_view key = field.name;
+        if (key == "minimum_visible_size_in_pixels") {
+            // Unlike the per-model sizes this is extracted as a signed int.
+            minimum_pixels = float(detail_number<int>(field));
+        } else if (key == "hx_mesh_name_space_model") {
+            space = text(field);
+        } else if (key.size() == mesh.size() + 1 && key.starts_with(mesh) &&
+                   key.back() >= '0' && key.back() <= '7') {
+            models[key.back() - '0'] = text(field);
+        } else if (key.size() == 5 + size.size() && key.starts_with("lod_") && key.ends_with(size) &&
+                   key[4] >= '0' && key[4] <= '7') {
+            pixels[key[4] - '0'] = detail_number<float>(field);
+        }
+    }
+    for (auto& name : models)
+        if (name == "not_defined") name.clear();
+    if (space == "not_defined") space.clear();
+    // HMG 1001209d / EU 1001205d overrides only authored index zero.
+    pixels[0] = std::numeric_limits<float>::max();
+}
+
+unsigned TrimeshSlots::first_visual() const {
+    // HMG 100118c0 / EU 10011880 fills an initial gap with this model.
+    for (unsigned i = 0; i < models.size(); ++i)
+        if (!models[i].empty()) return i;
+    throw std::runtime_error("Trimesh has no visual model");
+}
+
 glm::vec3 object_location_offset(const Installation& game) {
     // G 100ccfbd/100ccff9 register two floats, initially zero. After
     // preset selection, game setup (US 100daaaf / EU 100daa0f) reads
@@ -217,16 +250,57 @@ glm::mat3 billboard_basis(const glm::mat4& view) {
 }
 
 namespace {
-float length_squared(glm::vec3 v) {
-    return float(double(v.z) * v.z + double(v.y) * v.y + double(v.x) * v.x);
+float length_squared(glm::dvec3 v) {
+    return float(v.z * v.z + v.y * v.y + v.x * v.x);
 }
 }
 
 float scenery_radius(std::span<const glm::vec3> positions, glm::vec3 center) {
     // SR 10048478–100484e3: not the AABB half diagonal.
     float largest = 0;
-    for (const auto p : positions) largest = std::max(largest, length_squared(p - center));
+    for (const auto p : positions) largest = std::max(largest, length_squared(glm::dvec3(p - center)));
     return float(std::sqrt(double(largest)) * 1.00001f);
+}
+
+ScenerySphere live_scenery_sphere(SceneryBounds bounds, glm::vec3 anchor, float scale) {
+    // HMG 100112d0 / EU 10011290 stores both scaled corners before
+    // averaging. The visibility center is translated, not rotated.
+    bounds.low *= scale;
+    bounds.high *= scale;
+    const auto center = bounds.center();
+    const auto squared = length_squared(glm::dvec3(bounds.high) - glm::dvec3(center));
+    return {anchor + center, std::sqrt(squared)};
+}
+
+SceneryView::SceneryView(glm::vec3 position, const glm::mat4& view, const glm::mat4& projection, int height)
+    : eye(position), projection_(projection[0][0], projection[1][1]), half_height_(height * .5f) {
+    const auto rows = glm::transpose(view);
+    right_ = rows[0];
+    down_ = -rows[1];
+    forward_ = -rows[2];
+}
+
+double SceneryView::projected_pixels(glm::vec3 center, float radius) const {
+    // HMG 10010ef0 / EU 10010eb0 forms two world points, then srGERD
+    // 1002cc60 stores their eye coordinates. Small meshes can lose size
+    // in these stores, especially at large world coordinates.
+    const auto offset = glm::vec3(down_) * radius;
+    const auto bottom = center + offset;
+    const auto top = center - offset;
+    const auto eye_coordinate = [](const glm::vec4& row, glm::vec3 point) {
+        return float(double(row.z) * point.z + double(row.x) * point.x + double(row.y) * point.y + row.w);
+    };
+    // Both endpoints divide by the second W. A zero denominator makes
+    // the size unordered, which fails the original minimum comparison.
+    const float depth = eye_coordinate(forward_, top);
+    if (!depth) return std::numeric_limits<double>::quiet_NaN();
+    const double dx = double(eye_coordinate(right_, bottom)) * projection_.x / depth -
+                      double(eye_coordinate(right_, top)) * projection_.x / depth;
+    const float bottom_y = eye_coordinate(down_, bottom) * projection_.y;
+    const float top_y = eye_coordinate(down_, top) * projection_.y;
+    const double dy = double(bottom_y) / depth - double(top_y) / depth;
+    const float squared = float(dx * dx + dy * dy);
+    return std::sqrt(double(squared)) * half_height_;
 }
 
 void SceneryDetail::resize(float projection_pixels) {
@@ -249,22 +323,21 @@ void SceneryDetail::resize(float projection_pixels) {
     }
 }
 
-std::size_t SceneryDetail::select(glm::vec3 from_camera, glm::vec3 forward, float projected_radius) const {
+std::size_t SceneryDetail::select(const SceneryView& camera, glm::vec3 center, float radius) const {
     if (levels.size() == 1 && !minimum_pixels) return 0;
     if (baked) {
         // G 101395c0, 10133203, 1013ac60: distance to the transformed
         // union box center. Instance scale does not alter switch distances.
-        const float squared = length_squared(from_camera);
+        const float squared = length_squared(glm::dvec3(center) - glm::dvec3(camera.eye));
         if (squared > limit_squared) return levels.size();
         for (auto i = levels.size() - 1; i; --i)
             if (squared > levels[i].distance_squared) return i;
     } else {
-        // HMG 10010ef0–10011283 projects the vertical diameter of the
-        // scaled LOD0 box. Both endpoints have the same eye depth.
-        const float depth = std::abs(glm::dot(from_camera, forward));
-        if (!depth) return 0;
-        const float size = projected_radius / depth;
-        if (size < minimum_pixels) return levels.size();
+        // HMG 10011223 / EU 100111e3 saves a float for the reverse
+        // scan, but tests the minimum with the value still on the FPU.
+        const double measured = camera.projected_pixels(center, radius);
+        if (!(measured >= minimum_pixels)) return levels.size();
+        const float size = float(measured);
         for (auto i = levels.size() - 1; i; --i)
             if (size < levels[i].pixels) return i;
     }

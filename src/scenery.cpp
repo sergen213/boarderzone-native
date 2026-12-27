@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -40,15 +39,12 @@ struct Batch {
             auto& a = vertices[indices[i]];
             auto& b = vertices[indices[i+1]];
             auto& c = vertices[indices[i+2]];
-            const auto area = glm::cross(b.position - a.position, c.position - a.position);
+            const auto area = batch_face_vector(a.position, b.position, c.position);
             a.normal += area;
             b.normal += area;
             c.normal += area;
         }
-        for (auto& v : vertices) {
-            const auto length = glm::length(v.normal);
-            if (length > 0) v.normal /= length;
-        }
+        for (auto& v : vertices) v.normal = mesh_unit_normal(v.normal);
     }
 };
 
@@ -169,6 +165,7 @@ struct BakePass {
 class Scenery {
     const CourseSource& source_;
     CourseScene& scene_;
+    const vec3 object_offset_ = object_location_offset(source_.game);
     std::map<std::string, std::vector<const Settings*>> classes_;
     std::map<std::string, Prototype> prototypes_;
     std::map<std::string, surrender::Database> databases_;
@@ -237,27 +234,33 @@ class Scenery {
                                        " uses the untextured SurRender default");
 
         std::vector<Batch> batches(bindings.entries.size());
-        const auto corners = mesh_render_indices(mesh);
-        // Live Trimeshes use srMeshModel's shade indices even across UV seams.
-        const auto normals = baked ? std::vector<vec3>{} : mesh_normals(mesh, positions);
-        struct LocalIndex { std::size_t batch = std::size_t(-1); std::uint32_t vertex; };
-        std::vector<LocalIndex> local(corners.size());
+        // HMG 100048ef writes the resolved material, not the HX ID, into
+        // each corner before srModeler compares render vertices.
+        std::vector<std::uint32_t> face_materials;
+        face_materials.reserve(mesh.material_ids.size());
+        for (const auto id : mesh.material_ids) face_materials.push_back(bindings.material_by_id.at(id));
+        const auto corners = mesh_corners(mesh, face_materials, baked ? std::span<const vec3>{} : positions);
+        std::vector<std::uint32_t> local;
+        local.reserve(corners.indices.size());
+        std::optional<std::uint32_t> first_slot;
         for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
-            const auto slot = bindings.material_by_id.at(mesh.material_ids[i]);
+            if (corners.indices[3 * i] == MeshCorners::discarded) continue;
+            const auto slot = face_materials[i];
+            if (!first_slot) first_slot = slot;
             auto& batch = batches[slot];
             const auto& face = mesh.triangles[i];
             const auto& uv = mesh.texture_coordinates[i];
             for (unsigned j = 0; j < 3; ++j) {
                 const auto corner = i * 3 + j;
-                auto& entry = local[corners[corner]];
-                if (entry.batch != slot) {
-                    entry = {slot, std::uint32_t(batch.vertices.size())};
+                const auto index = corners.indices[corner];
+                if (index == local.size()) {
+                    local.push_back(std::uint32_t(batch.vertices.size()));
                     auto& vertex = batch.vertices.emplace_back();
                     vertex.position = positions[face[j]];
                     vertex.uv0 = {uv[j * 2], -uv[j * 2 + 1]};
-                    if (!baked) vertex.normal = normals[corner];
+                    if (!baked) vertex.normal = corners.normals[corner];
                 }
-                batch.indices.push_back(entry.vertex);
+                batch.indices.push_back(local[index]);
             }
         }
         for (std::size_t i = 0; i < batches.size(); ++i) {
@@ -272,12 +275,12 @@ class Scenery {
                 batch.vertices.clear();
             }
         }
-        if (live_caster) {
+        if (live_caster && first_slot) {
             // G 1004b2bc rejects the entire model for an additive shader
             // on either pass (HMG 10013590 / 1001378f). sr 100444cf..1004458c
             // uses the first face for the model shader even with per-face
             // overrides. Ordinary transparency and alpha tests still cast.
-            const auto& surface = batches[bindings.material_by_id.at(mesh.material_ids.front())].surface;
+            const auto& surface = batches[*first_slot].surface;
             *live_caster = surface.base.blend != render::BlendMode::Sum && !surface.reflection.texture;
         }
         std::erase_if(batches, [](const Batch& batch) { return batch.vertices.empty(); });
@@ -302,27 +305,27 @@ class Scenery {
         SceneryDetail detail;
         detail.baked = policy.bake;
         detail.billboard = billboard;
-        detail.minimum_pixels = number(config, "minimum_visible_size_in_pixels", 0);
-        // HMG 1000dae0, 10012010: up to eight authored slots, in index order.
-        for (int level = 0; level < 8; ++level) {
-            const auto suffix = std::to_string(level);
-            const auto name = folded(text(config, "hx_mesh_name_lod" + suffix, ""));
-            if (level && (name.empty() || name == "not_defined")) continue;
+        TrimeshSlots mesh_slots(config);
+        detail.minimum_pixels = mesh_slots.minimum_pixels;
+        // A gap repeats the next model; one copy suffices for the reverse scan.
+        const auto first = mesh_slots.first_visual();
+        for (auto level = first; level < mesh_slots.models.size(); ++level) {
+            if (mesh_slots.models[level].empty()) continue;
+            const auto name = folded(std::move(mesh_slots.models[level]));
             try {
                 const auto& mesh = named_mesh(db, name);
-                const auto pixels = level ? number(config, "lod_" + suffix + "_size_in_pixels", 0) :
-                                            std::numeric_limits<float>::max();
+                const auto pixels = mesh_slots.pixels[level];
                 const auto start = model.bounds_vertices.size();
                 append_positions(model.bounds_vertices, mesh, scale);
                 const auto vertices = std::span(model.bounds_vertices).subspan(start);
                 bool live_caster = false;
                 auto batches = geometry(db, mesh, materials, two_sided, vertices, policy.bake,
                                         mesh_coefficients(config, level),
-                                        source_.shadow_bake && !level && !policy.bake ? &live_caster : nullptr);
+                                        source_.shadow_bake && level == first && !policy.bake ? &live_caster : nullptr);
                 if (batches.empty()) throw std::runtime_error("No drawable materials for " + name);
                 SceneryBounds bounds;
                 for (const auto vertex : vertices) bounds.include(vertex);
-                if (!level) model.first_box = bounds;
+                if (level == first) model.first_box = bounds;
                 for (auto& batch : batches) model.parts.push_back({std::move(batch), {}});
                 detail.levels.push_back({model.parts.size(), pixels, scenery_radius(vertices, bounds.center())});
                 if (live_caster) {
@@ -330,15 +333,15 @@ class Scenery {
                     model.live_vertices.swap(model.bounds_vertices);
                 }
             } catch (const std::runtime_error& error) {
-                if (!level) throw;
+                if (level == first) throw;
                 scene_.warnings.insert(name + ": " + error.what());
             }
         }
         // G 10133650 includes all baked visuals AND space vertices. HMG
         // 10011500 registers only the space mesh for a live Trimesh.
         if (!detail.baked) model.bounds_vertices.clear();
-        const auto space = folded(text(config, "hx_mesh_name_space_model", ""));
-        if (!space.empty() && space != "not_defined") {
+        const auto space = folded(std::move(mesh_slots.space));
+        if (!space.empty()) {
             try {
                 const auto& mesh = named_mesh(db, space);
                 append_positions(model.bounds_vertices, mesh, scale);
@@ -395,12 +398,11 @@ class Scenery {
                 if (melt > 0) {
                     // G 10048ce7: blend the light (not the texture) back
                     // into the spline at the terrain contact.
-                    const float distance = std::abs(p.y - float(ride_surface_height(source_.grid, p.x, p.z)));
-                    if (distance < melt) {
-                        const auto ground = ground_light(p, ride_surface_normal(source_.grid, p.x, p.z),
-                            scene_, scene_.lighting.ambient, source_.ground_shadows);
-                        rgb = glm::mix(ground, rgb, distance / melt);
-                    }
+                    const float height = float(ride_surface_height(source_.grid, p.x, p.z));
+                    rgb = blend_mesh_ground(rgb, p, height, melt, [&](vec3 contact) {
+                        return ground_light(contact, ride_surface_normal(source_.grid, contact.x, contact.z),
+                                            scene_, scene_.lighting.ambient, source_.ground_shadows);
+                    });
                 }
                 const auto color = vertex_color(rgb);
                 reuse &= v.color == color;
@@ -498,7 +500,8 @@ class Scenery {
         if (inserted) it->second = load_object(name);
         auto& object = it->second;
         if (object.models.empty() && object.lamps.empty() && !object.banner && !object.missing_animations) return;
-        auto p = vector3(placement, "loc");
+        // G 100d38c0 / EU 100d3820 samples terrain at the shifted location.
+        auto p = vector3(placement, "loc") + object_offset_;
         p.y = float(ride_surface_height(source_.grid, p.x, p.z));
         p += vector3(placement, "offset", vec3(0));
         const auto orientation = placement_basis(placement);
@@ -560,8 +563,8 @@ class Scenery {
                 box.low -= .2f;
                 box.high += .2f;
             }
-            const auto center = detail.baked ? box.center() : anchor + mesh.first_box.center() * scale;
-            const float radius = detail.baked ? 0 : glm::length(mesh.first_box.high - mesh.first_box.center()) * scale;
+            const auto sphere = detail.baked ? ScenerySphere{box.center(), 0} :
+                                               live_scenery_sphere(mesh.first_box, anchor, scale);
             const auto base_parts = detail.levels.front().end;
             // Keep the ray scene on the original high-detail shape only.
             const bool shadows = scene_.shadow_triangles && !detail.billboard;
@@ -588,7 +591,8 @@ class Scenery {
                     part.center = detail.billboard ? part.center * scale : vec3(placement * vec4(part.center, 1));
                 }
             }
-            scene_.instances.push_back({first, mesh.parts.size(), SceneryCells(box), mesh.detail, center, radius, scale});
+            scene_.instances.push_back({first, mesh.parts.size(), SceneryCells(box), mesh.detail,
+                                        sphere.center, sphere.radius, scale});
             if (!object.lamps.empty()) scene_.lamp_carriers.push_back({box, item.first_lamp, object.lamps.size()});
             if (mesh.animation) {
                 // G 1004cb41 targets the first material on LOD0.
@@ -605,14 +609,16 @@ class Scenery {
         Panel result{};
         const auto config = read(text(spec, "trimesh_file"));
         const auto& db = database(text(config, "hx_file"));
-        const auto name = folded(text(config, "hx_mesh_name_lod0"));
+        TrimeshSlots mesh_slots(config);
+        const auto first = mesh_slots.first_visual();
+        const auto name = folded(std::move(mesh_slots.models[first]));
         const auto& mesh = named_mesh(db, name);
         const auto scale = vector3(config, "scale", vec3(.01f));
         append_positions(result.visual, mesh, scale);
         result.dimensions = fence_panel(spec, result.visual);
         result.faces = mesh.triangles.size();
-        const auto space = folded(text(config, "hx_mesh_name_space_model", ""));
-        if (!space.empty() && space != "not_defined") {
+        const auto space = folded(std::move(mesh_slots.space));
+        if (!space.empty()) {
             const auto& collision = named_mesh(db, space);
             append_positions(result.space, collision, scale);
             result.space_faces = collision.triangles;
@@ -620,13 +626,13 @@ class Scenery {
         // Transparent spacers still count towards the group and its bounds.
         if (id != 99)
             result.batches = geometry(db, mesh, read(text(spec, "material_file")), number(spec, "two_sided", 0) != 0,
-                                      result.visual, true, mesh_coefficients(config, 0));
+                                      result.visual, true, mesh_coefficients(config, first));
         return panels_.emplace(id, std::move(result)).first->second;
     }
 
     void fence(const Settings& placement, FenceCatalog& catalog, std::uint32_t& random, BakePass* bake = nullptr) {
         if (number(placement, "safety_spline", 0) != 0) return;
-        FenceLayout layout(placement, source_.grid);
+        FenceLayout layout(placement, source_.grid, object_offset_);
         // G 1001aac8..1001ae05: the first panel using a material defines
         // its order in this group. Reuse its storage across group boundaries.
         std::map<std::pair<int, std::size_t>, Batch> chunks;

@@ -272,29 +272,79 @@ void snow_clipping() {
             "snow clipping lost camera pose or aspect");
 }
 
+void trimesh_slots() {
+    const TrimeshSlots slots(parse_settings("model.txt",
+        "hx_mesh_name_lod0 = \"old\"; hx_mesh_name_lod0 = \"not_defined\";"
+        "hx_mesh_name_lod2 = \"fir\"; hx_mesh_name_lod2 = \"pine\"; HX_mesh_name_lod1 = \"wrong\";"
+        "hx_mesh_name_lod4 = \"Not_Defined\"; hx_mesh_name_space_model = \"bark\";"
+        "hx_mesh_name_space_model = \"not_defined\"; lod_0_size_in_pixels = 12;"
+        "lod_2_size_in_pixels = 80; lod_2_size_in_pixels = 24.5; lod_8_size_in_pixels = 7;"
+        "minimum_visible_size_in_pixels = 3; minimum_visible_size_in_pixels = +7;"));
+    require(slots.first_visual() == 2 && slots.models[2] == "pine" && slots.models[4] == "Not_Defined" &&
+            slots.space.empty(), "trimesh lost exact slot order or sentinel handling");
+    require(slots.pixels[0] == std::numeric_limits<float>::max() && slots.pixels[2] == 24.5f &&
+            slots.pixels[4] == 0 && slots.minimum_pixels == 7, "trimesh pixel assignments or slot zero");
+    try {
+        TrimeshSlots invalid(parse_settings("model.txt", "minimum_visible_size_in_pixels = 1.5;"));
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("fractional minimum accepted as a floating switch");
+}
+
 void levels() {
     // Only the six axis tips exist. A half-diagonal would overstate the radius.
     constexpr std::array tips{vec3(1,0,0), vec3(-1,0,0), vec3(0,1,0), vec3(0,-1,0), vec3(0,0,1), vec3(0,0,-1)};
     require(scenery_radius(tips, vec3(0)) == 1.00001f, "SR model sphere");
     SceneryDetail model{{{1, 0, 4}, {4, 64, 1}, {6, 32, 2}}, 16};
     model.resize(640);
-    const vec3 forward(0, 0, 1);
-    auto select = [&](float z) { return model.select({0,0,z}, forward, 0); };
+    const glm::mat4 identity(1);
+    const SceneryView camera(vec3(0), identity, identity, 640);
+    auto select = [&](float z) { return model.select(camera, {0,0,z}, 0); };
     require(select(9) == 0 && select(9.001f) == 1, "first strict switch");
     require(select(39) == 1 && select(39.001f) == 2, "second switch and reverse priority");
     require(select(159) == 2 && select(159.01f) == 3, "largest radius controls terminal cutoff");
-    require(model.select({8,0,6}, forward, 0) == 1, "static selector used camera depth");
+    require(model.select(camera, {8,0,6}, 0) == 1, "static selector used camera depth");
+    const SceneryView shifted({-0x1p-24f, 0, 0}, identity, identity, 128);
+    model.resize(128);
+    require(model.select(shifted, {1,0,0}, 0) == 1, "baked eye subtraction narrowed before squaring");
     model.resize(1280);
     require(select(18) == 0 && select(20) == 1 && select(160) == 2, "stale resolution");
     model.baked = false;
-    auto projected = [&](float z) { return model.select({100,0,z}, forward, 640); };
-    require(projected(0) == 0 && projected(10) == 0 && projected(10.1f) == 1, "projected size equality");
+    auto projected = [&](float z) { return model.select(camera, {100,0,z}, 1); };
+    require(projected(0) == 3 && projected(10) == 0 && projected(10.1f) == 1, "projected size equality");
     require(projected(-20) == 1 && projected(20.1f) == 2, "absolute depth");
-    require(projected(40) == 2 && projected(40.1f) == 3, "projected terminal cutoff");
+    // At 40 the stored squared span rounds down. The resulting diameter
+    // rounds to 16 for switching but falls short of 16 for visibility.
+    require(projected(39.99f) == 2 && projected(40) == 3, "rounded minimum admitted a smaller model");
+    model.minimum_pixels = 20;
+    require(projected(32) == 2 && projected(32.01f) == 3, "exact projected minimum is inclusive");
+    model.minimum_pixels = 0;
+    require(projected(0) == 3, "multi-level unordered projection bypassed the minimum");
+    const auto sphere = live_scenery_sphere({{1,0,0}, {3,0,0}}, {5,7,9}, .1f);
+    require(sphere.center == vec3(5.2f,7,9) && sphere.radius == .3f - .2f, "box scaled after centering");
+    // The vertical tips collapse to a single point when rounded in world space.
+    require(model.select(camera, {0,4096,-.001f}, .0001f) == 2, "live projection skipped world endpoint stores");
+    // Look down +X, rolled so the camera vertical is along Z. Only the
+    // vertical projection and viewport height set this diameter.
+    glm::mat4 view(1);
+    view[0] = {0,0,-1,0};
+    view[1] = {-1,0,0,0};
+    view[2] = {0,1,0,0};
+    view[3] = {3,-5,10,1};
+    glm::mat4 projection(1);
+    projection[0][0] = .5f;
+    projection[1][1] = 2;
+    const SceneryView rolled({10,3,5}, view, projection, 256);
+    require(model.select(rolled, {18,3,5}, 1) == 0 && model.select(rolled, {19,3,5}, 1) == 1,
+            "live selector lost camera axis, translation, or projection scale");
     SceneryDetail trunk{{{1, 0, .5f}}, 64};
     trunk.resize(640);
-    require(trunk.select({0,0,4}, forward, 0) == 0 && trunk.select({0,0,5}, forward, 0) == 1,
+    require(trunk.select(camera, {0,0,4}, 0) == 0 && trunk.select(camera, {0,0,5}, 0) == 1,
             "single level with minimum size");
+    trunk.baked = false;
+    trunk.minimum_pixels = 0;
+    require(trunk.select(camera, vec3(0), 1) == 0, "single unbounded model should bypass projection");
 }
 
 void attachment_frames() {
@@ -328,6 +378,6 @@ void facing() {
 }
 
 int main() {
-    try { shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); levels(); attachment_frames(); facing(); }
+    try { shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); levels(); attachment_frames(); facing(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
