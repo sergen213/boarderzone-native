@@ -65,6 +65,7 @@ void layers(const fs::path& root) {
     const auto file = root / "village.json";
     auto profile = load_mod_profile(file);
     const auto layer = root / "First";
+    write(layer / "DATA/Objects/Mask.VdA", "overlay mask");
     write(layer / ".boarder-studio-recovery", "pending edits");
     write(layer / ".studio-123-.boarder-studio-recovery", "partial save");
     const auto report = inspect_mod_profile(game, profile);
@@ -82,6 +83,8 @@ void layers(const fs::path& root) {
     expect(report.conflicts.at(texture) == std::vector<std::string>{"base", "paint", "light"}, "Wrong conflict priority or path normalization");
     const auto viewed_texture = [&] { return contents(Installation(game, profile_overlays(file)).require("Data\\Objects\\Sign.tga")); };
     expect(viewed_texture() == "third", "Last enabled mod must win");
+    expect(contents(texture_file(Installation(game, profile_overlays(file)), "Data\\Objects\\Mask.vda").second) ==
+           "overlay mask", "Texture lookup lost the overlay's Targa alias");
     std::swap(profile.mods[1], profile.mods[2]);
     save_mod_profile(file, profile, game);
     expect(viewed_texture() == "second", "Moving a layer must change the effective texture");

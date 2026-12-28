@@ -141,6 +141,63 @@ void textures(const Fixture& fixture) {
     fixture.reject("map.tga", empty + "ma", "truncated");
 }
 
+void packed_and_grayscale_targas(const Fixture& fixture) {
+    const auto header = [](char type, char depth, char descriptor) {
+        std::string bytes(18, '\0');
+        bytes[2] = type;
+        bytes[8] = 7;  // Canvas offset does not shift pixels in the decoded image.
+        bytes[10] = 9;
+        bytes[12] = bytes[14] = 2;
+        bytes[16] = depth;
+        bytes[17] = descriptor;
+        return bytes;
+    };
+    std::array<std::uint8_t, 16> decoded;
+    const auto allocate = [&](int width, int height) -> std::span<std::uint8_t> {
+        check(width == 2 && height == 2, "Packed/grayscale TGA dimensions");
+        return decoded;
+    };
+    using boarder::TexturePrecision;
+    const auto rgb555 = header(2, 16, 0x10) + "\xf8\x8c\x00\x7c\xe0\x03\x1f\x00"s;
+    const auto opaque = fixture.inspect("packed.VdA", rgb555);
+    check(opaque.at("top_left_rgba") == json{0, 0, 255, 255} &&
+          opaque.at("bottom_right_rgba") == json{25, 58, 197, 255} &&
+          opaque.at("alpha_range") == json{255, 255}, "RGB555 inspector expansion or alpha");
+    boarder::decode_tga(fixture.root / "packed.VdA", allocate, TexturePrecision::automatic_16);
+    check(decoded == std::array<std::uint8_t, 16>{0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 25, 58, 197, 255},
+          "Bottom-right RGB555 origin, channels or unused high bit");
+
+    const auto argb1555 = header(10, 16, 0x31) + "\x82\xf8\x8c\x00\xe0\x03"s;
+    const auto masked = fixture.inspect("masked.VST", argb1555);
+    check(masked.at("top_left_rgba") == json{24, 57, 198, 255} &&
+          masked.at("alpha_range") == json{0, 255}, "ARGB1555 inspector expansion or alpha range");
+    boarder::decode_tga(fixture.root / "masked.VST", allocate);
+    check(decoded == std::array<std::uint8_t, 16>{24, 57, 198, 255, 24, 57, 198, 255, 0, 255, 0, 0, 24, 57, 198, 255},
+          "Top-right ARGB1555 origin or repeat packet crossing a row");
+
+    const auto grayscale = header(3, 8, 0) + "\x11\x66\xa3\xef"s;
+    const auto gray = fixture.inspect("gray.ICb", grayscale);
+    check(gray.at("top_left_rgba") == json{163, 163, 163, 255} &&
+          gray.at("bottom_right_rgba") == json{102, 102, 102, 255}, "Grayscale inspector corners");
+    boarder::decode_tga(fixture.root / "gray.ICb", allocate, TexturePrecision::automatic_16);
+    check(decoded == std::array<std::uint8_t, 16>{163, 163, 163, 255, 239, 239, 239, 255, 17, 17, 17, 255, 102, 102, 102, 255},
+          "Bottom-left grayscale conversion or unwanted color quantization");
+
+    const auto gray_runs = header(11, 8, 0x20) + "\x81\x61\x01\x00\xff"s;
+    fixture.inspect("gray-runs.tga", gray_runs);
+    boarder::decode_tga(fixture.root / "gray-runs.tga", allocate);
+    check(decoded == std::array<std::uint8_t, 16>{97, 97, 97, 255, 97, 97, 97, 255, 0, 0, 0, 255, 255, 255, 255, 255},
+          "Top-left grayscale repeat and literal packets");
+
+    const auto footer = std::string(8, '\0') + "TRUEVISION-XFILE.\0"s;
+    fixture.reject("short.vda", rgb555.substr(0, rgb555.size() - 1) + footer, "truncated");
+    fixture.reject("short.vst", argb1555.substr(0, argb1555.size() - 1), "truncated");
+    fixture.reject("short.icb", grayscale.substr(0, grayscale.size() - 1), "truncated");
+    fixture.reject("short.tga", gray_runs.substr(0, gray_runs.size() - 1) + footer, "truncated");
+    fixture.reject("overrun.tga", header(11, 8, 0) + "\x84\x61"s, "exceeds image");
+    fixture.reject("gray-alpha.icb", header(3, 16, 0), "invalid grayscale TGA header");
+}
+
 void texture_mips() {
     using hr::render::buildMipChain;
     using hr::render::MipRounding;
@@ -263,6 +320,7 @@ void characters(const Fixture& fixture) {
 int main() try {
     const Fixture fixture;
     textures(fixture);
+    packed_and_grayscale_targas(fixture);
     texture_mips();
     headers(fixture);
     sound(fixture);

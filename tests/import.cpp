@@ -3,6 +3,7 @@
 #include <archive.h>
 #include <archive_entry.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -78,11 +79,16 @@ void exercise() {
     rejected(source, target, "Multiple game installations");
     require(!fs::exists(target), "Published a rejected archive");
     zip(source, {"Game/BoarderZ.exe", "Game/Other.dll", "Game/Data/Boards/board_types.txt",
+                 "Game/Data/Boards/snow.ICB", "Game/Data/Boards/mask.VdA", "Game/Data/Boards/decal.VST",
                  "Game/Mods/Snow/Data/Boards/board_types.txt", "Game/Data/CRACK/unrelated.txt"});
     const auto preview = boarder::inspect_archive(source);
-    require(preview.at("edition") == "Boarder Zone" && preview.at("files") == 2 && preview.at("bytes") == 2 &&
-            preview.at("resources").at(1).at("path") == "mods/snow/data/boards/board_types.txt",
+    const auto& resources = preview.at("resources");
+    require(preview.at("edition") == "Boarder Zone" && preview.at("files") == 5 && preview.at("bytes") == 5 &&
+            resources.back().at("path") == "mods/snow/data/boards/board_types.txt",
             "Archive preview mixed program files with game resources or split an overlay");
+    for (const auto* path : {"data/boards/snow.icb", "data/boards/mask.vda", "data/boards/decal.vst"})
+        require(std::ranges::any_of(resources, [&](const auto& file) { return file.at("path") == path; }),
+                "Archive preview stripped an original Targa extension");
     require(!fs::exists(target), "Inspection published an installation");
     rejected(source, target, "cancelled", [](std::string_view phase, auto) { return phase != "Verifying game data"; });
     auto sheet = fixture.root / "disque été.CUE";

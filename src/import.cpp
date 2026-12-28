@@ -1,5 +1,6 @@
 #include "diagnostics.hpp"
 #include "cue_sheet.hpp"
+#include "media.hpp"
 #include "offline_setup.hpp"
 #include "workspace.hpp"
 
@@ -58,11 +59,11 @@ bool has_leaf(std::string_view key, std::string_view leaf) {
 bool resource(std::string_view key) {
     constexpr std::string_view folders[] = {"data/", "saved_data/", "supreme/", "editor_data/",
         "menu_editor_data/", "images/", "testdata/", "mods/"};
-    constexpr std::string_view extensions[] = {".txt", ".hx", ".tga", ".jpg", ".au", ".dat", ".skl",
+    constexpr std::string_view extensions[] = {".txt", ".hx", ".jpg", ".au", ".dat", ".skl",
         ".bin", ".bin1", ".bin2", ".bin3", ".skn", ".lst", ".vue", ".wav", ".opt", ".phy", ".max",
         ".mat", ".hms", ".cnf", ".chs", ".adp", ".avi", ".sav", ".rpl", ".ini", ".cfg"};
     return std::ranges::any_of(folders, [&](auto folder) { return key.starts_with(folder); }) &&
-           std::ranges::any_of(extensions, [&](auto ext) { return key.ends_with(ext); });
+           (has_targa_extension(key) || std::ranges::any_of(extensions, [&](auto ext) { return key.ends_with(ext); }));
 }
 
 bool package(std::string_view key) {

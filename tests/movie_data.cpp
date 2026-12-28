@@ -56,8 +56,11 @@ string le(std::uint32_t value, unsigned bytes = 4) {
 string plane(unsigned id, const string& groups, unsigned count) {
     return "\x20" + le(3 + groups.size()) + "\x10" + le(id, 1) + le(count, 2) + groups;
 }
+string group(char mode, const string& mask, unsigned unpacked, const string& stored) {
+    return mode + mask + le(unpacked) + le(stored.size()) + stored;
+}
 string group(char mode, const string& mask, unsigned bytes) {
-    return mode + mask + le(bytes) + le(bytes) + string(bytes, 'x');
+    return group(mode, mask, bytes, string(bytes, 'x'));
 }
 string frame(unsigned ms, const string& planes) {
     return "\x10" + le(9 + planes.size()) + le(ms) + planes;
@@ -197,6 +200,68 @@ void playback(const Directory& dir) {
     reject([&] { apply_hms_group(tiles, previous, 16, 0x30, mask, outside); });
 }
 
+void tile_modes(const Directory& dir) {
+    const auto header = "HMGM" + le(0x8000) + string(32, '\0') + le(3) + le(0) + le(4) +
+                        le(32, 2) + le(32, 2) + string(129, '\0');
+    const auto mono = group(0x40, "\x81\x01", 3, "\x3c\x08\x10");
+    const auto literal = group(0x10, "\x7e\xfe", 832, string(832, 32));
+    // One literal 6 and four overlapping LZSS back-references expand to 64 deltas.
+    const auto packed = le(64) + "\x01\x06\xee\xff\xee\xff\xee\xff\xee\xf6";
+    const auto with_delta = [&](const string& encoded) {
+        return plane(0, mono + literal + group(0x50, string("\x80\0", 2), 64, encoded), 3);
+    };
+    const auto chroma = group(0x40, "\x80", 1, "\x20");
+    const auto first = header + frame(33, with_delta(packed) + plane(1, chroma, 1) + plane(2, chroma, 1));
+    const auto empty_chroma = plane(1, {}, 0) + plane(2, {}, 0);
+    const auto last = frame(33, plane(0, {}, 0) + empty_chroma) + "\xff" + le(0);
+
+    string samples = string(64, '\xfe') + string(64, '\xf0');
+    samples[1] = '\x4c';
+    samples[8] = '\x3f';
+    samples[63] = '\xfa';
+    samples[64] = '\x31';
+    samples[127] = '\xee';
+    const auto delta = group(0x50, "\x01\x01", 128, samples);
+    const auto update = [&](const string& groups, unsigned count) {
+        return frame(33, plane(0, groups, count) + empty_chroma);
+    };
+    const auto second = update(delta + group(0x40, "\x40\x80", 2, "\x30\x0c"), 2);
+    dir.inspect("tiles.hms", first + second + last);
+
+    boarder::HmsMovie clip(dir.root / "tiles.hms");
+    std::array<std::uint8_t, 32 * 32 * 4> pixels{};
+    const auto green = [&](unsigned x, unsigned y) { return pixels[(y * 32 + x) * 4 + 1]; };
+    // The chroma planes are neutral, so the green channel retains all six
+    // luma bits. Check both corners, skipped tiles and the second mask byte.
+    if (!clip.next(pixels) || green(0, 0) != 8 || green(7, 7) != 8 ||
+        green(8, 0) != 130 || green(31, 15) != 32 || green(31, 31) != 65)
+        throw std::logic_error("HMS mono fill or same-frame compressed delta lost");
+    if (!clip.next(pixels) || green(24, 8) != 24 || green(25, 8) != 81 || green(24, 9) != 28 ||
+        green(31, 15) != 8 || green(24, 24) != 4 || green(25, 24) != 0 || green(31, 31) != 251 ||
+        green(0, 23) != 48 || green(15, 7) != 195 || green(16, 0) != 130)
+        throw std::logic_error("HMS delta sample order, wrapping or group cursor lost");
+    if (clip.next(pixels) || green(31, 31) != 251 || !clip.next(pixels) || green(31, 31) != 65)
+        throw std::logic_error("HMS tiled picture did not hold and rewind");
+
+    dir.reject("short-mono.hms", first + update(group(0x40, "\x40\x80", 1, "\x30"), 1) + last);
+    dir.reject("long-delta.hms", first + update(group(0x50, "\x01\x01", 129, samples + 'x'), 1) + last);
+    dir.reject("short-delta.hms", first + update(delta.substr(0, delta.size() - 1), 1) + last);
+    dir.reject("padding.hms", header + frame(33, with_delta(packed) +
+        plane(1, group(0x40, "\x81", 2, "\x20\x20"), 1) + plane(2, chroma, 1)) + second + last);
+
+    const auto reject_pixels = [&](const char* name, const string& first_frame) {
+        dir.inspect(name, first_frame + second + last);
+        boarder::HmsMovie invalid(dir.root / name);
+        try { invalid.next(pixels); }
+        catch (const std::runtime_error&) { return; }
+        throw std::logic_error(string("Decoded invalid HMS tile data: ") + name);
+    };
+    reject_pixels("truncated-lzss.hms", header + frame(33,
+        with_delta(packed.substr(0, packed.size() - 1)) + plane(1, chroma, 1) + plane(2, chroma, 1)));
+    reject_pixels("invalid-mono.hms", header + frame(33,
+        with_delta(packed) + plane(1, group(0x40, "\x80", 1, "\xff"), 1) + plane(2, chroma, 1)));
+}
+
 // Optional private comparison with raw little-endian Hms::getRGBRect output.
 void compare_movie(const fs::path& path, const fs::path& reference, unsigned width, unsigned height,
                    unsigned count, auto next) {
@@ -266,6 +331,7 @@ int main(int argc, char** argv) try {
     Directory temp;
     menu(temp);
     playback(temp);
+    tile_modes(temp);
     intro(temp);
     if (argc == 4) {
         boarder::HmsMovie all(argv[1]);

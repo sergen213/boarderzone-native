@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -9,6 +10,22 @@
 
 namespace boarder::media {
 std::string media_bytes(const std::filesystem::path& path);
+
+// HMG_BNI 10004ab0 uppercases both sides before comparing bone names.
+struct BoneNameLess {
+    bool operator()(std::string_view left, std::string_view right) const {
+        return std::ranges::lexicographical_compare(left, right, {}, uppercase, uppercase);
+    }
+
+    static bool equal(std::string_view left, std::string_view right) {
+        return std::ranges::equal(left, right, {}, uppercase, uppercase);
+    }
+
+private:
+    static unsigned char uppercase(unsigned char byte) {
+        return byte >= 'a' && byte <= 'z' ? byte - ('a' - 'A') : byte;
+    }
+};
 
 // Validated views borrow their backing bytes. Keep the file string alive while
 // using the names, tracks or parts. Do not expand every key into a transform.

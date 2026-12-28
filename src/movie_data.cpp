@@ -74,9 +74,8 @@ struct HmsPixels {
     void apply(Movie& file, Offset pos, unsigned plane, unsigned width, unsigned mode,
                std::span<const std::uint8_t> mask, unsigned stored, unsigned unpacked) {
         auto& pixels = planes[plane];
-        // Motion vectors read the last frame, even when two blocks swap.
-        // Literal groups overwrite tiles directly and need no snapshot.
-        if (mode == 0x30) previous = pixels;
+        // All motion vectors in a group read from before the first write.
+        if (mode == hms_motion) previous = pixels;
         decoded.resize(unpacked);
         // Hms::decodeLzssBlock 0x10001d70 passes equal sizes through.
         if (stored == unpacked) {
@@ -86,7 +85,7 @@ struct HmsPixels {
             file.read(pos, pos + stored, input.data(), stored);
             unpack_hms_group(input, decoded);
         }
-        apply_hms_group(pixels, mode == 0x30 ? previous : pixels, width, mode, mask, decoded);
+        apply_hms_group(pixels, mode == hms_motion ? previous : pixels, width, mode, mask, decoded);
     }
 };
 
@@ -100,39 +99,49 @@ Offset hms_plane(Movie& file, Offset pos, Offset frame_end, unsigned plane, unsi
     const auto end = pos + 6 + packet.u32(1);
     const auto count = packet.u16(7);
     if (packet.data[0] != 0x20 || packet.data[5] != 0x10 || packet.data[6] != plane ||
-        end > frame_end || count > 2) file.fail("Invalid HMS plane packet");
+        end > frame_end) file.fail("Invalid HMS plane packet");
     pos += 9;
     const auto bytes = (blocks + 7) / 8;
-    std::array<unsigned char, max_hms_side * max_hms_side / 64 / 8> mask, previous;
-    unsigned covered = 0;
+    std::array<unsigned char, max_hms_side * max_hms_side / 64 / 8> mask, replaced, deltas;
+    std::fill_n(replaced.begin(), bytes, 0);
+    if (first) std::fill_n(deltas.begin(), bytes, 0);
     for (unsigned group = 0; group < count; ++group) {
         const auto mode = file.header<1>(pos++, end).data[0];
-        if ((mode != 0x10 && mode != 0x30) || (first && mode != 0x10) ||
-            (count == 2 && mode != (group ? 0x10 : 0x30)))
-            file.fail("Unsupported HMS block mode");
-        auto& bits = group ? mask : previous;
-        file.read(pos, end, bits.data(), bytes);
+        const auto block_bytes = hms_bytes_per_block(mode);
+        if (!block_bytes || (first && mode == hms_motion)) file.fail("Unsupported HMS block mode");
+        file.read(pos, end, mask.data(), bytes);
         pos += bytes;
+        const auto padding = bytes * 8 - blocks;
+        if (mask[bytes - 1] & ((1u << padding) - 1)) file.fail("Invalid HMS mask padding");
         unsigned selected = 0;
         for (unsigned i = 0; i < bytes; ++i) {
-            if (group && (bits[i] & previous[i])) file.fail("Overlapping HMS block masks");
-            selected += std::popcount(bits[i]);
+            if (mode != hms_delta) {
+                if (mask[i] & replaced[i]) file.fail("Overlapping HMS block masks");
+                replaced[i] |= mask[i];
+            } else if (first) {
+                // A delta may update an already-written tile in the same packet.
+                deltas[i] |= mask[i];
+            }
+            selected += std::popcount(mask[i]);
         }
-        const auto padding = bytes * 8 - blocks;
-        if (bits[bytes - 1] & ((1u << padding) - 1)) file.fail("Invalid HMS mask padding");
-        covered += selected;
         const auto sizes = file.header<8>(pos, end);
         const auto unpacked = sizes.u32(0), stored = sizes.u32(4);
         pos += 8 + Offset(stored);
-        if (!stored || stored > unpacked || unpacked != selected * (mode == 0x10 ? 64 : 2) || pos > end)
+        if (!stored || stored > unpacked || unpacked != selected * block_bytes || pos > end)
             file.fail("Invalid HMS block lengths");
         if (pixels)
-            pixels->apply(file, pos - stored, plane, width, mode, {bits.data(), bytes}, stored, unpacked);
+            pixels->apply(file, pos - stored, plane, width, mode, {mask.data(), bytes}, stored, unpacked);
         stats.stored += stored;
         stats.unpacked += unpacked;
         ++stats.groups;
     }
-    if (pos != end || (first && covered != blocks)) file.fail("Incomplete HMS plane");
+    if (pos != end) file.fail("Incomplete HMS plane");
+    if (first) {
+        unsigned covered = 0;
+        for (unsigned i = 0; i < bytes; ++i)
+            covered += std::popcount(static_cast<unsigned>(replaced[i] | deltas[i]));
+        if (covered != blocks) file.fail("Incomplete HMS plane");
+    }
     return pos;
 }
 

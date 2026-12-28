@@ -98,16 +98,20 @@ json read_tga(Reader file, const AllocateRgba* allocate, TexturePrecision precis
     const auto descriptor = data.byte();
     data.take(id_size);
     const bool indexed = type == 1 || type == 9;
-    const bool rle = type == 9 || type == 10;
-    require(indexed || type == 2 || type == 10, "unsupported TGA image type");
-    require((descriptor & 0xc0) == 0 && ((descriptor & 15) == 0 || (descriptor & 15) == 8),
-            "unsupported TGA descriptor");
+    const bool true_color = type == 2 || type == 10;
+    const bool grayscale = type == 3 || type == 11;
+    const bool rle = type == 9 || type == 10 || type == 11;
+    require(indexed || true_color || grayscale, "unsupported TGA image type");
+    const auto attributes = descriptor & 15u;
+    const auto attribute_bits = grayscale ? 0u : depth == 16 ? 1u : 8u;
+    require((descriptor & 0xc0) == 0 && (!attributes || attributes == attribute_bits), "unsupported TGA descriptor");
     if (indexed) {
         require(map_type == 1 && colors > 0 && first_color + colors <= 256 && color_bits == 24 && depth == 8,
                 "invalid indexed TGA palette or depth");
     } else {
-        require(!map_type && !first_color && !colors && !color_bits && (depth == 24 || depth == 32),
-                "invalid true-color TGA header");
+        const bool valid_depth = grayscale ? depth == 8 : depth == 16 || depth == 24 || depth == 32;
+        require(!map_type && !first_color && !colors && !color_bits && valid_depth,
+                grayscale ? "invalid grayscale TGA header" : "invalid true-color TGA header");
     }
     json result;
     if (!allocate) {
@@ -130,6 +134,12 @@ json read_tga(Reader file, const AllocateRgba* allocate, TexturePrecision precis
         require(output.size() == pixels * 4, "incorrect TGA pixel buffer size");
     }
     using Pixel = std::array<std::uint8_t, 4>;
+    // The opaque RGB555 lookup rounds to the nearest byte. The fast ARGB1555
+    // conversion instead repeats the high three bits (sr 10007b58 / 1000b384).
+    const auto expand_five = [attributes](std::uint32_t channel) -> std::uint8_t {
+        channel &= 31u;
+        return static_cast<std::uint8_t>(attributes ? (channel << 3) | (channel >> 2) : (channel * 255u + 15u) / 31u);
+    };
     const auto read_pixel = [&]() -> Pixel {
         if (indexed) {
             const auto index = data.byte();
@@ -138,6 +148,15 @@ json read_tga(Reader file, const AllocateRgba* allocate, TexturePrecision precis
             const auto blue = color.byte();
             const auto green = color.byte();
             return {color.byte(), green, blue, 255};
+        }
+        if (grayscale) {
+            const auto luminance = data.byte();
+            return {luminance, luminance, luminance, 255};
+        }
+        if (depth == 16) {
+            const auto packed = data.little16();
+            const std::uint8_t alpha = !attributes || (packed & 0x8000u) ? 255 : 0;
+            return {expand_five(packed >> 10), expand_five(packed >> 5), expand_five(packed), alpha};
         }
         const auto blue = data.byte();
         const auto green = data.byte();
@@ -369,7 +388,9 @@ Sequence read_skl(std::string_view bytes) {
             require(!names.contains(parent), "SKL root has an internal parent");
             external_parents.insert(parent);
         } else {
-            require(names.contains(parent), "missing SKL parent");
+            require(names.contains(parent) || std::ranges::any_of(names, [&](std::string_view prior) {
+                return BoneNameLess::equal(prior, parent);
+            }), "missing SKL parent");
         }
         names.insert(name);
         if (!bone) result.keys_per_bone = count;
@@ -481,7 +502,7 @@ nlohmann::json inspect_media(const std::filesystem::path& path) {
         require(name == "height_map.opt" || name == "material_map.opt", "unsupported editor options");
         return inspect_editor_options(Reader(media::media_bytes(path)), name == "material_map.opt");
     }
-    const auto inspect = extension == ".tga" ? inspect_tga : extension == ".au" ? inspect_au :
+    const auto inspect = has_targa_extension(extension) ? inspect_tga : extension == ".au" ? inspect_au :
                          extension == ".jpg" || extension == ".jpeg" ? inspect_jpeg : extension == ".wav" ? inspect_wave :
                          extension == ".skl" ? inspect_skl : extension == ".skn" ? inspect_skn : nullptr;
     require(inspect != nullptr, "unsupported media extension");

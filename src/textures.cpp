@@ -16,7 +16,7 @@ namespace {
 QImage load_image(const TextureFile& file, TexturePrecision precision) {
     const auto& [name, path] = file;
     QImage image;
-    if (name.ends_with(".tga")) {
+    if (has_targa_extension(name)) {
         decode_tga(path, [&](int width, int height) -> std::span<std::uint8_t> {
             image = QImage(width, height, QImage::Format_RGBA8888);
             if (image.isNull()) throw std::runtime_error("Cannot allocate texture: " + name);

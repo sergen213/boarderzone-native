@@ -106,31 +106,37 @@ struct Bone {
     Transform& replay_key(std::size_t index) { return index % 2 == 0 ? start : end; }
 };
 
-using BoneIndices = std::map<std::string_view, std::uint32_t>;
+using BoneIndices = std::map<std::string_view, std::uint32_t, media::BoneNameLess>;
 
-void each_track(const Sequence& hierarchy, const Sequence& animation, auto bind) {
+void each_track(const Sequence& hierarchy, const Sequence& animation, const BoneIndices& indices, auto bind) {
+    if (&hierarchy == &animation) {
+        for (const auto& track : hierarchy.tracks) bind(track, track);
+        return;
+    }
     if (hierarchy.tracks.size() != animation.tracks.size())
         throw std::runtime_error("SKL bone count differs from player hierarchy");
-    std::map<std::string_view, const Track*> tracks;
-    for (const auto& track : animation.tracks) tracks.emplace(track.name, &track);
-    // Only def_skl defines the tree. Clips may reorder sibling branches
-    // or name a different external parent.
-    for (const auto& bone : hierarchy.tracks) {
-        const auto it = tracks.find(bone.name);
-        if (it == tracks.end()) throw std::runtime_error("Missing animation track: " + std::string(bone.name));
-        bind(bone, *it->second);
+    // BNI 10001517 resolves clip names in the hierarchy, not the reverse.
+    std::vector<const Track*> tracks(hierarchy.tracks.size());
+    for (const auto& track : animation.tracks) {
+        const auto match = indices.find(track.name);
+        if (match == indices.end())
+            throw std::runtime_error("Missing hierarchy bone: " + std::string(track.name));
+        tracks[match->second] = &track;
+    }
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        const auto& bone = hierarchy.tracks[i];
+        if (!tracks[i]) throw std::runtime_error("Missing animation track: " + std::string(bone.name));
+        bind(bone, *tracks[i]);
     }
 }
 
-BoneIndices bind_tracks(const Sequence& hierarchy, const Sequence& animation, std::vector<Bone>& bones) {
-    BoneIndices indices;
+void bind_tracks(const Sequence& hierarchy, const Sequence& animation, const BoneIndices& indices,
+                 std::vector<Bone>& bones) {
     bones.reserve(hierarchy.tracks.size());
-    each_track(hierarchy, animation, [&](const Track& bone, const Track& track) {
+    each_track(hierarchy, animation, indices, [&](const Track& bone, const Track& track) {
         const int parent = bone.root ? -1 : static_cast<int>(indices.at(bone.parent));
-        indices.emplace(track.name, bones.size());
         bones.push_back({track, std::string(bone.parent), parent, {}, {}, {}, {}});
     });
-    return indices;
 }
 
 // Both live and recorded poses blend local transforms, not vertices. Hold the source strings
@@ -142,13 +148,13 @@ class BlendedPoses {
         std::vector<RiderChannel> channels;
         std::vector<bone::Transform> values;
 
-        Clip(const fs::path& file, const Sequence& hierarchy)
+        Clip(const fs::path& file, const Sequence& hierarchy, const BoneIndices& indices)
             : source(media::media_bytes(file)), values(hierarchy.tracks.size()) {
             const auto sequence = media::read_skl(source);
             if (sequence.keys_per_bone < 2) throw std::runtime_error("Expected multiple replay clip keys");
             duration = sequence.duration;
             channels.reserve(values.size());
-            each_track(hierarchy, sequence, [&](const Track& node, const Track& track) {
+            each_track(hierarchy, sequence, indices, [&](const Track& node, const Track& track) {
                 channels.emplace_back(track, sequence.keys_per_bone, node.root);
             });
         }
@@ -156,6 +162,7 @@ class BlendedPoses {
     struct ClipSource {
         const Installation& game;
         const Sequence& hierarchy;
+        const BoneIndices& indices;
         RiderSequences sequences;
         std::size_t bytes = 0;
     };
@@ -171,7 +178,7 @@ class BlendedPoses {
         const auto& file = source.game.require(entry->second.filename);
         const auto size = fs::file_size(file);
         if (size > 64 * 1024 * 1024 - source.bytes) throw std::runtime_error("Oversized replay clip set");
-        auto& clip = clips_.try_emplace(leaf.index, file, source.hierarchy).first->second;
+        auto& clip = clips_.try_emplace(leaf.index, file, source.hierarchy, source.indices).first->second;
         source.bytes += size;
         return clip;
     }
@@ -227,8 +234,8 @@ class BlendedPoses {
 public:
     std::vector<ReplayAnimation> records;
     BlendedPoses(const Installation& game, std::vector<ReplayAnimation> animations,
-                 const Sequence& hierarchy, const Settings& rig)
-        : source_(ClipSource{game, hierarchy, rider_sequences(rig)}),
+                 const Sequence& hierarchy, const BoneIndices& indices, const Settings& rig)
+        : source_(ClipSource{game, hierarchy, indices, rider_sequences(rig)}),
           work_(hierarchy.tracks.size()), pair_(work_.size()), output_(work_.size()), records(std::move(animations)) {
         cached_.fill(records.size());
         for (const auto& record : records) {
@@ -344,7 +351,6 @@ struct InfoPoint {
 struct InfoSkin {
     std::string bytes;
     media::Skin skin;
-    BoneIndices indices;
 };
 
 // G 10012818..10012919 caches the four info-skin handles, not SKL joints.
@@ -463,6 +469,7 @@ struct PoseSampler::Data {
     // Track views refer to this string throughout the sampler's lifetime.
     std::string source;
     Sequence animation;
+    BoneIndices indices;
     std::unique_ptr<BlendedPoses> blends;
     std::optional<LegCorrection> leg_correction;
     std::vector<Bone> bones;
@@ -503,8 +510,14 @@ struct PoseSampler::Data {
         source = media::media_bytes(game.require(blended ? skeleton : clip));
         animation = media::read_skl(source);
         if (animation.keys_per_bone < 2) throw std::runtime_error("SKL sequence needs at least two frames");
-        auto indices = blended || skeleton == clip ? bind_tracks(animation, animation, bones)
-            : bind_tracks(media::read_skl(media::media_bytes(game.require(skeleton))), animation, bones);
+        const bool separate_hierarchy = !blended && skeleton != clip;
+        const auto hierarchy_bytes = separate_hierarchy ? media::media_bytes(game.require(skeleton)) : std::string{};
+        const auto hierarchy_file = separate_hierarchy ? media::read_skl(hierarchy_bytes) : Sequence{};
+        const auto& hierarchy = separate_hierarchy ? hierarchy_file : animation;
+        // Bone_Index scans in file order, even if a later entry matches verbatim.
+        for (std::uint32_t i = 0; i < hierarchy.tracks.size(); ++i)
+            indices.try_emplace(hierarchy.tracks[i].name, i);
+        bind_tracks(hierarchy, animation, indices, bones);
 
         mesh = read_settings(game.require(text(player->children, "mesh_config_file")));
         skins = skin_levels(mesh, inspect_all || initial || !animations.empty());
@@ -533,16 +546,22 @@ struct PoseSampler::Data {
         triangle = point("point_board_triangle");
         if (blended) {
             if (!initial && animations.empty()) animations = read_replay_animations(game.require(clip));
-            leg_correction = bind_leg_correction(indices, scale);
+            // Leg correction is separate from the BNI resource imports.
+            std::map<std::string_view, std::uint32_t> joints;
+            for (std::uint32_t i = 0; i < hierarchy.tracks.size(); ++i)
+                joints.emplace(hierarchy.tracks[i].name, i);
+            leg_correction = bind_leg_correction(joints, scale);
             if (initial && leg_correction) {
-                left_foot = indices.at("Bip01 L Foot");
-                right_foot = indices.at("Bip01 R Foot");
+                left_foot = joints.at("Bip01 L Foot");
+                right_foot = joints.at("Bip01 R Foot");
             }
-            blends = std::make_unique<BlendedPoses>(game, std::move(animations), animation, rig);
+            blends = std::make_unique<BlendedPoses>(game, std::move(animations), hierarchy, indices, rig);
             if (initial) set_live_pose(*initial);
+        } else {
+            // A separate hierarchy's names borrow the constructor's input bytes.
+            indices.clear();
         }
-        if (blended && !inspect_all) pending->indices = std::move(indices);
-        else pending.reset();
+        if (!blended || inspect_all) pending.reset();
     }
 
     bool live() const { return blends && blends->records.empty(); }
@@ -578,7 +597,7 @@ struct PoseSampler::Data {
         auto& point = helpers.at(index);
         auto& bound = point.part.influences;
         if (bound.empty())
-            bound = bind_influences(pending->skin, skin_part(pending->skin, point.name, true), pending->indices);
+            bound = bind_influences(pending->skin, skin_part(pending->skin, point.name, true), indices);
         return bound;
     }
 

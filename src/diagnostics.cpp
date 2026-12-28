@@ -397,7 +397,7 @@ json self_test(const fs::path& root, SelfTestOptions options) {
                 } else if (leaf == "matlist.txt" || key.ends_with(".mat") || key.ends_with(".cnf")) {
                     if (read_settings(file).empty()) throw std::runtime_error("Empty material or object settings");
                     ++counts["material_configs"];
-                } else if (key.ends_with(".tga") || key.ends_with(".au") || key.ends_with(".skl") || key.ends_with(".skn") ||
+                } else if (has_targa_extension(key) || key.ends_with(".au") || key.ends_with(".skl") || key.ends_with(".skn") ||
                            key.ends_with(".jpg") || key.ends_with(".jpeg") || key.ends_with(".wav") ||
                            key == "editor_data/height_map.opt" || key == "editor_data/material_map.opt") {
                     const auto summary = inspect_media(file);

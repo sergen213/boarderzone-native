@@ -83,23 +83,23 @@ struct File {
     std::string finish() { return bytes + "SIGN\0SIGN\0"s; }
 };
 
-std::string clip(bool hierarchy, float duration = 1.75f) {
+std::string clip(bool hierarchy, float duration = 1.75f, const char* hand = "HAND") {
     File f;
     f.name("BONE"); f.word(3); f.number(duration);
-    f.track("root", hierarchy ? "scene" : "other", true, 0, 0, 0);
+    f.track(hierarchy ? "root" : "ROOT", hierarchy ? "scene" : "other", true, 0, 0, 0);
     constexpr float half_pi = std::numbers::pi_v<float> * 0.5f;
-    // The animation order and even the hand's parent label differ; the
-    // hierarchy alone determines the hand's transform.
-    if (hierarchy) f.track("hand", "root", false, 0, 0, 0);
+    // The animation uses different casing and sibling order; only the
+    // hierarchy determines the hand's parent.
+    if (hierarchy) f.track("hand", "rOoT", false, 0, 0, 0);
     f.track("other limb", "root", false, 0, 0, 100);
-    if (!hierarchy) f.track("hand", "other limb", false, half_pi, half_pi, 2);
+    if (!hierarchy) f.track(hand, "other limb", false, half_pi, half_pi, 2);
     return f.finish();
 }
 
 File skin(unsigned parts) {
     File f;
     f.name("SKIN"); f.word(parts); f.word(3);
-    f.word(0); f.name("hand"); f.word(1); f.name("unused"); f.word(2); f.name("root");
+    f.word(0); f.name("hAnD"); f.word(1); f.name("unused"); f.word(2); f.name("rOoT");
     return f;
 }
 
@@ -358,6 +358,8 @@ void exercise(const Fixture& fixture) {
     fixture.save("bind.skl", clip(true));
     fixture.save("move.skl", clip(false));
     fixture.save("turn.skl", clip(false, 2.f));
+    fixture.save("missing.skl", clip(false, 1.75f, "hand_"));
+    fixture.save("aliased.skl", clip(false, 1.75f, "OTHER LIMB"));
     auto body = skin(3);
     body.part("arm", 1); body.influence(0, 0, 0);
     body.part("body", 3);
@@ -422,6 +424,8 @@ void exercise(const Fixture& fixture) {
     const auto end = pose(100);
     point(end.at("bones").at(0).at("global").at("position"), 3.5, 0, 0);
     reject([&] { pose(std::numeric_limits<double>::infinity()); }, "finite");
+    reject([&] { boarder::inspect_pose(game, "rider.txt", "missing.skl", 0); }, "Missing hierarchy bone: hand_");
+    reject([&] { boarder::inspect_pose(game, "rider.txt", "aliased.skl", 0); }, "Missing animation track: hand");
 
     const auto blended = boarder::inspect_pose(game, "rider.txt", "blend.dat", .009);
     check(blended.at("sample") == 0 && blended.at("seconds") == 0, "Diagnostic interpolated between ticks");
@@ -616,6 +620,17 @@ void exercise(const Fixture& fixture) {
     fixture.save("mesh.txt", R"(skin { mesh_file = "base.hx"; skin_file = "body.skn"; skin_name_lod0 = "body"; };)");
     reject([&] { pose(0); }, "No rider skin levels");
     fixture.save("mesh.txt", diagnostic_mesh);
+
+    // The SKN spells the later bone exactly, but BNI binds to the first match.
+    File duplicate;
+    duplicate.name("BONE"); duplicate.word(3); duplicate.number(2);
+    duplicate.track("root", "scene", true, 0, 0, 0);
+    duplicate.track("HAND", "root", false, 0, 0, 2);
+    duplicate.track("hAnD", "root", false, 0, 0, 100);
+    fixture.save("bind.skl", duplicate.finish());
+    const auto duplicates = boarder::inspect_pose(game, "rider.txt", "bind.skl", 0);
+    point(duplicates.at("lods").at(1).at("positions").at(0), 1, 0, 0);
+    fixture.save("bind.skl", clip(true));
 
     auto invalid = skin(1);
     invalid.part("coarse", 1); invalid.influence(1, 0, 0);

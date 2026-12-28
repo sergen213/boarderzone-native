@@ -417,6 +417,11 @@ public:
     const render::Capabilities& capabilities() const override { unexpected(); }
     render::TextureHandle createTexture(const render::TextureDesc& desc) override {
         require(desc.width == 1 && desc.height == 1, "Invalid scenery fixture texture");
+        if (desc.debugName == "data/gray.vst") {
+            require(desc.pixels.size() == 4 && desc.pixels[0] == 150 && desc.pixels[1] == 150 &&
+                    desc.pixels[2] == 150 && desc.pixels[3] == 255, "Grayscale texture upload lost luminance or alpha");
+            return 2;
+        }
         return 1;
     }
     void updateTexture(render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
@@ -500,6 +505,8 @@ void placed_alignment() {
     write_plane(data / "plane.hx");
     constexpr char pixel[] = "\0\0\2\0\0\0\0\0\0\0\0\0\1\0\1\0\x18\x20\xff\xff\xff";
     std::ofstream(data / "frame.tga", std::ios::binary).write(pixel, sizeof(pixel) - 1);
+    constexpr char gray[] = "\0\0\3\0\0\0\0\0\0\0\0\0\1\0\1\0\x08\x20\x96";
+    std::ofstream(data / "Gray.VsT", std::ios::binary).write(gray, sizeof(gray) - 1);
 
     constexpr std::array states{"", "align_to_camera=0;", "align_to_camera=1;"};
     for (unsigned state = 0; state < states.size(); ++state) {
@@ -524,6 +531,7 @@ void placed_alignment() {
     const HeightField grid{4, 4, 1, std::vector<float>(16)};
     SceneryUploads renderer;
     TextureLibrary textures(game, renderer, {TextureResolution::medium, TextureDepth::high_color});
+    require(textures.texture("DATA/GRAY.vSt") == 2, "Case-insensitive Targa alias did not reach the texture upload");
     const CourseSource source{game, grid, "data/", "", "day", {}, textures, renderer};
     CourseScene scene;
     build_scenery(source, scene);

@@ -1,5 +1,6 @@
 #include "installation.hpp"
 #include "config.hpp"
+#include "media.hpp"
 #include "surrender/hx.hpp"
 
 #include <algorithm>
@@ -130,7 +131,7 @@ Installation::Installation(const fs::path& root, const std::vector<fs::path>& ov
     std::vector<fs::path> roots{fs::canonical(root)};
     constexpr std::string_view allowed_roots[] = {"data/", "testdata/", "images/", "editor_data/",
                                                   "menu_editor_data/", "supreme/"};
-    constexpr std::string_view allowed_types[] = {".tga", ".jpg", ".jpeg", ".txt", ".hx", ".au", ".dat",
+    constexpr std::string_view allowed_types[] = {".jpg", ".jpeg", ".txt", ".hx", ".au", ".dat",
         ".skl", ".skn", ".bin", ".bin1", ".bin2", ".bin3", ".adp", ".wav", ".vue", ".lst", ".chs",
         ".mat", ".opt", ".cnf", ".phy", ".avi", ".hms"};
     for (const auto& folder : overlays) {
@@ -147,7 +148,8 @@ Installation::Installation(const fs::path& root, const std::vector<fs::path>& ov
         if (layer.resources_.empty()) throw std::runtime_error("Empty asset overlay: " + path.string());
         for (const auto& [key, file] : layer.resources_) {
             if (!std::ranges::any_of(allowed_roots, [&](auto prefix) { return key.starts_with(prefix); }) ||
-                !std::ranges::any_of(allowed_types, [&](auto suffix) { return key.ends_with(suffix); }))
+                (!has_targa_extension(key) &&
+                 !std::ranges::any_of(allowed_types, [&](auto suffix) { return key.ends_with(suffix); })))
                 throw std::runtime_error("Not an overlay asset: " + key);
             for (auto slash = key.find('/'); slash != std::string::npos; slash = key.find('/', slash + 1))
                 if (resources_.contains(key.substr(0, slash)))

@@ -28,6 +28,8 @@ Zword shows both regional game executables waiting for Display_Config at `401285
 
 ### Menu movies
 
+The menu player also handles solid 8×8 tiles (MONO) and six-bit differences (6BD). A difference wraps within the six-bit range rather than clipping at black or white. The supplied movie comparisons cover the scalar color conversion, not every Windows processor path.
+
 Zword traced the US `hmsDecod.dll` reader (`10001aa0`), group lengths (`10001d70`), MSB-first masks (`10002300`), literal 8×8 tiles (`10002220`) and signed motion vectors (`10002020`). Motion tiles sample the previous plane before any tile is replaced. The three six-bit channels are full-size luma and two quarter-width, quarter-height chroma planes. The comparison target is `getRGBRect` (`100032b0`) with the full image rectangle and pitch in pixels, as requested by `Main_Menu.dll` at `1001c117`.
 
 The HMS stream accumulates the per-frame milliseconds (`100014af`), but the menu steps once per 40 ms without catching up (`1001c080`). With `loop_animation = 0`, the movie holds its last presented picture instead of rewinding. By default it loops. Stopping preserves the picture, and restarting waits for the next 40 ms interval. Its first step converts blank planes. The cursor increments even on rewind, so playback holds the preceding image for two steps and does not present every stored image. The menu looks for `snow.hms` as its disc indicator (`1001f450`) and resolves names from the HX mesh (`100222b0`). The six authored movie planes are 1024×768 with a small UV inset, behind the controls.
@@ -35,6 +37,8 @@ The HMS stream accumulates the per-frame milliseconds (`100014af`), but the menu
 For each original animation, `test_movie_data FILE.hms FRAMES.rgb565 MENU.rgb565` accepts two private, headerless little-endian RGB565 references. The first contains every image, the second two menu cycles plus four steps starting at the first timer tick. No original media or Windows libraries are bundled.
 
 ## TGA textures and maps
+
+The inspector and texture loader accept `.tga`, `.icb`, `.vda` and `.vst` regardless of case. In addition to the installed formats below, they read raw and RLE 8-bit grayscale and 16-bit RGB555 textures. Grayscale is opaque. With one declared attribute bit, the high bit of a 16-bit pixel selects transparent or opaque; otherwise it is ignored. The terrain height-map reader has separate format limits.
 
 Of 2,368 files, 768 use an 8-bit index into a 24-bit BGR palette (types 1 and 9). The other 1,600 use 24-bit BGR or 32-bit BGRA (types 2 and 10), including 12 zero-area records. Types 9 and 10 use run-length encoding. The inspector checks the image ID, palette indices, packet lengths, decoded pixel count and trailer. It accepts files without a footer, with a Truevision footer alone, or with a 495-byte extension immediately before that footer. The extension's size field is 494 in three files and 495 in three. Developer areas and interleaving are not supported.
 
@@ -52,6 +56,8 @@ The inspector decodes the sample bytes to signed linear PCM and reports their ex
 See [ADP music](music.md) for separate decoding and playback. WAV, movies, looping, gain, event timing and AU device playback are outside this inspector.
 
 ## SKL skeleton tracks
+
+Skeleton parents, skin weights and animation tracks match bone names without regard to ASCII case. The first matching bone in hierarchy order wins, even if a later name matches the case exactly. This does not change file or skin-part names.
 
 The 182 clips under `Data/Characters/Bone_Player*` use `BONE` plus NUL, a little-endian 32-bit bone count and a binary32 duration. Each track begins with `SIGN` plus NUL, two NUL-terminated names (bone and parent), a 32-bit key count and a 32-bit root flag. A key is seven little-endian binary32 values: time and six transform components. Two consecutive `SIGN` markers terminate the file. Counts are 34, 38 or 76 bones in this set. The 76-bone `stance_change.skl` contains two roots. A root's parent is an external name, not necessarily `Scene Root`.
 
