@@ -42,6 +42,17 @@ RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool all
     MenuFont font(game, {});
     MenuSprites sprites;
     std::map<std::string, Picture> pictures;
+    const auto upload = [&](const QImage& image, const std::string& name) {
+        render::TextureDesc desc;
+        desc.width = image.width();
+        desc.height = image.height();
+        desc.wrapU = desc.wrapV = render::Wrap::Clamp;
+        desc.debugName = name;
+        desc.pixels = {image.constBits(), static_cast<std::size_t>(image.sizeInBytes())};
+        const auto texture = source.renderer.createTexture(desc);
+        if (!texture) throw std::runtime_error("Cannot upload menu image: " + name);
+        return texture;
+    };
 
     // Bake the FRNK label into each distinct button state once, sharing it
     // between live and finish pages. Neither the painter nor images survive setup.
@@ -64,15 +75,7 @@ RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool all
                     font.draw_button(painter, image.rect(), {label_offset.x, label_offset.y}, label);
                 }
             }
-            render::TextureDesc desc;
-            desc.width = image.width();
-            desc.height = image.height();
-            desc.wrapU = desc.wrapV = render::Wrap::Clamp;
-            desc.debugName = entry->first;
-            desc.pixels = {image.constBits(), static_cast<std::size_t>(image.sizeInBytes())};
-            const auto texture = source.renderer.createTexture(desc);
-            if (!texture) throw std::runtime_error("Cannot upload menu image: " + desc.debugName);
-            entry->second = {texture, {panel.origin.x(), panel.origin.y()}, {image.width(), image.height()}};
+            entry->second = {upload(image, entry->first), {panel.origin.x(), panel.origin.y()}, {image.width(), image.height()}};
         }
         auto result = entry->second;
         result.position += position;
@@ -116,6 +119,23 @@ RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool all
     dialog(confirmation_, "ID_ARE_YOU_SURE_DIALOG", "ID_ARE_YOU_SURE");
     // B 419a4c..419aaa: top-five Time Attack uses its own panel and button positions.
     if (can_save_ghost) dialog(ghost_, "ID_SAVE_ATTACK_PLR_DIALOG", "TEXT_ID_SAVE_GHOST");
+
+    if (prefix == "NETWORK") {
+        // G 10121a9c..10121b38: server pause adds its own PAUSE display.
+        constexpr std::string_view message = "PAUSE";
+        constexpr float scale = 1.25f;
+        font.include(message);
+        QImage image(int(std::ceil(font.width(message) * scale)) + 32, 64, QImage::Format_RGBA8888);
+        if (image.isNull()) throw std::runtime_error("Cannot allocate the network pause label");
+        image.fill(QColor(0, 0, 0, 176));
+        {
+            QPainter painter(&image);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            font.draw(painter, {12, 8}, message, scale, image.width());
+        }
+        pause_label_ = {upload(image, "Network pause"), {(1024 - image.width()) * .5f, 16},
+                        {image.width(), image.height()}};
+    }
 
     // Both editions put Quit directly on top of Prev Music on network
     // finish. Reuse the live Quit placement only for that collision.
@@ -272,8 +292,8 @@ std::string_view RideMenu::input(const SDL_Event& event, int width, int height) 
     return {};
 }
 
-void RideMenu::draw(render::IRenderer& renderer, int width, int height) const {
-    if (!visible_) return;
+void RideMenu::draw(render::IRenderer& renderer, int width, int height, bool shared_pause) const {
+    if (!visible_ && !shared_pause) return;
     const Canvas canvas(width, height);
     renderer.setCanvas({width, height}, {0, 0, width, height});
     auto draw = [&](const Picture& picture) {
@@ -282,15 +302,18 @@ void RideMenu::draw(render::IRenderer& renderer, int width, int height) const {
         if (end.x > start.x && end.y > start.y)
             renderer.sprite({.texture = picture.texture, .pos = start, .size = end - start});
     };
-    if (saving_ghost_) {
-        draw(ghost_.panel);
-    } else if (pending_ >= 0) {
-        for (const auto& button : finished_ ? finish_ : live_)
-            if (button.enabled) draw(button.normal);
-        draw(confirmation_.panel);
+    if (visible_) {
+        if (saving_ghost_) {
+            draw(ghost_.panel);
+        } else if (pending_ >= 0) {
+            for (const auto& button : finished_ ? finish_ : live_)
+                if (button.enabled) draw(button.normal);
+            draw(confirmation_.panel);
+        }
+        const auto& buttons = page();
+        for (int i = 0; i < int(buttons.size()); ++i)
+            if (buttons[i].enabled) draw(i == focus_ ? buttons[i].focused : buttons[i].normal);
     }
-    const auto& buttons = page();
-    for (int i = 0; i < int(buttons.size()); ++i)
-        if (buttons[i].enabled) draw(i == focus_ ? buttons[i].focused : buttons[i].normal);
+    if (shared_pause) draw(pause_label_);
 }
 } // namespace boarder

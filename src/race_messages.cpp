@@ -34,11 +34,12 @@ namespace {
 // IDs are independent of the order of alternatives in RaceMessage.
 enum class Kind : std::uint8_t {
     Join = 1, Lobby = 2, Ready = 3, Load = 4, Loaded = 5, Start = 6,
-    Input = 7, Field = 8, Check = 9, Done = 10, Error = 11
+    Input = 7, Field = 8, Check = 9, Done = 10, Error = 11,
+    PauseVote = 12, PauseState = 13, PauseHeartbeat = 14
 };
 enum class Device : std::uint8_t { Keyboard = 0, Stick = 1, Mouse = 2 };
 static_assert(race_protocol <= 255 && max_race_players == 8);
-constexpr unsigned tick_limit = 120000;
+constexpr unsigned round_limit = 20, tick_limit = 120000;
 
 void require(bool valid, const char* reason) {
     if (!valid) throw std::runtime_error(reason);
@@ -68,7 +69,7 @@ void check_lobby(const RaceRules& rules, std::size_t count, unsigned local_lane)
     constexpr std::string_view weather[] = {"day", "night", "cloudy", "sunset"};
     require(std::ranges::contains(weather, rules.weather), "Unsupported race weather");
     require(rules.capacity >= 2 && rules.capacity <= max_race_players, "Invalid race capacity");
-    require(rules.rounds >= 1 && rules.rounds <= 20, "Invalid race rounds");
+    require(rules.rounds >= 1 && rules.rounds <= round_limit, "Invalid race rounds");
     require(rules.ticks >= 1 && rules.ticks <= tick_limit, "Invalid race duration");
     require(count <= rules.capacity && local_lane < count, "Invalid race seats");
 }
@@ -77,6 +78,11 @@ void check_names(const std::vector<LobbySeat>& seats) {
     for (std::size_t i = 1; i < seats.size(); ++i)
         for (std::size_t j = 0; j < i; ++j)
             require(seats[i].rider.name != seats[j].rider.name, "Duplicate race name");
+}
+
+unsigned checked_round(unsigned round) {
+    require(round < round_limit, "Invalid race round");
+    return round;
 }
 
 unsigned checked_tick(unsigned tick) {
@@ -185,6 +191,21 @@ struct Writer {
         check_reason(error.reason);
         text(error.reason);
     }
+    void operator()(PauseVote vote) {
+        header(Kind::PauseVote);
+        word(checked_round(vote.round));
+        byte(vote.paused);
+    }
+    void operator()(PauseState state) {
+        header(Kind::PauseState);
+        word(checked_round(state.round));
+        word(checked_tick(state.tick));
+        byte(state.paused);
+    }
+    void operator()(PauseHeartbeat heartbeat) {
+        header(Kind::PauseHeartbeat);
+        word(checked_round(heartbeat.round));
+    }
 };
 
 struct Reader {
@@ -274,6 +295,9 @@ struct Reader {
             check_reason(error.reason);
             return error;
         }
+        case Kind::PauseVote: return PauseVote{checked_round(word()), flag()};
+        case Kind::PauseState: return PauseState{checked_round(word()), checked_tick(word()), flag()};
+        case Kind::PauseHeartbeat: return PauseHeartbeat{checked_round(word())};
         }
         throw std::runtime_error("Unknown race message");
     }

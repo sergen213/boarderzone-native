@@ -30,7 +30,9 @@ public:
     void start(); // host only; the next poll_lobby() returns true
 
     void loaded(std::uint32_t checksum);
-    bool racing();
+    bool racing(); // Pump the load barrier or race traffic without committing a field tick.
+    void request_pause(bool value); // Vote while racing; only the host acknowledges shared transitions.
+    bool paused() const;
     bool can_submit() const;
     unsigned next_input() const;
     void submit(RiderInput input);

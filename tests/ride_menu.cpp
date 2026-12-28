@@ -20,13 +20,15 @@ struct VideoSession {
     ~VideoSession() { SDL_Quit(); }
 };
 
+std::string_view press_key(RideMenu& menu, SDL_Keycode key) {
+    SDL_Event event{};
+    event.key.type = SDL_EVENT_KEY_DOWN;
+    event.key.key = key;
+    return menu.input(event, 1024, 768);
+}
+
 void confirmations(RideMenu& menu) {
-    const auto press = [&](SDL_Keycode key) {
-        SDL_Event event{};
-        event.key.type = SDL_EVENT_KEY_DOWN;
-        event.key.key = key;
-        return menu.input(event, 1024, 768);
-    };
+    const auto press = [&](SDL_Keycode key) { return press_key(menu, key); };
     constexpr std::string_view quit = "ID_IN_GAME_QUIT_GAME";
     const auto open_quit = [&] {
         menu.open(false);
@@ -42,6 +44,7 @@ void confirmations(RideMenu& menu) {
         require(press(SDLK_RETURN) == quit && !menu.visible(), "Yes did not resume the pending quit");
 
         menu.offer_ghost();
+        require(menu.visible() && !menu.command_visible(), "Ghost dialog counted as a command page");
         require(press(back) == "ID_NO" && !menu.visible(), "Back did not decline the ghost and close its prompt");
     }
 
@@ -56,6 +59,42 @@ void confirmations(RideMenu& menu) {
 
     menu.open(false);
     require(press(SDLK_BACKSPACE).empty() && menu.visible(), "Prompt Backspace escaped the ordinary pause menu");
+}
+
+void network_commands(const CourseSource& source) {
+    RideMenu menu(source, "NETWORK", false, true, false);
+    const auto press = [&](SDL_Keycode key) { return press_key(menu, key); };
+    SDL_Event lost{};
+    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    menu.input(lost, 1024, 768);
+    require(!menu.command_visible(), "Focus loss opened a network command page");
+
+    menu.open(false);
+    require(menu.command_visible(), "Live network commands did not open");
+    menu.input(lost, 1024, 768);
+    require(menu.command_visible(), "Focus loss closed the live network commands");
+    // Live commands are Continue, Quit, Recover, Next Music, Prev Music.
+    press(SDLK_TAB);
+    require(press(SDLK_RETURN).empty() && menu.command_visible(), "Quit confirmation hid the live command page");
+    require(press(SDLK_ESCAPE).empty() && menu.command_visible(), "Canceling quit closed the live command page");
+    press(SDLK_TAB);
+    press(SDLK_TAB);
+    require(press(SDLK_RETURN) == "ID_IN_GAME_NEXT_MUSIC" && menu.command_visible(), "Music closed the live command page");
+    press(SDLK_ESCAPE);
+    require(!menu.command_visible(), "Escape did not close the live command page");
+
+    menu.open(false);
+    press(SDLK_TAB);
+    press(SDLK_TAB);
+    require(press(SDLK_RETURN) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK" && !menu.command_visible(),
+            "Recovery did not close the live command page");
+
+    menu.open(true);
+    require(menu.command_visible(), "Finish network commands did not open");
+    // Finish commands put Next Music immediately after Continue.
+    press(SDLK_TAB);
+    require(press(SDLK_RETURN) == "ID_IN_GAME_NEXT_MUSIC" && menu.command_visible(), "Music closed the finish command page");
+    require(press(SDLK_ESCAPE) == "ID_CONTINUE" && !menu.command_visible(), "Finish command page did not close");
 }
 
 void pointer_priority(const fs::path& root, const fs::path& overlay, render::IRenderer& renderer) {
@@ -153,6 +192,7 @@ int main(int argc, char** argv) try {
     const CourseSource source{game, grid, {}, {}, {}, {}, textures, *renderer};
     RideMenu menu(source, "ARCADE", false, false, true);
     confirmations(menu);
+    network_commands(source);
     pointer_priority(root, fs::path(temporary.path().toStdString()) / "pointer-priority", *renderer);
     return 0;
 } catch (const std::exception& error) {

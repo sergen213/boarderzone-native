@@ -58,6 +58,42 @@ void control_messages() {
           std::get<RaceError>(decode_message(error)).reason == "Race full", "Incorrect error reason");
 }
 
+void pause_messages() {
+    for (bool paused : {false, true}) {
+        const auto vote_bytes = raw(12, {0, 0, 0, 19, paused});
+        const auto vote = std::get<PauseVote>(decode_message(vote_bytes));
+        check(vote.round == 19 && vote.paused == paused && encode_message(vote) == vote_bytes,
+              "Incorrect pause vote");
+        const auto state_bytes = raw(13, {0, 0, 0, 19, 0, 1, 0xd4, 0xc0, paused});
+        const auto state = std::get<PauseState>(decode_message(state_bytes));
+        check(state.round == 19 && state.tick == 120000 && state.paused == paused &&
+              encode_message(state) == state_bytes, "Incorrect pause transition");
+    }
+    const auto start_bytes = raw(13, {0, 0, 0, 0, 0, 0, 0, 0, 1});
+    const auto start = std::get<PauseState>(decode_message(start_bytes));
+    check(start.round == 0 && start.tick == 0 && start.paused && encode_message(start) == start_bytes,
+          "Cannot pause before the first tick");
+    const auto heartbeat_bytes = raw(14, {0, 0, 0, 19});
+    const auto heartbeat = std::get<PauseHeartbeat>(decode_message(heartbeat_bytes));
+    check(heartbeat.round == 19 && encode_message(heartbeat) == heartbeat_bytes, "Incorrect pause heartbeat");
+
+    for (const auto& packet : {raw(12, {0, 0, 0, 0, 1}), start_bytes, heartbeat_bytes}) {
+        const std::string_view bytes = packet;
+        for (std::size_t length = 0; length < bytes.size(); ++length)
+            reject([&] { decode_message(bytes.substr(0, length)); });
+        reject([&] { decode_message(packet + '\0'); });
+    }
+    for (const auto& packet : {raw(12, {0, 0, 0, 20, 1}), raw(13, {0, 0, 1, 0, 0, 0, 0, 0, 1}),
+                               raw(14, {255, 255, 255, 255}), raw(12, {0, 0, 0, 0, 2}),
+                               raw(13, {0, 0, 0, 0, 0, 0, 0, 0, 255}),
+                               raw(13, {0, 0, 0, 0, 0, 1, 0xd4, 0xc1, 1})})
+        reject([&] { decode_message(packet); });
+    reject([] { encode_message(PauseVote{20, true}); });
+    reject([] { encode_message(PauseState{20, 0, true}); });
+    reject([] { encode_message(PauseState{0, 120001, true}); });
+    reject([] { encode_message(PauseHeartbeat{20}); });
+}
+
 void human_inputs() {
     const auto sample_bytes = raw(7, {0, 1, 0x23, 0x45, 0, 0xa5});
     const auto sample = std::get<InputTick>(decode_message(sample_bytes));
@@ -302,7 +338,10 @@ void malformed() {
     reject([&] { decode_message(version); });
     version[0] = 16; // Ignored level inclusion masks when loading collision objects.
     reject([&] { decode_message(version); });
-    for (const auto& packet : {raw(0), raw(255), raw(3, {2}), raw(4, {0}), raw(7, {0, 1, 0xd4, 0xc1, 0, 0}),
+    version[0] = 17; // No shared pause messages.
+    reject([&] { decode_message(version); });
+    for (const auto& packet : {raw(0), raw(15), raw(255), raw(3, {2}), raw(4, {0}),
+                               raw(7, {0, 1, 0xd4, 0xc1, 0, 0}),
                                raw(7, {0, 0, 0, 0, 3, 0, 0, 0, 0, 0}), raw(7, {0, 0, 0, 0, 255, 0}),
                                raw(7, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
                                raw(11, {255, 'a'}), raw(11, {0}), raw(11, {1, '\n'})})
@@ -319,6 +358,7 @@ void malformed() {
 
 int main() try {
     control_messages();
+    pause_messages();
     human_inputs();
     mouse_limits();
     mixed_field();

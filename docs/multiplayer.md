@@ -7,7 +7,7 @@ In the game menus choose **Start Network Game** or **Join Network Game**. **Conn
 1. Pick a different name for each rider, then select a character and board from the game’s roster. An installed file alone does not make a rider or board eligible. Names are case-sensitive, up to 19 printable Latin-1 characters; avoid punctuation used in paths, markup and lists.
 2. Host: select the downhill course, lighting and number of rounds. Bind to the address on the network you intend to use. `127.0.0.1` is local to this computer; `0.0.0.0` listens on all IPv4 interfaces. Use an exact list of allowed peer IPs for a private race. Otherwise anyone who can reach the listener can join. Advertising is optional and incompatible with private races.
 3. Guests: enter the host's numeric IP and port. For a virtual LAN or Tailscale, use that interface's address, not the public internet address. Direct connections support IPv4 or IPv6. For LAN discovery the host must enable advertising. Use an IPv4 wildcard bind to receive broadcasts, or search the host's own IPv4 or IPv6 address. Routers need not forward broadcasts.
-4. Check **Ready**. When at least two players are seated and all are ready, the host starts. The countdown waits for everyone to load. Each rider can use the keyboard or a controller. On a controller, A jumps and B combines cant and trick. Backspace recovers. Esc opens the menu without pausing or restarting the race. Your rider coasts while the menu is open. Confirm **Quit network game** to leave; if the host leaves the session ends.
+4. Check **Ready**. When at least two players are seated and all are ready, the host starts. The countdown waits for everyone to load. Each rider can use the keyboard or a controller. On a controller, A jumps and B combines cant and trick. Backspace recovers. Esc opens the command menu and pauses everyone at the next shared tick, even if you have finished and another rider is still racing. Close the menu to withdraw your request. If **PAUSE** remains on screen, another player still has their menu open. Confirm **Quit network game** to leave; if the host leaves the session ends.
 5. Riders who finish wait for the rest. A missed checkpoint, timeout or disconnect before finishing counts as DNF. Finishers earn 10, 6, 4, 3, 2, 1, then zero points in finish order. Riders who finish on the same simulation tick keep lane order. Rematches reuse the same field and track. The final standings sum the rounds without changing single-player saves.
 
 Allow TCP on the host port (default 27999) and, only for discovery, UDP on that same port. **Use a trusted network.** Traffic is neither encrypted nor authenticated. IP filtering is not an identity check. Do not expose a public listener or forward router ports.
@@ -28,7 +28,9 @@ For a local check without a second terminal, run `boarderzone-native --self-test
 
 Network recordings require the same starting lane, player count and protocol. A solo recording or a recording from an older network build cannot reproduce rider contacts. Plain, unversioned input scripts still work.
 
-## Native protocol version 17
+## Native protocol version 18
+
+Version 18 adds shared menu pause. Update all peers together. Network recordings made with earlier versions are incompatible. Paused time adds no simulated ticks or recorded inputs. Solo recordings are unaffected.
 
 Version 17 skips collision objects excluded by the active level mask. On a modified course an older peer could hit an obstacle that is absent for other riders. The packet layout is unchanged. Use matching game data and the same protocol on all computers.
 
@@ -61,6 +63,9 @@ Every TCP message starts with a two-byte big-endian payload length (1–4096), t
 | 9 Check | Host → guest | Completed tick count and checksum, both u32 |
 | 10 Done | Guest → host, then host → guest | Completed tick count and final checksum, both u32 |
 | 11 Error | Host → guest | Reason string |
+| 12 Pause vote | Guest → host | Round u32, menu open (0 or 1) |
+| 13 Pause state | Host → guest | Round u32, next unplayed tick u32, paused (0 or 1) |
+| 14 Pause heartbeat | Either | Round u32 |
 
 Each controls sample starts with a device byte, then a flags byte. From bit 0 to bit 7 the flags are left, right, forward, backward, cant, trick, jump and recover.
 
@@ -71,6 +76,8 @@ Each controls sample starts with a device byte, then a flags byte. From bit 0 to
 
 The host occupies lane 0. The roster freezes at Load. Each rematch repeats Loaded through Done. Tick numbering restarts at zero. TCP supplies reliable order. Each player can queue eight ticks. The host waits for input from every connected participant before advancing. It broadcasts the ordered inputs, not client-reported positions or times. Every peer simulates every active rider at 100 Hz, including tricks, from the same grid; the first start crossing starts the field clock. A missing player freezes in place and stops contributing input. A silent player can stall the host for 20 seconds. There is no input prediction, rollback, migration or late join. High latency or slow rendering can slow the whole race. State checks every 200 nonfinal ticks and on completion detect drift rather than masking it with corrections. These checks are for diagnostics, not security.
 
+Rounds are numbered from zero. Each seat, including the host, has one pause vote. The host announces changes to the combined state, not individual votes. A disconnect removes that seat’s vote. During a pause, peers continue to exchange heartbeats and process incoming messages. Already queued inputs keep their tick numbers. The first tick after resume is the tick in the pause announcement; play does not fast-forward to make up elapsed wall time.
+
 For discovery only, UDP query `BZL?`, version byte and eight challenge bytes, padded with zeroes to 128 bytes. The `BZL!` reply echoes version and challenge, then occupancy, capacity, host-name byte count, course-key byte count and the two strings. The sender address and port supply the endpoint. Hosts do not issue unsolicited broadcasts.
 
 ## Comparison with the original
@@ -79,6 +86,7 @@ US release static traces, not a paired Windows run. `B` = BoarderZ, `S` = Suprem
 
 - B `4121f3`, `411ed5`, `4172f7` and S `100019c0`, `10009c60`, `10009d80` use Tenor/WSA, TCP 16210 and discovery UDP 16210/16220. S `10001bad` requests an additional UDP session port. The menus separate server startup from creating a game. B `40b40d` and `4349b0` choose Tracks, not ramp or pipe. A working direct-IP entry in the original is unconfirmed.
 - S `10006430` compares the requester with the master. S `100067c0` changes lobby phase, `10006fa0` counts loaded or excused players against the remaining roster before sending Start. B `40b3e0` has no visible two-player check. The explicit ready toggle, two-player minimum and opt-in announcement policy are native choices.
+- In both editions the game requests a pause at `414440` and withdraws it at `414480` around the network command pages (`426840`). S `10007460` combines the requests, and G `10121680` (US) / `101215e0` (EU) keeps polling while the pause display is up. The native game uses its own ordered messages, not the Windows packet format or keepalive counter.
 - G `10121f07` selects the marker at the assigned ordinal modulo marker count, starting at the first authored marker. Mode 8 uses no per-lane countdown stagger. S `10006ddd` assigns ordinals by player key; native uses host then guests. G `101217a3` schedules a local four-second deadline before releasing the countdown. The native load barrier does not reproduce that extra delay.
 - In both editions G `1009482d` skips the human slowdown for `Race_Controller`, not for `Multiplayer_Controller`. G `100948ee` applies it before movement, using distances to the finish. Native peers use the same sampling schedule and wait for two remote samples before including an opponent. The original's first remote position before delivery is not verified.
 - G `10121c45` and `10122020` send the display position, compressed rotation and pose immediately and then every seven ticks. G `10083210` and `10082ce0` reconstruct motion from two samples, limiting extrapolation to 30 ticks from the older sample. A changed two-bit recovery count discards both timestamps. G `100831f0` requires both samples for contact. The remote model has mass 100 (`100824c0`) and ignores the return impulse (`10082590`).

@@ -10,8 +10,9 @@ public:
     void offer_ghost();
     void open(bool finish, bool can_restart = true);
     bool visible() const { return visible_; }
+    bool command_visible() const { return visible_ && !saving_ghost_; }
     std::string_view input(const SDL_Event& event, int width, int height);
-    void draw(render::IRenderer&, int width, int height) const;
+    void draw(render::IRenderer&, int width, int height, bool shared_pause) const;
 
 private:
     struct Picture {
@@ -32,6 +33,7 @@ private:
     };
     Page live_, finish_;
     Dialog confirmation_, ghost_;
+    Picture pause_label_{};
     bool visible_ = false, finished_ = false, saving_ghost_ = false;
     int focus_ = 0, pressed_ = -1, pending_ = -1;
 

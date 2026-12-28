@@ -249,14 +249,7 @@ void compatibility(const fs::path& folder) {
     peer.network = {0, 3};
     rejects([&] { read_ride_script(log, peer); }, "Network input used the wrong field size");
     peer.network = {0, 2};
-    reject_old(log, peer, 9);
-    reject_old(log, peer, 10);
-    reject_old(log, peer, 11);
-    reject_old(log, peer, 12);
-    reject_old(log, peer, 13);
-    reject_old(log, peer, 14);
-    reject_old(log, peer, 15);
-    reject_old(log, peer, 16);
+    for (unsigned version = 9; version <= 17; ++version) reject_old(log, peer, version);
     peer.network = {2, 2};
     rejects([&] { read_ride_script(log, peer); }, "Network input accepted an absent seat");
     auto arcade = selection;
@@ -283,6 +276,8 @@ void compatibility(const fs::path& folder) {
         std::getline(input, event);
     }
     const auto metadata = nlohmann::json::parse(first);
+    require(metadata.at("simulation_version") == 11 && read_ride_script(file, selection).front().keys.left,
+            "Network protocol change broke solo recording compatibility");
     const auto reject = [&](const std::string& header, const std::string& events) {
         std::ofstream(file) << header << '\n' << events;
         rejects([&] { read_ride_script(file, selection); }, "Incompatible or incomplete recording accepted");

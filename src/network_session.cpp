@@ -6,6 +6,7 @@
 #include <chrono>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace boarder {
 namespace {
@@ -14,6 +15,9 @@ using namespace std::chrono_literals;
 // Keep a small fixed window of commands in flight. No client sends poses,
 // lap times or finish flags. Only the host assigns a tick to the whole field.
 constexpr unsigned window = 8;
+// Read past a full input window for controls, but bound work per connection.
+constexpr unsigned receive_budget = window + 4;
+constexpr auto heartbeat_interval = 2s;
 constexpr auto name_reserved = "Player name already in use";
 
 void require(bool condition, const char* message) {
@@ -43,9 +47,14 @@ struct Peer {
     Clock::time_point last_message = Clock::now();
     std::array<RiderInput, window> inputs{};
     unsigned next = 0;
-    bool loaded = false, done = false;
+    bool loaded = false, done = false, pause_vote = false;
 
     explicit Peer(RaceLink stream) : link(std::move(stream)) {}
+
+    void drop() {
+        pause_vote = false;
+        link.reset();
+    }
 
     void reject(const char* reason) {
         try {
@@ -54,7 +63,7 @@ struct Peer {
         } catch (const std::runtime_error&) {
             // A closed connection cannot be notified of its rejection.
         }
-        link.reset();
+        drop();
     }
 };
 } // namespace
@@ -72,10 +81,13 @@ struct NetworkSession::Data {
     Clock::time_point progress = Clock::now();
     SessionPhase phase = SessionPhase::lobby;
     std::uint8_t disconnected = 0;
-    unsigned tick = 0, submitted = 0;
+    unsigned round = 0, tick = 0, submitted = 0;
     std::array<RiderInput, window> inputs{};
     std::uint32_t checksum = 0;
-    bool expect_check = false;
+    std::optional<StateCheck> expected_check;
+    std::optional<FieldTick> pending_frame;
+    bool local_pause_vote = false, shared_paused = false, pause_announced = false;
+    Clock::time_point next_heartbeat{};
 
     Data(const Installation& installation, const NetworkOptions& settings) : game(installation), options(settings) {
         const auto edition = game_edition(game);
@@ -225,79 +237,176 @@ struct NetworkSession::Data {
         for (auto& peer : peers) if (peer.link) {
             try {
                 peer.link->send(bytes);
+                peer.link->flush();
             } catch (const std::runtime_error&) {
-                peer.link.reset();
+                peer.drop();
             }
         }
     }
 
-    void collect(Peer& peer, bool finishing) {
-        if (!peer.link || peer.done) return;
+    void send_server(const RaceMessage& message) {
+        server->send(encode_message(message));
+        server->flush();
+    }
+
+    void clear_pause() {
+        local_pause_vote = shared_paused = pause_announced = false;
+        next_heartbeat = {};
+        for (auto& peer : peers) peer.pause_vote = false;
+    }
+
+    bool collect(Peer& peer) {
+        if (!peer.link || peer.done) return true;
+        const bool finishing = phase == SessionPhase::finishing;
         try {
             peer.link->flush();
-            // Consume through the next needed tick, not arbitrary amounts of
-            // queued data from one connection in a single render dispatch.
-            while (finishing || peer.next <= tick) {
+            for (unsigned attempt = 0; attempt < receive_budget; ++attempt) {
                 const auto packet = peer.link->receive();
                 if (!packet) {
                     require(Clock::now() - peer.last_message < 20s, "Rider timed out");
-                    break;
+                    return true;
                 }
-                peer.last_message = Clock::now();
                 const auto message = decode_message(*packet);
-                if (finishing && std::holds_alternative<RaceDone>(message)) {
-                    const auto& result = std::get<RaceDone>(message);
-                    require(result.tick == tick && result.checksum == checksum, "Rider result mismatch");
+                peer.last_message = Clock::now();
+                if (const auto vote = std::get_if<PauseVote>(&message)) {
+                    require(vote->round == round, "Pause vote outside the current round");
+                    // Votes sent before the guest learns that the field has ended
+                    // can precede its result on this connection.
+                    if (!finishing) peer.pause_vote = vote->paused;
+                    continue;
+                }
+                if (const auto heartbeat = std::get_if<PauseHeartbeat>(&message)) {
+                    // The guest can send while still seeing a hold we already
+                    // lifted. Its stream has no acknowledgement of that lift.
+                    require(heartbeat->round == round && pause_announced, "Unexpected rider pause heartbeat");
+                    continue;
+                }
+                if (const auto result = std::get_if<RaceDone>(&message); finishing && result) {
+                    require(result->tick == tick && result->checksum == checksum, "Rider result mismatch");
                     peer.done = true;
-                    break;
+                    return true;
                 }
                 const auto input = std::get_if<InputTick>(&message);
                 require(input && input->tick == peer.next && peer.next < tick + window && peer.next < lobby.rules.ticks,
                         "Input outside the race window");
                 peer.inputs[peer.next++ % window] = input->input;
             }
+            return false;
         } catch (const std::runtime_error&) {
             peer.reject("Rider input or result out of sync");
+            return true;
         }
     }
 
+    bool update_host_pause() {
+        bool changed = false;
+        for (;;) {
+            const bool connected = std::ranges::any_of(peers, [](const Peer& peer) { return peer.link.has_value(); });
+            const bool voted = local_pause_vote || std::ranges::any_of(peers, &Peer::pause_vote);
+            const bool hold = connected && voted && tick < lobby.rules.ticks;
+            if (hold == shared_paused) return changed;
+            shared_paused = hold;
+            if (hold) {
+                pause_announced = true;
+                next_heartbeat = Clock::now() + heartbeat_interval;
+            }
+            // A failed send can drop a voter; recalculate before committing.
+            broadcast(PauseState{round, tick, hold});
+            changed = true;
+        }
+    }
+
+    bool poll_host_race() {
+        bool drained = true;
+        for (auto& peer : peers) drained &= collect(peer);
+        bool changed = update_host_pause();
+        if (shared_paused && Clock::now() >= next_heartbeat) {
+            next_heartbeat = Clock::now() + heartbeat_interval;
+            broadcast(PauseHeartbeat{round});
+            changed |= update_host_pause();
+        }
+        return drained && !changed && !shared_paused;
+    }
+
     std::optional<FieldTick> host_tick() {
-        if (tick >= submitted) return {};
+        if (!poll_host_race() || tick >= submitted) return {};
         FieldTick frame{tick};
         frame.inputs[0] = inputs[tick % window];
         unsigned lane = 0;
-        bool waiting = false;
-        for (auto& peer : peers) {
+        for (const auto& peer : peers) {
             ++lane;
-            collect(peer, false);
             if (!peer.link) disconnected |= 1u << lane;
-            else if (peer.next <= tick) waiting = true;
+            else if (peer.next <= tick) return {};
             else frame.inputs[lane] = peer.inputs[tick % window];
         }
-        if (waiting) return {};
         frame.disconnected = disconnected;
         broadcast(frame);
         return frame;
     }
 
-    std::optional<FieldTick> guest_tick() {
-        if (expect_check) {
-            auto message = receive_server(25s);
-            if (!message) return {};
-            const auto state = std::get_if<StateCheck>(&*message);
-            if (!state || state->tick != tick || state->checksum != checksum)
-                throw std::runtime_error("Network simulation diverged at tick " + std::to_string(tick));
-            expect_check = false;
+    bool guest_control(const RaceMessage& message) {
+        if (expected_check) {
+            const auto state = std::get_if<StateCheck>(&message);
+            if (!state || state->tick != expected_check->tick || state->checksum != expected_check->checksum)
+                throw std::runtime_error("Network simulation diverged at tick " + std::to_string(expected_check->tick));
+            expected_check.reset();
+            return true;
         }
-        auto message = receive_server(25s);
-        if (!message) return {};
-        const auto frame = std::get_if<FieldTick>(&*message);
-        require(frame && frame->tick == tick && tick < submitted &&
-                !(frame->disconnected & (1u | (1u << lobby.local_lane))), "Network race lost its input sequence");
-        const auto& sent = inputs[tick % window];
-        const auto& received = frame->inputs[lobby.local_lane];
-        require(sent == received, "Host changed local rider controls");
-        return *frame;
+        if (const auto state = std::get_if<PauseState>(&message)) {
+            require(state->round == round && state->tick == tick && state->paused != shared_paused,
+                    "Network pause transition out of sequence");
+            shared_paused = state->paused;
+            if (shared_paused) next_heartbeat = Clock::now() + heartbeat_interval;
+            return true;
+        }
+        if (const auto heartbeat = std::get_if<PauseHeartbeat>(&message)) {
+            // Host transitions and heartbeats share a FIFO stream. While
+            // finishing, shared_paused still tracks that stream, not the UI.
+            require(heartbeat->round == round && shared_paused, "Unexpected host pause heartbeat");
+            return true;
+        }
+        return false;
+    }
+
+    std::optional<FieldTick> poll_guest_race() {
+        for (unsigned attempt = 0; attempt < receive_budget; ++attempt) {
+            const auto message = receive_server(25s);
+            if (!message) break;
+            const bool was_paused = shared_paused;
+            if (guest_control(*message)) {
+                if (shared_paused != was_paused) break;
+                continue;
+            }
+
+            const auto frame = std::get_if<FieldTick>(&*message);
+            require(frame && !shared_paused && frame->tick == tick && tick < submitted &&
+                    !(frame->disconnected & (1u | (1u << lobby.local_lane))), "Network race lost its input sequence");
+            require(inputs[tick % window] == frame->inputs[lobby.local_lane], "Host changed local rider controls");
+            return *frame;
+        }
+        if (shared_paused && Clock::now() >= next_heartbeat) {
+            next_heartbeat = Clock::now() + heartbeat_interval;
+            send_server(PauseHeartbeat{round});
+        }
+        return {};
+    }
+
+    void poll_without_tick() {
+        if (!server) {
+            poll_host_race();
+        } else if (!pending_frame) {
+            // A check or pause beyond this frame cannot be interpreted
+            // until the simulation consumes it.
+            pending_frame = poll_guest_race();
+        } else {
+            server->flush();
+            require(Clock::now() - progress < 25s, "Network race host timed out");
+        }
+    }
+
+    std::optional<FieldTick> guest_tick() {
+        if (pending_frame) return std::exchange(pending_frame, std::nullopt);
+        return poll_guest_race();
     }
 };
 
@@ -344,8 +453,11 @@ void NetworkSession::loaded(std::uint32_t checksum) {
     auto& data = *data_;
     require(data.phase == SessionPhase::loading || data.phase == SessionPhase::confirmed,
             "No new starting grid to load");
+    if (data.phase == SessionPhase::confirmed) ++data.round;
     data.tick = data.submitted = 0;
-    data.expect_check = false;
+    data.expected_check.reset();
+    data.pending_frame.reset();
+    data.clear_pause();
     data.progress = Clock::now();
     data.checksum = checksum;
     for (auto& peer : data.peers) {
@@ -360,7 +472,11 @@ bool NetworkSession::racing() {
     auto& data = *data_;
     // The host is a participant too. Do not consume anyone else's load
     // acknowledgement until the local grid (including its checksum) exists.
-    if (data.phase != SessionPhase::waiting) return data.phase == SessionPhase::racing;
+    if (data.phase == SessionPhase::racing) {
+        data.poll_without_tick();
+        return true;
+    }
+    if (data.phase != SessionPhase::waiting) return false;
     if (data.server) {
         auto message = data.receive_server(120s);
         if (!message) return false;
@@ -392,8 +508,20 @@ bool NetworkSession::racing() {
     return true;
 }
 
+void NetworkSession::request_pause(bool value) {
+    auto& data = *data_;
+    if (data.phase != SessionPhase::racing || data.tick >= data.lobby.rules.ticks || data.local_pause_vote == value)
+        return;
+    data.local_pause_vote = value;
+    if (data.server) data.send_server(PauseVote{data.round, value});
+}
+
+bool NetworkSession::paused() const {
+    return data_->phase == SessionPhase::racing && data_->shared_paused;
+}
+
 bool NetworkSession::can_submit() const {
-    return data_->phase == SessionPhase::racing &&
+    return data_->phase == SessionPhase::racing && !data_->shared_paused &&
            data_->submitted < std::min(lobby().rules.ticks, data_->tick + window);
 }
 unsigned NetworkSession::next_input() const { return data_->submitted; }
@@ -415,17 +543,17 @@ std::optional<FieldTick> NetworkSession::advance() {
 
 void NetworkSession::check(std::uint32_t checksum) {
     auto& data = *data_;
-    require(data.phase == SessionPhase::racing, "No active race to check");
-    data.checksum = checksum;
-    if (data.server) data.expect_check = true;
-    else data.broadcast(StateCheck{data.tick, checksum});
+    require(data.phase == SessionPhase::racing && !data.shared_paused, "No active race to check");
+    const StateCheck state{data.tick, checksum};
+    if (data.server) data.expected_check = state;
+    else data.broadcast(state);
 }
 
 void NetworkSession::finish(std::uint32_t checksum) {
     auto& data = *data_;
     require(data.phase == SessionPhase::racing, "No active race to finish");
     data.checksum = checksum;
-    if (data.server) data.server->send(encode_message(RaceDone{data.tick, checksum}));
+    if (data.server) data.send_server(RaceDone{data.tick, checksum});
     data.phase = SessionPhase::finishing;
 }
 
@@ -434,29 +562,38 @@ bool NetworkSession::confirmed() {
     if (data.phase != SessionPhase::finishing && data.phase != SessionPhase::flushing)
         return data.phase == SessionPhase::confirmed;
     if (data.server) {
-        auto message = data.receive_server(25s);
-        if (!message) return false;
-        const auto result = std::get_if<RaceDone>(&*message);
-        require(result && result->tick == data.tick && result->checksum == data.checksum, "Network result mismatch");
-        data.phase = SessionPhase::confirmed;
-        return true;
+        require(!data.pending_frame, "Network result mismatch");
+        for (unsigned attempt = 0; attempt < receive_budget; ++attempt) {
+            const auto message = data.receive_server(25s);
+            if (!message) return false;
+            if (data.guest_control(*message)) continue;
+            const auto result = std::get_if<RaceDone>(&*message);
+            require(result && result->tick == data.tick && result->checksum == data.checksum, "Network result mismatch");
+            data.clear_pause();
+            data.phase = SessionPhase::confirmed;
+            return true;
+        }
+        return false;
     }
     if (data.phase == SessionPhase::finishing) {
-        for (auto& peer : data.peers) data.collect(peer, true);
+        for (auto& peer : data.peers) data.collect(peer);
         for (const auto& peer : data.peers) if (peer.link && !peer.done) return false;
         data.broadcast(RaceDone{data.tick, data.checksum});
         data.phase = SessionPhase::flushing;
         data.progress = Clock::now();
     }
+    bool flushed = true;
     for (auto& peer : data.peers) if (peer.link) {
         try {
             if (peer.link->flush()) continue;
-            if (Clock::now() - data.progress < 5s) return false;
-            peer.link.reset();
+            if (Clock::now() - data.progress < 5s) flushed = false;
+            else peer.drop();
         } catch (const std::runtime_error&) {
-            peer.link.reset();
+            peer.drop();
         }
     }
+    if (!flushed) return false;
+    data.clear_pause();
     data.phase = SessionPhase::confirmed;
     return true;
 }

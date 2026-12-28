@@ -20,6 +20,195 @@ void until(auto complete) {
     }
 }
 
+void expect_field(NetworkSession& session, const FieldTick& expected) {
+    std::optional<FieldTick> frame;
+    until([&] { frame = session.advance(); return frame.has_value(); });
+    require(frame->tick == expected.tick && frame->disconnected == expected.disconnected &&
+            frame->inputs == expected.inputs, "Pause changed the committed tick or its rider inputs");
+}
+
+FieldTick pause_field(unsigned tick) {
+    FieldTick frame{tick};
+    frame.inputs[0] = {{.stick = StickAxes{static_cast<std::int16_t>(tick), -16384}}};
+    frame.inputs[1] = {{.jump = tick % 3 == 0, .stick = StickAxes{-8192, static_cast<std::int16_t>(tick)}},
+                       tick == NetworkSession::check_interval + 3};
+    frame.inputs[2] = {{.left = tick % 2 == 0, .right = tick % 2 != 0}};
+    return frame;
+}
+
+void shared_pause(const Installation& game, NetworkOptions settings) {
+    NetworkSession host(game, settings);
+    host.ready(true);
+    settings.host = false;
+    settings.port = host.port();
+    settings.rider.name = "Guest";
+    NetworkSession guest(game, settings);
+    until([&] { host.poll_lobby(); guest.poll_lobby(); return guest.lobby().seats.size() == 2; });
+    settings.rider.name = "Other";
+    auto other = std::make_unique<NetworkSession>(game, settings);
+    until([&] {
+        host.poll_lobby();
+        guest.poll_lobby();
+        other->poll_lobby();
+        return other->lobby().seats.size() == 3;
+    });
+    guest.ready(true);
+    other->ready(true);
+    until([&] { host.poll_lobby(); return host.can_start(); });
+    host.start();
+    until([&] { return guest.poll_lobby() && other->poll_lobby(); });
+
+    const auto each_rider = [&](auto action) {
+        action(host);
+        action(guest);
+        if (other) action(*other);
+    };
+    const auto load_grid = [&] {
+        each_rider([](auto& session) { session.loaded(123); });
+        until([&] { return host.racing() && guest.racing() && (!other || other->racing()); });
+    };
+    const auto wait_pause = [&](bool paused) {
+        until([&] {
+            bool reached = true;
+            each_rider([&](auto& session) {
+                require(session.racing(), "Pause left the racing phase");
+                reached &= session.paused() == paused;
+            });
+            return reached;
+        });
+    };
+    const auto expect_hold = [&](unsigned submitted) {
+        each_rider([&](auto& session) {
+            require(!session.advance() && session.paused() && !session.can_submit() &&
+                    session.next_input() == submitted, "Pause committed a frame or changed the input window");
+        });
+    };
+    const auto queue = [&](const FieldTick& frame) {
+        each_rider([&](auto& session) {
+            require(session.next_input() == frame.tick, "Pause lost the local submission sequence");
+            session.submit(frame.inputs[session.lobby().local_lane]);
+        });
+    };
+    const auto commit = [&](const FieldTick& frame) {
+        each_rider([&](auto& session) { expect_field(session, frame); });
+    };
+
+    load_grid();
+    // Control polling cannot depend on an available local sample.
+    host.request_pause(true);
+    wait_pause(true);
+    expect_hold(0);
+    host.request_pause(false);
+    wait_pause(false);
+    guest.request_pause(true);
+    guest.request_pause(true);
+    wait_pause(true);
+    expect_hold(0);
+    host.request_pause(true);
+    host.request_pause(true);
+    expect_hold(0);
+    host.request_pause(false);
+    expect_hold(0); // The guest still has its menu open.
+    guest.request_pause(false);
+    wait_pause(false); // One release per rider undoes duplicated open votes.
+
+    constexpr auto boundary = NetworkSession::check_interval;
+    for (unsigned tick = 0; tick < boundary; ++tick) {
+        const auto frame = pause_field(tick);
+        queue(frame);
+        commit(frame);
+    }
+    each_rider([](auto& session) { session.check(456); });
+    constexpr unsigned end_of_window = boundary + 8;
+    for (unsigned tick = boundary; tick < end_of_window; ++tick) queue(pause_field(tick));
+    each_rider([](auto& session) {
+        require(!session.can_submit(), "Did not fill the eight-sample window");
+    });
+    // The guest vote follows eight inputs; the host's state follows its checksum.
+    guest.request_pause(true);
+    wait_pause(true);
+    expect_hold(end_of_window);
+    guest.request_pause(false);
+    wait_pause(false);
+    for (unsigned tick = boundary; tick < end_of_window; ++tick) commit(pause_field(tick));
+
+    other->request_pause(true);
+    wait_pause(true);
+    expect_hold(end_of_window);
+    other.reset(); // No live lane still votes to hold the field.
+    wait_pause(false);
+    auto after_drop = pause_field(end_of_window);
+    after_drop.disconnected = 4;
+    after_drop.inputs[2] = {};
+    queue(after_drop);
+    commit(after_drop);
+
+    host.finish(789);
+    guest.request_pause(true); // In flight ahead of RaceDone, after the host's local finish.
+    guest.finish(789);
+    until([&] { return host.confirmed() && guest.confirmed(); });
+    require(host.has_opponent() && guest.has_opponent() && !host.paused() && !guest.paused(),
+            "A late vote leaked into the result or disconnected a finisher");
+    load_grid();
+    require(!host.paused() && !guest.paused(), "Rematch inherited an earlier pause");
+    guest.request_pause(true);
+    wait_pause(true);
+    expect_hold(0);
+    guest.request_pause(false);
+    wait_pause(false);
+    const FieldTick rematch{0, 4};
+    queue(rematch);
+    commit(rematch);
+}
+
+void invalid_pause(const Installation& game, NetworkOptions settings, const RaceMessage& invalid, bool in_lobby = false) {
+    NetworkSession host(game, settings);
+    host.ready(true);
+    settings.host = false;
+    settings.port = host.port();
+    settings.rider.name = "Guest";
+    NetworkSession guest(game, settings);
+    until([&] { host.poll_lobby(); guest.poll_lobby(); return guest.lobby().seats.size() == 2; });
+    guest.ready(true);
+
+    auto raw = RaceLink::connect(settings.address, settings.port);
+    settings.rider.name = "Raw";
+    raw.send(encode_message(JoinRace{settings.rules.edition, settings.rider}));
+    until([&] { host.poll_lobby(); return host.lobby().seats.size() == 3; });
+    const auto received = [&](auto expected) {
+        const auto packet = raw.receive();
+        return packet && std::holds_alternative<decltype(expected)>(decode_message(*packet));
+    };
+    const auto reject = [&](auto pump) {
+        raw.send(encode_message(invalid));
+        until([&] { pump(); return received(RaceError{}); });
+        require(!host.paused() && !guest.paused(), "Rejected pause traffic changed the shared state");
+    };
+    if (in_lobby) {
+        reject([&] { host.poll_lobby(); });
+        require(host.lobby().seats.size() == 2, "A lobby vote did not eject the offending rider");
+        return;
+    }
+
+    raw.send(encode_message(SetReady{true}));
+    until([&] { host.poll_lobby(); return host.can_start(); });
+    host.start();
+    until([&] { return guest.poll_lobby(); });
+    until([&] { return received(LoadRace{}); });
+    host.loaded(123);
+    guest.loaded(123);
+    raw.send(encode_message(RaceLoaded{123}));
+    until([&] { return host.racing() && guest.racing(); });
+    until([&] { return received(RaceStart{}); });
+
+    reject([&] { host.racing(); });
+    host.submit({});
+    guest.submit({});
+    const FieldTick surviving{0, 4};
+    expect_field(host, surviving);
+    expect_field(guest, surviving);
+}
+
 void rejected(auto work, std::string_view reason) {
     try { work(); }
     catch (const std::runtime_error& error) {
@@ -64,6 +253,10 @@ void run() {
     fs::create_directories((scratch.root / ghost.rider.player).parent_path());
     write_new(scratch.root / ghost.rider.player, "");
     const Installation game(scratch.root);
+    shared_pause(game, settings);
+    invalid_pause(game, settings, PauseVote{0, true}, true); // A lobby rider cannot vote.
+    invalid_pause(game, settings, PauseState{0, 0, true}); // Guest cannot publish shared state.
+    invalid_pause(game, settings, PauseVote{1, true}); // A vote belongs to the current round.
     rejected([&] { NetworkSession invalid(game, ghost); }, "playable network rider");
     auto unlisted = settings;
     unlisted.rider.player = "data/characters/mike/plrcnf.txt";

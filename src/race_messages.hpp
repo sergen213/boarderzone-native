@@ -44,8 +44,12 @@ struct FieldTick {
 struct StateCheck { unsigned tick; std::uint32_t checksum; };
 struct RaceDone { unsigned tick; std::uint32_t checksum; };
 struct RaceError { std::string reason; };
+struct PauseVote { unsigned round; bool paused; };
+struct PauseState { unsigned round; unsigned tick; bool paused; }; // tick is the next uncommitted field tick.
+struct PauseHeartbeat { unsigned round; };
 using RaceMessage = std::variant<JoinRace, LobbyState, SetReady, LoadRace, RaceLoaded, RaceStart,
-                                 InputTick, FieldTick, StateCheck, RaceDone, RaceError>;
+                                 InputTick, FieldTick, StateCheck, RaceDone, RaceError,
+                                 PauseVote, PauseState, PauseHeartbeat>;
 
 bool valid_race_name(std::string_view name);
 bool valid_race_course(std::string_view course);

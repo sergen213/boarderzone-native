@@ -67,7 +67,7 @@ Select a replay or guide on **Tracks**, then **View course in 3D** to watch the 
 
 ## Network Race
 
-Choose **Network Race** in the game menus or **Tools → Network Race** in the launcher. Two to eight players can race downhill using the same native build and edition. In the game menus, use **Connection settings** to choose an IP and port or **Search LAN** to look for advertised races. Choose a rider and board, then select **Ready**. The host chooses the course and starts the race. Esc opens the menu without pausing the race. Confirm **Quit network game** to disconnect. A host can schedule multiple rounds. Windows multiplayer is not compatible.
+Choose **Network Race** in the game menus or **Tools → Network Race** in the launcher. Two to eight players can race downhill using the same native build and edition. In the game menus, use **Connection settings** to choose an IP and port or **Search LAN** to look for advertised races. Choose a rider and board, then select **Ready**. The host chooses the course and starts the race. Esc opens the command menu and pauses the race for everyone. The race resumes when the last player closes that menu. Confirm **Quit network game** to disconnect. A host can schedule multiple rounds. Windows multiplayer is not compatible.
 
 Use a trusted network. The default bind address is local to your computer. [LAN setup, private sessions, CLI and protocol](docs/multiplayer.md).
 
