@@ -51,7 +51,7 @@ Of 1,486 verified calls through base interfaces, 1,438 lead to destruction. In b
 
 The scene loader appends each recognized initializer to its list before reading its configuration and calling its load routine. Shutdown takes initializers from the tail. Five of the six lists call a cleanup routine before unlinking and deleting each object; the sixth skips that call. Of 1,560 identified load and cleanup callbacks, 550 return immediately.
 
-The original ledger records 22,702 rules, 3,803 of which also have native links. It keeps open questions on 3,388 rules. The original solo rival selector first looks for an unused path with a recorded time of at least 600 seconds. The original empty replay contact query returns `0x38`; native playback rejects empty recordings.
+The original ledger records 22,702 rules, 3,803 of which also have native links. It keeps open questions on 3,386 rules. The original solo rival selector first looks for an unused path with a recorded time of at least 600 seconds. The original empty replay contact query returns `0x38`; native playback rejects empty recordings.
 
 The original network server awards 10, 6, 4, 3, 2 and 1 points in finish-report order. Native [network races](multiplayer.md) use the same awards, processing finishes by simulation tick and then lane. They do not receive separate Windows finish packets. The single-player championship still uses five scoring places.
 
@@ -380,7 +380,7 @@ A separate six-rider Arcade Race finished Village Easy at night without Return t
 
 ### Menu movies and club results
 
-On the supplied European data, compared all 1,799 stored pictures and 3,618 menu steps across the five HMS files with the US decoder in an isolated Wine reference process. Every RGB565 pixel matched in Release and ASan/UBSan. These are decoder comparisons, not matches of entire Windows menu screenshots. The native game does not load the DLL. [Reference format and timing](media.md#menu-movies).
+On the five European HMS clips, the US and European decoders produced identical RGB565 images for all 1,799 stored pictures and 3,618 menu steps in isolated Wine probes. The native player matched every pixel in Release and ASan/UBSan. This checks the scalar output, not the processor path chosen during a full Windows game or whole menu screenshots. The native game does not load either DLL. [Reference format and timing](media.md#menu-movies).
 
 Inspected the moving snow backdrop, the RIP's supplied “Animation not found” movie, wide and portrait menus, reduced motion, controls and sound. Exercised all six club pages with three successive wins per club in the ranking test. Separate Big Air and Halfpipe runs finished three events per discipline per edition and retained the player's cumulative position in the final table after the saved totals reset. Ceremony pages use the installed entrance animation with the trophy movie. Reduced motion goes directly to the still layout. Timing and final composition have not been matched to a Windows capture.
 
