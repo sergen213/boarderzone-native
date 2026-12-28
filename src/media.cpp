@@ -37,6 +37,11 @@ public:
     void expect(std::string_view signature) {
         require(take(signature.size()) == signature, "invalid media signature");
     }
+    std::size_t skip_to(char value) {
+        const auto count = std::min(remaining_.find(value), left());
+        remaining_.remove_prefix(count);
+        return count;
+    }
     std::uint8_t byte() { return static_cast<std::uint8_t>(take(1).front()); }
     std::uint32_t little16() {
         const std::uint32_t low = byte();
@@ -236,37 +241,95 @@ AuSamples parse_au(Reader data) {
     return {rate, channels, declared, data.left(), encoded};
 }
 
-// Inspect the outer image header. APP records can contain a complete second
-// JPEG (thumbnail); markers inside a length-delimited segment are not frames.
+std::uint8_t jpeg_marker(Reader& data, bool after_scan_header) {
+    bool saw_entropy = false;
+    for (;;) {
+        if (after_scan_header) {
+            saw_entropy |= data.skip_to('\xff') != 0;
+            require(data.left() != 0, "missing JPEG end marker");
+        }
+        data.expect("\xff"sv);
+        std::uint8_t marker;
+        do {
+            require(data.left() != 0, "missing JPEG end marker");
+            marker = data.byte();
+        } while (marker == 0xff);
+        if (!after_scan_header) return marker;
+        if (marker == 0) {
+            saw_entropy = true; // A stuffed FF is entropy data, not a marker.
+        } else if (marker < 0xd0 || marker > 0xd7) {
+            require(saw_entropy, "empty JPEG scan");
+            return marker;
+        }
+    }
+}
+
+// Inspect the outer JPEG without decoding image samples. Length-delimited
+// segments can contain an entire thumbnail, and a frame can contain many scans.
 json inspect_jpeg(Reader data) {
     data.expect("\xff\xd8"sv);
     unsigned width = 0, height = 0, components = 0;
+    std::uint8_t frame_marker = 0;
+    std::array<std::uint8_t, 4> component_ids{};
+    bool saw_scan = false, after_scan_header = false;
     while (data.left()) {
-        data.expect("\xff"sv);
-        auto marker = data.byte();
-        while (marker == 0xff) marker = data.byte();
+        const auto marker = jpeg_marker(data, after_scan_header);
+        after_scan_header = false;
+        if (marker == 0xd9) {
+            require(saw_scan, "missing JPEG scan");
+            const auto inspection = frame_marker == 0xc0 ? "baseline header" :
+                                    frame_marker == 0xc1 ? "extended sequential header" : "progressive header";
+            return {{"format", "jpeg"}, {"width", width}, {"height", height}, {"components", components},
+                    {"pitch_bytes", width * components}, {"inspection", inspection}};
+        }
+
+        const bool is_frame = marker >= 0xc0 && marker <= 0xc2;
+        require(is_frame || marker == 0xda || (marker >= 0xe0 && marker <= 0xef) || marker == 0xfe ||
+                marker == 0xc4 || marker == 0xcc || marker == 0xdb || marker == 0xdc || marker == 0xdd,
+                "unsupported JPEG marker");
         const auto length = data.big16();
         require(length >= 2, "invalid JPEG segment length");
         Reader segment(data.take(length - 2));
-        if (marker == 0xc0) {
-            require(width == 0 && segment.byte() == 8, "expected one 8-bit JPEG frame");
+        if (is_frame) {
+            require(frame_marker == 0 && segment.byte() == 8, "expected one 8-bit JPEG frame");
+            frame_marker = marker;
             height = segment.big16();
             width = segment.big16();
+            require(width && height && width <= 65500 && height <= 65500, "invalid JPEG frame dimensions");
             components = segment.byte();
-            require(width && height && (components == 1 || components == 3) && segment.left() == 3 * components,
-                    "invalid JPEG frame dimensions or components");
+            require((components == 1 || components == 3 || components == 4) && segment.left() == 3 * components,
+                    "invalid JPEG frame components");
+            for (unsigned i = 0; i < components; ++i) {
+                component_ids[i] = segment.byte();
+                const auto sampling = segment.byte();
+                require((sampling >> 4) >= 1 && (sampling >> 4) <= 4 &&
+                        (sampling & 15) >= 1 && (sampling & 15) <= 4, "invalid JPEG sampling factors");
+                segment.byte();
+            }
         } else if (marker == 0xda) {
-            require(width && segment.byte() == components && segment.left() == 2 * components + 3,
-                    "invalid baseline JPEG scan header");
-            require(data.left() > 2 && data.take(data.left()).ends_with("\xff\xd9"sv), "missing JPEG end marker");
-            return {{"format", "jpeg"}, {"width", width}, {"height", height}, {"components", components},
-                    {"inspection", "baseline header"}};
-        } else {
-            require((marker >= 0xe0 && marker <= 0xef) || marker == 0xfe || marker == 0xc4 ||
-                    marker == 0xdb || marker == 0xdd, "unsupported JPEG marker");
+            const auto count = segment.byte();
+            require(count && count <= components && segment.left() == 2 * count + 3, "invalid JPEG scan header");
+            const auto ids_end = component_ids.begin() + components;
+            unsigned selected = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto id = segment.byte();
+                const auto component = std::find(component_ids.begin(), ids_end, id);
+                require(component != ids_end, "unknown JPEG scan component");
+                const auto bit = 1u << (component - component_ids.begin());
+                require((selected & bit) == 0, "duplicate JPEG scan component");
+                selected |= bit;
+                segment.byte();
+            }
+            if (frame_marker == 0xc2) {
+                const auto first = segment.byte(), last = segment.byte(), approximation = segment.byte();
+                const auto high = approximation >> 4, low = approximation & 15;
+                require((first == 0 ? last == 0 : count == 1 && first <= last && last <= 63) &&
+                        (high == 0 || high == low + 1) && low <= 13, "invalid progressive JPEG scan parameters");
+            }
+            saw_scan = after_scan_header = true;
         }
     }
-    throw std::runtime_error("missing JPEG scan");
+    throw std::runtime_error(saw_scan ? "missing JPEG end marker" : "missing JPEG scan");
 }
 
 // The three supplied effects are plain PCM with one fmt and one data chunk.

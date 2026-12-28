@@ -1,5 +1,6 @@
 #include "world.hpp"
 #include "ground_paint.hpp"
+#include "ground_row.hpp"
 #include "ground_shadows.hpp"
 #include "ride_surface.hpp"
 #include "shadow_geometry.hpp"
@@ -18,6 +19,7 @@ namespace boarder {
 namespace {
 constexpr unsigned chunk_cells = 16;
 constexpr unsigned max_chunk_vertices = (chunk_cells + 1) * (chunk_cells + 1);
+constexpr unsigned visible_row_samples = 256;
 
 struct GroundMaterial {
     std::string config, blend_map;
@@ -298,6 +300,25 @@ public:
     }
 };
 
+int visible_row_stride(const HeightField& grid, float step, unsigned columns, unsigned rows) {
+    if (step < 1.f || step != std::trunc(step)) return 0;
+    const float ratio = step / grid.spacing;
+    if (!(ratio >= 1.f || ratio == .5f || ratio == .25f)) return 0;
+    // Allow for the visible sampler's right-edge probes beyond the row extent.
+    if (double(step) * (double(std::max(columns, rows)) + visible_row_samples) >
+        std::numeric_limits<int>::max()) return 0;
+    return int(step);
+}
+
+void sample_visible_row(const HeightField& grid, int stride, unsigned z, std::span<GroundSample> samples) {
+    // Use a fresh operation for each aligned block. One longer operation would
+    // repeat the first 256 samples. Do not pad the last block: its count
+    // selects the original fractional and scalar tail paths.
+    for (unsigned x = 0; x < samples.size(); x += visible_row_samples)
+        sample_ground_row(grid, int(x) * stride, stride, int(z) * stride,
+                          samples.subspan(x, std::min<std::size_t>(visible_row_samples, samples.size() - x)));
+}
+
 void upload_chunks(const CourseSource& source, CourseScene& scene, const GroundShadows& shadows, float step,
                    unsigned columns, unsigned rows, std::span<const GroundMaterial> materials,
                    std::span<const GroundPaint> paint, bool occlusion) {
@@ -308,26 +329,37 @@ void upload_chunks(const CourseSource& source, CourseScene& scene, const GroundS
     });
     std::optional<TerrainOcclusion> horizon;
     if (occlusion) horizon.emplace(source.grid);
+    const unsigned border = bounce ? snow_radius : 0;
+    const int stride = visible_row_stride(source.grid, step, columns, rows);
+    const auto row_width = std::size_t(columns) + 1;
+    const unsigned cached_rows = std::min(rows + 1, chunk_cells + 1 + 2 * border);
+    std::vector<GroundSample> geometry(stride ? row_width * cached_rows : 0);
+    const auto geometry_row = [&](unsigned z) {
+        return std::span(geometry).subspan(z % cached_rows * row_width, row_width);
+    };
+    const auto visible_at = [&](unsigned x, unsigned z) -> const GroundSample& { return geometry_row(z)[x]; };
+    const auto continuous_at = [&](unsigned x, unsigned z) -> GroundSample {
+        const auto surface = surface_point(source.grid, x * step, z * step);
+        return {float(surface.height), glm::vec3(surface.normal)};
+    };
+    unsigned next_row = 0;
     GroundBatch batch;
     std::array<render::Vertex, max_chunk_vertices> vertices;
-    const auto upload = [&](Chunk chunk) {
+    const auto upload = [&](Chunk chunk, const auto& surface_at) {
         const auto base = std::span(vertices).first((chunk.width + 1) * (chunk.height + 1));
         // Include a halo of donors and their lamps across chunk boundaries.
-        const unsigned border = bounce ? snow_radius : 0;
         const unsigned left = chunk.x - std::min(chunk.x, border), top = chunk.z - std::min(chunk.z, border);
         const unsigned right = std::min(columns, chunk.x + chunk.width + border);
         const unsigned bottom = std::min(rows, chunk.z + chunk.height + border);
         // Select once per chunk; the original path has no per-vertex AO work.
         const auto sample = [&](const auto& ambient) {
-            const auto shade = [&](glm::vec3& p, glm::vec3& normal, glm::vec3 sky) {
-                const auto surface = surface_point(source.grid, p.x, p.z);
-                p.y = float(surface.height);
-                normal = surface.normal;
-                return ground_light(p, normal, scene, sky, shadows);
-            };
             if (!bounce) {
-                return sample_chunk(chunk, step, base, [&](render::Vertex& v, unsigned, unsigned) {
-                    v.color = vertex_color(shade(v.position, v.normal, ambient(v.position.x, v.position.z)));
+                return sample_chunk(chunk, step, base, [&](render::Vertex& v, unsigned x, unsigned z) {
+                    const auto& surface = surface_at(chunk.x + x, chunk.z + z);
+                    v.position.y = surface.height;
+                    v.normal = surface.normal;
+                    const auto sky = ambient(v.position.x, v.position.z);
+                    v.color = vertex_color(ground_light(v.position, v.normal, scene, sky, shadows));
                 });
             }
             const unsigned width = right - left + 1;
@@ -335,10 +367,12 @@ void upload_chunks(const CourseSource& source, CourseScene& scene, const GroundS
             for (unsigned row = top; row <= bottom; ++row) {
                 for (unsigned column = left; column <= right; ++column) {
                     auto& patch = snow[(row - top) * width + column - left];
-                    glm::vec3 p(column * step, 0, row * step);
+                    const auto& surface = surface_at(column, row);
+                    const glm::vec3 p(column * step, surface.height, row * step);
                     const auto sky = ambient(p.x, p.z);
-                    patch.light = shade(p, patch.normal, sky);
-                    patch.height = p.y;
+                    patch.light = ground_light(p, surface.normal, scene, sky, shadows);
+                    patch.height = surface.height;
+                    patch.normal = surface.normal;
                     reflect_snow(patch, source.cover, materials, p.x, p.z, sky);
                 }
             }
@@ -361,9 +395,20 @@ void upload_chunks(const CourseSource& source, CourseScene& scene, const GroundS
         }
         batch.finish_region(source.renderer, scene);
     };
-    for (unsigned z = 0; z < rows; z += chunk_cells)
-        for (unsigned x = 0; x < columns; x += chunk_cells)
-            upload({x, z, std::min(chunk_cells, columns - x), std::min(chunk_cells, rows - z)});
+    for (unsigned z = 0; z < rows; z += chunk_cells) {
+        const unsigned height = std::min(chunk_cells, rows - z);
+        if (stride) {
+            const unsigned bottom = std::min(rows, z + height + border);
+            // Retain the shared border and any donor rows needed by the next band.
+            for (; next_row <= bottom; ++next_row)
+                sample_visible_row(source.grid, stride, next_row, geometry_row(next_row));
+        }
+        for (unsigned x = 0; x < columns; x += chunk_cells) {
+            const Chunk chunk{x, z, std::min(chunk_cells, columns - x), height};
+            if (stride) upload(chunk, visible_at);
+            else upload(chunk, continuous_at);
+        }
+    }
     batch.flush(source.renderer, scene);
 }
 } // namespace

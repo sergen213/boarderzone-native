@@ -19,7 +19,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 add_library(surrender STATIC libs/surrender/hx.cpp)
 target_include_directories(surrender PUBLIC libs)
 add_library(boarder_data STATIC
-    src/config.cpp src/installation.cpp src/import.cpp src/terrain.cpp src/surface.cpp
+    src/config.cpp src/installation.cpp src/import.cpp src/terrain.cpp src/surface.cpp src/ground_row.cpp
     src/cue_sheet.cpp src/offline_setup.cpp src/save_data.cpp
     src/score_table.cpp src/record_book.cpp src/snapshot.cpp src/unlocks.cpp
     src/career_roster.cpp src/career_round.cpp src/career_save.cpp src/qualification.cpp src/championship.cpp
@@ -52,7 +52,7 @@ add_library(boarder_data STATIC
     src/race_timing.cpp src/follow_camera.cpp src/replay_director.cpp src/hud_layout.cpp)
 # Preserve separate HTL float stores even when the target enables FMA.
 set_source_files_properties(src/movement.cpp src/jump_charge.cpp src/ride_forces.cpp src/board_contact.cpp src/ride_surface.cpp
-    src/surface.cpp src/contact_response.cpp src/ride_audio.cpp src/downhill_sound.cpp src/race_timing.cpp src/follow_camera.cpp src/replay_director.cpp
+    src/surface.cpp src/ground_row.cpp src/contact_response.cpp src/ride_audio.cpp src/downhill_sound.cpp src/race_timing.cpp src/follow_camera.cpp src/replay_director.cpp
     src/start_body.cpp src/ride_impulse.cpp src/ride_finish.cpp src/ride_sweep.cpp src/ride_objects.cpp src/downhill.cpp
     src/ground_spline.cpp src/fence_layout.cpp src/banner_sequence.cpp src/texture_sequence.cpp
     src/scenery_detail.cpp src/mesh_normals.cpp src/mesh_lighting.cpp src/lamp_grid.cpp src/scenery.cpp

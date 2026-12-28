@@ -34,13 +34,19 @@ X is across the map; Z increases down the Village run. Y increases **downward**.
 
 `0x100c8e30–0x100c9067` evaluates a separable uniform cubic B-spline. `0x100cb819` calls it with coordinates converted by the reciprocal spacing and `0x100cb81e` multiplies the result by spacing. For a grid already stored in world Y, **do not multiply again**. Per axis, with `q = world/s`:
 
-1. Use four control indices `floor(q)-2` through `floor(q)+1`. At integer ties, subtracting 2 and rounding after subtracting 0.5 can change the endpoint representation. For collision, placement and shadow generation the upper bound comparison is **unsigned**: both negative indices and indices past the grid select the last control. This holds for height, normal and combined queries in both releases (`100c8ea3`, `100ca706`, `100caa67`). The native display mesh and double-precision route analysis still extend the nearest edge instead; tile indices clamp separately.
+1. Use four control indices `floor(q)-2` through `floor(q)+1`. At integer ties, subtracting 2 and rounding after subtracting 0.5 can change the endpoint representation. For collision, placement and shadow generation the upper bound comparison is **unsigned**: both negative indices and indices past the grid select the last control. This holds for height, normal and combined queries in both releases (`100c8ea3`, `100ca706`, `100caa67`). Double-precision route analysis extends the nearest edge instead; tile indices clamp separately.
 2. For `t = q-floor(q)` use weights `[(1-t)^3/6, 2/3-t²+t³/2, 1/6+(t+t²-t³)/2, t³/6]` in index order. Constants at `0x10163cdc`, `0x10163a68`, `0x1016b380`, `0x1016b384` are 2, 1/2, 2/3, 1/6.
 3. Weight four X samples per row, then weight the four row results along Z. At integer q the effective center is control **q−1**, not q. `0x100cb6d0` is a separate, clamped single-control lookup; it does not describe the continuous surface.
 
 The initial board probe and its normal-only reprojection can give slightly different slopes at the same position. The combined height and gradient query (`100ca9f0`) rounds the squared fraction before halving it for both axes. The gradient-only query (`100ca690`) halves the unrounded square. Averaging these normals or using one query for both steps changes board contact.
 
-For terrain tessellation sample the same world function on shared edges. A pair of triangles through the raw controls will disagree with the spline even at integer coordinates. This does not establish the game's draw tessellation, collision response or exact floating-point rounding.
+### Visible terrain rows
+
+In isolated tests at x87 control word `027f`, the visible row sampler matched both original `Supreme_Game.dll` builds on all 3,918 written samples per edition, bit for bit for height and all three normal components. The cases include the two-unit rendering step on grids with spacing 2, 4 and 8. Another 14 requested slots per edition were untouched for unsupported strides. The original left-edge loop wrote 57 extra samples across the fixtures; the native sampler stops at the end of the destination. These are row comparisons, not a comparison of entire course images.
+
+The visible surface and the contact surface use the same controls, but not always the same interpolation. In both editions `100c9070` separates edge queries from integer, half-cell and quarter-cell runs. The integer kernel uses three controls on each axis. At half phase the height weights are `(1, 23, 24, 0) / 48`, while the slope still uses the fourth control. A partial quarter-cell group starts at the quarter phase. These differences change the drawn slope without changing rider physics.
+
+The native viewer shares samples across adjoining chunks and the borders used for snow lighting. Each span of at most 256 samples has its own world origin. The original cache can extend a row in a different order, so equal samples in isolation do not establish an identical mesh. Custom grids outside the supported row layout use the continuous surface query.
 
 ### Village Easy reference observations
 

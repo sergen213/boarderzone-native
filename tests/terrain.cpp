@@ -1,6 +1,8 @@
+#include "ground_row.hpp"
 #include "installation.hpp"
 #include "terrain_occlusion.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <fstream>
@@ -94,6 +96,146 @@ void horizon_cases() {
     grid.heights[14] = -2;
     if (std::abs(boarder::TerrainOcclusion(grid).visibility(3, 3) - 31.f / 32) > 1e-6f)
         throw std::runtime_error("A higher ridge behind an open neighboring sample was missed");
+}
+
+void expect_ground_sample(const boarder::GroundSample& actual, double height,
+                          double dx, double dz, std::string_view label) {
+    // Use the geometric normal, not the original HTL inverse-root approximation.
+    const double length = std::sqrt(1 + dx * dx + dz * dz);
+    constexpr double normal_tolerance = 2e-4;
+    if (!(std::abs(actual.height - height) <= 2e-5 + 2e-6 * std::abs(height) &&
+          std::abs(actual.normal.x - dx / length) <= normal_tolerance &&
+          std::abs(actual.normal.y + 1 / length) <= normal_tolerance &&
+          std::abs(actual.normal.z - dz / length) <= normal_tolerance))
+        throw std::runtime_error("Wrong visible terrain sample: " + std::string(label));
+}
+
+void expect_untouched(const boarder::GroundSample& actual, std::string_view label) {
+    if (actual.height != -999 || actual.normal != glm::vec3{8, 9, 10})
+        throw std::runtime_error("Visible terrain overwrote " + std::string(label));
+}
+
+void ground_row_cases() {
+    constexpr int spacing = 32;
+    constexpr std::array profile{0, 6, -2, 18, -10, 12, 7, 2, 9, 0};
+    boarder::HeightField grid{profile.size(), 6, spacing, {}};
+    for (unsigned z = 0; z < grid.rows; ++z)
+        for (int h : profile) grid.heights.push_back(float(h + 2 * int(z)) * spacing);
+
+    using boarder::GroundSample;
+    using boarder::sample_ground_row;
+    constexpr int origin = 2 * spacing;
+    constexpr int z = 3 * spacing;
+    constexpr int between_z = z + spacing / 2;
+    const auto expect = [&](const GroundSample& sample, double cell_height, double dx,
+                            std::string_view label) {
+        expect_ground_sample(sample, cell_height * spacing, dx, 2, label);
+    };
+
+    // 100c98a0 fixes the Z phase even at between_z: this ramp adds 4 control
+    // units, not the 5 added by the fractional kernels at the same Z.
+    std::array<GroundSample, 3> integer{};
+    sample_ground_row(grid, origin, spacing, between_z, integer);
+    expect(integer[0], 11. / 3 + 4, -1, "integer origin");
+    expect(integer[1], 8. / 3 + 4, 6, "one control forward");
+    expect(integer[2], 10 + 4, -4, "two controls forward");
+    std::array<GroundSample, 2> double_stride{};
+    sample_ground_row(grid, origin, 2 * spacing, between_z, double_stride);
+    expect(double_stride[0], 11. / 3 + 4, -1, "double stride origin");
+    expect(double_stride[1], 10 + 4, -4, "double stride advance");
+
+    // 100c9b25 in 100c99d0 blends the third tap twice in the half-height
+    // (15/8 for this profile, rather than the symmetric spline's 55/24).
+    // 100c9c55 starts the odd tail at the next aligned control.
+    std::array<GroundSample, 3> half{};
+    sample_ground_row(grid, origin, spacing / 2, between_z, half);
+    expect(half[0], 11. / 3 + 5, -1, "half stride origin");
+    expect(half[1], 15. / 8 + 5, -11. / 4, "asymmetric half");
+    expect(half[2], 8. / 3 + 5, 6, "odd half tail");
+
+    // 100c9d80 emits 0, 1/4, 1/2, 3/4 for a full group, while 100ca2a1,
+    // 100ca40c and 100ca53d start remainders at 1/4 on the next control.
+    constexpr std::array quarter_heights{11. / 3, 593. / 192, 15. / 8, 371. / 192};
+    constexpr std::array quarter_slopes{-1., -51. / 16, -11. / 4, 5. / 16};
+    constexpr std::array tail_heights{155. / 32, 49. / 6, 931. / 96};
+    constexpr std::array tail_slopes{85. / 8, 21. / 2, 45. / 8};
+    const GroundSample untouched{-999, {8, 9, 10}};
+    std::array<GroundSample, 8> quarter;
+    for (std::size_t tail = 1; tail <= tail_heights.size(); ++tail) {
+        quarter.fill(untouched);
+        sample_ground_row(grid, origin, spacing / 4, between_z,
+                          std::span{quarter}.first(4 + tail));
+        for (std::size_t i = 0; i < quarter_heights.size(); ++i)
+            expect(quarter[i], quarter_heights[i] + 5, quarter_slopes[i], "full quarter group");
+        for (std::size_t i = 0; i < tail; ++i)
+            expect(quarter[4 + i], tail_heights[i] + 5, tail_slopes[i], "quarter remainder");
+        expect_untouched(quarter[4 + tail], "the end of a short quarter span");
+    }
+
+    // Cache fills and right extensions (100adbb0 and 100add00) can sample
+    // overlapping complete groups from adjacent aligned origins.
+    sample_ground_row(grid, origin, spacing / 4, between_z, quarter);
+    std::array<GroundSample, 4> adjacent{};
+    sample_ground_row(grid, origin + spacing, spacing / 4, between_z, adjacent);
+    expect(adjacent.front(), 8. / 3 + 5, 6, "adjacent aligned start");
+    for (std::size_t i = 0; i < adjacent.size(); ++i) {
+        const auto& a = adjacent[i];
+        const auto& b = quarter[4 + i];
+        if (!(std::abs(a.height - b.height) < 2e-5 &&
+              std::abs(a.normal.x - b.normal.x) < 2e-5 &&
+              std::abs(a.normal.y - b.normal.y) < 2e-5 &&
+              std::abs(a.normal.z - b.normal.z) < 2e-5))
+            throw std::runtime_error("Overlapping visible terrain row slices disagree");
+    }
+
+    // 100c94c7 and 100c9803 call the scalar spline (100ca9f0) at the row edges.
+    // The profile has matching end taps so the left edge exercises in-bounds
+    // interpolation without depending on how negative tap indices are handled.
+    std::array<GroundSample, 3> edge{};
+    sample_ground_row(grid, spacing, spacing, z, edge);
+    expect(edge[0], 1 + 4, 3, "left scalar probe");
+    expect(edge[1], 11. / 3 + 4, -1, "interior after left probe");
+    expect(edge[2], 8. / 3 + 4, 6, "left prefix advances once");
+    sample_ground_row(grid, 6 * spacing, spacing, z, edge);
+    expect(edge[0], 7.5 + 4, 8.5, "interior before right probes");
+    expect(edge[1], 7 + 4, -5, "first right scalar probe");
+    expect(edge[2], 4 + 4, 1, "second right scalar probe");
+
+    edge.fill(untouched);
+    const auto middle = std::span{edge}.subspan(1, 1);
+    sample_ground_row(grid, spacing, spacing / 4, between_z, middle.first(0));
+    expect_untouched(edge[1], "an empty output span");
+    sample_ground_row(grid, spacing, spacing / 4, between_z, middle);
+    expect(edge[1], 1 + 5, 3, "one-slot left scalar prefix");
+    expect_untouched(edge[0], "the sample before a one-slot span");
+    expect_untouched(edge[2], "the sample after a one-slot span");
+    // At 100c9689 the negative interior count places this all-scalar tail
+    // at the end of the requested run, one stride past its starting X.
+    sample_ground_row(grid, 8 * spacing, spacing, z, middle);
+    expect(edge[1], 38. / 6 + 4, -1, "right scalar-only span");
+
+    // 100c9748 skips two unsupported 3/4-stride slots, but the remaining
+    // right probe still uses the scalar cubic at X = 6.5 cells.
+    edge.fill(untouched);
+    sample_ground_row(grid, 5 * spacing, 3 * spacing / 4, between_z, edge);
+    expect_untouched(edge[0], "the first unsupported interior slot");
+    expect_untouched(edge[1], "the second unsupported interior slot");
+    expect(edge[2], 143. / 16 + 5, -13. / 8, "scalar tail after unsupported interior");
+
+    // 100ada80 / 100adb2d starts the second block at the same world origin.
+    // A wide ramp distinguishes that restart from both clamping and a
+    // course-wide repeat of X on separate calls.
+    boarder::HeightField wide{272, 6, spacing, {}};
+    for (unsigned row = 0; row < wide.rows; ++row)
+        for (unsigned col = 0; col < wide.columns; ++col)
+            wide.heights.push_back(float((col + 2 * row) * spacing));
+    std::array<GroundSample, 257> batch{};
+    sample_ground_row(wide, origin, spacing, z, batch);
+    expect(batch[0], 5, 1, "batch origin");
+    expect(batch[255], 260, 1, "end of the first batch");
+    expect(batch[256], 5, 1, "repeated batch origin");
+    sample_ground_row(wide, origin + 256 * spacing, spacing, z, middle);
+    expect(edge[1], 261, 1, "independent origin beyond the first batch");
 }
 
 void binary_cases(const fs::path& root) {
@@ -220,6 +362,7 @@ void image_cases(const fs::path& root) {
 int main() try {
     const Fixture fixture;
     horizon_cases();
+    ground_row_cases();
     binary_cases(fixture.root);
     image_cases(fixture.root);
     map_defaults(fixture.root);

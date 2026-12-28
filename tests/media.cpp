@@ -242,10 +242,47 @@ void texture_mips() {
 void headers(const Fixture& fixture) {
     const auto photo = "\xff\xd8\xff\xe1\0\x06\xff\xc0\xff\xd9"s +
         "\xff\xc0\0\x0b\x08\0\x07\0\x05\x01\x01\x11\0\xff\xda\0\x08\x01\x01\0\0\x3f\0\x34\xff\xd9"s;
-    auto info = fixture.inspect("sample.JPG", photo);
-    check(info.at("width") == 5 && info.at("height") == 7, "JPEG thumbnail overrode outer dimensions");
+    const auto info = fixture.inspect("sample.JPG", photo);
+    check(info == json{{"format", "jpeg"}, {"width", 5}, {"height", 7}, {"components", 1},
+                       {"pitch_bytes", 5}, {"inspection", "baseline header"}},
+          "JPEG thumbnail overrode outer dimensions or grayscale pitch");
     fixture.reject("sample.jpg", photo.substr(0, photo.size() - 1), "end marker");
     fixture.reject("sample.jpg", "\xff\xd8\xff\xe1\0\x01"s, "segment length");
+    const auto without_end = photo.substr(0, photo.size() - 2);
+    check(fixture.inspect("stuffed.jpg", without_end + "\xff\0\xd9\xff\xd9"s) == info,
+          "JPEG parser mistook stuffed entropy data for a marker");
+    fixture.reject("stuffed.jpg", without_end + "\xff\0\xd9"s, "end marker");
+
+    // One zero-coefficient block for each CMYK component. The only Huffman
+    // code (0) denotes a zero DC difference or end-of-block in its table.
+    const auto codes = "\x01"s + std::string(16, '\0');
+    const auto tables = "\xff\xd8\xff\xdb\0\x43\0"s + std::string(64, '\x01') +
+                        "\xff\xc4\0\x26\0"s + codes + "\x10"s + codes;
+    const auto frame = "\0\x14\x08\0\x03\0\x05\x04" "C\x11\0M\x11\0Y\x11\0K\x11\0"s;
+    const auto scan = "\xff\xda\0\x0e\x04" "C\0M\0Y\0K\0\0"s;
+    const auto sequential = tables + "\xff\xc1"s + frame + scan + "\x3f\0\0\xff\xd9"s;
+    check(fixture.inspect("cmyk.jpeg", sequential) ==
+              json{{"format", "jpeg"}, {"width", 5}, {"height", 3}, {"components", 4},
+                   {"pitch_bytes", 20}, {"inspection", "extended sequential header"}},
+          "JPEG SOF1 CMYK description");
+    auto progressive = tables + "\xff\xc2"s + frame + scan + "\0\0\x0f"s;
+    for (char id : std::string_view("CMYK"))
+        progressive += "\xff\xda\0\x08\x01"s + id + "\0\x01\x3f\0\x7f"s;
+    check(fixture.inspect("progressive.jpg", progressive + "\xff\xd9"s) ==
+              json{{"format", "jpeg"}, {"width", 5}, {"height", 3}, {"components", 4},
+                   {"pitch_bytes", 20}, {"inspection", "progressive header"}},
+          "JPEG SOF2 CMYK multiscan description");
+    fixture.reject("progressive.jpg", progressive + "\xff\xfe\0\x04\xff\xd9"s, "end marker");
+    auto invalid_frame = frame;
+    invalid_frame[2] = 12;
+    fixture.reject("precision.jpg", tables + "\xff\xc1"s + invalid_frame + scan + "\x3f\0\0\xff\xd9"s, "8-bit JPEG");
+    invalid_frame = frame;
+    invalid_frame[7] = 2;
+    fixture.reject("components.jpg", tables + "\xff\xc1"s + invalid_frame + scan + "\x3f\0\0\xff\xd9"s,
+                   "frame components");
+    fixture.reject("lossless.jpg", tables + "\xff\xc3"s + frame + scan + "\x3f\0\0\xff\xd9"s, "unsupported JPEG marker");
+    fixture.reject("arithmetic.jpg", tables + "\xff\xc9"s + frame + scan + "\x3f\0\0\xff\xd9"s,
+                   "unsupported JPEG marker");
 
     auto pcm = "RIFF\x27\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x11\x2b\0\0\x11\x2b\0\0\x01\0\x08\0"s +
                "data\x03\0\0\0\x80\x81\x82"s;

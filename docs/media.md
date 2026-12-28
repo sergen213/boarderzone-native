@@ -13,7 +13,7 @@ The inspector returns JSON, not a playable clip or rendered image. The texture, 
 
 ## Other textures, sounds and movies
 
-- **JPEG:** `--inspect` checks the outer baseline image header and end marker, skipping embedded thumbnails. It reports dimensions and component count without decoding the compressed scan.
+- **JPEG:** `--inspect` reads the outer 8-bit baseline, extended sequential or progressive Huffman frame, skips embedded thumbnails and follows scan boundaries to the end marker. It reports width, height, component count (1, 3 or 4) and `pitch_bytes`, the tightly packed decoded row size before conversion to a display texture. It does not decompress the scan data.
 - **WAVE:** the three supplied samples are PCM, with an unextended format chunk and a single data chunk. The reader checks the rate, channel count, alignment and complete frames. The mono whistle ends on an odd byte without padding.
 - **HMS:** the inspector walks the 185-byte `HMGM` header, three planes per frame, block masks, group sizes and the end marker. It reports file timings without decoding the payload. [Menu playback](#menu-movies) also decompresses the images.
 - **AVI:** the European disc intro uses IV50 video and stereo MS ADPCM audio. The inspector checks stream headers, packet boundaries, index offsets, lengths and timing for this layout. It is not a general-purpose AVI decoder.
