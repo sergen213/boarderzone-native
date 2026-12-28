@@ -32,8 +32,9 @@ struct HudClock {
         char* digits = buffer;
         if (sign) *digits++ = sign;
         // The original %2.2d always prints at least two digits after any sign.
-        return {buffer, std::format_to(digits, "{:0{}}:{:02}:{:02}", minutes, minutes < 0 ? 3 : 2,
-                                       seconds, hundredths)};
+        if (minutes < 0)
+            return {buffer, std::format_to(digits, "{:03}:{:02}:{:02}", minutes, seconds, hundredths)};
+        return {buffer, std::format_to(digits, "{:02}:{:02}:{:02}", minutes, seconds, hundredths)};
     }
 
 private:
