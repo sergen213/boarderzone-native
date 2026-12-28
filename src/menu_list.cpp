@@ -14,12 +14,6 @@ MenuList::MenuList(const Installation& game, const MenuSelectionControl& control
     if (!(width_ > 0)) throw std::runtime_error("No room for list items: " + control.id);
 }
 
-void MenuList::select(int current, int count) {
-    const int first = rows_.first;
-    rows_.select(current, count);
-    if (first != rows_.first) hovered_ = -1;
-}
-
 int MenuList::hit(QPointF point) const {
     const auto plate = bounds();
     return plate.contains(point) ? rows_.hit(point.y() - plate.top()) : -1;
@@ -39,7 +33,7 @@ void MenuList::draw(QPainter& painter, const MenuFont& font, const std::vector<s
         const bool selected = index == rows_.selected;
         // Main_Menu 10015150: selection stays amber; a different focused
         // line gets the full-intensity white mode instead of normal white.
-        painter.setOpacity(opacity * (focused && hovered_ == index && !selected ? 1. : .8));
+        painter.setOpacity(opacity * (focused && rows_.hovered == index && !selected ? 1. : .8));
         font.draw(painter, plate.topLeft() + row * step, names.at(index), 1, width_, selected);
     }
     painter.restore();

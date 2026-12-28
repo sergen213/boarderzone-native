@@ -62,6 +62,7 @@ std::string_view difficulty(std::string_view id) {
     return difficulties[index - 1];
 }
 QPointF anchor(const MenuSelectionControl& c) { return {c.position.x, c.position.y}; }
+QRectF mesh_bounds(const MenuSprite& sprite, QPointF position) { return {position + sprite.origin, sprite.mesh_size}; }
 std::string latin(const std::string& utf8) { return QString::fromStdString(utf8).toLatin1().toStdString(); }
 
 bool interactive(const MenuSelectionControl& control) {
@@ -330,7 +331,6 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
         } else if (c.kind == "Track_Radio_Button") {
             load_menu_sprites(item.normal, game_, c.plate_mesh, c.track_texture(false, choices_.environment));
             load_menu_sprites(item.down, game_, c.plate_mesh, c.track_texture(true, choices_.environment));
-            item.bounds = item.normal.at(c.plate_mesh).bounds(anchor(c));
             if (!item.normal.contains(c.plate_mesh + "_focus") || !item.down.contains(c.plate_mesh) ||
                 !item.down.contains(c.plate_mesh + "_focus")) throw std::runtime_error("Incomplete track plate");
             // Main_Menu US 100299d0 / EU 100299c0 checks the down renderer
@@ -349,13 +349,21 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
         } else if (name_field(c.id)) item.text = latin(name_);
         else if (c.kind == "Menu_Button" && c.id != credits) item.text.clear();
         if (interactive(c)) {
-            if (c.kind != "Track_Radio_Button") {
+            const auto& sprite = sprites_.at(c.mesh);
+            const auto position = anchor(c);
+            if (c.kind == "Track_Radio_Button") {
+                // SR_UIT 100107a0 builds each box from the ordinary mesh.
+                // Focus changes draw style, and selection paints a different
+                // layer (Main_Menu 1000eaf0); neither replaces the component box.
+                item.bounds = mesh_bounds(sprite, position);
+                item.plate_bounds = mesh_bounds(item.normal.at(c.plate_mesh), position);
+            } else {
                 const auto offset = vector3(offsets_, c.kind == "Menu_Check_Box" ? "check_box_label_offset" :
                     c.kind == "Menu_Radio_Button" ? "radio_button_label_offset" : "button_label_offset");
                 item.label_offset = {offset.x, offset.y};
+                item.bounds = sprite.bounds(position);
+                if (c.kind == "Menu_Check_Box") item.bounds.setWidth(c.id == guide ? 338 : 570);
             }
-            item.bounds = item.bounds.united(sprites_.at(c.mesh).bounds(anchor(c)));
-            if (c.kind == "Menu_Check_Box") item.bounds.setWidth(c.id == guide ? 338 : 570);
         }
         font_.include(item.text);
     }
@@ -378,14 +386,15 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
 void RaceMenu::select() {
     for (std::size_t i = 0; i < items_.size(); ++i) {
         const auto& c = page().controls[i];
-        bool& checked = items_[i].checked;
+        auto& item = items_[i];
+        bool& checked = item.checked;
         // US 44496c..444aef, EU 44495c..444adf: reject exact matches
         // against the player index and the AI roster by disabling Forward.
         if (event_ == create_player && !step_ && c.id == next)
-            items_[i].enabled = !name_.empty() && !std::ranges::contains(reserved_names_, name_);
-        if (network() && !step_ && c.id == next) items_[i].enabled = valid_race_name(name_);
+            item.enabled = !name_.empty() && !std::ranges::contains(reserved_names_, name_);
+        if (network() && !step_ && c.id == next) item.enabled = valid_race_name(name_);
         if (c.group == "ID_ENVIRONMENT_SELECTION") checked = choices_.environment == environment(c.id);
-        else if (c.group == "ID_TRACK_SELECTION") checked = choices_.difficulty == difficulty(c.id);
+        else if (c.group == "ID_TRACK_SELECTION") checked = item.enabled && choices_.difficulty == difficulty(c.id);
         else if (c.group == hall_group) checked = choices_.hall_track == index_of(c.id, hall_button, 5);
         else if (c.group == "ID_DAYTIME_SELECTION") checked = choices_.weather == resource_key(c.id.substr(daytime.size()));
         else if (c.group == "ID_STANCE_SELECTION") checked = choices_.goofy == (c.id == "ID_STANCE_SELECTION_GOOFY");
@@ -402,11 +411,15 @@ int RaceMenu::initial_focus() const {
     return int(std::ranges::find(controls, network() ? network_name : profile_name, &MenuSelectionControl::id) - controls.begin());
 }
 int RaceMenu::hit(QPointF point) const {
-    for (int i = int(items_.size()) - 1; i >= 0; --i)
-        if (items_[i].enabled && items_[i].bounds.contains(point)) return i;
+    // Main_Menu 1000eab0 checks the component, then the attached plate.
+    for (int i = int(items_.size()) - 1; i >= 0; --i) {
+        const auto& item = items_[i];
+        if (item.enabled && (item.bounds.contains(point) || item.plate_bounds.contains(point))) return i;
+    }
     return -1;
 }
 int RaceMenu::navigate(int from, int dx, int dy) const {
+    // UIT 1000f1d0/1000f220 use the component's inner bound, without the plate.
     return menu_neighbor(from, dx, dy, int(items_.size()), [&](int i) {
         return items_[i].enabled ? items_[i].bounds : QRectF{};
     });

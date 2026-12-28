@@ -33,7 +33,7 @@ public:
     bool animated() const;
     int initial_focus() const;
     int hit(QPointF point) const;
-    QRectF focus_bounds(int index) const { return items_[index].bounds; }
+    QRectF focus_bounds(int index) const { return items_[index].bounds.united(items_[index].plate_bounds); }
     int navigate(int from, int dx, int dy) const;
     enum class KeyAction { pass, update, typed };
     KeyAction edit(QKeyEvent& event);
@@ -72,7 +72,7 @@ private:
         float label_scale = 1;
         std::string text;
         MenuSprites normal, down;
-        QRectF bounds;
+        QRectF bounds, plate_bounds;
         QPointF label_offset;
     };
     std::vector<Item> items_;

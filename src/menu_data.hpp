@@ -20,8 +20,14 @@ MenuHeadlines menu_headlines(const Installation& game);
 // One page of a selection list, in coordinates relative to its plate.
 struct MenuListRows {
     double step_x, step_y;
-    int capacity, first = 0, visible = 0, selected = -1;
-    void select(int current, int count);
+    int capacity, count = 0, first = 0, visible = 0, selected = -1, hovered = -1;
+    void select(int current, int size);
+    void replace(int current, int size);
+    bool contains(int index) const { return index >= first && index - first < visible; }
+    void hover(int index) { hovered = contains(index) ? index : -1; }
+    bool press(int index);
+    bool step(int from, bool forward);
+    void cycle(bool forward);
     int hit(double y) const;
 };
 struct MenuPreviewBox {

@@ -37,6 +37,10 @@ namespace boarder {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto home = "ID_MAIN_MENU";
+constexpr QRectF menu_canvas(0, 0, 1024, 768);
+// US 10032160 / EU 10032150 initialize the press displacement. The
+// installed Menu_Text_Offsets.txt controls label alignment, not this motion.
+constexpr QPointF button_press_offset(1.5, 1.5);
 std::map<std::string, MenuPage> load_pages(const Installation& game, const MenuStrings& strings) {
     std::map<std::string, MenuPage> pages;
     for (const auto id : {home, "ID_ARCADE_MENU", "ID_OPTIONS_MENU", "ID_MULTIPLAYER_NETWORK_RACE_MENU"})
@@ -61,7 +65,7 @@ class MenuViewer final : public QDialog {
     const std::map<std::string, MenuPage> pages_;
     const MenuSelectionPage prompt_dialog_;
     const Settings templates_;
-    QPointF button_offset_;
+    QPointF button_label_offset_;
     int prompt_focus_ = -1;
     enum class Prompt { exit, load, save } prompt_ = Prompt::exit;
     MenuFont font_;
@@ -87,6 +91,7 @@ class MenuViewer final : public QDialog {
     Clock::time_point started_, animation_tick_;
     std::string current_ = home, next_;
     int selected_ = 0, pressed_ = -1;
+    bool button_lowered_ = false;
     MenuSoundPlayer sounds_;
     MenuPageSounds page_sounds_;
     std::optional<SoundPlayback> music_;
@@ -113,8 +118,18 @@ class MenuViewer final : public QDialog {
         const auto& mesh = prompt_dialog_.controls[index].mesh;
         return sprites_.at(index == prompt_focus_ ? mesh + "_focus" : mesh);
     }
+    QPointF press_offset(int index) const {
+        return button_lowered_ && index == pressed_ ? button_press_offset : QPointF{};
+    }
     QPointF prompt_position(int index) const {
-        return point(prompt_dialog_.position + prompt_dialog_.controls[index].position);
+        return point(prompt_dialog_.position + prompt_dialog_.controls[index].position) + press_offset(index);
+    }
+    QPointF button_position(int index) const {
+        return point(buttons()[index].position) + (prompt_focus_ < 0 ? press_offset(index) : QPointF{});
+    }
+    QRectF button_bounds(int index) const {
+        if (prompt_focus_ >= 0) return prompt_button(index).bounds(prompt_position(index));
+        return sprites_.at(buttons()[index].mesh).bounds(button_position(index));
     }
     // A board or character selector temporarily covers the club or player page.
     decltype(auto) active_panel(auto visit) const {
@@ -126,18 +141,22 @@ class MenuViewer final : public QDialog {
     }
     bool has_panel() const { return selection_ || network_ || detail_ || profiles_; }
     bool choosing_player() const { return profiles_ && !club_ && !selection_; }
+    bool button_capture() const { return pressed_ >= 0 && (prompt_focus_ >= 0 || !has_panel()); }
+    bool over_pressed_button(QPointF cursor) const {
+        const auto pos = canvas().inverted().map(cursor);
+        return menu_canvas.contains(pos) && button_bounds(pressed_).contains(pos);
+    }
     int hit(QPointF cursor) const {
         const auto pos = canvas().inverted().map(cursor);
-        if (!QRectF(0, 0, 1024, 768).contains(pos)) return -1;
+        if (!menu_canvas.contains(pos)) return -1;
         if (prompt_focus_ >= 0) {
             for (int i = int(prompt_dialog_.controls.size()) - 1; i >= 0; --i)
-                if (prompt_button(i).bounds(prompt_position(i)).contains(pos)) return i;
+                if (button_bounds(i).contains(pos)) return i;
             return -1;
         }
         if (has_panel()) return active_panel([&](const auto& panel) { return panel.hit(pos); });
         for (int i = int(buttons().size()) - 1; i >= 0; --i) {
-            const auto& button = buttons()[i];
-            if (button.action != "ID_DUMMY" && sprites_.at(button.mesh).bounds(point(button.position)).contains(pos)) return i;
+            if (buttons()[i].action != "ID_DUMMY" && button_bounds(i).contains(pos)) return i;
         }
         return -1;
     }
@@ -145,6 +164,17 @@ class MenuViewer final : public QDialog {
         try {
             if (sounds_.play(action, effects_gain())) tick_.start();
         } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); update(); }
+    }
+    void set_button_lowered(bool lowered) {
+        if (std::exchange(button_lowered_, lowered) == lowered) return;
+        // Main_Menu 1000cbc0/1000cc40: cue 1 belongs to lowering, not
+        // the click. UIT 100113d0 also lowers when a held pointer returns.
+        if (lowered) play(MenuSoundAction::press);
+        update();
+    }
+    void cancel_press() {
+        pressed_ = -1;
+        set_button_lowered(false);
     }
     void start_music() {
         const auto song = game_.files().find("data/music/menu.adp");
@@ -161,6 +191,7 @@ class MenuViewer final : public QDialog {
     void move_to(int index) {
         auto& focus = prompt_focus_ >= 0 ? prompt_focus_ : selected_;
         if (index < 0 || focus == index) return;
+        if (button_capture()) cancel_press();
         focus = index;
         play(MenuSoundAction::focus);
         update();
@@ -226,13 +257,13 @@ class MenuViewer final : public QDialog {
         return std::make_unique<ClubMenu>(game_, font_, sprites_, strings_, session.player(), session.discipline());
     }
     void confirm(Prompt prompt) {
-        pressed_ = -1;
+        cancel_press();
         prompt_ = prompt;
         prompt_focus_ = prompt == Prompt::exit ? 0 : 1;
         update();
     }
     void dismiss_prompt() {
-        pressed_ = -1;
+        cancel_press();
         prompt_focus_ = -1;
         update();
     }
@@ -427,16 +458,16 @@ class MenuViewer final : public QDialog {
         incoming_ = has_panel() ? active_panel([&](const auto& panel) {
             return background(panel.page().background_template);
         }) : background("mainmenu_black");
-        pressed_ = -1;
+        cancel_press();
         next_ = std::move(next);
         started_ = animation_tick_ = Clock::now();
         if (presentation_.reduce_motion) return finish_leave();
         background_->transition().start(MenuTransition::Phase::exit);
         tick_.start();
     }
-    void activate() {
+    void activate(bool play_press_cue) {
         warning_.clear();
-        play(MenuSoundAction::press);
+        if (play_press_cue) play(MenuSoundAction::press);
         try {
             if (prompt_focus_ >= 0) return answer_prompt();
             if (selection_) return step(selection_->choose(selected_));
@@ -587,6 +618,7 @@ class MenuViewer final : public QDialog {
     void reject() override {
         if (intro_) return begin_menu();
         if (!isEnabled() || !page_ready()) return;
+        cancel_press();
         try {
             if (prompt_focus_ >= 0) dismiss_prompt();
             else if (selection_) step(selection_->back());
@@ -606,6 +638,16 @@ class MenuViewer final : public QDialog {
                 begin_menu();
             return true;
         }
+        if (button_capture()) {
+            switch (event->type()) {
+            case QEvent::Leave: set_button_lowered(false); break;
+            case QEvent::FocusOut:
+            case QEvent::WindowDeactivate:
+            case QEvent::UngrabMouse:
+            case QEvent::Hide: cancel_press(); break;
+            default: break;
+            }
+        }
         return QDialog::event(event);
     }
     void keyPressEvent(QKeyEvent* key) override {
@@ -623,7 +665,10 @@ class MenuViewer final : public QDialog {
             return;
         }
         if (menu_accept_key(key->key())) {
-            if (!key->isAutoRepeat()) activate();
+            if (!key->isAutoRepeat()) {
+                cancel_press();
+                activate(true);
+            }
             return;
         }
         if (club_ && !selection_ && prompt_focus_ < 0 &&
@@ -653,15 +698,24 @@ class MenuViewer final : public QDialog {
     }
     void mouseMoveEvent(QMouseEvent* event) override {
         if (intro_ || !page_ready()) return;
+        // Qt routes movement and release to this widget while the button is
+        // held. Keep the original target even when crossing another button.
+        if (button_capture()) {
+            if (event->buttons().testFlag(Qt::LeftButton))
+                return set_button_lowered(over_pressed_button(event->position()));
+            cancel_press();
+        }
         const auto index = hit(event->position());
         if (choosing_player()) profiles_->hover(index);
         if (network_ && !selection_) network_->hover(index);
         move_to(index);
     }
     void mousePressEvent(QMouseEvent* event) override {
-        if (event->button() != Qt::LeftButton || !page_ready()) return;
-        pressed_ = hit(event->position());
-        move_to(pressed_);
+        if (event->button() != Qt::LeftButton || !page_ready() || button_capture()) return;
+        const auto index = hit(event->position());
+        move_to(index);
+        pressed_ = index;
+        if (button_capture()) return set_button_lowered(true);
         if (choosing_player() && profiles_->select_row(pressed_)) {
             pressed_ = -1;
             update();
@@ -669,10 +723,18 @@ class MenuViewer final : public QDialog {
     }
     void mouseReleaseEvent(QMouseEvent* event) override {
         if (event->button() != Qt::LeftButton) return;
+        if (button_capture()) {
+            // UIT 10011280 tests the still-lowered button's location, then
+            // raises it before delivering the click. Never hit another page.
+            const bool click = page_ready() && button_lowered_ && over_pressed_button(event->position());
+            cancel_press();
+            if (click) activate(false);
+            return;
+        }
         const auto start = std::exchange(pressed_, -1);
-        if (start >= 0 && start == hit(event->position()) && page_ready()) {
+        if (start >= 0 && page_ready() && start == hit(event->position())) {
             move_to(start);
-            activate();
+            activate(true);
         }
     }
     void draw_prompt(QPainter& painter) const {
@@ -687,7 +749,7 @@ class MenuViewer final : public QDialog {
             const auto& sprite = prompt_button(i);
             const auto position = prompt_position(i);
             sprite.draw(painter, position);
-            font_.draw_button(painter, sprite.bounds(position), button_offset_, prompt_dialog_.controls[i].label);
+            font_.draw_button(painter, sprite.bounds(position), button_label_offset_, prompt_dialog_.controls[i].label);
         }
     }
     void paintEvent(QPaintEvent*) override {
@@ -695,7 +757,7 @@ class MenuViewer final : public QDialog {
         if (intro_) return intro_->draw(painter, rect());
         painter.fillRect(rect(), QColor(11, 24, 35));
         painter.setWorldTransform(canvas());
-        painter.setClipRect(QRectF(0, 0, 1024, 768));
+        painter.setClipRect(menu_canvas);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         if (!loading_.isNull()) return painter.drawImage(QPointF(), loading_);
         painter.fillRect(QRectF(0, 0, 1024, 768), QColor(46, 76, 96));
@@ -717,15 +779,13 @@ class MenuViewer final : public QDialog {
             for (int i = 0; i < int(buttons().size()); ++i) {
                 const auto& button = buttons()[i];
                 const auto& panel = sprites_.at(button.mesh + (selected_ == i ? "_focus" : ""));
-                const auto location = point(button.position);
+                const auto location = button_position(i);
                 panel.draw(painter, location);
                 if (button.action != "ID_DUMMY" && button.action != "ID_BACK")
-                    font_.draw_button(painter, panel.bounds(location), button_offset_, button.label);
+                    font_.draw_button(painter, panel.bounds(location), button_label_offset_, button.label);
             }
-            if (presentation_.highlight_focus && prompt_focus_ < 0) {
-                const auto& button = buttons()[selected_];
-                draw_menu_focus(painter, sprites_.at(button.mesh).bounds(point(button.position)));
-            }
+            if (presentation_.highlight_focus && prompt_focus_ < 0)
+                draw_menu_focus(painter, button_bounds(selected_));
         }
         if (prompt_focus_ >= 0) {
             draw_prompt(painter);
@@ -783,7 +843,7 @@ public:
             throw std::runtime_error("Invalid quit confirmation buttons");
         load_menu_sprites(sprites_, game, prompt_dialog_.mesh, {}, prompt_dialog_.mesh);
         const auto offsets = read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"));
-        button_offset_ = point(vector3(offsets, "button_label_offset"));
+        button_label_offset_ = point(vector3(offsets, "button_label_offset"));
         font_.include(strings_.at("TEXT_ID_REALLY_QUIT"));
         font_.include(strings_.at("ID_ARE_YOU_SURE"));
         for (const auto& button : choices) {

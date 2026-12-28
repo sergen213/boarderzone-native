@@ -14,6 +14,7 @@ struct MenuSprite {
     QPointF origin;
     QRectF bounds(QPointF anchor) const { return {anchor + origin, image.size()}; }
     void draw(QPainter& painter, QPointF anchor) const { painter.drawImage(anchor + origin, image); }
+    QSizeF mesh_size{};
 };
 using MenuSprites = std::map<std::string, MenuSprite>;
 void draw_menu_focus(QPainter& painter, QRectF bounds);

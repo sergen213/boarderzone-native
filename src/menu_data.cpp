@@ -238,15 +238,55 @@ MenuListRows MenuSelectionControl::list_rows(int plate_height) const {
     return {line_height * line_gap.x, step, int(std::min(double(max_visible), fits))};
 }
 
-void MenuListRows::select(int current, int count) {
-    selected = count > 0 ? std::clamp(current, 0, count - 1) : -1;
-    // Main_Menu 10015786 rebuilds the page containing the selected item.
-    first = selected < 0 ? 0 : selected / capacity * capacity;
+void MenuListRows::select(int current, int size) {
+    selected = size > 0 ? std::clamp(current, 0, size - 1) : -1;
+    // Main_Menu 10015680 aligns to the selected item's page. Keep the last
+    // page nonempty at exact multiples, unlike UIT's overshoot at 10016040.
+    const int page = selected < 0 ? 0 : selected / capacity * capacity;
+    if (page != first || size != count) hovered = -1;
+    first = page;
+    count = size;
     visible = std::min(capacity, count - first);
 }
 
+void MenuListRows::replace(int current, int size) {
+    // UIT 100152b0 destroys both row pointers on replacement. A surviving
+    // selection is supplied by the owner using the entry's identity.
+    hovered = -1;
+    select(current, size);
+}
+
+bool MenuListRows::press(int index) {
+    // UIT 10015b10 only changes selection for a different displayed row.
+    // Consume a repeat press as well so release won't activate the row.
+    if (!contains(index)) return false;
+    if (index != selected) selected = index;
+    return true;
+}
+
+bool MenuListRows::step(int from, bool forward) {
+    if (selected < 0) return false;
+    const int anchor = contains(from) ? from : selected;
+    const int next = anchor + (forward ? 1 : -1);
+    // Native row navigation traverses the nonwrapping list (UIT
+    // 10015fe0/10016040) and lets focus leave at either end.
+    if (next < 0 || next >= count) return false;
+    hovered = -1;
+    select(next, count);
+    return true;
+}
+
+void MenuListRows::cycle(bool forward) {
+    if (selected < 0) return;
+    // Main_Menu 1000dca0: the authored Prev/Next buttons cycle items, not
+    // list pages. The new item's ordinal determines its page.
+    const int next = forward ? (selected == count - 1 ? 0 : selected + 1)
+                             : (selected == 0 ? count - 1 : selected - 1);
+    select(next, count);
+}
+
 int MenuListRows::hit(double y) const {
-    // UIT 100108b0 tests vertical spans in file order. Negative gaps can
+    // UIT 10015490/100108b0 tests vertical spans in file order. Negative gaps can
     // overlap, so the earlier line wins the shared part of two spans.
     for (int row = 0; row < visible; ++row) {
         const double top = row * step_y;

@@ -15,6 +15,7 @@ public:
     void draw(render::IRenderer&, int width, int height, bool shared_pause) const;
 
 private:
+    struct Canvas;
     struct Picture {
         render::TextureHandle texture;
         glm::vec2 position, size;
@@ -22,6 +23,7 @@ private:
     struct Button {
         std::string action;
         Picture normal, focused;
+        glm::vec2 hit_min, hit_max;
         float depth;
         bool enabled = true;
     };
@@ -35,10 +37,15 @@ private:
     Dialog confirmation_, ghost_;
     Picture pause_label_{};
     bool visible_ = false, finished_ = false, saving_ghost_ = false;
-    int focus_ = 0, pressed_ = -1, pending_ = -1;
+    int focus_ = -1, pending_ = -1;
+    enum class Press { idle, inside, outside };
+    Press press_ = Press::idle;
 
     const Page& page() const;
-    int hit(float x, float y, int width, int height) const;
+    glm::vec2 press_offset(int index) const;
+    bool contains(int index, glm::vec2 point, const Canvas&) const;
+    int hit(glm::vec2 point, const Canvas&) const;
+    void focus(int index);
     void navigate(glm::vec2 direction);
     std::string_view activate();
 };

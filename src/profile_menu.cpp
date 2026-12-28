@@ -72,7 +72,8 @@ ProfileMenu::ProfileMenu(const Installation& game, const fs::path& root, MenuFon
 void ProfileMenu::reload() {
     // The original reselects the active player after rebuilding the index.
     // Native folders and Windows slots can share a name, so keep the path.
-    load_entries(entries_.empty() ? fs::path{} : std::move(entries_[current_].path));
+    const int current = list_->selected();
+    load_entries(current < 0 ? fs::path{} : std::move(entries_[current].path));
 }
 
 void ProfileMenu::load_entries(const fs::path& selected) {
@@ -124,12 +125,7 @@ void ProfileMenu::load_entries(const fs::path& selected) {
             }
         }
     }
-    select(active);
-}
-
-void ProfileMenu::select(int index) {
-    current_ = index;
-    list_->select(current_, int(entries_.size()));
+    list_->replace(active, int(entries_.size()));
 }
 
 int ProfileMenu::button(std::string_view id) const {
@@ -142,12 +138,18 @@ int ProfileMenu::button(std::string_view id) const {
 int ProfileMenu::initial_focus() const { return button(entries_.empty() ? new_player_id : forward_id); }
 
 bool ProfileMenu::enabled(int index) const {
+    if (index < 0 || index >= row_start()) return false;
     const auto& c = page_.controls[index];
     if (c.id == forward_id) return !entries_.empty();
-    if (c.id == delete_id) return !entries_.empty() && !entries_[current_].installed;
+    if (c.id == delete_id) return !entries_.empty() && !entries_[list_->selected()].installed;
     if (c.kind == "Prev_Next_Button") return entries_.size() > 1;
     if (index == list_index_) return !entries_.empty();
     return c.id == back_id || c.id == new_player_id;
+}
+
+bool ProfileMenu::is_row(int index) const {
+    if (index == list_index_) return !entries_.empty();
+    return index >= row_start() && list_->contains(index - row_start());
 }
 
 QRectF ProfileMenu::focus_bounds(int index) const {
@@ -174,16 +176,15 @@ void ProfileMenu::hover(int index) {
 
 int ProfileMenu::navigate(int from, int dx, int dy) {
     if (is_row(from)) {
-        if (dy && current_ + dy >= 0 && current_ + dy < int(entries_.size())) {
-            select(current_ + dy);
-            return row_start() + current_;
-        }
+        if (dy && list_->step(from - row_start(), dy > 0)) return row_start() + list_->selected();
         from = list_index_;
     }
-    return menu_neighbor(from, dx, dy, row_start(), [&](int i) { return enabled(i) ? focus_bounds(i) : QRectF{}; });
+    list_->hover(-1);
+    return menu_neighbor(from, dx, dy, row_start(), [&](int i) { return focus_bounds(i); });
 }
 
 void ProfileMenu::draw(QPainter& painter, int focus) const {
+    const int current = list_->selected();
     for (int i = 0; i < row_start(); ++i) {
         const auto& c = page_.controls[i];
         if (i == list_index_) {
@@ -196,7 +197,7 @@ void ProfileMenu::draw(QPainter& painter, int focus) const {
         panel.draw(painter, position(c));
         const auto rect = panel.bounds(position(c));
         if (caption) {
-            const auto& value = entries_.empty() ? strings_.at("TEXT_ID_NO_PLAYER") : entries_[current_].info.at(c.id);
+            const auto& value = current < 0 ? strings_.at("TEXT_ID_NO_PLAYER") : entries_[current].info.at(c.id);
             font_.draw(painter, rect.topLeft() + label_offset_, value, c.scale, c.width);
         } else if (c.id == new_player_id || c.id == delete_id) {
             // The plus and cross occupy the leading square of the artwork.
@@ -216,9 +217,7 @@ void ProfileMenu::create(const NewPlayer& player) {
 }
 
 bool ProfileMenu::select_row(int index) {
-    if (index < row_start()) return false;
-    select(index - row_start());
-    return true;
+    return index >= row_start() && list_->press(index - row_start());
 }
 
 ProfileMenu::Action ProfileMenu::choose(QWidget* parent, int index) {
@@ -228,13 +227,13 @@ ProfileMenu::Action ProfileMenu::choose(QWidget* parent, int index) {
     if (c.id == back_id) return Action::back;
     if (c.id == new_player_id) return Action::create;
     if (c.kind == "Prev_Next_Button") {
-        const int count = int(entries_.size());
-        select((current_ + (c.direction ? 1 : count - 1)) % count);
+        list_->cycle(c.direction != 0);
     } else if (c.id == delete_id) {
-        const auto& path = entries_[current_].path;
+        const int current = list_->selected();
+        const auto& path = entries_[current].path;
         if (confirm(parent, QString("Remove %1 from the player list?\n\nYour saved rounds will remain at %2. "
                                     "Use Resume folder to restore the player.")
-                            .arg(QString::fromLatin1(labels_[current_]), QFile::decodeName(path.c_str())))) {
+                            .arg(QString::fromLatin1(labels_[current]), QFile::decodeName(path.c_str())))) {
             if (!profiles_.forget(path)) throw std::runtime_error("Could not update the player list");
             reload();
         }
@@ -245,8 +244,9 @@ ProfileMenu::Action ProfileMenu::choose(QWidget* parent, int index) {
 }
 
 std::unique_ptr<ClubSession> ProfileMenu::open(QWidget* parent) {
-    auto folder = entries_[current_].path;
-    if (entries_[current_].installed) {
+    const auto& selected = entries_[list_->selected()];
+    auto folder = selected.path;
+    if (selected.installed) {
         if (!confirm(parent, "Import a native copy of this Windows player? The original save will not change.")) return {};
         auto copy = import_championship(game_, root_, std::uint32_t(std::time(nullptr)), folder);
         folder = profiles_.publish(copy);

@@ -37,7 +37,7 @@ private:
     MenuSelectionPage page_;
     PlayerProfiles profiles_;
     std::optional<MenuList> list_;
-    int list_index_ = -1, current_ = 0;
+    int list_index_ = -1;
     QPointF label_offset_;
     struct Entry {
         fs::path path;
@@ -48,10 +48,9 @@ private:
     std::vector<std::string> names_, labels_;
     QString warning_;
     void load_entries(const fs::path& selected);
-    void select(int index);
     int button(std::string_view id) const;
     bool enabled(int index) const;
     int row_start() const { return int(page_.controls.size()); }
-    bool is_row(int index) const { return index >= row_start() || index == list_index_; }
+    bool is_row(int index) const;
 };
 } // namespace boarder

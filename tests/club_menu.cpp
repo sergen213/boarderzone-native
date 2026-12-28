@@ -125,6 +125,67 @@ void check_character_description_layout(const Installation& game, MenuFont& font
     require(actual("WWWW I I") == oversized, "Character description shrank an oversized word or stretched its final line");
 }
 
+void check_track_hits(const Installation& game, const Installation& mixed, const fs::path& root,
+                      const MenuStrings& strings) {
+    constexpr auto hall = "ID_HALL_OF_FAME_SEQUENCE";
+    constexpr auto medium_id = "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_1";
+    constexpr auto hard_id = "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_2";
+    const auto position = [](const RaceMenu& menu, int index) {
+        const auto& p = menu.page().controls[index].position;
+        return QPointF(p.x, p.y);
+    };
+    MenuFont font(game, {});
+    MenuSprites sprites;
+    RaceMenu stock(game, root, font, sprites, strings, hall, true);
+    const int hard = control(stock, hard_id), medium = control(stock, medium_id);
+    const auto origin = position(stock, hard);
+    const auto edge = stock.focus_bounds(hard).topRight();
+    require(stock.hit(edge) == hard && stock.hit(edge + QPointF(.125, 0)) == -1,
+            "The track button must include its exact mesh boundary, not its rounded image width");
+    const auto overlap = origin + QPointF(5, 72);
+    require(stock.focus_bounds(medium).contains(overlap) && stock.hit(overlap) == hard,
+            "Overlapping track controls no longer prefer the last drawn control");
+    const int forest = control(stock, "ID_ENVIRONMENT_SELECTION_ENVIRONMENT_2");
+    const int air = control(stock, "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_4");
+    require(stock.navigate(hard, 0, -1) == forest && stock.navigate(hard, 0, 1) == air,
+            "The stock Hall of Fame track's vertical neighbors changed");
+
+    // The stock regular plate and small button have different extents.
+    RaceMenu separate(mixed, root, font, sprites, strings, hall, true);
+    const auto outline = separate.focus_bounds(hard);
+    const auto gap = origin + QPointF(240, 2);
+    const QPointF plate_edge(outline.right(), origin.y() + 100);
+    require(separate.hit(origin + QPointF(190, 2)) == hard &&
+            separate.hit(origin + QPointF(240, 100)) == hard,
+            "The ordinary button and its attached plate must each accept a click");
+    require(outline.contains(gap) && separate.hit(gap) == -1,
+            "The empty corner between the track plate and button was clickable");
+    require(separate.hit(plate_edge) == hard && separate.hit(plate_edge + QPointF(.125, 0)) == -1,
+            "The track plate must include its exact mesh boundary, not its rounded image width");
+    const auto selected_only = origin + QPointF(280, 100);
+    require(separate.hit(selected_only) == -1 && separate.choose(hard) == RaceMenu::Action::update &&
+            separate.hit(selected_only) == -1,
+            "Painting a different selected mesh must not replace the track button's hit bound");
+    require(separate.navigate(hard, 0, -1) == forest && separate.navigate(hard, 0, 1) == air,
+            "The pointer-only plate changed which controls the arrow keys reach");
+
+    // The unmodified game leaves Medium open and Hard locked. A supplied
+    // installation may have a Windows save whose availability differs.
+    const auto availability = read_unlocks(game);
+    if (track_available(availability, "medium") && !track_available(availability, "hard")) {
+        RaceMenu locked(game, root, font, sprites, strings, "ID_ARCADE_RACE_SEQUENCE", true);
+        const int open = control(locked, "ID_TRACK_SELECTION_TRACK_2");
+        const int hard_locked = control(locked, "ID_TRACK_SELECTION_TRACK_3");
+        const auto course = locked.loading().course;
+        require(locked.hit(position(locked, hard_locked) + QPointF(140, 100)) == -1 &&
+                locked.hit(position(locked, hard_locked) + QPointF(12, 48)) == open,
+                "A locked track accepted clicks or intercepted an enabled track underneath");
+        require(locked.navigate(open, 1, 0) == control(locked, "ID_BACK") &&
+                locked.choose(hard_locked) == RaceMenu::Action::update && locked.loading().course == course,
+                "A locked track received keyboard focus or replaced the current course");
+    }
+}
+
 void check_track_captions(const Installation& game, const fs::path& root, const fs::path& overlay,
                           const MenuStrings& strings) {
     constexpr auto id = "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_2";
@@ -133,13 +194,13 @@ void check_track_captions(const Installation& game, const fs::path& root, const 
     constexpr auto font_data = "data/fonts/frnk/frnk.dat";
     const auto replace = [&](const fs::path& folder, const char* file, std::string_view field,
                              std::string_view value, std::string_view replacement) {
-        std::ifstream input(game.require(file), std::ios::binary);
+        const auto path = folder / file;
+        std::ifstream input(fs::exists(path) ? path : game.require(file), std::ios::binary);
         std::string contents(std::istreambuf_iterator<char>{input}, {});
         const auto start = contents.find(field);
         const auto position = contents.find(value, start);
-        require(position != std::string::npos, "Missing track caption fixture field");
+        require(position != std::string::npos, "Missing track fixture field");
         contents.replace(position, value.size(), replacement);
-        const auto path = folder / file;
         fs::create_directories(path.parent_path());
         std::ofstream output(path, std::ios::binary);
         output << contents;
@@ -161,6 +222,9 @@ void check_track_captions(const Installation& game, const fs::path& root, const 
                 QPainter painter(&image);
                 menu.draw(painter, focused ? index : -1, 0, true);
             }
+            const auto& p = menu.page().controls[index].position;
+            require(menu.hit(QPointF(p.x + 70, p.y - 5)) == -1,
+                    "The focus bevel must not expand the track button's hit bound");
             return image;
         };
         const auto blank = paint({});
@@ -184,7 +248,10 @@ void check_track_captions(const Installation& game, const fs::path& root, const 
     check(game, {35, 95}, false, "Small track caption is not centered against the ordinary button");
     const auto regular = overlay / "RegularPlate";
     replace(regular, page, id, "\"Track_Plate_Small\"", "\"Track_Plate\"");
-    check(Installation(root, {regular}), {50, 143}, false, "Track caption offset followed its group instead of its plate");
+    replace(regular, page, id, "\"Track_Button_Small_Selected\"", "\"Track_Button_Selected\"");
+    const Installation mixed(root, {regular});
+    check(mixed, {50, 143}, false, "Track caption offset followed its group instead of its plate");
+    check_track_hits(game, mixed, root, strings);
 
     const auto moved = overlay / "MovedCaption";
     replace(moved, offsets, "small_track_radio_button_label_offset", "{35,95,0}", "{35,72,0}");

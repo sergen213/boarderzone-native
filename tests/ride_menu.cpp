@@ -3,6 +3,7 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <SDL3/SDL.h>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -25,6 +26,77 @@ std::string_view press_key(RideMenu& menu, SDL_Keycode key) {
     event.key.type = SDL_EVENT_KEY_DOWN;
     event.key.key = key;
     return menu.input(event, 1024, 768);
+}
+
+struct Pointer {
+    RideMenu& menu;
+
+    std::string_view edge(SDL_EventType type, glm::vec2 point) const {
+        SDL_Event event{};
+        event.button.type = type;
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = point.x;
+        event.button.y = point.y;
+        return menu.input(event, 1024, 768);
+    }
+    void down(glm::vec2 point) const {
+        require(edge(SDL_EVENT_MOUSE_BUTTON_DOWN, point).empty(), "Pointer press activated before release");
+    }
+    std::string_view up(glm::vec2 point) const {
+        return edge(SDL_EVENT_MOUSE_BUTTON_UP, point);
+    }
+    std::string_view click(glm::vec2 point) const {
+        down(point);
+        return up(point);
+    }
+    void move(glm::vec2 point) const {
+        SDL_Event event{};
+        event.motion.type = SDL_EVENT_MOUSE_MOTION;
+        event.motion.x = point.x;
+        event.motion.y = point.y;
+        menu.input(event, 1024, 768);
+    }
+    void window(SDL_EventType type) const {
+        SDL_Event event{};
+        event.type = type;
+        menu.input(event, 1024, 768);
+    }
+};
+
+// Normal HX mesh maxima in both stock editions, in menu coordinates.
+constexpr glm::vec2 item_end(399.465912f, 51.578659f);
+constexpr glm::vec2 small_end(185.358902f, 51.405739f);
+
+void pointer_pages(RideMenu& menu) {
+    const Pointer pointer{menu};
+    constexpr glm::vec2 live_continue(420, 240), quit(440, 480), confirm_end = glm::vec2(375, 400) + small_end;
+    constexpr glm::vec2 ghost_end = glm::vec2(375, 384) + small_end;
+    menu.open(true);
+    require(pointer.click(glm::vec2(307.2f, 265.6f) + item_end) == "ID_CONTINUE" && !menu.visible(),
+            "Finish command did not accept its exact bottom-right mesh edge");
+
+    menu.open(false);
+    require(pointer.click(quit).empty() && menu.command_visible(), "Pointer Quit bypassed confirmation");
+    require(pointer.click(live_continue).empty() && menu.command_visible(), "Confirmation let a click reach the command page");
+    pointer.down(confirm_end);
+    pointer.window(SDL_EVENT_WINDOW_FOCUS_LOST);
+    require(pointer.up(confirm_end).empty() && menu.command_visible(), "Focus loss did not disarm the prompt");
+    require(pointer.click(confirm_end) == "ID_IN_GAME_QUIT_GAME" && !menu.visible(),
+            "Confirmation did not accept its exact bottom-right mesh edge");
+
+    menu.open(false);
+    pointer.down(live_continue);
+    menu.offer_ghost();
+    require(pointer.up(ghost_end).empty() && !menu.command_visible() && menu.visible(),
+            "Entering the ghost prompt transferred an armed press");
+    require(pointer.click(ghost_end) == "ID_YES" && !menu.visible(), "Ghost prompt rejected its mesh edge");
+
+    menu.offer_ghost();
+    pointer.down(ghost_end);
+    menu.open(true);
+    require(pointer.up(quit).empty() && menu.command_visible(), "Opening the finish page retained the ghost press");
+    require(pointer.click(quit) == "ID_IN_GAME_QUIT_GAME" && !menu.visible(),
+            "Finish Quit did not replace ghost prompt input");
 }
 
 void confirmations(RideMenu& menu) {
@@ -95,10 +167,17 @@ void network_commands(const CourseSource& source) {
     press(SDLK_TAB);
     require(press(SDLK_RETURN) == "ID_IN_GAME_NEXT_MUSIC" && menu.command_visible(), "Music closed the finish command page");
     require(press(SDLK_ESCAPE) == "ID_CONTINUE" && !menu.command_visible(), "Finish command page did not close");
+
+    const Pointer pointer{menu};
+    menu.open(true);
+    require(pointer.click({350, 385}) == "ID_IN_GAME_PREV_MUSIC" && menu.command_visible(),
+            "Overlapping stock Quit blocked the finish page's music pointer command");
+    require(pointer.click({350, 285}) == "ID_QUIT_NETWORK_GAME" && !menu.command_visible(),
+            "The relocated network finish Quit was not clickable");
 }
 
 void pointer_priority(const fs::path& root, const fs::path& overlay, render::IRenderer& renderer) {
-    const QPointF overlap(160, 200), tie(160, 465);
+    constexpr glm::vec2 overlap(160, 200), tie(160, 465);
     const auto file = overlay / "supreme/main_menu/main_menu/id_arcade_in_game_menu.txt";
     fs::create_directories(file.parent_path());
     {
@@ -115,9 +194,9 @@ Null_Render {
 {{0,0,0},{0,0,0},{X,Y,-}}};
 };
 )";
-        const auto button = [&](std::string_view action, QPointF point, int depth) {
+        const auto button = [&](std::string_view action, glm::vec2 point, int depth) {
             page << "Menu_Button {\nMenu_Button {\nname = \"" << action << "\";\n"
-                 << "location = {" << point.x() << ',' << point.y() << ',' << depth << "};\n"
+                 << "location = {" << point.x << ',' << point.y << ',' << depth << "};\n"
                  << "};\nSr_Mesh_Plane_Render {\nname = \"Item_Button\";\n};\n};\n";
         };
         button("ID_CONTINUE", overlap, 6);
@@ -135,29 +214,66 @@ Null_Render {
     const CourseSource source{game, grid, {}, {}, {}, {}, textures, renderer};
     RideMenu menu(source, "ARCADE", true, true, false);
 
-    MenuSprites sprites;
-    load_menu_sprites(sprites, game, "item_button");
-    const auto inside = sprites.at("item_button").bounds({})
-                            .intersected(sprites.at("item_button_focus").bounds({}));
-    require(!inside.isEmpty(), "Button states have no common hit point");
-    const auto click = [&](QPointF anchor) {
-        const auto point = anchor + inside.center();
-        SDL_Event event{};
-        event.button.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-        event.button.button = SDL_BUTTON_LEFT;
-        event.button.x = float(point.x());
-        event.button.y = float(point.y());
-        menu.input(event, 1024, 768);
-        event.button.type = SDL_EVENT_MOUSE_BUTTON_UP;
-        return menu.input(event, 1024, 768);
-    };
+    const Pointer pointer{menu};
+    constexpr auto center = overlap + item_end * .5f;
+    constexpr auto tie_center = tie + item_end * .5f;
+    constexpr auto bottom_right = overlap + item_end;
+    constexpr glm::vec2 outside(20, 20);
 
     menu.open(false);
-    require(click(overlap) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK", "Overlap did not select the lowest depth");
+    require(pointer.click(center) == "ID_CONTINUE", "Press ignored the active button under the pointer");
     menu.open(false);
-    require(click(tie) == "ID_IN_GAME_RESTART", "Equal depths did not retain the first button");
+    pointer.move(center);
+    require(pointer.click(center) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK", "Overlap did not focus the lowest depth");
+    menu.open(false);
+    require(pointer.click(tie_center) == "ID_IN_GAME_RESTART", "Equal depths did not retain the first button");
     menu.open(false, false);
-    require(click(tie) == "ID_IN_GAME_NEXT_MUSIC", "Hidden Restart blocked the visible button");
+    require(pointer.click(tie_center) == "ID_IN_GAME_NEXT_MUSIC", "Hidden Restart blocked the visible button");
+
+    for (const auto point : {bottom_right,
+                            glm::vec2(std::nextafter(bottom_right.x, 0.f), bottom_right.y),
+                            glm::vec2(bottom_right.x, std::nextafter(bottom_right.y, 0.f))}) {
+        menu.open(false);
+        require(pointer.click(point) == "ID_CONTINUE", "Closed mesh boundary rejected an inside click");
+    }
+    for (const auto point : {glm::vec2(std::nextafter(bottom_right.x, 1024.f), bottom_right.y),
+                            glm::vec2(bottom_right.x, std::nextafter(bottom_right.y, 768.f))}) {
+        menu.open(false);
+        require(pointer.click(point).empty() && menu.visible(), "Accepted a point beyond the mesh boundary");
+        require(press_key(menu, SDLK_RETURN).empty() && menu.visible(), "Empty press left an active button");
+    }
+    menu.open(false);
+    pointer.down(bottom_right);
+    require(pointer.up(bottom_right + glm::vec2(1.f)) == "ID_CONTINUE", "Lowered button did not move its hit box");
+
+    menu.open(false);
+    pointer.down(center);
+    require(pointer.up(tie_center).empty() && menu.visible(), "Release transferred the press to a different command");
+    require(press_key(menu, SDLK_RETURN) == "ID_CONTINUE", "Release without motion changed focus");
+
+    menu.open(false);
+    pointer.move(center);
+    pointer.down(center);
+    pointer.move(outside);
+    pointer.move(center);
+    require(pointer.up(center) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK", "Drag out and back did not rearm the same button");
+
+    menu.open(false);
+    pointer.move(center);
+    pointer.down(center);
+    pointer.move(tie_center);
+    pointer.move(center);
+    require(pointer.up(center).empty() && menu.visible(), "Focus transfer did not cancel the original press");
+
+    menu.open(false);
+    pointer.move(center);
+    pointer.down(center);
+    pointer.window(SDL_EVENT_WINDOW_MOUSE_LEAVE);
+    require(pointer.up(center).empty() && menu.visible(), "Release after leaving the window still activated");
+    pointer.down(center);
+    pointer.window(SDL_EVENT_WINDOW_MOUSE_LEAVE);
+    pointer.move(center);
+    require(pointer.up(center) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK", "Reentry did not restore the held press");
 }
 } // namespace
 
@@ -192,6 +308,7 @@ int main(int argc, char** argv) try {
     const CourseSource source{game, grid, {}, {}, {}, {}, textures, *renderer};
     RideMenu menu(source, "ARCADE", false, false, true);
     confirmations(menu);
+    pointer_pages(menu);
     network_commands(source);
     pointer_priority(root, fs::path(temporary.path().toStdString()) / "pointer-priority", *renderer);
     return 0;

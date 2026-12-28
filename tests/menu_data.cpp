@@ -19,6 +19,64 @@ void reject(auto action) {
     try { action(); } catch (const std::runtime_error&) { return; }
     throw std::logic_error("Accepted malformed menu data");
 }
+void profile_list_navigation(MenuListRows rows) {
+    rows.replace(0, 0);
+    if (rows.hit(0) != -1 || rows.press(0) || rows.step(-1, true) || rows.selected != -1)
+        throw std::logic_error("Empty profile list accepted focus or selection");
+
+    rows.replace(0, 1);
+    if (rows.hit(0) != 0 || rows.hit(32) != 0 || rows.hit(33) != -1 ||
+        !rows.press(0) || rows.press(1) || rows.step(0, false) || rows.step(0, true))
+        throw std::logic_error("Single profile gained a second row or lost an inclusive hit");
+
+    rows.replace(0, 13);
+    rows.cycle(false);
+    if (rows.selected != 12 || rows.hit(330) != 12 || rows.step(12, true))
+        throw std::logic_error("Exactly one page scrolled past its last profile");
+    rows.cycle(true);
+    if (rows.selected != 0 || rows.hit(0) != 0)
+        throw std::logic_error("Profile arrows did not cycle all items on an exact page");
+
+    rows.replace(12, 26);
+    if (!rows.step(12, true) || rows.selected != 13 || rows.hit(0) != 13 ||
+        rows.hit(330) != 25 || rows.step(25, true))
+        throw std::logic_error("Keyboard navigation skipped or scrolled past a full second page");
+    rows.hover(rows.hit(0));
+    rows.cycle(false);
+    if (rows.selected != 12 || rows.hit(0) != 0 || rows.hovered != -1)
+        throw std::logic_error("Previous profile did not rebuild the first page and clear hover");
+
+    rows.replace(25, 28);
+    if (!rows.step(25, true) || rows.selected != 26 || !rows.step(26, true) || rows.selected != 27)
+        throw std::logic_error("Keyboard navigation skipped a row on the short last page");
+    rows.cycle(true);
+    if (rows.selected != 0 || rows.hit(0) != 0)
+        throw std::logic_error("Next profile did not wrap from the short last page");
+    rows.cycle(false);
+    if (rows.selected != 27 || rows.hit(0) != 26 || rows.hit(30) != 26 ||
+        rows.hit(40) != 27 || rows.hit(65) != -1 || rows.press(25) || rows.press(28) ||
+        rows.step(27, true))
+        throw std::logic_error("Unequal last page picked a hidden row or wrapped keyboard focus");
+    if (!rows.press(rows.hit(0)) || rows.selected != 26 || !rows.step(26, false) ||
+        rows.selected != 25 || rows.hit(0) != 13)
+        throw std::logic_error("Picking a partial-page row or navigating back lost its absolute index");
+
+    rows.hover(rows.hit(0));
+    if (!rows.step(13, true) || rows.selected != 14 || rows.hovered != -1)
+        throw std::logic_error("Keyboard navigation did not follow the focused row");
+    rows.hover(rows.hit(0));
+    rows.replace(14, 28);
+    if (rows.hovered != -1 || rows.selected != 14 || rows.hit(0) != 13)
+        throw std::logic_error("Equal-size profile replacement retained its old hover or lost the active row");
+    rows.hover(rows.hit(0));
+    rows.replace(0, 0);
+    if (rows.hovered != -1 || rows.selected != -1 || rows.hit(0) != -1 || rows.press(13))
+        throw std::logic_error("Clearing the list left a stale row focus or selection");
+    rows.replace(0, 1);
+    if (rows.hovered != -1 || rows.selected != 0 || rows.hit(0) != 0 || rows.press(13))
+        throw std::logic_error("Refilling an empty list brought back the old page");
+}
+
 void headline_settings() {
     Directory temp;
     const auto file = temp.root / "Supreme/Main_Menu/Main_Menu/Headlines.txt";
@@ -198,10 +256,7 @@ Null_Render {
         list.position != glm::vec2(160,144) || list.max_visible != 13 || list.mesh != "list_plain" ||
         list.line_gap != glm::vec3(.1f,-.2f,0))
         throw std::logic_error("Lost player list navigation or spacing");
-    auto profiles = list.list_rows(416);
-    profiles.select(12, 15);
-    if (profiles.hit(30) != 0 || profiles.hit(330) != 12 || profiles.hit(360) != -1)
-        throw std::logic_error("Overlapping player rows changed hit priority or page size");
+    profile_list_navigation(list.list_rows(416));
     for (const auto* type : {"Server", "Netgame", "Joined Net Player"}) {
         const auto picker = player_list("15", "{0,0,0}", type);
         const auto& control = picker.controls.at(0);

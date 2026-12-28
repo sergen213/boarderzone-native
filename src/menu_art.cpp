@@ -82,7 +82,7 @@ MenuSprite bake(const surrender::Mesh& mesh, const std::map<std::uint32_t, MenuP
             }
         }
     }
-    return {std::move(image), {lo.x, lo.y}};
+    return {std::move(image), {lo.x, lo.y}, {double(hi.x) - lo.x, double(hi.y) - lo.y}};
 }
 
 MenuMoviePlane load_menu_planes(MenuSprites& output, const Installation& game, const std::string& name,
@@ -423,8 +423,8 @@ QImage race_loading_picture(const Installation& game, MenuFont& font, const Race
 }
 
 void MenuFont::draw_button(QPainter& painter, QRectF bounds, QPointF offset, std::string_view label) const {
-    // UIT 10011550 aligns left and vertically centered before applying
-    // the offset installed by Main_Menu 1000cb00.
+    // UIT 10011600 realigns the caption to the moved renderer via 10011550.
+    // The Main_Menu constructor at 1000cb00 supplies the separate label offset.
     const auto start = bounds.topLeft() + offset + QPointF(0, (bounds.height() - metrics_.cell_height) * .5);
     draw(painter, start, label, 1, bounds.width() - 2 * offset.x());
 }

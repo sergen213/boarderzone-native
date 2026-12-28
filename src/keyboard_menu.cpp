@@ -12,6 +12,7 @@
 #include <QVariant>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -57,6 +58,8 @@ class KeyboardMenu final : public QDialog {
     bool editing_ = false, capturing_ = false;
     const bool highlight_ = menu_presentation().highlight_focus;
     int selected_ = configure_keyboard, pressed_ = -1;
+    struct RadioPress { int index; bool inside; };
+    std::optional<RadioPress> radio_press_;
 
     Plane plane(const Installation& game, const std::string& mesh, QPointF pos) {
         if (!sprites_.contains(mesh)) load_menu_sprites(sprites_, game, mesh);
@@ -92,55 +95,96 @@ class KeyboardMenu final : public QDialog {
     void navigate(int direction, bool vertical) {
         // Main_Menu 1002c154..1002c1fb creates one independently
         // focusable configurer per action, containing both planes.
-        select(menu_neighbor(selected_, vertical ? 0 : direction, vertical ? direction : 0,
-                             back_index() + 1, [&](int index) {
+        const auto next = menu_neighbor(selected_, vertical ? 0 : direction, vertical ? direction : 0,
+                                       back_index() + 1, [&](int index) {
             if (index == back_index()) return page().back.bounds();
             if (editing_) return rows_[index].name.bounds().united(rows_[index].code.bounds());
             return index == configure_keyboard ? configure_.bounds() : radios_[index].normal.bounds();
-        }));
+        });
+        if (next != selected_) {
+            clear_press();
+            select(next);
+        }
+    }
+    bool is_radio(int index) const {
+        return !editing_ && index >= keyboard_radio && index <= mouse_radio;
+    }
+    void clear_press() {
+        pressed_ = -1;
+        if (radio_press_) {
+            radio_press_.reset();
+            update();
+        }
+    }
+    void move_radio_press(int target) {
+        if (!radio_press_) return;
+        const bool inside = target == radio_press_->index;
+        if (inside == radio_press_->inside) return;
+        radio_press_->inside = inside;
+        // UIT 10017810/10017850 raise one radio and lower the other.
+        // Both the tentative choice and the restored choice sound when lowered.
+        play_(true);
+        update();
+    }
+    void commit_device(ControlDevice choice) {
+        // The hosts save the chosen device even when they use keyboard input
+        // until a joystick is available.
+        try {
+            select_control_device(choice);
+            device_ = choice;
+        } catch (const std::runtime_error& error) {
+            QMessageBox::warning(this, windowTitle(), QString::fromUtf8(error.what()));
+        }
+        update();
     }
     void capture(bool active) {
         capturing_ = active;
         setProperty("capturingKeyboard", active ? QVariant(true) : QVariant{});
     }
     void back() {
+        clear_press();
         if (!editing_) return reject();
         capture(false);
         editing_ = false;
         selected_ = configure_keyboard;
-        pressed_ = -1;
         update();
     }
     void activate() {
+        clear_press();
         if (selected_ == back_index()) {
             play_(true);
             return back();
         }
-        pressed_ = -1;
+        if (is_radio(selected_)) {
+            // UIT 10011a00/100174d0: activating the focused radio by
+            // shortcut selects a new choice; it cannot clear the old one.
+            const auto choice = radios_[selected_].device;
+            if (choice == device_) return;
+            play_(true);
+            return commit_device(choice);
+        }
         if (editing_) capture(true);
-        else if (selected_ == configure_keyboard) {
+        else {
             play_(true);
             editing_ = true;
             selected_ = 0;
-        } else {
-            // US 443141/4431ea saves the radio choice even when 447f70
-            // falls back to keyboard input until a joystick is available.
-            const auto choice = radios_[selected_].device;
-            if (choice == device_) return;
-            play_(true); // Menu_Radio_Button::Lowered_Impl, both editions 1000e520.
-            try {
-                select_control_device(choice);
-                device_ = choice;
-            } catch (const std::runtime_error& error) {
-                QMessageBox::warning(this, windowTitle(), QString::fromUtf8(error.what()));
-            }
         }
         update();
     }
     // Intercept Tab before QWidget treats it as a focus change. While a
     // row owns the keyboard, arrows and accept keys are ordinary bindings.
     bool event(QEvent* event) override {
-        if (capturing_ && event->type() == QEvent::Hide) capture(false);
+        switch (event->type()) {
+        case QEvent::Hide:
+            if (capturing_) capture(false);
+            [[fallthrough]];
+        case QEvent::FocusOut:
+        case QEvent::WindowDeactivate:
+        case QEvent::UngrabMouse:
+            clear_press();
+            break;
+        default: break;
+        }
         if (capturing_ && event->type() == QEvent::ShortcutOverride) {
             event->accept();
             return true;
@@ -180,16 +224,40 @@ class KeyboardMenu final : public QDialog {
         default: QDialog::keyPressEvent(key);
         }
     }
-    void mouseMoveEvent(QMouseEvent* event) override { select(hit(event->position())); }
+    void enterEvent(QEnterEvent* event) override { move_radio_press(hit(event->position())); }
+    void leaveEvent(QEvent*) override { move_radio_press(-1); }
+    void mouseMoveEvent(QMouseEvent* event) override {
+        const auto target = hit(event->position());
+        move_radio_press(target);
+        select(target);
+    }
     void mousePressEvent(QMouseEvent* event) override {
-        if (capturing_ || event->button() != Qt::LeftButton) return;
-        pressed_ = hit(event->position());
-        select(pressed_);
+        if (capturing_ || event->button() != Qt::LeftButton || radio_press_) return;
+        const auto target = hit(event->position());
+        select(target);
+        if (!is_radio(target)) {
+            pressed_ = target;
+        } else if (radios_[target].device != device_) {
+            // UIT 10017640, Main_Menu 1000e520: lower the new radio now,
+            // but leave the saved device alone until the matching release.
+            radio_press_ = RadioPress{target, true};
+            play_(true);
+            update();
+        }
     }
     void mouseReleaseEvent(QMouseEvent* event) override {
         if (capturing_ || event->button() != Qt::LeftButton) return;
+        const auto target = hit(event->position());
+        if (radio_press_) {
+            const auto pending = *radio_press_;
+            clear_press();
+            // UIT 100176a0 requires both the down state and a hit on the
+            // original radio, not whichever control currently has focus.
+            if (pending.inside && pending.index == target) commit_device(radios_[target].device);
+            return;
+        }
         const int start = std::exchange(pressed_, -1);
-        if (start >= 0 && start == hit(event->position())) {
+        if (start >= 0 && start == target) {
             select(start);
             activate();
         }
@@ -210,9 +278,12 @@ class KeyboardMenu final : public QDialog {
             font_.draw_button(painter, panel.bounds(), offset, text);
         };
         if (!editing_) {
+            // The stock radio press displacement is zero (Main_Menu US
+            // 100321b0 / EU 100321a0); 1000e5f0 swaps the artwork instead.
+            const auto shown = radio_press_ && radio_press_->inside ? radios_[radio_press_->index].device : device_;
             for (int i = 0; i < int(radios_.size()); ++i) {
                 const auto& radio = radios_[i];
-                const auto& panel = device_ == radio.device ? radio.checked : radio.normal;
+                const auto& panel = shown == radio.device ? radio.checked : radio.normal;
                 // The shared navigation bridge requests a repaint on hotplug.
                 if (i == joystick_radio && !gamepad_connected()) painter.setOpacity(.38);
                 panel.draw(painter, selected_ == i);
