@@ -3,6 +3,7 @@
 #include <SDL3/SDL_events.h>
 #include <array>
 #include <bitset>
+#include <optional>
 #include <string_view>
 
 namespace boarder {
@@ -46,6 +47,6 @@ private:
     std::bitset<SDL_SCANCODE_COUNT> held_;
     std::array<Edge, 128> pending_;
     std::size_t count_ = 0;
-    bool overflow_ = false;
+    std::optional<std::uint64_t> resynchronize_at_;
 };
 } // namespace boarder

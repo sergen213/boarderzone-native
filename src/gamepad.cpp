@@ -6,6 +6,10 @@
 #include <iostream>
 
 namespace boarder {
+namespace {
+constexpr int menu_axis_release = 8192;
+} // namespace
+
 bool gamepad_connected() { return SDL_HasGamepad(); }
 
 Gamepad::Gamepad() : initialized_(SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -14,8 +18,7 @@ Gamepad::Gamepad() : initialized_(SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
 }
 
 Gamepad::~Gamepad() {
-    clear_vibration();
-    if (device_) SDL_CloseGamepad(device_);
+    if (device_) disconnect();
     if (initialized_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -33,8 +36,9 @@ void Gamepad::submit_vibration(float amplitude, float frequency) {
     // Both hosts' 40ebf0 forward the request with old count 11 and clear it.
     constexpr int interval = 12;
     constexpr auto duration_ms = static_cast<Uint32>((interval * SimulationClock::tick).count());
-    if (!device_ || ++vibration_requests_ < interval) return;
+    if (!ride_focused_ || !device_ || ++vibration_requests_ < interval) return;
     vibration_requests_ = 0;
+    if (!SDL_GamepadConnected(device_)) return;
 
     // DI 10004970 uses zero frequency to stop and applies amplitude as
     // both periodic magnitude and gain. SDL cannot set the waveform,
@@ -58,24 +62,51 @@ void Gamepad::connect() {
         device_ = SDL_OpenGamepad(devices[i]);
         if (device_) {
             id_ = devices[i];
-            // A button held through launch or reconnection is not a new press.
-            for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
-                wait_release_[button] = SDL_GetGamepadButton(device_, static_cast<SDL_GamepadButton>(button));
+            sample_held_controls();
             break;
         }
     }
     SDL_free(devices);
 }
 
+void Gamepad::disconnect() {
+    clear_vibration();
+    SDL_CloseGamepad(device_);
+    device_ = nullptr;
+    id_ = 0;
+}
+
+void Gamepad::sample_held_controls() {
+    // A held control at launch, on another pad, or after a missed event
+    // is not a fresh menu command.
+    for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
+        wait_release_[button] = SDL_GetGamepadButton(device_, static_cast<SDL_GamepadButton>(button));
+    // The other pump may have seen the stick pass the entry threshold already.
+    const auto held_direction = [](int value) {
+        return std::abs(value) < menu_axis_release ? 0 : value < 0 ? -1 : 1;
+    };
+    horizontal_ = held_direction(SDL_GetGamepadAxis(device_, SDL_GAMEPAD_AXIS_LEFTX));
+    vertical_ = held_direction(SDL_GetGamepadAxis(device_, SDL_GAMEPAD_AXIS_LEFTY));
+}
+
+void Gamepad::resynchronize() {
+    if (!initialized_) return;
+    if (device_ && !SDL_GamepadConnected(device_)) disconnect();
+    if (device_) sample_held_controls();
+    else connect();
+}
+
 SDL_Keycode Gamepad::navigation(const SDL_Event& event, Screen screen) {
     if (!initialized_) return SDLK_UNKNOWN;
-    if (event.type == SDL_EVENT_GAMEPAD_ADDED && !device_) connect();
-    if (event.type == SDL_EVENT_GAMEPAD_REMOVED && event.gdevice.which == id_) {
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        ride_focused_ = false;
         clear_vibration();
-        SDL_CloseGamepad(device_);
-        device_ = nullptr;
-        id_ = 0;
-        horizontal_ = vertical_ = 0;
+    } else if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        ride_focused_ = true;
+    } else if (event.type == SDL_EVENT_GAMEPAD_ADDED && !device_) {
+        connect();
+    } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED && device_ && event.gdevice.which == id_) {
+        disconnect();
         connect();
     }
     if (!device_) return SDLK_UNKNOWN;
@@ -86,7 +117,7 @@ SDL_Keycode Gamepad::navigation(const SDL_Event& event, Screen screen) {
         auto& held = vertical ? vertical_ : horizontal_;
         const int value = event.gaxis.value;
         const int step = value < -16384 ? -1 : value > 16384 ? 1 : 0;
-        if (std::abs(value) < 8192) held = 0;
+        if (std::abs(value) < menu_axis_release) held = 0;
         if (!step || step == held) return SDLK_UNKNOWN;
         held = step;
         if (screen != Screen::menu && screen != Screen::viewer) return SDLK_UNKNOWN;
@@ -131,8 +162,9 @@ SDL_Keycode Gamepad::navigation(const SDL_Event& event, Screen screen) {
     }
 }
 
-std::optional<RideActions> Gamepad::actions() const {
+std::optional<RideActions> Gamepad::actions(bool window_focused) const {
     if (!device_ || !SDL_GamepadConnected(device_)) return std::nullopt;
+    if (!window_focused || !ride_focused_) return RideActions{.stick = StickAxes{0, 0}};
     StickAxes axes{SDL_GetGamepadAxis(device_, SDL_GAMEPAD_AXIS_LEFTX),
                    SDL_GetGamepadAxis(device_, SDL_GAMEPAD_AXIS_LEFTY)};
     const auto pressed = [this](SDL_GamepadButton button) {

@@ -3,22 +3,31 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
+#include <QEvent>
 #include <QKeyEvent>
 #include <QPointer>
 #include <QTimer>
 #include <QVariant>
 #include <QWindow>
+#include <utility>
 
 namespace boarder {
 namespace {
+constexpr auto capture_property = "capturingKeyboard";
+
 QWidget* navigation_window(SDL_Keycode key) {
     if (QApplication::applicationState() != Qt::ApplicationActive) return nullptr;
-    auto* window = QApplication::activeWindow();
+    auto* popup = QApplication::activePopupWidget();
+    auto* window = popup ? popup : QApplication::activeWindow();
     if (!window || window->isMinimized()) return nullptr;
-    if (auto* popup = QApplication::activePopupWidget()) window = popup;
-    else if (auto* modal = QApplication::activeModalWidget(); modal && modal != window) return nullptr;
+    if (auto* modal = QApplication::activeModalWidget(); modal && modal != window) {
+        if (!popup) return nullptr;
+        auto* owner = popup->parentWidget();
+        while (owner && owner != modal) owner = owner->parentWidget();
+        if (!owner) return nullptr;
+    }
     if (!window->isVisible() || !window->isEnabled()) return nullptr;
-    if (key != SDLK_ESCAPE && window->property("capturingKeyboard").toBool()) return nullptr;
+    if (key != SDLK_ESCAPE && window->property(capture_property).toBool()) return nullptr;
     return window;
 }
 
@@ -43,26 +52,35 @@ Qt::Key navigation_key(SDL_Keycode key, QWidget* target) {
     }
 }
 
-void send_key(QWidget* window, SDL_Keycode key) {
-    QPointer<QWidget> target = window->focusWidget();
-    if (!target || target->window() != window) target = window;
-    if (!target->isVisible() || !target->isEnabled()) return;
-    const auto code = navigation_key(key, target);
-    if (code == Qt::Key_unknown) return;
-    const auto modifiers = code == Qt::Key_Backtab ? Qt::ShiftModifier : Qt::NoModifier;
-    const auto text = code == Qt::Key_Space ? QStringLiteral(" ") : QString();
-    QKeyEvent press(QEvent::KeyPress, code, modifiers, text);
-    QApplication::sendEvent(target, &press);
-    // Press may have destroyed the widget, entered a modal loop or started a race.
-    if (!target || target->window() != navigation_window(key)) return;
-    QKeyEvent release(QEvent::KeyRelease, code, modifiers, text);
-    QApplication::sendEvent(target, &release);
+bool is_menu_action(SDL_Keycode key) {
+    return key == SDLK_RETURN || key == SDLK_ESCAPE || key == SDLK_SPACE || key == SDLK_BACKSPACE;
 }
 
 class GamepadNavigation final : public QObject {
     Gamepad gamepad_;
     QTimer timer_;
     unsigned focus_epoch_ = 0;
+    bool moving_focus_ = false;
+
+    void send_key(QWidget* window, SDL_Keycode key) {
+        QPointer<QWidget> target = window->focusWidget();
+        if (!target || target->window() != window) target = window;
+        if (!target->isVisible() || !target->isEnabled()) return;
+        const auto code = navigation_key(key, target);
+        if (code == Qt::Key_unknown) return;
+        const auto modifiers = code == Qt::Key_Backtab ? Qt::ShiftModifier : Qt::NoModifier;
+        const auto text = code == Qt::Key_Space ? QStringLiteral(" ") : QString();
+        const auto epoch = focus_epoch_;
+        const bool was_moving = std::exchange(moving_focus_, !is_menu_action(key));
+        QKeyEvent press(QEvent::KeyPress, code, modifiers, text);
+        QApplication::sendEvent(target, &press);
+        // A press can leave and return to the same window in a nested loop.
+        if (epoch == focus_epoch_ && target && target->window() == navigation_window(key)) {
+            QKeyEvent release(QEvent::KeyRelease, code, modifiers, text);
+            QApplication::sendEvent(target, &release);
+        }
+        moving_focus_ = was_moving;
+    }
 
     void poll(bool deliver) {
         SDL_Event event;
@@ -87,19 +105,52 @@ class GamepadNavigation final : public QObject {
             QTimer::singleShot(0, this, [this, origin = QPointer<QWidget>(window), epoch = focus_epoch_, key] {
                 if (epoch == focus_epoch_ && origin && origin == navigation_window(key)) send_key(origin, key);
             });
+            // A command can change the page, open a confirmation or begin
+            // text entry without changing Qt focus. Do not play the rest
+            // of this sample into that new interaction.
+            if (is_menu_action(key)) deliver = false;
         }
+    }
+
+    void reset_focus() {
+        ++focus_epoch_;
+        poll(false);
+        // An in-process ride also pumps SDL. It may have drained the release
+        // or disconnect event while the Qt menu was disabled.
+        gamepad_.resynchronize();
+    }
+
+    bool eventFilter(QObject* object, QEvent* event) override {
+        switch (event->type()) {
+        case QEvent::EnabledChange:
+            if (object == QApplication::activeWindow()) reset_focus();
+            break;
+        case QEvent::DynamicPropertyChange:
+            if (static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == capture_property &&
+                object == navigation_window(SDLK_ESCAPE))
+                reset_focus();
+            break;
+        case QEvent::Show:
+        case QEvent::Hide:
+            if (auto* window = qobject_cast<QWidget*>(object); window && window->isWindow() &&
+                (window->isModal() || window->windowType() == Qt::Popup))
+                reset_focus();
+            break;
+        default: break;
+        }
+        return false;
     }
 
 public:
     GamepadNavigation() : QObject(qApp) {
         // Consume held edges and hotplug even while a child has the display.
         // Never replay pending presses when the selector becomes active again.
-        const auto reset_focus = [this] {
-            ++focus_epoch_;
-            poll(false);
-        };
-        connect(qApp, &QGuiApplication::focusWindowChanged, this, reset_focus);
-        connect(qApp, &QGuiApplication::applicationStateChanged, this, reset_focus);
+        qApp->installEventFilter(this);
+        connect(qApp, &QGuiApplication::focusWindowChanged, this, &GamepadNavigation::reset_focus);
+        connect(qApp, &QGuiApplication::applicationStateChanged, this, &GamepadNavigation::reset_focus);
+        connect(qApp, &QApplication::focusChanged, this, [this] {
+            if (!moving_focus_) reset_focus();
+        });
         connect(&timer_, &QTimer::timeout, this, [this] { poll(true); });
         timer_.start(16);
     }

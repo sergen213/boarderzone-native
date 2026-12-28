@@ -83,6 +83,35 @@ void progress(const Directory& dir) {
     reject([&] { read_career(dir.write(filename, "005 {}{}")); }, "Accepted a missing human");
 }
 
+void windows_stream(const Directory& dir) {
+    constexpr auto filename = "Savegame_4.sav";
+    constexpr std::string_view formatted =
+        "005 {\r\n\"Rider\",\"Model\",\"Deck\",+17,3,-12,1,29,2,4,+4294967295,2,1\r\n}\r\n"
+        "{\r\n\"Rival\",\"Model\",\"Deck\",9,1,8,2,7,3,+1.25E-01\r\n}\r\n";
+    const auto career = read_career(dir.write(filename, formatted));
+    if (career.human.standings[0] != ClubStanding{17, 3} || career.completed[1] != 4294967295u ||
+        career.opponents.at(0).rating != 0.125f)
+        throw std::logic_error("Changed explicitly signed Windows numeric fields");
+
+    const auto encoded = encode_career(career);
+    const auto text_eof = dir.write(filename, encoded + "\x1a" "bytes outside the Windows text stream");
+    if (read_career(text_eof) != career)
+        throw std::logic_error("A DOS EOF marker hid a complete numbered save");
+    reject([&] { read_legacy_native_career(text_eof); }, "Treated a native snapshot as a DOS text stream");
+
+    auto malformed = std::string(formatted);
+    malformed.insert(malformed.find("+1.25E") + 1, 1, '-');
+    reject([&] { read_career(dir.write(filename, malformed)); }, "Accepted two signs on a CPU rating");
+    malformed = encoded;
+    malformed.insert(malformed.rfind('}'), 1, '\x1a');
+    reject([&] { read_career(dir.write(filename, malformed)); }, "Read a closing brace past DOS EOF");
+
+    auto old = encoded;
+    old[2] = '4';
+    reject([&] { read_career(dir.write(filename, old)); }, "Accepted a pre-005 numbered save");
+    reject([&] { read_career(dir.root / "Savegame_5.sav"); }, "Recovered a missing slot as a valid save");
+}
+
 void profiles(const Directory& dir) {
     constexpr auto filename = "Saved_Players.txt";
     const auto index = encode_player_index({{2147483647, "../É, ÿ"}, {0, R"(A"\B)"}});
@@ -143,6 +172,7 @@ int main() {
     try {
         Directory dir;
         progress(dir);
+        windows_stream(dir);
         profiles(dir);
         invalid_states();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

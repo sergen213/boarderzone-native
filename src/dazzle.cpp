@@ -62,12 +62,26 @@ float response(const LampHaloLayer& layer, double angular_sum) {
 } // namespace
 
 DazzleTextures dazzle_textures(const std::vector<Setting>& light) {
-    // G 1003a780 binds independent formats even when the centre name
-    // is omitted. G 1003e50a reuses the glow handle in that case.
-    DazzleTextures result{text(light, "dazzle_texture_name", "testdata/flake.tga"),
-                          text(light, "dazzle_texture_format", "565"),
-                          text(light, "dazzle_centre_texture_name", ""), {}};
-    if (!result.centre.empty()) result.centre_format = text(light, "dazzle_centre_texture_format", "565");
+    const auto format = [&](std::string_view key) {
+        auto value = text(light, key, "565");
+        // HMG treats an explicitly empty format as 8888, not not_defined.
+        if (value.empty()) value = "8888";
+        return value;
+    };
+    // G 1003a780 binds two independent requests. G 1003e50a bypasses all
+    // centre texture options and reuses the glow when no centre is named.
+    DazzleTextures result;
+    result.glow = {text(light, "dazzle_texture_name", "testdata/flake.tga"), format("dazzle_texture_format"),
+                   {authored_texture_extent(light, "dazzle_texture_width"),
+                    authored_texture_extent(light, "dazzle_texture_height")},
+                   number(light, "dazzle_texture_use_mipmap", 1) != 0};
+    result.centre.name = text(light, "dazzle_centre_texture_name", "");
+    if (!result.centre.name.empty()) {
+        result.centre.format = format("dazzle_centre_texture_format");
+        result.centre.extent = {authored_texture_extent(light, "dazzle_centre_texture_width"),
+                                authored_texture_extent(light, "dazzle_centre_texture_height")};
+        result.centre.mipmaps = number(light, "dazzle_centre_texture_use_mipmap", 1) != 0;
+    }
     return result;
 }
 
@@ -84,9 +98,9 @@ std::span<const std::size_t> DazzleSelection::select(const SceneryBounds& cube, 
     previous_ = cube;
     candidates_.clear();
     active_.clear();
-    // G 10004f56/1000526b withdraw the previous query before enabling the
-    // new one. Mesh callbacks (1000d5d0) enable the same parent only once,
-    // even when several of its consecutive mesh parts occur in the cube.
+    // G 10004f5f/10005274 withdraw every old hit before enabling any
+    // new hit. No old slot can survive this rebuild. Mesh callbacks
+    // (1000d5d0) enable a parent only once across its consecutive parts.
     constexpr SceneryBounds root{{-4096, -4096, -4096}, {4096, 6000, 4096}};
     for (const auto& carrier : carriers) {
         const auto order = first_visit(root, 9, carrier.bounds, cube);
@@ -103,8 +117,7 @@ std::span<const std::size_t> DazzleSelection::select(const SceneryBounds& cube, 
     for (const auto& candidate : candidates_) {
         for (auto id = candidate.first; id < candidate.first + candidate.count; ++id) {
             if (active_.size() == limit_) return active_;
-            const auto& glow = lamps[id].halo.glow;
-            if (glow.scale.x && glow.scale.y) active_.push_back(id);
+            if (has_dazzle_source(lamps[id])) active_.push_back(id);
         }
     }
     return active_;
@@ -131,23 +144,41 @@ DazzleSizes dazzle_sizes(const LampHalo& halo, glm::vec4 eye) {
     return {response(halo.glow, double(halo.glow.area) + facing), response(halo.centre, centre_sum)};
 }
 
-std::optional<glm::vec3> dazzle_sample(glm::vec4 clip, float bias, const render::Rect& viewport,
-                                       const glm::mat4& inverse_projection) {
-    // G 1003be6f–1003bf2d tests the unshifted bulb strictly inside all
-    // six planes, then subtracts bias from clip Z, *before* dividing by W.
-    if (std::abs(clip.x) >= clip.w || std::abs(clip.y) >= clip.w || std::abs(clip.z) >= clip.w) return {};
-    const float x = clip.x / clip.w, y = clip.y / clip.w;
-    // The marker itself is drawn with all six clip planes (G 1003c01e).
+void DazzleProbes::begin(const render::SceneParams& camera, render::Rect viewport, const LightOcclusion& occlusion) {
+    camera_ = &camera;
+    viewport_ = viewport;
+    occlusion_ = &occlusion;
+    rows_.clear();
+    packed_ = 0;
+    inverse_projection_.reset();
+}
+
+void DazzleProbes::append(glm::vec4 clip, float bias) {
+    // G 1003bfb9 advances packed vertices only on admission, while
+    // 1003c272 advances the read cursor for every source mask byte.
+    const bool admitted = std::abs(clip.x) < clip.w && std::abs(clip.y) < clip.w && std::abs(clip.z) < clip.w;
+    rows_.push_back({admitted});
+    if (!admitted) return;
+    auto& row = rows_[packed_++];
+    if (!row.admitted) return; // No read for a zero source mask, even if a later marker packed here.
+
+    // G 1003be6f–1003bf2d shifts Z only after admission. A marker
+    // clipped by that bias or missed by readback still occupies its packed slot.
     const float z = float((double(clip.z) - bias) / clip.w);
-    if (std::abs(z) > 1) return {};
+    if (std::abs(z) > 1) return;
+    const float x = clip.x / clip.w, y = clip.y / clip.w;
     // G 1003c1ca–1003c254 reads one pixel inside the 2x2 marker extending
-    // down and right. The viewport midpoint uses integer division even on
-    // odd-sized targets. Trace through the centre of that actual pixel.
-    const auto px = int(double(x) * .5 * viewport.w + (viewport.w / 2) + viewport.x + 1) - viewport.x;
-    const auto py = int(double(y) * -.5 * viewport.h + (viewport.h / 2) + viewport.y + 1) - viewport.y;
-    if (px < 0 || px >= viewport.w || py < 0 || py >= viewport.h) return {};
-    const auto p = inverse_projection * glm::vec4((2.f * px + 1) / viewport.w - 1,
-                                                  1 - (2.f * py + 1) / viewport.h, z, 1);
-    return glm::vec3(p) / p.w;
+    // down and right, using the integer viewport midpoint even at odd sizes.
+    const auto& v = viewport_;
+    const auto px = int(double(x) * .5 * v.w + (v.w / 2) + v.x + 1) - v.x;
+    const auto py = int(double(y) * -.5 * v.h + (v.h / 2) + v.y + 1) - v.y;
+    if (px < 0 || px >= v.w || py < 0 || py >= v.h) return;
+    if (!inverse_projection_) {
+        inverse_projection_ = glm::inverse(camera_->projection);
+        eye_to_world_ = glm::transpose(glm::mat3(camera_->view));
+    }
+    const auto p = *inverse_projection_ * glm::vec4((2.f * px + 1) / v.w - 1, 1 - (2.f * py + 1) / v.h, z, 1);
+    // Unwritten slots stay false; the original can read old marker or lamp vertices there.
+    row.visible = occlusion_->visible(camera_->cameraPosition + eye_to_world_ * (glm::vec3(p) / p.w));
 }
 } // namespace boarder

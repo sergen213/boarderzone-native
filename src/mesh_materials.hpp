@@ -16,4 +16,6 @@ struct MeshMaterials {
 };
 
 std::string environment_texture(const Settings& material);
+std::string mesh_texture_format(const Settings& material, bool reflection = false);
+bool mesh_mipmaps(const Settings& material);
 } // namespace boarder

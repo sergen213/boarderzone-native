@@ -283,6 +283,10 @@ public:
             const auto fields = read_settings(game_.require(level));
             if (const auto* variables = find_setting(fields, "Variable"))
                 number(variables->children, "halfpipe", 0);
+            for (const auto& entry : fields) {
+                const auto ground = text(entry.children, "ground_resource_file", "");
+                if (!ground.empty()) game_.require(ground);
+            }
         });
         report_.check("Object_Data.txt gates", [&] { gates(); });
         if (mode_ == CourseMode::Preview) report_.info("Preview only. No playable starting grid required.");
@@ -300,7 +304,7 @@ void show_track_validation(QWidget* parent, const CourseProject& project, std::s
     Report report;
     const auto& course = project.course();
     report.check(QString::fromStdString(course), [&] {
-        const Installation game(project.root(), project.has_overlay() ? std::vector{project.project()} : std::vector<fs::path>{});
+        const auto game = project.current_installation();
         std::optional<RideSurface> surface;
         if (course_mode(course) != CourseMode::Preview)
             report.check("Ride surface and materials", [&] { surface.emplace(game, course); });

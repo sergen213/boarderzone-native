@@ -73,7 +73,7 @@ void motion() {
     StreamOpacity opacity{.015f, .1f};
     StreamPoint points[3];
     for (auto& point : points) point = {{10, 1, -5}, {1, 2, 3}};
-    config.move(opacity, points);
+    config.move(opacity, points, .01f);
     require(opacity.bottom == 0 && near(opacity.top, .09f), "Independent gradient decay or zero floor");
     for (unsigned i = 0; i <= 2; ++i) {
         const auto& p = points[i];
@@ -82,6 +82,24 @@ void motion() {
         require(near(p.velocity.x, 9.8f) && near(p.velocity.y, .97f - .06f * float(i)) && near(p.velocity.z, -4.9f),
                 "Wrong signed gravity, per-row increment or drag");
     }
+}
+
+void motion_rounding() {
+    const auto config = StreamConfig::load(parse_settings("stream", R"(
+        rows=6; resistance_constant=6;
+        gravity_constant=.5; gravity_start_coef=.1; gravity_hack=1.16;
+    )"));
+    StreamOpacity opacity{1, 1};
+    StreamPoint points[7];
+    for (auto& point : points) point = {{0, 0, 0}, {0, 0, 0}};
+    points[0] = {vec3(1.0625f), vec3(-0x1.5c28f6p-5f)};
+
+    config.move(opacity, points, .01f);
+
+    require(points[0].position == vec3(0, 0, -0x1.8p-30f), "Only the live Z travel should leave a residual");
+    require(points[0].velocity.x == 0x1.ff5c28p-1f && points[0].velocity.z == 0x1.ff5c2ap-1f,
+            "Z drag rounded the change instead of the resulting velocity");
+    require(points[5].velocity.y == 0x1.e353f8p-6f, "Gravity rounded the accumulator between rows");
 }
 
 void limits() {
@@ -117,7 +135,7 @@ void limits() {
     StreamOpacity opacity{1, 1};
     points[1].position.x = points[1].velocity.x = std::numeric_limits<float>::max();
     try {
-        config.move(opacity, points);
+        config.move(opacity, points, .01f);
     } catch (const std::runtime_error&) {
         return;
     }
@@ -129,6 +147,7 @@ int main() try {
     fan();
     ramp();
     motion();
+    motion_rounding();
     limits();
     return 0;
 } catch (const std::exception& error) {

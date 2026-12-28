@@ -676,7 +676,7 @@ json verify_ride(const Installation& game, std::string_view course, std::string_
     while (input.next(row)) {
         if (row.contains("keys")) {
             const auto actions = keyboard.poll(row, input.line);
-            if (live.frame().phase == RacePhase::finished) {
+            if (live.frame().crossed_finish()) {
                 runout = keyboard.state.finish_turn();
                 live.ride_out(actions);
             } else live.step(actions);

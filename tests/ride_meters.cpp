@@ -1,7 +1,11 @@
 #include "ride_meters.hpp"
 #include "replay_readout.hpp"
+#include "workspace.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -98,6 +102,133 @@ void placement() {
     const auto edge = ride_meter_position({0, -.03f, 0}, 1, {-1, -1, 0});
     check(edge.y == 15.360008239746094f, "round the translated clip coordinate before viewport conversion");
 }
+
+std::string panel_mesh() {
+    const std::uint32_t face[]{0, 1, 2}, material[]{0};
+    const float points[]{0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float uv[]{0, 0, .5f, 0, .5f, 1};
+    const float transform[]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const auto bytes = []<typename T, std::size_t Size>(const T (&data)[Size]) {
+        return std::string_view(reinterpret_cast<const char*>(data), sizeof(data));
+    };
+    const struct Chunk {
+        unsigned kind, sibling, child;
+        std::string_view payload;
+    } chunks[] {
+        {0, 7, 1, {}}, {1, 2, 0, bytes(face)}, {2, 3, 0, bytes(points)}, {4, 4, 0, bytes("panel")},
+        {5, 5, 0, bytes(uv)}, {6, 6, 0, bytes(transform)}, {10, 0, 0, bytes(material)},
+        {11, 0, 8, {}}, {12, 9, 0, bytes(material)}, {13, 0, 10, {}},
+        {14, 11, 0, bytes(material)}, {15, 0, 0, bytes("panel.tga")},
+    };
+    constexpr auto node = [](unsigned index) { return 428 + index * 28; };
+    const unsigned table = node(std::size(chunks));
+    const unsigned count = std::ranges::count_if(chunks, [](const auto& c) { return !c.payload.empty(); });
+    std::string data(table + count * 8, '\0');
+    data.replace(0, 24, "SurRender database file\x1a", 24);
+    data.replace(64, 12, "\xde\xad\xba\xbe\xc0\x01\xbe\xef\0\1\0\0", 12);
+    const auto store = [&](unsigned offset, std::uint32_t value) { std::memcpy(data.data() + offset, &value, 4); };
+    store(92, node(0)); store(96, std::size(chunks)); store(100, table); store(104, count);
+    unsigned payload = 0;
+    for (unsigned i = 0; i < std::size(chunks); ++i) {
+        const auto& chunk = chunks[i];
+        store(node(i), chunk.kind);
+        store(node(i) + 4, chunk.payload.empty() ? 0xffffffffu : payload);
+        if (chunk.sibling) store(node(i) + 12, node(chunk.sibling));
+        if (chunk.child) store(node(i) + 16, node(chunk.child));
+        if (chunk.payload.empty()) continue;
+        store(table + payload * 8, data.size());
+        store(table + payload * 8 + 4, chunk.payload.size());
+        data.append(chunk.payload);
+        ++payload;
+    }
+    return data;
+}
+
+class MeterPictures final : public render::IRenderer {
+    using Pixel = std::array<std::uint8_t, 4>;
+    std::vector<Pixel> uploads_;
+    std::vector<std::string> mesh_names_;
+    [[noreturn]] static void unexpected() { throw std::logic_error("Unexpected meter renderer operation"); }
+
+public:
+    struct Picture { std::string_view mesh; Pixel pixel; render::MipFilter mip; };
+    std::vector<Picture> pictures;
+
+    render::TextureHandle createTexture(const render::TextureDesc& desc) override {
+        check(desc.pixels.size() == 4, "Expected a one-pixel meter fixture");
+        const auto p = desc.pixels;
+        uploads_.push_back({p[0], p[1], p[2], p[3]});
+        return static_cast<render::TextureHandle>(uploads_.size());
+    }
+    render::MeshHandle createMesh(const render::MeshDesc& desc) override {
+        mesh_names_.push_back(desc.debugName);
+        return static_cast<render::MeshHandle>(mesh_names_.size());
+    }
+    void setScene(const render::SceneParams&) override {}
+    void draw(const render::DrawItem& item) override {
+        pictures.push_back({mesh_names_.at(item.mesh - 1), uploads_.at(item.material.baseTexture - 1),
+                            item.material.mipFilter});
+    }
+
+    render::Backend backend() const override { unexpected(); }
+    const render::Capabilities& capabilities() const override { unexpected(); }
+    void updateTexture(render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
+    void destroyTexture(render::TextureHandle) override { unexpected(); }
+    void updateMesh(render::MeshHandle, std::span<const render::Vertex>, std::span<const std::uint32_t>) override { unexpected(); }
+    void destroyMesh(render::MeshHandle) override { unexpected(); }
+    bool beginFrame(const glm::vec4&) override { unexpected(); }
+    void setViewport(const render::Rect&) override { unexpected(); }
+    void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
+    void sprite(const render::Sprite&) override { unexpected(); }
+    void endFrame() override { unexpected(); }
+    bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
+    void resize(int, int) override { unexpected(); }
+    void setVsync(bool) override { unexpected(); }
+    render::FrameStats stats() const override { unexpected(); }
+    render::RendererProfile profile() const override { unexpected(); }
+    bool deviceLost() const override { unexpected(); }
+};
+
+void authored_panels() {
+    const Workspace fixture(std::filesystem::temp_directory_path() / "meter-material");
+    const auto save = [&](const std::string& path, std::string_view contents) {
+        const auto file = fixture.root / path;
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream output(file, std::ios::binary);
+        output.write(contents.data(), contents.size());
+        check(bool(output), "Cannot save meter fixture");
+    };
+    save("data/general/system_classes.txt", "On_Screen_Display { loc={-.7,-.7,0}; scale=.3; };");
+    const std::string dir = "data/hud/meters/";
+    save(dir + "panel.hx", panel_mesh());
+    constexpr char pixel[] = "\0\0\2\0\0\0\0\0\0\0\0\0\1\0\1\0\x20\x28\x93\x47\x5c\x76";
+    save(dir + "panel.tga", {pixel, sizeof(pixel) - 1});
+    for (std::string name : {"frames", "jump", "spin_left", "spin_right", "flip_up", "flip_down"}) {
+        save(dir + "tricnf_" + name + ".txt", R"(hx_file="data/hud/meters/panel.hx"; hx_mesh_name_lod0="panel"; scale={1,1,1};)");
+        save(dir + "matlist_" + name + ".txt",
+             R"(material { material_name="panel.tga"; texture="data/hud/meters/panel.tga"; material_type="transparent"; )"
+             + std::string(name == "jump" ? R"(tex_format="8888"; material_mipmap=0; };)" : R"(tex_format="4444"; };)"));
+    }
+    const Installation game(fixture.root);
+    const HeightField grid{256, 128, 1, {}};
+    MeterPictures renderer;
+    TextureLibrary textures(game, renderer, {.depth = TextureDepth::true_color});
+    const CourseSource source{game, grid, {}, {}, "day", {}, textures, renderer, ModelAxes(Settings{})};
+    const RideMeters meters(source);
+    meters.draw(renderer, 680, 510, 510.f / 768, 0, 1, .25f, -.75f);
+    const auto& drawn = renderer.pictures;
+    check(drawn.size() == 4 && drawn[0].mesh == "spin_left" && drawn[1].mesh == "flip_up" &&
+          drawn[2].mesh == "jump" && drawn[3].mesh == "frames",
+          "The translucent frame must composite above the visible strips, spin before flip before jump");
+    check(drawn[2].pixel == std::array<std::uint8_t, 4>{0x5c, 0x47, 0x93, 0x76} &&
+          drawn[3].pixel == std::array<std::uint8_t, 4>{0x55, 0x44, 0x99, 0x77} &&
+          drawn[2].mip == render::MipFilter::None && drawn[3].mip == render::MipFilter::Point,
+          "The same atlas must preserve authored precision and mip policy for each panel");
+    renderer.pictures.clear();
+    meters.draw(renderer, 680, 510, 510.f / 768, 0, 0, 0, 0);
+    check(drawn.size() == 1 && drawn.front().mesh == "frames",
+          "Zero loads must hide previously visible strips");
+}
 } // namespace
 
 int main() try {
@@ -105,6 +236,7 @@ int main() try {
     load_strips();
     folded_ribbons();
     placement();
+    authored_panels();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

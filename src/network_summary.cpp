@@ -29,8 +29,9 @@ std::string finish_time(const json& rider) {
         if (disconnected) return "Disconnected";
         return rider.at("status") == "active" ? "-" : "DNF";
     }
-    // Losing contact after crossing the line does not cancel a finish.
-    auto time = standings_clock(rider.at("seconds").get<float>());
+    // Network results carry the raw rider clock. Truncate it here, not
+    // after the separate hundredth-second score conversion.
+    auto time = standings_clock(rider.at("elapsed").get<float>());
     if (disconnected) time += " (DC)";
     return time;
 }

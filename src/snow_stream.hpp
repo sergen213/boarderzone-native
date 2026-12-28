@@ -59,7 +59,10 @@ class SnowStream {
 public:
     explicit SnowStream(StreamConfig config);
     void reset();
-    void step(bool airborne, const DustSource* due);
+    void begin_dispatch(bool airborne);
+    void break_strip() { pending_break_ = true; }
+    void launch(const DustSource& source);
+    void present(float dt);
     const StreamConfig& config() const { return config_; }
 
     // G 10119430: draw newest first, with no edges between separate strips.
@@ -103,7 +106,6 @@ private:
     void recycle_oldest(Strip& strip);
     void remove_strip(unsigned index);
     void start_strip();
-    void launch(const DustSource& source);
     void prune();
 };
 } // namespace boarder

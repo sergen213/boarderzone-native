@@ -56,11 +56,11 @@ float TextureSequence::start(std::uint32_t& seed) const {
     return files.empty() ? 0.f : float(career_random(seed) % files.size());
 }
 
-float TextureSequence::advance(float phase, double ticks) const {
+float TextureSequence::advance(float phase, double cycles) const {
     if (files.empty()) return 0;
-    // G 1004cab6: elapsed ticks are a float. Store the sum before testing bounds.
+    // G 1004cab6: the latched cycle count is a float. Store the sum before testing bounds.
     const float count = float(files.size());
-    float next = float(phase + double(float(ticks)) * delta_);
+    float next = float(phase + double(float(cycles)) * delta_);
     // G 1004caf4/1004cb1c: correct once and check only the bound just crossed.
     // A small negative overshoot can round up to count in the float store.
     if (next < 0) {

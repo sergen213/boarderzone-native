@@ -5,10 +5,12 @@
 #include "race_field.hpp"
 #include "live_ride.hpp"
 #include "path_report.hpp"
+#include "review_actor.hpp"
 #include "ride_audio.hpp"
 #include "ride_sound_event.hpp"
 #include "sound.hpp"
-
+#include "sound_bounds.hpp"
+#include "sound_residents.hpp"
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -37,7 +39,7 @@ struct Fixture {
         fs::remove_all(root, error);
     }
 
-    void wind(bool patterned_whistle = false) const {
+    void wind(bool patterned_whistle = false, unsigned whistle_frames = 121) const {
         fs::create_directories(root / "Data/GENERAL");
         fs::create_directories(root / "Data/snd");
         std::ofstream settings(root / "Data/GENERAL/Object_Classes.txt");
@@ -63,7 +65,7 @@ struct Fixture {
                 for (unsigned i = 0; i < bytes; ++i) out.put(static_cast<char>(value >> (8 * i)));
             };
             // Match the original whistle's odd, unpadded final data chunk.
-            const unsigned frames = channels == 1 ? 121 : 120;
+            const unsigned frames = channels == 1 ? whistle_frames : 120;
             out << "RIFF";
             little(36 + frames * channels, 4);
             out << "WAVEfmt ";
@@ -77,7 +79,7 @@ struct Fixture {
             out << "data";
             little(frames * channels, 4);
             for (unsigned i = 0; i < frames; ++i) {
-                const int whistle = patterned_whistle && i < frames / 2 ? 192 : 64;
+                const int whistle = patterned_whistle && i < 60 ? 192 : 64;
                 out.put(static_cast<char>(channels == 2 ? 192 : whistle));
                 if (channels == 2) out.put(static_cast<char>(128));
             }
@@ -219,6 +221,11 @@ void playback() {
     monitor.expect(15, 0, 0, "Reset retained queued effects or a volume update restarted a loop");
 }
 
+void publish_listener(DownhillSound& sound, const RideListener& view, bool dispatch = true) {
+    sound.update_listener(view, dispatch);
+    if (dispatch) sound.finish_spatial_dispatch();
+}
+
 void spatial_playback() {
     Fixture files;
     files.au("ride.au", 441, 0x90);
@@ -231,7 +238,7 @@ void spatial_playback() {
     event.riding = {"ride.au", 0.5f, 1, true};
     event.impact = {"impact.au", 0.25f, 1, true};
     event.edge = RideAudioEdge::landing;
-    sound.update_listener({{2, 1, 3}, {0, 0, 2}, {8, 1, 3}}, true);
+    publish_listener(sound, {{2, 1, 3}, {0, 0, 2}, {8, 1, 3}});
     sound.update(event);
     auto expect = [&](float left, float right, const char* message) {
         monitor.capture(sound, 30);
@@ -240,22 +247,22 @@ void spatial_playback() {
     // Quantize each source separately: loop 15 steps, landing 7.
     constexpr float near = 22.f / 64;
     expect(0, near, "Right-hand rider or configured source floor");
-    sound.update_listener({{2, 1, 3}, {0, 1, -1}, {8, 1, 3}}, false);
+    publish_listener(sound, {{2, 1, 3}, {0, 1, -1}, {8, 1, 3}}, false);
     expect(0, near, "Between dispatches the playing sources must hold their previous stereo mix");
-    sound.update_listener({{2, 1, 3}, {0, 1, -1}, {8, 1, 3}}, true);
+    publish_listener(sound, {{2, 1, 3}, {0, 1, -1}, {8, 1, 3}});
     expect(near, 0, "Turning the camera did not move both loop and playing impact");
-    sound.update_listener({{}, {0, 0, 1}, {3, 0, std::sqrt(27.f)}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {3, 0, std::sqrt(27.f)}});
     expect(near * 0.875f, near, "Off-axis balance did not use the cubic right projection");
-    sound.update_listener({{}, {0, 0, 1}, {0, 0, 12}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {0, 0, 12}});
     constexpr float far = 9.f / 64;
     expect(far, far, "Increasing listener distance did not attenuate both voices");
-    sound.update_listener({{}, {0, 0, 1}, {}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {}});
     expect(2, 2, "Coincident listener must center and cap each source independently");
     // The HTL reciprocal multiplied by 0.11f leaves the cubic projection
     // just below unity. Ordinary normalization hard-pans this sample.
-    sound.update_listener({{}, {0, 0, 1}, {-0.11f, 0, 0}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {-0.11f, 0, 0}});
     expect(2, 2.f / 64, "Negative pan did not truncate toward center after the HTL projection");
-    sound.update_listener({{}, {0, 0, 1}, {0.11f, 0, 0}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {0.11f, 0, 0}});
     expect(2.f / 64, 2, "Positive pan rounded up at the final channel step");
     sound.reset();
     event.impact = {};
@@ -282,13 +289,13 @@ void moving_sources() {
     RideAudioUpdate event{};
     event.impact = {"shot.au", 1, 1, true};
     event.edge = RideAudioEdge::landing;
-    sound.update_listener(view, true);
+    publish_listener(sound, view);
     sound.update(event);
     monitor.capture(sound, 110);
     monitor.expect(100, 1, 1, "Receding board did not stretch an 80 ms impact to 120 ms");
     sound.reset();
     view.velocity.z = -half;
-    sound.update_listener(view, true);
+    publish_listener(sound, view);
     check(sound.rider_voice({"shot.au"}), "No moving rider line");
     monitor.capture(sound, 100);
     monitor.expect(28, 1, 1, "Approaching rider line ended early");
@@ -296,7 +303,7 @@ void moving_sources() {
 
     sound.reset();
     view.chase = true;
-    sound.update_listener(view, true);
+    publish_listener(sound, view);
     sound.update(event);
     monitor.capture(sound, 110);
     monitor.expect(65, 1, 1, "Chase observer did not share the board's velocity");
@@ -310,7 +317,7 @@ void moving_sources() {
     sound.reset();
     now += 2000;
     view.velocity = {};
-    sound.update_listener(view, false);
+    publish_listener(sound, view, false);
     LiveFrame frame;
     frame.tick = 1;
     std::array<CourseGate, 1> gates{};
@@ -319,7 +326,7 @@ void moving_sources() {
     monitor.capture(sound, 13);
     monitor.expect(8, 0, 22.f / 64, "First gate update ignored the placed sound origin");
     view.forward.z = -1;
-    sound.update_listener(view, true);
+    publish_listener(sound, view);
     monitor.capture(sound, 25);
     monitor.expect(14, 1, 0, "Gate tail did not retain panning after attenuation was disabled");
 }
@@ -358,7 +365,7 @@ void optional_playback() {
         check(errors.contains("missing.au") && std::count(errors.begin(), errors.end(), '\n') == 1,
               "Missing optional clip must diagnose only once");
     }
-    sound.update_listener({{}, {0, 0, 1}, {-6, 0, 0}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {-6, 0, 0}});
     monitor.capture(sound, 30);
     monitor.expect(15, 16.f / 64, 0, "Missing replacement did not stop speech independently of scenery");
     now = 4999;
@@ -366,7 +373,7 @@ void optional_playback() {
     now = 5000;
     check(sound.collision(rock) && sound.rider_voice({"short.au", 0.125f, 2}),
           "Suppressed hit extended cooldown or line failed to retrigger");
-    sound.update_listener({{}, {0, 0, 1}, {6, 0, 0}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {6, 0, 0}});
     monitor.capture(sound, 80);
     monitor.expect(15, 16.f / 64, 2.f / 64, "Placed sounds followed the moving rider or stacked");
     monitor.expect(65, 16.f / 64, 0, "Line rate ignored or line playback looped");
@@ -398,7 +405,7 @@ void placement_selection() {
     const RideSoundEvent hit{"impact.au", 1, 1, 7, {.125f, 0, 0}};
     constexpr float left_eye = -1.875f, right_eye = 2.125f; // Exactly two units from the source.
     auto listen = [&](float x, bool dispatch) {
-        sound.update_listener({{x, 0, 0}, {0, 0, 1}, {}}, dispatch);
+        publish_listener(sound, {{x, 0, 0}, {0, 0, 1}, {}}, dispatch);
     };
     auto expect = [&](float left, float right, const char* reason) {
         monitor.capture(sound, 30);
@@ -438,6 +445,89 @@ void placement_selection() {
     check(sound.collision(hit), "Hit after observer shutdown did not start");
     listen(-100, true);
     expect(1, 1, "Observer shutdown retained placement membership");
+}
+
+void gate_selection() {
+    Fixture files;
+    files.au("Data/snd/beep.au", 44100, 0x90);
+    const Installation game(files.root);
+    Monitor monitor;
+    static std::uint64_t now;
+    now = 0;
+    DownhillSound sound(game, [] { return now; });
+    monitor.attach(sound);
+    constexpr glm::vec3 origin{.125f, 0, 0};
+
+    auto listen = [&](float x, bool dispatch = true) {
+        publish_listener(sound, {{x, 0, 0}, {0, 0, 1}, {}}, dispatch);
+    };
+    auto expect = [&](float left, float right, const char* reason) {
+        monitor.capture(sound, 30);
+        monitor.expect(15, left, right, reason);
+    };
+
+    listen(-100); // The eye box touches X=0 without entering the gate's leaf.
+    listen(-1.875f, false);
+    now = 2000;
+    check(sound.gate(0, origin), "A crossing outside the selected list did not start a beep");
+    listen(-100);
+    listen(-100);
+    expect(0, 1, "A never-selected gate was dropped or spatially updated");
+
+    listen(20.125f);
+    expect(1, 0, "Gate entry did not update stereo at full unattenuated volume");
+    listen(-100, false);
+    expect(1, 0, "Non-dispatch camera movement stopped the beep");
+    listen(-100);
+    listen(-1.875f);
+    expect(0, 0, "Gate departure left a tail or re-entry restarted it");
+
+    now = 3999;
+    check(!sound.gate(0, origin), "Gate departure rearmed its trigger");
+    now = 4000;
+    check(sound.gate(0, origin), "Gate did not rearm at two seconds");
+    sound.stop_rider();
+    expect(0, 0, "Observer shutdown retained the selected gate tail");
+}
+
+void departing_placement_arbitration() {
+    Fixture files;
+    fs::create_directories(files.root / "Data");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 2;\n";
+    files.au("left.au", 44100, 0x90, 0xff);
+    files.au("right.au", 44100, 0xff, 0x90);
+    files.au("Data/snd/beep.au", 44100, 0x90, 0xff);
+    const Installation game(files.root);
+    Monitor monitor;
+    static std::uint64_t now;
+    now = 0;
+    DownhillSound sound(game, [] { return now; }, 0, 2);
+    monitor.attach(sound);
+    const glm::vec3 new_eye{-100, 0, 0};
+
+    auto cross_split = [&](bool gate) {
+        publish_listener(sound, {{-90, 0, 0}, {0, 0, 1}, {}});
+        now += 2000;
+        // New eye shares the first placement's leaf, but stops at X=0
+        // before entering the second placement's leaf.
+        check(sound.collision({"left.au", 1, 1, 1, {-102, 0, 0}}), "No surviving placement");
+        check(gate ? sound.gate(2, {.125f, 0, 0})
+                   : sound.collision({"left.au", 1, 1, 2, {.125f, 0, 0}}), "No departing placement");
+        sound.update_listener({new_eye, {0, 0, 1}, new_eye}, true);
+        check(sound.rider_voice({"right.au", 1}), "No incoming rider voice");
+        sound.finish_spatial_dispatch();
+        monitor.capture(sound, 30);
+        monitor.expect(15, 0, 1, "Early departure freed a slot before the new line could steal the oldest sound");
+
+        sound.position_rider(1, new_eye, {});
+        check(sound.rider_voice({"left.au", 1}, 1, 1), "No next rider voice");
+        monitor.capture(sound, 30);
+        monitor.expect(15, 1, 1, "Departure still occupied the slot after the selected voices were updated");
+    };
+
+    cross_split(false);
+    sound.reset();
+    cross_split(true);
 }
 
 void paused_replacement() {
@@ -516,7 +606,7 @@ void independent_riders() {
     DownhillSound sound(game, [] { return now; }, 0, 2);
     monitor.attach(sound);
     now = 2000;
-    sound.update_listener({{}, {0, 0, 1}, {-2, 0, 0}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {-2, 0, 0}});
     sound.position_rider(1, {2, 0, 0}, {});
     RideAudioUpdate ride{};
     ride.riding = {"ride.au", 0.25f, 1, true};
@@ -539,6 +629,225 @@ void independent_riders() {
     monitor.expect(15, 0, 0, "Restart retained a rival or shared sound");
 }
 
+void encounter_order_arbitrates_samples() {
+    Fixture files;
+    files.au("left.au", 441, 0x90, 0xff);
+    files.au("right.au", 441, 0xff, 0x90);
+    fs::create_directories(files.root / "Data");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num=1;";
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game, nullptr, 0, 3);
+    monitor.attach(sound);
+
+    SoundResidents residents(3);
+    residents.refresh(1, {8, 14, 8});
+    residents.refresh(2, {24, 14, 8});
+    const auto observe = [&](float x, float left, float right, const char* message) {
+        sound.reset();
+        for (const auto slot : residents.select({x, 14, 8})) {
+            RideAudioUpdate update{};
+            update.riding = {slot == 1 ? "left.au" : "right.au", 1, 1, true};
+            sound.update(update, slot);
+        }
+        monitor.capture(sound, 30);
+        monitor.expect(15, left, right, message);
+    };
+    // Both eyes see both actors. The first encloses their parent cell;
+    // the second clips that cell and visits immediate children in ascending order.
+    observe(16, 0, 1, "Covered subtree did not leave the high-X rider's loop playing");
+    observe(104, 1, 0, "Partial subtree did not leave the low-X rider's loop playing");
+}
+
+void installed_initial_rider_order(const Installation& game) {
+    constexpr auto course = "data/levels/village/tracks/easy/resource_config.txt";
+    constexpr auto directory = "data/levels/village/tracks/easy/";
+    constexpr auto player = "data/characters/akiko/plrcnf.txt";
+    constexpr auto board = "data/boards/board_1/boardcnf.txt";
+    auto race = arcade_race(game, course, player, board, 17);
+    check(race.opponents.size() >= 2, "Observer fixture needs two equal-priority rivals");
+    race.opponents.erase(race.opponents.begin() + 2, race.opponents.end());
+    LiveRide local(game, course, player, board, "night");
+    RaceField field(game, race, local);
+    const auto sliding = [&](unsigned lane) {
+        const auto& ride = field.rider(lane);
+        const auto v = ride.published_velocity();
+        return !ride.frame().airborne && (v.x * v.x + v.y * v.y + v.z * v.z) > .01f;
+    };
+    for (unsigned tick = 0; tick < 500 && !(sliding(1) && sliding(2)); ++tick)
+        field.step({}, false);
+    check(sliding(1) && sliding(2), "Observer fixture rivals did not reach a grounded slide");
+
+    Fixture files;
+    files.au("ride.au", 441, 0x90);
+    fs::create_directories(files.root / "Data/Characters");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num=1;";
+    std::ofstream(files.root / "Data/Characters/PlrSndCnf.txt") << "a=100; c=1; player_attenuation_floor=1;";
+    std::ofstream(files.root / "Course.txt") << R"(materials_file="Layers.txt";)";
+    {
+        std::ofstream layers(files.root / "Layers.txt");
+        for (unsigned i = 0; i < 16; ++i)
+            layers << R"(Material_Entry { Config_Entry { material_file="Snow.txt"; }; };)";
+    }
+    std::ofstream(files.root / "Snow.txt") << R"(material_name="snow"; sound_riding="ride.au";)";
+    const Installation sounds(files.root);
+    LiveCamera camera(game, local, directory);
+    camera.pose.eye = {};
+    camera.pose.forward = {0, 0, 1};
+    Monitor monitor;
+    LiveAudio audio(sounds, "course.txt", local, player, &field, nullptr, 1, 0, true);
+    monitor.attach(audio.sound);
+
+    // Prime the HUD rider's binding separately, so its higher-priority
+    // loop doesn't decide the contest. No movement refreshes the origin
+    // boxes before the first dispatch of both rivals.
+    for (unsigned i = 0; i < RideAudioClock::calls_per_dispatch; ++i) audio.observe(camera, true);
+    audio.sound.stop_board();
+    for (unsigned i = 0; i < RideAudioClock::calls_per_dispatch; ++i) audio.observe(camera);
+    monitor.capture(audio.sound, 30);
+    const auto frame = 2 * (monitor.rate * 15 / 1000);
+    check(std::max(monitor.data[frame], monitor.data[frame + 1]) > .25f, "No surviving rival loop");
+
+    audio.sound.deactivate_rider(2);
+    monitor.capture(audio.sound, 30);
+    monitor.expect(15, 0, 0, "Reverse mixer-slot order let the earlier registered rival keep the only channel");
+}
+
+void installed_finish_gate_feedback(const char* route) {
+    const std::string directory = "data/levels/village/tracks/easy/";
+    const auto course = directory + "resource_config.txt";
+    constexpr auto player = "data/characters/akiko/plrcnf.txt";
+    constexpr auto board = "data/boards/board_1/boardcnf.txt";
+    Fixture overlay;
+    fs::create_directories(overlay.root / directory);
+    std::ofstream(overlay.root / directory / "object_data.txt") <<
+        "Player_Start_Location { loc={731,0,225}; }; Start_Point { loc={731,0,225.1}; };"
+        "Finish_Point { loc={731,0,226.3}; }; Check_Point_1 { loc={731,0,226.65}; };";
+    const Installation game(route, {overlay.root});
+    LiveRide local(game, course, player, board, "night", true);
+    const LiveCamera camera(game, local, directory);
+
+    Fixture files;
+    files.au("Data/snd/beep.au", 1764, 0x90);
+    fs::create_directories(files.root / "Data/Characters");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num=4;";
+    std::ofstream(files.root / "Data/Characters/PlrSndCnf.txt") << "a=0;";
+    std::ofstream(files.root / "Course.txt") << R"(materials_file="Layers.txt";)";
+    std::ofstream(files.root / "Layers.txt") << R"(Material_Entry { Config_Entry { material_file="Snow.txt"; }; };)";
+    std::ofstream(files.root / "Snow.txt") << R"(material_name="snow";)";
+    const Installation sounds(files.root);
+    static std::uint64_t now;
+    now = 0;
+    LiveAudio audio(sounds, "course.txt", local, player, nullptr, nullptr, 1, 0, false, [] { return now; });
+    now = 2000;
+    for (unsigned tick = 0; tick < 500 && !local.frame().terminal(); ++tick) {
+        audio.observe(camera);
+        local.step({});
+        audio.step();
+    }
+    const auto crossing = local.frame();
+    const auto scored = local.scored_times();
+    check(crossing.phase == RacePhase::missed_checkpoint && audio.gate_beeps == 2 && local.gate_ticks()[2] == -1,
+          "Late-checkpoint fixture did not first beep at start and at the failed finish");
+
+    // Make the finish cooldown expire too: a repeated finish callback must
+    // still be suppressed after the two-position sweep crosses it again.
+    now += 2000;
+    audio.observe(camera, true);
+    local.step({});
+    audio.step(true);
+    check(audio.gate_beeps == 2 && local.frame().position == crossing.position,
+          "A frozen rider moved or replayed a gate cue");
+
+    for (unsigned tick = 0; tick < 100 && local.frame().position.z <= 226.65f; ++tick) {
+        audio.observe(camera, true);
+        local.ride_out({});
+        audio.step(true);
+    }
+    check(local.frame().position.z > 226.65f && audio.gate_beeps == 3,
+          "Active runout lost the late checkpoint beep or repeated the finish");
+    check(local.frame().tick == crossing.tick && local.frame().elapsed == crossing.elapsed &&
+          local.frame().phase == crossing.phase && local.frame().results == crossing.results &&
+          local.scored_times() == scored && local.gate_ticks()[2] == -1,
+          "A runout beep late-posted a split, moved a recording marker or repaired the failed result");
+}
+
+void installed_replay_audio(const Installation& game) {
+    constexpr auto course = "data/levels/village/tracks/easy/resource_config.txt";
+    constexpr auto directory = "data/levels/village/tracks/easy/";
+    constexpr auto player = "data/characters/akiko/plrcnf.txt";
+    constexpr auto board = "data/boards/board_1/boardcnf.txt";
+    LiveRide local(game, course, player, board, "night");
+    LiveCamera camera(game, local, directory);
+    camera.pose.eye = {};
+    camera.pose.forward = {0, 0, 1};
+
+    Fixture files;
+    files.au("Data/snd/beep.au", 1764, 0x90); // 80 ms at the file rate
+    files.au("landing.au", 1764, 0x90);
+    fs::create_directories(files.root / "Data/Characters");
+    std::ofstream(files.root / "Data/Characters/PlrSndCnf.txt") <<
+        "a=0; d=1; e=.0625; g=1; player_attenuation_floor=0;";
+    std::ofstream(files.root / "Course.txt") << R"(materials_file="Layers.txt";)";
+    {
+        std::ofstream layers(files.root / "Layers.txt");
+        for (unsigned i = 0; i < 16; ++i)
+            layers << R"(Material_Entry { Config_Entry { material_file="Snow.txt"; }; };)";
+    }
+    std::ofstream(files.root / "Snow.txt") << R"(material_name="snow"; sound_landing="landing.au";)";
+    const Installation sounds(files.root);
+    Monitor monitor;
+    LiveAudio audio(sounds, "course.txt", local, player, nullptr, nullptr, 1, 0, true);
+    monitor.attach(audio.sound);
+
+    Trajectory track;
+    track.points = {{0, 0, 0}, {0, 0, 1.65625f}};
+    ReviewFrame frame{.path = track, .helpers_before = {}};
+    const std::array<const ReviewFrame*, 1> review{&frame};
+    camera.shot.reset(); // Test chase, not the course's initial countdown shot.
+    audio.begin_review(camera, review);
+    const auto play = [&](float tail, const char* message) {
+        audio.sound.position_rider(0, {0, 0, 1}, {});
+        check(audio.sound.rider_voice({"data/snd/beep.au"}), "Listener fixture sample did not start");
+        monitor.capture(audio.sound, 90);
+        monitor.expect(38, 1, 1, "Listener fixture sample ended before either expected duration");
+        monitor.expect(67, tail, tail, message);
+    };
+    frame.velocity = replay_velocity(track.points, 0);
+    audio.observe_review(camera, review);
+    play(1, "The pre-update source scan replaced the last published listener");
+    audio.step_review(camera, review);
+    play(0, "Replay chase did not shorten the sample to about 53 ms");
+    camera.shot = CourseShot::Spectator;
+    audio.step_review(camera, review);
+    play(1, "A trackside replay shot inherited the moving listener velocity");
+    camera.shot.reset();
+    audio.reset();
+    audio.observe(camera);
+    play(1, "A live rider view retained the replay listener velocity");
+
+    camera.shot = CourseShot::Spectator;
+    // At four metres the landing doesn't saturate the positional mixer.
+    frame.origin = {0, 0, 4};
+    frame.velocity = {0, 12, 0};
+    frame.airborne = true;
+    audio.begin_review(camera, review);
+    const auto dispatch = [&] {
+        for (unsigned i = 0; i < RideAudioClock::calls_per_dispatch; ++i) {
+            audio.observe_review(camera, review);
+            audio.step_review(camera, review);
+        }
+    };
+    dispatch();
+    frame.velocity = {};
+    frame.airborne = false;
+    dispatch();
+    monitor.capture(audio.sound, 90);
+    // Previous vertical speed 12 times .0625, divided by .1 + .075 * 4²,
+    // then truncated to 36 of 64 channel steps.
+    monitor.expect(38, 36.f/64, 36.f/64, "Playback ignored the ghost's landing or its previous recorded vertical speed");
+}
+
 void installed_field(const Installation& game) {
     constexpr auto course = "data/levels/village/tracks/easy/resource_config.txt";
     constexpr auto directory = "data/levels/village/tracks/easy/";
@@ -553,8 +862,9 @@ void installed_field(const Installation& game) {
         audio.sound.pause(true);
         auto advance = [&](int ticks) {
             for (int i = 0; i < ticks; ++i) {
+                audio.observe(camera);
                 field.step({}, false);
-                audio.step(camera);
+                audio.step();
             }
         };
         camera.pose.eye = local.frame().position;
@@ -571,8 +881,26 @@ void installed_field(const Installation& game) {
         check(audio.rival_dispatches == 2 * opponents, "Rivals did not re-enter the observer");
         field.restart();
         audio.reset();
-        advance(5);
-        check(audio.rival_dispatches == opponents, "Restart lost observer clock phase or lane membership");
+        camera.pose.eye = local.frame().position;
+        advance(4);
+        check(audio.dispatches == 0, "Restart dispatched before the saved clock phase");
+        // Phase-one lanes first refresh on movement five. Before that
+        // movement their boxes are still at the constructor's origin.
+        unsigned previous_index_count = 0, refreshed_index_count = 0;
+        for (unsigned lane = 0; lane < field.size(); ++lane) {
+            if (lane == field.human_lane() || !field.active(lane)) continue;
+            const auto position = field.rider(lane).frame().position;
+            previous_index_count += rider_in_sound_range(camera.pose.eye, (lane & 3) == 1 ? glm::vec3{0} : position);
+            refreshed_index_count += rider_in_sound_range(camera.pose.eye, position);
+        }
+        check(previous_index_count < refreshed_index_count && refreshed_index_count == opponents,
+              "Restart fixture does not distinguish unrefreshed boxes from the starting field");
+        advance(1);
+        check(audio.dispatches == 1, "Restart lost the observer clock phase");
+        check(audio.rival_dispatches == previous_index_count, "Observer used the fifth movement's future index");
+        advance(6);
+        check(audio.dispatches == 2 && audio.rival_dispatches == previous_index_count + refreshed_index_count,
+              "The refreshed lanes did not join the next observer query");
     }
     LobbyState lobby{{"Boarder Zone", course, "night", 2, 1, 600}, {}, 1};
     for (const auto* name : {"First", "Local"}) lobby.seats.push_back({{name, player, board}, true});
@@ -583,15 +911,26 @@ void installed_field(const Installation& game) {
     auto run = [&](bool spatial) {
         LiveAudio audio(game, course, local, player, nullptr, &network, .5f, .5f, spatial);
         audio.sound.pause(true);
+        auto advance = [&](const FieldTick& tick) {
+            audio.observe(camera, false, tick.disconnected);
+            network.step(tick);
+            audio.step();
+        };
+        // Keep the observer phase across restart so a dispatch coincides
+        // with delivery of the second snapshot, then with disconnection.
+        while (network.tick() < 3) advance(FieldTick{network.tick()});
+        network.restart();
+        audio.reset();
         while (network.tick() < 420) {
             FieldTick tick{network.tick()};
-            if (tick.tick >= 408) tick.disconnected = 1;
+            if (tick.tick >= 410) tick.disconnected = 1;
             tick.inputs[0].keys.cant = true;
-            network.step(tick);
-            audio.step(camera);
-            if (network.tick() == 6) check(!audio.rival_dispatches, "Used a remote sample before its pair");
-            if (network.tick() == 12)
-                check(audio.rival_dispatches == unsigned(spatial), "Remote was not selected at the second dispatch");
+            advance(tick);
+            if (network.tick() == 9)
+                check(network.snapshot(0).ready() && !audio.rival_dispatches,
+                      "Observer used a remote pose delivered after this dispatch");
+            if (network.tick() == 15)
+                check(audio.rival_dispatches == unsigned(spatial), "Remote was not selected after the first pair");
             if (network.tick() == 408) {
                 const auto& remote = network.snapshot(0);
                 const auto input = network.rider(0).remote_audio_input(remote, 1);
@@ -600,7 +939,7 @@ void installed_field(const Installation& game) {
                       "Network sound needs the sample estimate, not filtered collision velocity or live controls");
             }
         }
-        check(audio.rival_dispatches == (spatial ? 67u : 0u), "Disconnected rider still receiving dispatches");
+        check(audio.rival_dispatches == (spatial ? 66u : 0u), "Disconnected rider still receiving dispatches");
         return network.checksum();
     };
     const auto audible = run(true);
@@ -651,6 +990,120 @@ void sample_priorities() {
     check(gate() && sound.collision({"left.au", 1, 1, 4}), "Refused samples did not rearm after two seconds");
 }
 
+void material_retrigger_order() {
+    Fixture files;
+    fs::create_directories(files.root / "Data");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 2;\n";
+    files.au("left.au", 44100, 0x90, 0xff);
+    files.au("right.au", 44100, 0xff, 0x90);
+    const Installation game(files.root);
+    Monitor monitor;
+    static std::uint64_t now;
+    now = 0;
+    DownhillSound sound(game, [] { return now; });
+    monitor.attach(sound);
+
+    auto retrigger = [&](RideAudioEdge edge) {
+        sound.reset();
+        now += 2000;
+        check(sound.collision({"left.au", 1, 1, 7}), "No prior scenery voice");
+        RideAudioUpdate shot{};
+        shot.edge = edge;
+        shot.impact = {"right.au", 1, 1, true};
+        check(sound.update(shot) == 1, "No first shot");
+        shot.impact.base_volume = 0.5f;
+        check(sound.update(shot) == 1, "Shot did not retrigger");
+        monitor.capture(sound, 30);
+    };
+    retrigger(RideAudioEdge::landing);
+    monitor.expect(15, 0, 0.5f, "Landing freed its old channel before arbitration or left its old shot playing");
+    retrigger(RideAudioEdge::jump);
+    monitor.expect(15, 0, 0.5f, "Takeoff freed its old channel before arbitration or left its old shot playing");
+    retrigger(RideAudioEdge::crunch);
+    monitor.expect(15, 1, 0.5f, "Direct crunch did not free its old channel before arbitration");
+
+    sound.stop_board();
+    RideAudioUpdate event{};
+    event.riding = {"right.au", 1, 1, true};
+    event.canting = {"left.au", 1, 1, true};
+    event.edge = RideAudioEdge::landing;
+    event.impact = {"right.au", 0.5f, 1, true};
+    check(sound.update(event) == 0, "Material shot displaced a protected loop");
+    monitor.capture(sound, 30);
+    monitor.expect(15, 1, 1, "Failed shot damaged the loop mix");
+    event.riding = {};
+    event.canting.start = false;
+    check(sound.update(event) == 1, "Failed shot prevented the next landing after a channel freed");
+    monitor.capture(sound, 30);
+    monitor.expect(15, 1, 0.5f, "Landing recovery damaged the remaining loop");
+}
+
+void hud_loop_priority() {
+    Fixture files;
+    fs::create_directories(files.root / "Data");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 1;\n";
+    files.au("hud.au", 1764, 0x90, 0xff);
+    files.au("rival.au", 1764, 0xff, 0x90);
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game, nullptr, .04f, 2);
+    monitor.attach(sound);
+
+    for (const bool canting : {false, true}) {
+        RideAudioUpdate hud{}, rival{};
+        auto& loop = canting ? hud.canting : hud.riding;
+        loop = {"hud.au", 1, 1, true};
+        (canting ? rival.canting : rival.riding) = {"rival.au", 1, 1, true};
+
+        sound.reset();
+        sound.update(hud, 0);
+        sound.update(rival, 1);
+        loop.start = false;
+        loop.base_volume = .5f;
+        sound.update(hud, 0);
+        monitor.capture(sound, 30);
+        monitor.expect(15, .5f, 0, "Rival material change stole the HUD rider's loop");
+
+        sound.reset();
+        sound.update(rival, 1);
+        monitor.capture(sound, 30);
+        monitor.expect(15, 0, 1, "Rival material loop did not get the free channel");
+        loop.start = true;
+        sound.update(hud, 0);
+        monitor.capture(sound, 30);
+        monitor.expect(15, .5f, 0, "HUD material change did not displace the rival's loop");
+    }
+}
+
+void material_reaction_order() {
+    Fixture files;
+    fs::create_directories(files.root / "Data");
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 1;\n";
+    files.au("effect.au", 1764, 0x90, 0xff);
+    files.au("line.au", 1764, 0xff, 0x90);
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game);
+    monitor.attach(sound);
+
+    for (const auto edge : {RideAudioEdge::jump, RideAudioEdge::landing}) {
+        RideAudioUpdate event{};
+        event.edge = edge;
+        event.impact = {"effect.au", 1, 1, true};
+        if (edge == RideAudioEdge::landing) event.full_stop = {"effect.au", 1, 1, true};
+
+        sound.reset();
+        sound.update_material(event, {}, 1);
+        monitor.capture(sound, 30);
+        monitor.expect(15, 1, 0, "Material effect did not play without a rider line");
+
+        sound.reset();
+        sound.update_material(event, {"line.au", .5f}, 1);
+        monitor.capture(sound, 30);
+        monitor.expect(15, 0, .5f, "Material effect took the channel after the rider line");
+    }
+}
+
 void single_sample_channel() {
     Fixture files;
     fs::create_directories(files.root / "Data");
@@ -697,7 +1150,7 @@ void category_gains() {
     now = 2000;
     LiveFrame frame;
     frame.tick = 1;
-    sound.update_listener({{}, {0, 0, 1}, {0, 0, 2}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {0, 0, 2}});
     RideAudioUpdate event{};
     event.riding = {"ride.au", 0.75f, 1, true};
     sound.update(event);
@@ -708,7 +1161,7 @@ void category_gains() {
     // Left: two capped effects at 25%, minus an independent line at 0.1 * 2.5.
     monitor.expect(15, 0.25f, 0.25f, "Effects gain scaled speech or was applied before source clipping");
     sound.reset();
-    sound.update_listener({{}, {0, 0, 1}, {0, 0, 2}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {0, 0, 2}});
     sound.update(event);
     sound.stop_board();
     check(sound.rider_voice({"line.au", 0.1f}), "No finish line");
@@ -721,7 +1174,7 @@ void category_gains() {
     constexpr float whistle = -(2.f / 64) * 16384 / 15996;
     monitor.expect(15, whistle, whistle, "Wind bypassed effects gain or quantized before master");
     sound.reset();
-    sound.update_listener({{}, {0, 0, 1}, {0, 0, 2}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {0, 0, 2}});
     check(sound.rider_voice({"line.au", 0.75f}, 0.3f), "No independent speech master");
     monitor.capture(sound, 30);
     monitor.expect(15, -19.f / 64, 0, "Speech master must follow source clipping and precede quantization");
@@ -762,7 +1215,7 @@ void race_playback() {
     check(!dispatch(302, 3010), "Movement release played a gate cue");
     frame.phase = RacePhase::running;
     gates[0] = 399;
-    sound.update_listener({{}, {0, 0, 1}, {10, 0, 0}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {10, 0, 0}});
     check(dispatch(400, 4000) == 1, "Shared start did not play on the crossing step");
     check(!dispatch(401, 4010), "Stale crossing played on the following step");
     monitor.capture(sound, 110);
@@ -887,7 +1340,7 @@ void wind_playback() {
                        "Wind and rider loops did not mix independently");
     };
     expect_mix(0.25f, 22, 5);
-    sound.update_listener({{}, {0, 0, 1}, {-10, 0, 0}}, true);
+    publish_listener(sound, {{}, {0, 0, 1}, {-10, 0, 0}});
     expect_mix(0, 22, 5);
     sound.stop_rider();
     expect_mix(0, 22, 5);
@@ -897,6 +1350,84 @@ void wind_playback() {
     sound.reset();
     monitor.capture(sound, 30);
     monitor.expect(15, 0, 0, "Reset left wind playing");
+}
+
+void wind_round_continuity() {
+    Fixture files;
+    files.wind(true, 4411); // Positive for the first 60 frames, negative for the rest of the loop.
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game);
+    monitor.attach(sound);
+
+    WindGains before;
+    for (int i = 0; i < 400; ++i) before = sound.update_wind({i * 0.5f, 4, 0}, 24);
+    constexpr float step = 16384.f / 15996 / 64;
+    monitor.capture(sound, 25);
+    monitor.expect(2, 15 * step, 12 * step, "Wind phase fixture did not start positive");
+
+    sound.stop_board(); // Same-course finish, then rewind into spectator playback.
+    sound.restart_round();
+    auto gains = sound.update_wind({0, 4, 0}, 4, true);
+    check(std::abs(gains.hum - before.hum * 0.98f) < 1e-7f &&
+          std::abs(gains.whistle - before.whistle * 0.98f) < 1e-7f,
+          "Replay rewind cleared wind inertia instead of suppressing displacement");
+    monitor.capture(sound, 20);
+    monitor.expect(2, -9 * step, -12 * step, "Replay rewind restarted the playing whistle");
+
+    // A same-course retry with a near eye must preserve the last displacement baseline too.
+    sound.restart_round();
+    sound.update_wind({0.5f, 4, 0}, 4, true);
+    monitor.capture(sound, 20);
+    monitor.expect(2, -8 * step, -12 * step, "Retry lost the eye or missed the next hum gain step");
+
+    sound.reset();
+    sound.update_wind({0.5f, 4, 0}, 4, true);
+    monitor.capture(sound, 20);
+    monitor.expect(2, 0, 0, "A true reset must clear the previous eye and both gains");
+}
+
+void network_pause_wind() {
+    Fixture files;
+    files.wind(true, 4411);
+    files.au("ride.au", 441, 0x90, 0xff);
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game);
+    monitor.attach(sound);
+    WindGains before;
+    for (int i = 0; i < 100; ++i) before = sound.update_wind({0, 4, 0}, 24);
+    RideAudioUpdate event{};
+    event.riding = {"ride.au", 1, 1, true};
+    sound.update(event);
+
+    sound.pause_network(true);
+    const auto held = sound.update_wind({1, 4, 0}, 4, true);
+    check(held.hum == before.hum && held.whistle == before.whistle, "Network pause changed the wind observer");
+    constexpr float whistle = (11.f / 64) * 16384 / 15996;
+    monitor.capture(sound, 25);
+    monitor.expect(2, whistle, whistle, "Network pause silenced wind or left the board playing");
+    monitor.expect(15, -whistle, -whistle, "Whistle clock did not advance during network pause");
+
+    sound.pause_network(false);
+    monitor.capture(sound, 20);
+    monitor.expect(2, 1 - whistle, -whistle, "Network resume restarted wind or failed to resume the board");
+}
+
+void sparse_wind_gain() {
+    Fixture files;
+    files.wind();
+    std::ofstream(files.root / "Data/GENERAL/Object_Classes.txt")
+        << "Wind_Sound { sound_inertia = 1; whistle_vol_max = 1.5; whistle_h_vol_fact = 1; };\n";
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game);
+    monitor.attach(sound);
+    sound.set_effects_gain(0.5f);
+    sound.update_wind({0, 4, 0}, 6);
+    monitor.capture(sound, 20);
+    constexpr float whistle = -(48.f / 64) * 16384 / 15996;
+    monitor.expect(15, whistle, whistle, "Sparse wind settings or master order lost a valid whistle gain");
 }
 
 } // namespace
@@ -910,16 +1441,31 @@ int main(int argc, char** argv) {
         moving_sources();
         optional_playback();
         placement_selection();
+        gate_selection();
+        departing_placement_arbitration();
         paused_replacement();
         unavailable_material_cues();
         independent_riders();
+        encounter_order_arbitrates_samples();
         sample_priorities();
+        material_retrigger_order();
+        hud_loop_priority();
+        material_reaction_order();
         single_sample_channel();
         category_gains();
         race_playback();
         wind_channel_start();
         wind_playback();
-        for (int i = 1; i < argc; ++i) installed_field(Installation(argv[i]));
+        wind_round_continuity();
+        network_pause_wind();
+        sparse_wind_gain();
+        for (int i = 1; i < argc; ++i) {
+            const Installation game(argv[i]);
+            installed_field(game);
+            installed_initial_rider_order(game);
+            installed_replay_audio(game);
+            installed_finish_gate_feedback(argv[i]);
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

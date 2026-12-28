@@ -1,6 +1,10 @@
 #include "replay_director.hpp"
 #include "live_ride.hpp"
+#include "review_actor.hpp"
+#include "review_clock.hpp"
+#include "workspace.hpp"
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -67,6 +71,48 @@ void check_selection() {
     )"));
     check(director.step(stationary({6,-5,5})).eye.x == 4, "Range boundary or live start/finish exclusion changed");
     check(director.step(stationary({6,-5,6})).eye.x == 9, "Out-of-range camera retained the shot");
+}
+
+void check_initial_view() {
+    const auto mixed = parse_settings("two defaults", R"(
+        in_game_camera { camera_safe=1; camera_default=0; };
+        in_game_camera { parent_bone="fps"; camera_default=1; camera_unsafe=1; };
+        in_game_camera { camera_default=1; };
+    )");
+    check(camera_order(mixed).initial_view == 2,
+          "Automatic start did not pick the first flagged camera in authored order");
+    check(camera_order(mixed, true, 1).initial_view == 0 && camera_order(mixed, true, 3).initial_view == 2,
+          "Explicit camera numbers did not override the authored default");
+    check(camera_order(mixed, false, 2).initial_view == 1,
+          "Removing the head changed explicit chase selection");
+
+    const auto no_default = parse_settings("no default", R"(
+        in_game_camera { parent_bone="fps"; camera_unsafe=1; };
+        in_game_camera { camera_safe=1; camera_default=0; };
+    )");
+    check(camera_order(no_default).initial_view == 1,
+          "Unmarked list did not start at the first authored entry");
+    for (const auto number : {0, 4, 3}) {
+        const auto reject = [&] {
+            try { camera_order(mixed, false, number); }
+            catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+        check(reject(), "Camera number outside the available views was accepted");
+    }
+}
+
+void check_sparse_placement() {
+    const HeightField raised{8, 8, 1, std::vector<float>(64, 10)};
+    ReplayDirector director(raised, parse_settings("sparse camera", R"(
+        Camera { offset={1,-5,2}; view_distance={0,0,0}; };
+    )"));
+    check(glm::distance(director.step(stationary({5,5,5})).eye, glm::vec3(1,5,2)) < 1e-6f,
+          "Missing camera loc did not start at the terrain-projected origin before applying offset");
+
+    try { ReplayDirector invalid(raised, parse_settings("invalid camera", "Camera { loc={1,2}; };")); }
+    catch (const std::runtime_error&) { return; }
+    throw std::runtime_error("Malformed camera loc fell back to zero");
 }
 
 void check_course_shots() {
@@ -139,7 +185,8 @@ void check_interrupted_switch() {
     check(director.transition(moved, side).eye == side.eye, "Instant cut retained an interrupted fade");
 }
 
-void check_installed_switch(const Installation& game) {
+void check_installed_switch(const char* root) {
+    const Installation game(root);
     constexpr auto directory = "data/levels/village/tracks/easy/";
     LiveRide ride(game, "data/levels/village/tracks/easy/resource_config.txt",
                   "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "night");
@@ -147,17 +194,79 @@ void check_installed_switch(const Installation& game) {
     LiveCamera camera(game, ride, directory, 1);
     LiveCamera far(game, ride, directory, 3);
     const auto start = camera.pose.eye;
+    const auto position = ride.frame().display_position();
+    Trajectory track;
+    track.points.push_back({position.x, position.y, position.z});
+    PoseSampler sampler(game, ride.sampler().player_config(), std::vector{ride.foot_animation()});
+    ReviewFrame recorded{.path = track, .origin = position, .basis = ride.camera_rotation(),
+                         .airborne = ride.frame().airborne, .helpers_before = {}};
+    LiveCamera automatic(game, ride, directory, std::nullopt);
+    check(automatic.pose.eye == start, "Stock automatic live view did not match the marked chase camera");
+    automatic.change_view(2);
+    automatic.start_review(recorded, sampler);
+    const auto spectator_eye = automatic.pose.eye;
+    check(automatic.shot == CourseShot::Spectator && spectator_eye != start,
+          "Playback with authored shots did not start in the course view");
+    check(automatic.toggle_review_view(recorded, sampler) && !automatic.shot && automatic.pose.eye == start,
+          "Replay rider view inherited the live camera instead of the authored default");
+    check(automatic.toggle_review_view(recorded, sampler) && automatic.shot == CourseShot::Spectator &&
+          automatic.pose.eye == spectator_eye, "Replay did not switch back to the course view");
+    automatic.change_view(2);
+    automatic.reset(ride);
+    check(automatic.pose.eye == start, "Live restart did not restore the authored camera");
+    far.reset(ride);
+    check(far.pose.eye != start, "Live restart replaced an explicit camera with the authored default");
+
+    LiveCamera preferred(game, ride, directory, 3);
+    preferred.change_view(0);
+    preferred.start_review(recorded, sampler);
+    check(preferred.toggle_review_view(recorded, sampler) && preferred.pose.eye == far.pose.eye,
+          "Replay rider view discarded the explicit camera preference");
+
+    automatic.start_review(recorded, sampler);
+    check(automatic.toggle_review_view(recorded, sampler) && !automatic.shot,
+          "Could not enter the rider view before rewind");
+    automatic.change_view(2);
+    automatic.refresh_review(recorded, sampler);
+    check(automatic.pose.eye != start, "Rewind fixture did not change the rider view");
+    automatic.rewind_review(recorded, sampler);
+    check(!automatic.shot && automatic.pose.eye == start,
+          "Replay rewind changed the rider mode or kept the selected view");
+
+    automatic.change_view(2);
+    check(automatic.toggle_review_view(recorded, sampler) && automatic.shot == CourseShot::Spectator,
+          "Could not select course shots before rewind");
+    automatic.rewind_review(recorded, sampler);
+    check(automatic.shot == CourseShot::Spectator && automatic.pose.eye == spectator_eye &&
+          automatic.toggle_review_view(recorded, sampler) && !automatic.shot && automatic.pose.eye == start,
+          "Replay rewind changed the shot mode or kept the hidden rider choice");
+
+    preferred.change_view(0);
+    preferred.rewind_review(recorded, sampler);
+    check(!preferred.shot && preferred.pose.eye == far.pose.eye,
+          "Replay rewind discarded the explicit camera preference");
+
+    Workspace overlay(fs::temp_directory_path() / "shotless-replay");
+    fs::create_directories(overlay.root / directory);
+    check(bool(std::ofstream(overlay.root / directory / "object_data.txt") << ""),
+          "Could not create the shotless course fixture");
+    const Installation shotless(root, {overlay.root});
+    LiveCamera fallback(shotless, ride, directory, std::nullopt);
+    fallback.change_view(2);
+    fallback.start_review(recorded, sampler);
+    check(!fallback.shot && fallback.pose.eye == start && !fallback.toggle_review_view(recorded, sampler),
+          "Replay without course shots did not fall back to the authored rider view");
     camera.change_view(2);
-    camera.follow(ride);
+    camera.refresh(ride);
     const auto step = glm::distance(camera.pose.eye, start);
     const auto distance = glm::distance(far.pose.eye, start);
     check(step > 0 && step < distance && std::abs(step - distance * (.01f / camera.fade)) < .0001f,
           "Changing chase views cut directly to the new camera or used the wrong fade duration");
     camera.change_view(camera.cameras.size());
-    camera.follow(ride);
+    camera.refresh(ride);
     check(camera.first_person(), "Switch into the head camera did not bypass the chase fade");
     camera.change_view(2);
-    camera.follow(ride);
+    camera.refresh(ride);
     check(camera.pose.eye == far.pose.eye && camera.pose.forward == far.pose.forward,
           "Leaving first person resumed a chase fade instead of cutting");
 
@@ -169,20 +278,87 @@ void check_installed_switch(const Installation& game) {
         in_game_camera { camera_safe=1; };
     )")).views;
     camera.change_view(0);
-    camera.reset(ride, false);
+    camera.reset(ride);
     check(camera.step_view(true) == 0 && camera.step_view(false) == camera.cameras.size(),
           "F1/F2 still treated first person as the first authored entry");
     camera.change_view(2);
-    camera.follow(ride);
+    camera.refresh(ride);
     check(camera.pose.eye == far.pose.eye && camera.pose.forward == far.pose.forward,
           "Leaving the first authored chase view armed a fade");
     camera.change_view(camera.cameras.size());
-    camera.follow(ride);
+    camera.refresh(ride);
     const auto head = camera.pose.eye;
     camera.change_view(2);
-    camera.follow(ride);
+    camera.refresh(ride);
     check(glm::distance(camera.pose.eye, head) < glm::distance(camera.pose.eye, far.pose.eye),
           "Leaving a later head camera cut instead of fading from its displayed pose");
+
+    auto settings = camera_settings(game, false, 1, true);
+    const auto head_view = settings.entries.size() - 1;
+    LiveCamera shared(game, ride, directory, int(head_view + 1));
+    CameraVelocity history(read_observer_settings(game));
+    glm::vec3 mean(0);
+    for (int i = 0; i < 5; ++i) {
+        ride.step({});
+        mean = history.update(ride.published_velocity());
+        shared.follow(ride);
+    }
+    check(shared.first_person(), "Expected first person while warming the shared observer");
+    // A same-tick refresh must not enter another sample. Behind 1 cuts
+    // from the first authored camera and must already know these samples.
+    for (const auto view : {std::size_t(0), head_view, std::size_t(0)}) {
+        shared.change_view(view);
+        shared.refresh(ride);
+    }
+    ChaseCamera expected(settings.entries.front().children);
+    const auto pose = expected.step(ride.frame().display_position(), mean, ride.terrain());
+    check(shared.pose.eye == pose.eye && shared.pose.forward == pose.forward,
+          "Chase lost the head view's velocity samples or counted a same-tick refresh");
+
+    // A new run must start like a fresh observer, including on its first
+    // sampled tick. Resetting only the cached mean would pass the preview.
+    shared.reset(ride);
+    LiveCamera fresh(game, ride, directory, 1);
+    check(shared.pose.eye == fresh.pose.eye && shared.pose.forward == fresh.pose.forward,
+          "Race reset preview used the previous run's velocity");
+    ride.step({});
+    shared.follow(ride);
+    fresh.follow(ride);
+    check(shared.pose.eye == fresh.pose.eye && shared.pose.forward == fresh.pose.forward,
+          "First camera step after reset used the previous run's samples");
+
+    ride.restart();
+    shared.start_review(recorded, sampler);
+    check(shared.toggle_review_view(recorded, sampler) && shared.first_person(),
+          "The live countdown shot intercepted the recorded head view");
+    history.reset();
+    recorded.velocity = {20, 0, 0};
+    FirstPersonCamera attached(settings.entries.at(head_view).children);
+    for (int i = 0; i < 4; ++i) {
+        shared.follow_review(recorded, sampler);
+        mean = history.update(recorded.velocity);
+        attached.update_markers([&] { return sampler.recorded_head_markers(recorded.pair.next); });
+        const auto head_pose = attached.step(recorded.origin, recorded.basis, mean, recorded.airborne, ride.terrain());
+        check(shared.pose.eye == head_pose.eye && shared.pose.forward == head_pose.forward,
+              "Recorded head view did not follow ghost geometry and segment velocity");
+    }
+
+    // Rewind reselects the initial view and clears its filter, but not the
+    // shared observer's velocity window: even the first chase tick uses it.
+    LiveCamera warm(game, ride, directory, 1);
+    warm.start_review(recorded, sampler);
+    check(warm.toggle_review_view(recorded, sampler), "Warm rewind fixture has no course view");
+    history.reset();
+    for (int i = 0; i < 4; ++i) {
+        warm.follow_review(recorded, sampler);
+        history.update(recorded.velocity);
+    }
+    recorded.velocity = {};
+    warm.rewind_review(recorded, sampler);
+    ChaseCamera chase_after_wrap(settings.entries.front().children);
+    const auto after_wrap = chase_after_wrap.step(recorded.origin, history.update(recorded.velocity), ride.terrain());
+    check(!warm.shot && warm.pose.eye == after_wrap.eye && warm.pose.forward == after_wrap.forward,
+          "Rewind discarded the recorded ride's shared velocity history");
 }
 
 void check_rail() {
@@ -203,6 +379,39 @@ void check_rail() {
     check(director.step(rider).eye == start.eye, "Returning to a camera resumed an old shot");
     director.reset();
     check(director.speed() == 1 && director.step(rider).eye == start.eye, "Replay rewind retained shot history");
+}
+
+void check_review_rate() {
+    ReplayDirector director(flat, parse_settings("half speed", R"(
+        Camera { loc={2,0,1}; offset={0,-5,0}; camera_type=2; camera_target={12.5,0,0}; time=0.125;
+                 view_distance={50,50,0}; camera_speed={50,50,0}; };
+    )"));
+    ReviewClock clock;
+    const glm::vec3 target{11, -5, 1};
+    const auto preview = director.preview_review(target);
+    director.preview_review(target);
+    float cursor = clock.rate(); // First actor pass consumes 1, not the preview's 1/2.
+    const auto first = director.step_review(target);
+    clock.finish_cycle(&director);
+    cursor += clock.rate();
+    const auto second = director.step_review(target);
+    clock.finish_cycle(&director);
+    check(preview.eye == first.eye && first.eye.x == 7 && second.eye.x == 7.5f && cursor == 1.5f,
+          "Review preview advanced the camera, or the half-speed rail changed how many updates ran");
+
+    for (int i = 0; i < 4; ++i) clock.change_speed(false);
+    clock.finish_cycle(&director);
+    const float stopped_cursor = cursor + clock.rate();
+    const auto stopped = director.step_review(target);
+    check(stopped_cursor == cursor && stopped.eye.x == 8,
+          "Stopping the replay cursor also stopped the admitted rail update");
+    clock.change_speed(false);
+    clock.change_speed(false);
+    clock.finish_cycle(&director);
+    check(std::abs(clock.rate() + .2222f) < 1e-7f,
+          "Trackside rate did not multiply the signed requested speed");
+    clock.finish_cycle();
+    check(clock.rate() == -.4444f, "Leaving the rail retained its multiplier in rider view");
 }
 
 void check_rider_at_zoomed_eye() {
@@ -292,9 +501,10 @@ void check_zoom() {
 
 int main(int argc, char** argv) {
     try {
-        check_selection(); check_course_shots(); check_transition(); check_interrupted_switch();
-        check_rail(); check_zoom(); check_obstructed_rail();
-        for (int i = 1; i < argc; ++i) check_installed_switch(Installation(argv[i]));
+        check_selection(); check_initial_view(); check_sparse_placement(); check_course_shots(); check_transition();
+        check_interrupted_switch();
+        check_rail(); check_review_rate(); check_zoom(); check_obstructed_rail();
+        for (int i = 1; i < argc; ++i) check_installed_switch(argv[i]);
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

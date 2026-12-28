@@ -249,7 +249,7 @@ void compatibility(const fs::path& folder) {
     peer.network = {0, 3};
     rejects([&] { read_ride_script(log, peer); }, "Network input used the wrong field size");
     peer.network = {0, 2};
-    for (unsigned version = 9; version <= 17; ++version) reject_old(log, peer, version);
+    for (unsigned version = 9; version <= 18; ++version) reject_old(log, peer, version);
     peer.network = {2, 2};
     rejects([&] { read_ride_script(log, peer); }, "Network input accepted an absent seat");
     auto arcade = selection;
@@ -265,9 +265,8 @@ void compatibility(const fs::path& folder) {
     rejects([&] { read_ride_script(race, arcade); }, "Arcade recording played with different opponent routes");
     arcade.arcade_seed = 0u;
     rejects([&] { read_ride_script(career, arcade); }, "Championship recording played against Arcade opponents");
-    for (unsigned version = 3; version <= 20; ++version) reject_old(race, arcade, version);
-    reject_old(career, championship, 19);
-    reject_old(career, championship, 20);
+    for (unsigned version = 3; version <= 21; ++version) reject_old(race, arcade, version);
+    for (unsigned version = 19; version <= 21; ++version) reject_old(career, championship, version);
 
     std::string first, event;
     {
@@ -276,8 +275,7 @@ void compatibility(const fs::path& folder) {
         std::getline(input, event);
     }
     const auto metadata = nlohmann::json::parse(first);
-    require(metadata.at("simulation_version") == 11 && read_ride_script(file, selection).front().keys.left,
-            "Network protocol change broke solo recording compatibility");
+    require(read_ride_script(file, selection).front().keys.left, "Lost solo steering");
     const auto reject = [&](const std::string& header, const std::string& events) {
         std::ofstream(file) << header << '\n' << events;
         rejects([&] { read_ride_script(file, selection); }, "Incompatible or incomplete recording accepted");
@@ -302,7 +300,7 @@ void compatibility(const fs::path& folder) {
     wrong["version"] = 2.0;
     reject(wrong.dump(), R"({"tick":1,"keys":[],"stick":[0,0]})");
     wrong = metadata;
-    for (unsigned version = 1; version <= 10; ++version) {
+    for (unsigned version = 1; version <= 11; ++version) {
         wrong["simulation_version"] = version;
         reject(wrong.dump(), event);
     }

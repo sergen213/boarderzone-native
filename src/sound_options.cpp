@@ -9,17 +9,13 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QSettings>
-#include <QTimer>
 #include <algorithm>
 #include <array>
-#include <chrono>
-#include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace boarder {
 namespace {
-using Clock = std::chrono::steady_clock;
 QPointF point(glm::vec2 pos) { return {pos.x, pos.y}; }
 
 struct Plane {
@@ -43,6 +39,7 @@ class SoundOptions final : public QDialog {
     MenuSprites sprites_;
     const MenuBackdrop& background_;
     const SoundOptionsCuePlayer& play_;
+    const SoundOptionsMusicMaster& set_music_master_;
     int still_;
     struct Caption { std::string label; QPointF pos; float scale, width; } title_, subtitle_;
     struct Row { Plane panel; Caption caption; };
@@ -54,36 +51,6 @@ class SoundOptions final : public QDialog {
     int focused_, pressed_ = -1;
     const bool highlight_ = menu_presentation().highlight_focus;
 
-    const fs::path* song_ = nullptr;
-    std::optional<SoundPlayback> music_;
-    Clock::time_point music_started_;
-    QTimer timer_;
-    QString warning_;
-
-    void warn(const std::exception& error) {
-        warning_ = QString::fromUtf8(error.what());
-        update();
-    }
-    void update_music() {
-        if (!percent_[1]) return music_.reset();
-        if (music_ || !song_) return;
-        try {
-            music_.emplace(*song_, SoundGroup::music);
-            music_started_ = Clock::now();
-            timer_.start();
-        } catch (const std::exception& error) { warn(error); }
-    }
-    void feed() {
-        if (music_) {
-            // Same menu.adp loop and two-second fade as the parent menu.
-            const float seconds = std::chrono::duration<float>(Clock::now() - music_started_).count();
-            const float gain = std::min(1.f, seconds * .5f) * (percent_[1] / 100.f * .2f);
-            try {
-                music_->update(gain, true);
-            } catch (const std::exception& error) { music_.reset(); warn(error); }
-        }
-        if (!music_) timer_.stop();
-    }
     int checked(int row) const {
         // The browser also accepts intermediate percentages. Only round for display.
         return row * levels + (percent_[row] + step / 2) / step;
@@ -117,7 +84,7 @@ class SoundOptions final : public QDialog {
         // The original has one master for all samples, including speech.
         // Preserve independent browser settings until Sound is actually chosen.
         if (row == 0) settings_.setValue("sound/voices", value);
-        else update_music();
+        else set_music_master_(value / 100.f);
         play_(MenuSoundAction::press);
         update();
     }
@@ -169,16 +136,12 @@ class SoundOptions final : public QDialog {
         empty_.draw(painter);
         back_.draw(painter, focused_ == back);
         if (highlight_) draw_menu_focus(painter, focused_ == back ? back_.bounds() : radios_[focused_].normal.bounds());
-        if (!warning_.isEmpty()) {
-            painter.setPen(Qt::white);
-            painter.fillRect(QRectF(12, 664, 700, 100), QColor(11, 24, 35, 240));
-            painter.drawText(QRectF(22, 664, 680, 100), Qt::TextWordWrap | Qt::AlignVCenter, warning_);
-        }
     }
 public:
     SoundOptions(QWidget* parent, const Installation& game, const MenuBackdrop& background, int still,
-                 const SoundOptionsCuePlayer& play)
-        : QDialog(parent), font_(game, {}), background_(background), play_(play), still_(still) {
+                 const SoundOptionsCuePlayer& play, const SoundOptionsMusicMaster& set_music_master)
+        : QDialog(parent), font_(game, {}), background_(background), play_(play),
+          set_music_master_(set_music_master), still_(still) {
         const auto page = menu_selection_page(game, menu_captions(game), "ID_OPTIONS_SOUND");
         if (page.background_template != "mainmenu_black") throw std::runtime_error("Unsupported sound menu background");
         background_.observe(this);
@@ -214,10 +177,6 @@ public:
             percent_[row] = std::clamp(settings_.value(keys[row], row ? default_music_percent : 50).toInt(), 0, 100);
         }
         focused_ = checked(0);
-        if (const auto song = game.files().find("data/music/menu.adp"); song != game.files().end()) song_ = &song->second;
-        timer_.setInterval(10);
-        connect(&timer_, &QTimer::timeout, this, &SoundOptions::feed);
-        update_music();
         setMouseTracking(true);
         setWindowTitle(QString::fromLatin1(page.title.c_str()));
         resize(parent->size());
@@ -226,9 +185,9 @@ public:
 } // namespace
 
 void show_sound_options(QWidget* parent, const Installation& game, const MenuBackdrop& background, int still,
-                        const SoundOptionsCuePlayer& play) {
+                        const SoundOptionsCuePlayer& play, const SoundOptionsMusicMaster& set_music_master) {
     try {
-        SoundOptions(parent, game, background, still, play).exec();
+        SoundOptions(parent, game, background, still, play, set_music_master).exec();
     } catch (const std::exception& error) {
         QMessageBox::warning(parent, "Cannot open Sound Options", QString::fromUtf8(error.what()));
     }

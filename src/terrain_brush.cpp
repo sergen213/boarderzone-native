@@ -15,6 +15,17 @@
 namespace boarder {
 namespace {
 constexpr std::size_t max_recovery = 32 * 1024 * 1024;
+constexpr std::string_view recovery_format = "terrain2";
+
+std::string_view height_bytes(const HeightField& base) {
+    return {reinterpret_cast<const char*>(base.heights.data()), base.heights.size() * sizeof(float)};
+}
+
+bool same_base(const HeightField& first, const HeightField& second) {
+    return first.columns == second.columns && first.rows == second.rows &&
+           first.spacing == second.spacing && height_bytes(first) == height_bytes(second);
+}
+
 std::uint32_t little(std::uint32_t word) {
     if constexpr (std::endian::native == std::endian::big) return std::byteswap(word);
     return word;
@@ -62,7 +73,7 @@ std::vector<std::string> dependencies(const Installation& game, const std::strin
 } // namespace
 
 TerrainBrush::TerrainBrush(const CourseProject& course) : course_(course) {
-    const Installation game(course.root(), course.has_overlay() ? std::vector{course.project()} : std::vector<fs::path>{});
+    const auto game = course.current_installation();
     key_ = delta_key(read_settings(game.require(course.course())));
     if (!key_.starts_with("data/levels/") || !key_.ends_with(".bin"))
         throw std::runtime_error("Landscape requires a binary delta under Data/Levels");
@@ -70,6 +81,7 @@ TerrainBrush::TerrainBrush(const CourseProject& course) : course_(course) {
     // Keep the scaled base in grid units. Reconstructing it from the world
     // heights would lose bits at both the delta and spacing operations.
     field_ = read_terrain_base(game, course.course());
+    base_checksum_ = recovery::checksum(height_bytes(field_));
     const auto& path = game.require(key_);
     std::ifstream input(path, std::ios::binary);
     original_.resize(8 + 4 * field_.heights.size());
@@ -234,10 +246,11 @@ void TerrainBrush::redo() {
 void TerrainBrush::save() {
     if (painting()) throw std::runtime_error("Finish the terrain stroke before saving");
     if (!dirty()) return;
-    const Installation game(course_.root(), course_.has_overlay() || !published_.empty()
-        ? std::vector{course_.project()} : std::vector<fs::path>{});
+    const auto game = course_.current_installation();
     if (dependencies(game, course_.course(), key_) != shared_)
         throw std::runtime_error("Courses sharing this delta changed. Reopen Landscape.");
+    if (!same_base(field_, read_terrain_base(game, course_.course())))
+        throw std::runtime_error("Base terrain changed on disk. Reopen Landscape.");
     save_overlay_file(course_, key_, saved(), edited_);
     published_ = edited_;
 }
@@ -246,11 +259,13 @@ std::string TerrainBrush::recovery_data() const {
     using namespace recovery;
     const auto& base = saved();
     std::string out;
+    put_text(out, recovery_format);
     put_text(out, course_.course());
     put_text(out, key_);
     put_number(out, shared_.size());
     for (const auto& course : shared_) put_text(out, course);
     put_number(out, std::bit_cast<std::uint32_t>(spacing()));
+    put_number(out, base_checksum_);
     put_number(out, checksum(base));
 
     // History may have rolled over or crossed Save. Record the net changes
@@ -272,10 +287,13 @@ std::string TerrainBrush::recovery_data() const {
 void TerrainBrush::restore_recovery(std::string_view data) {
     using namespace recovery;
     check_recovery(data.size() <= max_recovery && !painting() && history_.empty() && !dirty());
+    if (take_text(data) != recovery_format)
+        throw std::runtime_error("Terrain recovery does not identify the original base terrain and cannot be restored safely.");
     check_recovery(take_text(data) == course_.course() && take_text(data) == key_);
     check_recovery(take_number(data) == shared_.size());
     for (const auto& course : shared_) check_recovery(take_text(data) == course);
-    check_recovery(take_number(data) == std::bit_cast<std::uint32_t>(spacing()));
+    if (take_number(data) != std::bit_cast<std::uint32_t>(spacing()) || take_number(data) != base_checksum_)
+        throw std::runtime_error("Base terrain changed. Restore the previous base before recovering Landscape edits.");
     check_recovery(take_number(data) == checksum(saved()));
 
     constexpr auto width = sizeof(std::uint64_t);

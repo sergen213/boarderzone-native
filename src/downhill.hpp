@@ -40,6 +40,7 @@ struct RideSceneQuery {
     BoardFrame board;
     RideHull previous_shape;
     RideBasis previous_rotation{}; // G +3f0, before the last integration
+    RideObstacleCache obstacle_cache{};
 };
 struct RideIntersections {
     std::span<const SweepHit> solids;
@@ -48,6 +49,7 @@ struct RideIntersections {
     std::span<const bool> retry_overlaps;
     RideSceneQuery* scene = nullptr; // live mesh queries instead of captured inputs
     RideEvent event{};
+    bool select_scene_contact = false;
 };
 struct DownhillResult {
     BoardContact contact;
@@ -60,6 +62,7 @@ struct DownhillResult {
     RideControls input;
     std::array<SceneryContact, 4> scenery;
     RideSoundEvent collision_sound{};
+    std::optional<float> selected_scene_radius;
 };
 DownhillResult step_downhill(DownhillState& state, const DownhillSettings& settings, const RideSurface& surface,
                              const RideInputState& keys, const RideAnimation& animation,

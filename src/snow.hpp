@@ -8,8 +8,11 @@
 
 namespace boarder {
 class LiveRide;
+class RemoteRider;
 class PoseSampler;
 struct BoardFrame;
+struct ReviewFrame;
+struct TrailPose;
 glm::vec3 particle_light(const render::SceneParams& camera, glm::vec3 position);
 std::uint32_t particle_color(glm::vec3 lighting, float alpha);
 void prepare_quads(std::vector<render::Vertex>& vertices, std::vector<std::uint32_t>& indices, unsigned count,
@@ -33,11 +36,85 @@ private:
     std::vector<std::uint32_t> indices_;
     render::DrawItem snow_;
 };
+
+namespace detail {
+class TrailDrawing {
+public:
+    TrailDrawing() = default;
+    TrailDrawing(const TrailDrawing&) = delete;
+    TrailDrawing& operator=(const TrailDrawing&) = delete;
+    ~TrailDrawing();
+
+    void create(render::IRenderer& renderer, const TrailSettings& settings, render::Material material, const char* label);
+    void invalidate() { dirty_ = true; }
+    void reset() { dirty_ = false; draw_.indexCount = 0; }
+    unsigned submit(render::IRenderer& renderer, const CourseScene& scene, const BoardTrail& trail);
+
+private:
+    render::IRenderer* renderer_ = nullptr;
+    render::DrawItem draw_;
+    std::vector<render::Vertex> vertices_;
+    std::vector<std::uint32_t> indices_;
+    bool dirty_ = false;
+};
+
+class BoardMarks {
+public:
+    BoardMarks(const CourseSource& source, glm::vec2 half_extent);
+    void reset();
+    void reposition();
+    void close();
+    bool due() { return history_.due(); }
+    void sample(const HeightField& grid, const SnowCover& cover, glm::vec3 center, const glm::mat3& axes, BoardSlip slip);
+    unsigned draw(render::IRenderer& renderer, const CourseScene& scene);
+
+private:
+    BoardMarks(const CourseSource& source, glm::vec2 half_extent, const Settings& settings);
+    BoardTrail history_;
+    TrailDrawing drawing_;
+    glm::vec2 half_extent_;
+};
+} // namespace detail
+
+struct RiderTrailStats {
+    unsigned hand_segments = 0, body_segments = 0, board_segments = 0;
+};
+
+class RiderTrails {
+public:
+    void load(const CourseSource& source, const CourseScene& scene, std::optional<glm::vec2> board_half_extent = {});
+    void reset();
+    void reposition();
+    void set_visible(bool visible);
+    bool sample_due();
+    bool board_due();
+    void sample(const HeightField& grid, const SnowCover& cover, const TrailPose& pose);
+    void sample_board(const HeightField& grid, const SnowCover& cover, const BoardFrame& board,
+                      const TrackPoint& body, glm::vec3 velocity);
+    RiderTrailStats draw(render::IRenderer& renderer);
+
+private:
+    enum { left_hand, right_hand, body };
+    struct Strip {
+        std::optional<BoardTrail> history;
+        detail::TrailDrawing drawing;
+    };
+    std::array<Strip, 3> strips_;
+    std::optional<detail::BoardMarks> board_;
+    const CourseScene* scene_ = nullptr;
+    bool visible_ = true;
+};
+
 class BoardEffects {
 public:
     void load(const CourseSource& source, const CourseScene& scene, bool original_tracks, bool powder,
               float wind, glm::vec2 board_half_extent, PoseSampler* recorded_sampler = nullptr);
     void step(const LiveRide& ride, const SnowCover& cover, bool emitting);
+    void step_remote(const HeightField& grid, const SnowCover& cover, const RemoteRider& remote, bool leaving);
+    void step_review(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
+                     const ReviewFrame& frame, bool emitting, bool reversing, float dispatch_time);
+    void present();
+    void reposition();
     void seek(const HeightField& grid, const SnowCover& cover, const Trajectory& recording, std::size_t sample);
     void reset();
     BoardEffectStats draw(render::IRenderer& renderer);
@@ -45,20 +122,15 @@ private:
     unsigned draw_dust(render::IRenderer& renderer);
     void draw_stream(render::IRenderer& renderer, const SnowStream& stream, BoardEffectStats& stats);
     void load_stream_shadow(const CourseSource& source, const StreamConfig& config);
-    unsigned draw_tracks(render::IRenderer& renderer);
     struct Sample {
         DustTrail::Probe powder;
         bool mark;
         explicit operator bool() const { return mark || powder; }
     };
-    Sample advance(bool airborne, bool emitting);
+    Sample advance(bool airborne, bool emitting, float dispatch_time = .01f);
     void refresh(Sample sample, const HeightField& grid, const SnowCover& cover, const BoardFrame& board,
                  const TrackPoint& body, glm::vec3 velocity);
-    std::optional<BoardTrail> marks_;
-    std::vector<render::Vertex> mark_vertices_;
-    std::vector<std::uint32_t> mark_indices_;
-    render::DrawItem mark_draw_;
-    bool marks_dirty_ = false;
+    std::optional<detail::BoardMarks> marks_;
     glm::vec2 board_half_extent_{};
     PoseSampler* recorded_sampler_ = nullptr;
     const CourseScene* scene_ = nullptr;

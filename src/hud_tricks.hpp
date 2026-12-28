@@ -1,6 +1,7 @@
 #pragma once
 #include "score_table.hpp"
 
+#include <cmath>
 #include <format>
 #include <span>
 #include <string>
@@ -20,10 +21,10 @@ inline HudTrickRecord hud_score(std::span<const TrickRow> scores) {
     return {scores.front().rider, scores.front().total()};
 }
 
-// G 10045e42 (live) and 1004597a (replay): %3.3f from the stored float.
-// The results table's truncation to hundredths is separate.
+// G 10045e42 (live) and 1004597a (replay): legacy %3.3f rounds ties
+// away from zero. The results table truncates to hundredths separately.
 inline std::string hud_score(float value) {
-    return std::format("{:.3f}", value);
+    return std::format("{:.3f}", std::round(double(value) * 1000) / 1000);
 }
 
 struct HudTricks {

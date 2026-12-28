@@ -18,11 +18,14 @@ double squared_length(glm::dvec3 delta) {
 }
 } // namespace
 
-// G 10040792, 10040988: the flake texture has an explicit format even
-// when the level omits it, independent of the global texture depth.
+// G 100405f1, 10040630, 10040792, 10040988: the flake texture has
+// independent extents and an explicit format even when the level omits them.
 SnowfallTexture::SnowfallTexture(const Settings& settings)
     : name(text(settings, "texture_name", "testdata/alpha.tga")),
-      format(text(settings, "texture_format", "4444")) {}
+      format(text(settings, "texture_format", "4444")),
+      width(authored_texture_extent(settings, "texture_width")),
+      height(authored_texture_extent(settings, "texture_height")),
+      mipmaps(number(settings, "texture_use_mipmap", 1) != 0) {}
 
 unsigned snowfall_count(float authored, float detail, int percent) {
     constexpr unsigned limit = 16384; // Native particle budget, also enforced by Studio.
@@ -32,6 +35,16 @@ unsigned snowfall_count(float authored, float detail, int percent) {
     // matters: 0.7f * 10 rounds to 7 in binary32, but _ftol returns 6.
     const double count = percent ? double(authored) * percent / 100 : double(authored) * detail;
     return unsigned(std::min(count, double(limit)));
+}
+
+std::uint32_t snowflake_color(glm::vec3 color) {
+    // The DirectX 6/7 indexed color converters store each scaled channel
+    // as a float before FISTP, which rounds ties to even in the normal mode.
+    const auto byte = [](float channel) {
+        const float scaled = channel * 255.f;
+        return std::uint32_t(std::nearbyint(scaled));
+    };
+    return byte(color.r) | (byte(color.g) << 8) | (byte(color.b) << 16) | 0xff000000u;
 }
 
 glm::vec3 clamp_snow_light(glm::vec3 color) {
@@ -85,21 +98,13 @@ void SnowField::fill() {
     }
 }
 
-void SnowField::paint(glm::vec3 eye, glm::vec3 forward, double tick) {
-    const bool initial = last_tick_ < 0 || tick < last_tick_;
-    if (initial) {
-        // A newly opened live view has no previous paint, including when
-        // it starts at a later tick. G 100416f2, 10041920 fill at the origin.
-        center_ = glm::vec3(0);
-        random_state_ = 1;
-        accumulated_ = 1;
-        last_tick_ = tick;
-    }
-    // G 10140569, 10041ac1: accepted cycles since Paint, not wall time.
-    const double fall = (tick - last_tick_) * speed_;
+void SnowField::paint(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate) {
+    // G 10041ac1: multiply the Paint cycle count by speed and the latest
+    // signed playback rate. Only the translation spills before maintenance.
+    const double fall = double(cycles) * speed_ * rate;
     const float displacement = float(fall);
-    last_tick_ = tick;
-    const double total = accumulated_ + (std::abs(fall) <= 1 ? std::abs(fall) : 0);
+    const double distance = std::abs(fall);
+    const double total = accumulated_ + (distance <= 1 ? distance : 0);
     bool maintain = total > 1;
     accumulated_ = maintain ? 0.f : float(total);
     const auto next = target(eye, forward);
@@ -110,9 +115,10 @@ void SnowField::paint(glm::vec3 eye, glm::vec3 forward, double tick) {
     const float shift_y = float(delta.y);
     const bool redraw = moved && (delta.x > size_.x || float(delta.z) > size_.z ||
                                   shift_y > size_.y || shift_y > double(size_.y) - displacement);
-    if (initial) {
-        // Skip terrain sampling for the origin fill when the first camera
-        // will immediately replace it, but consume the exact same draws.
+    if (!initialized_) {
+        initialized_ = true;
+        // G 10040f29 fills at the origin. If this Paint replaces that box,
+        // consume the origin draws but leave its discarded heights unsampled.
         if (redraw) {
             for (std::size_t i = 0; i < particles_.size() * 3; ++i) career_random(random_state_);
         } else fill();

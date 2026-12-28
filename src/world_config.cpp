@@ -2,6 +2,7 @@
 #include "bone_math.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <stdexcept>
@@ -97,6 +98,22 @@ float number(const Settings& settings, std::string_view name, float fallback) {
     if (const auto* entry = find_setting(settings, name)) return number(*entry);
     return fallback;
 }
+
+int authored_texture_extent(const Settings& settings, std::string_view key) {
+    const auto* field = find_setting(settings, key);
+    if (!field) return 0;
+    std::string_view input = field->value;
+    if (input.starts_with('+') && !input.starts_with("+-")) input.remove_prefix(1);
+    const auto* end = input.data() + input.size();
+    int value;
+    const auto parsed = std::from_chars(input.data(), end, value);
+    // HMG 10012322/100122e0: an override is a single set bit.
+    // Cap authored axes at the square extent of the native image budget.
+    if (parsed.ec == std::errc{} && parsed.ptr == end && value >= 0 && value <= 4096 &&
+        (value == 0 || std::has_single_bit(unsigned(value)))) return value;
+    throw std::runtime_error("Invalid " + std::string(key) + ": expected zero or a power of two up to 4096");
+}
+
 std::string ground_material_file(const Settings& config_entry) {
     // G 100b9263 and 100c3b0a use HTL 10001a1b–10001b55.
     std::string file;
@@ -117,10 +134,37 @@ glm::vec3 ground_material_scale(const Settings& settings) {
 }
 CourseFog course_fog(const Settings& light) {
     // G 100dd913–100dd9d5 registers three independent defaults.
-    CourseFog fog{vector3(light, "fog_color", glm::vec3(0)), number(light, "fog_start", 700),
-                  number(light, "fog_end", 1400)};
+    CourseFog fog;
+    for (const auto& field : light) {
+        if (field.name == "fog_color") fog.color = vector3(field);
+        else if (field.name == "fog_start") fog.start = number(field);
+        else if (field.name == "fog_end") fog.end = number(field);
+    }
     if (fog.end <= fog.start) throw std::runtime_error("fog_end must be greater than fog_start");
     return fog;
+}
+
+CourseLight course_light(const Settings& level) {
+    // G 100dd570 (EU 100dd4d0): register defaults, then assign exact keys
+    // in file order. Keep the raw direction for the ground shadow bake.
+    CourseLight light;
+    const auto* group = find_setting(level, "Light_Class");
+    if (!group) return light;
+    float ambient_intensity = 1;
+    for (const auto& field : group->children) {
+        if (field.name == "background_color") light.background = vector3(field);
+        else if (field.name == "ambient_color") light.ambient = vector3(field);
+        else if (field.name == "ambient_intensity") ambient_intensity = number(field);
+        else if (field.name == "sun_color") light.sun_color = vector3(field);
+        else if (field.name == "sun_direction") light.sun_direction = vector3(field);
+        else if (field.name == "sun_shadow_color") light.sun_shadow_color = vector3(field);
+        else if (field.name == "sun_intensity") light.sun_intensity = number(field);
+    }
+    if (glm::length(light.sun_direction) < .0001f) throw std::runtime_error("Invalid sun direction");
+    // G 100dda30: scale ambient once, not the sun RGB or the shadow tint.
+    light.ambient *= ambient_intensity;
+    light.fog = course_fog(group->children);
+    return light;
 }
 bool halfpipe_level(const Settings& level) {
     // G 100db8e7 / 100dba5e: Variable.halfpipe becomes context +174h.

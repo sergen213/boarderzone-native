@@ -19,7 +19,10 @@ class ModelAxes;
 struct BoardConfig;
 struct BoardPlacement;
 struct RideLegPose;
+struct RideBody;
 struct BoardFrame;
+struct RecordedRig;
+struct ReplayPair;
 struct Trajectory;
 // Sample an SKL or a v5 DAT's corrected clip blends in authored skeleton
 // space, before world placement. Both paths are game-relative.
@@ -76,9 +79,16 @@ public:
     // File previews bind one skin; live and decoded replays bind all.
     std::span<const RiderSkin> skins() const;
     float uniform_scale() const;
-    // DAT playback blends adjacent local poses; inspect_pose stays tick-based.
+    // DAT previews blend adjacent local poses; inspect_pose stays tick-based.
     // Index into skins(), or nullopt for board attachment without a body.
     RiderPose sample(double seconds, std::optional<unsigned> level = 0);
+    // On-course playback can have a distinct destination even at fraction zero.
+    bool has_sampled_replay(ReplayPair pair) const;
+    RiderPose sample_replay(ReplayPair pair, std::optional<unsigned> level = 0);
+    // Temporarily borrow the sealed records on the equipped rider's own rig.
+    // Detach before restarting the live rider or destroying its recording.
+    void begin_review(std::span<const ReplayAnimation> poses);
+    void end_review();
 
     // Live only. Each tick resolves the corrected skeleton and foot frame.
     void set_live_pose(const ReplayAnimation& animation);
@@ -87,16 +97,21 @@ public:
     // Config-order info-skin handles. Output is rider-local metres, before
     // display IK and with the animation's Z reflection already applied.
     unsigned info_point(std::string_view name) const;
-    void shadow_points(std::span<const unsigned> indices, std::span<glm::vec3> points,
-                       const ReplayAnimation& animation) const;
+    void info_points(std::span<const unsigned> indices, std::span<glm::vec3> points,
+                     const ReplayAnimation& animation) const;
     const ReplayAnimation& recorded_animation(std::size_t index) const;
+    // A missing held record selects the neutral information skin after reset.
+    const ReplayAnimation& helper_animation(std::optional<std::size_t> index) const;
     // Camera refreshes use the raw hierarchy, independently of the display pose.
     HeadMarkers head_markers(const ReplayAnimation& animation);
     HeadMarkers recorded_head_markers(std::size_t index);
     glm::vec2 board_half_extent(const Installation& game, const BoardConfig& board) const;
     BoardGeometry board_geometry(const surrender::Mesh& mesh, const Settings& triangle_config,
                                  const BoardPlacement& placement, const ModelAxes& axes) const;
-    BoardFrame recorded_board(const Trajectory& recording, std::size_t index);
+    // Place held board contacts using the independently published record.
+    BoardFrame published_board(const Trajectory& recording, RecordedRig state) const;
+    // Absolute deck placement from the currently sampled, leg-corrected display pose.
+    BoardFrame display_board(const RideBody& body) const;
     // Board axes and origin in rider-local metres, without mesh scaling.
     glm::mat4 live_board() const;
     // Skin only on demand. The returned span borrows the sampler's storage.

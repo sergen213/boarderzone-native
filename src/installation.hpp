@@ -34,10 +34,12 @@ const TextureFile& texture_file(const Installation& game, std::string_view path,
 struct Catalog {
     std::string edition, language;
     std::vector<std::string> tracks, characters, boards, missing, missing_disc_media;
+    std::map<std::string, std::string> invalid_configs;
     std::uintmax_t bytes = 0;
 };
+enum class CatalogChecks { References, ActiveConfigs };
 std::string game_edition(const Installation& installation);
-Catalog inspect_installation(const Installation& installation);
+Catalog inspect_installation(const Installation& installation, CatalogChecks checks = CatalogChecks::References);
 void verify_installation(const Installation& installation);
 fs::path default_installation();
 

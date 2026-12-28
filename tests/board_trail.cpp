@@ -156,6 +156,43 @@ void interruptions() {
           "Recovery joined different parts of the course");
 }
 
+void explicit_contacts() {
+    SnowCover cover;
+    cover.snow_depth[0] = .5f;
+    cover.snow_solidity[0] = .25f;
+    BoardTrail hand(config), body(config);
+    const auto touch = [&](BoardTrail& trail, float z, float y = 0) {
+        trail.sample_contact(flat, cover, {8, y, z}, nullptr);
+    };
+    touch(hand, 8);
+    touch(body, 8, .25f);
+    touch(hand, 8.5f);
+    check(hand.strip_count() == 1 && body.strip_count() == 1 && hand.strip(0).back().v == 1 &&
+          body.strip(0).back().lanes[1].surface.z == 8 && body.strip(0).back().lanes[1].alpha == .75f,
+          "Overlapping body contact inherited the hand strip or absolute board gap");
+    touch(hand, 9);
+    touch(hand, 10);
+    check(hand.strip_count() == 2, "Hand contact did not roll over at capacity");
+    const auto& end = hand.strip(0).back();
+    const auto& seam = hand.strip(1).front();
+    check(end.v == 4 && seam.v == .02f && end.lanes[0].surface == seam.lanes[0].surface &&
+          end.lanes[0].light_normal == seam.lanes[0].light_normal && end.lanes[0].alpha == seam.lanes[0].alpha,
+          "Hand strip lost light or geometry across its texture restart");
+
+    touch(body, 8.5f, -2);
+    check(body.strip_count() == 1 && body.strip(0).back().lanes[1].alpha == 0,
+          "Body lift-off did not finish with an unmarked end");
+    touch(hand, 13);
+    check(hand.strip_count() == 2 && body.strip_count() == 1 && hand.strip(0).back().lanes[1].surface.z == 10 &&
+          hand.strip(1).front().lanes[1].surface.z == 13 && body.strip(0).back().lanes[1].surface.z == 8.5f,
+          "Hand teleport bridged the gap or recycled a completed mark");
+    hand.reposition();
+    touch(hand, 20);
+    check(hand.strip_count() == 2 && hand.strip(0).front().lanes[1].surface.z == 13 &&
+          hand.strip(1).front().lanes[1].surface.z == 20,
+          "Recovery erased a completed hand strip or joined across the warp");
+}
+
 void material_selection() {
     const auto settings = parse_settings("trail", R"(
         snow_trail_material_file="old.txt";
@@ -213,6 +250,7 @@ int main() try {
     rotated_board();
     near_cutoff();
     interruptions();
+    explicit_contacts();
     material_selection();
     configured_strip();
     limits();

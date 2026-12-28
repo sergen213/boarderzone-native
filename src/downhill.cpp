@@ -61,9 +61,12 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     std::optional<SweepHit> computed;
     if (scene) {
         const auto shape = ride_hull(body, scene->board);
-        computed = sweep_ride_objects(previous, scene->previous_shape, body, shape, velocity.linear, scene->objects);
+        computed = sweep_ride_objects(previous, scene->previous_shape, body, shape, velocity.linear, scene->objects,
+                                      &scene->obstacle_cache);
         scene->previous_shape = shape;
     }
+    // G 10099521 caps the sweep at one pass. The residual step goes
+    // straight to board probes and later hull separation, not another hit.
     const auto* hit = scene ? (computed ? &*computed : nullptr) : first_sweep_hit(velocity.linear, intersections.solids);
     if (hit) {
         impact = sweep_impact(body, velocity.linear, *hit, mass);
@@ -71,7 +74,10 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
                                          animation.reversed, reaction ? 2 : animation.pending_state)) reaction = fall;
         seconds = reintegrate_sweep(body, velocity, previous, *hit, impact->impulse, controls, applied, mass).seconds;
     }
-    const auto scenery = scene ? ride_object_contacts(body, heights, scene->objects) : intersections.scenery;
+    std::optional<float> selected_scene_radius;
+    const auto scenery = scene ? ride_object_contacts(body, heights, scene->objects, &scene->obstacle_cache,
+                                                       intersections.select_scene_contact ? &selected_scene_radius : nullptr)
+                               : intersections.scenery;
     const auto contact = evaluate_board_contact(terrain, body, heights, velocity.linear, scenery);
     // G 1009a0d2 and 1009aca9: signal a fall even in the air. Landing
     // observes the incoming basis and direction before momentum reduction.
@@ -92,7 +98,8 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     // G 1009b28d: keep a shift if the mesh still overlaps. A clear query
     // rolls it back and halves it. Only clear queries count toward five.
     if (scene) {
-        separate_ride_objects(body, previous.position, scene->previous_shape, scene->objects, terrain);
+        separate_ride_objects(body, previous.position, scene->previous_shape, scene->objects, terrain,
+                              &scene->obstacle_cache);
         // A sweep may have replaced the tick's initial basis at the impact.
         scene->previous_rotation = previous.rotation;
     } else if (!intersections.retry_overlaps.empty()) {
@@ -106,6 +113,7 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     }
     finish_ride(body, velocity, previous.position, state.motion, terrain, contact, settings.finish, animation.jump, event);
     return {contact, response, previous.position, reaction, impact, seconds, push,
-            controls.falling || response.started_fall, input, scenery, hit ? hit->collision_sound : RideSoundEvent{}};
+            controls.falling || response.started_fall, input, scenery, hit ? hit->collision_sound : RideSoundEvent{},
+            selected_scene_radius};
 }
 } // namespace boarder

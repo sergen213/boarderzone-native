@@ -1,9 +1,15 @@
 #include "snow.hpp"
 #include "dust_probe.hpp"
 #include "live_ride.hpp"
+#include "remote_rider.hpp"
+#include "mesh_materials.hpp"
+#include "recorded_rig.hpp"
+#include "replay_clock.hpp"
+#include "review_actor.hpp"
 #include "ride_objects.hpp"
 #include "ride_surface.hpp"
 #include "shadow_projection.hpp"
+#include "trail_pose.hpp"
 #include "world_config.hpp"
 #include <algorithm>
 #include <cmath>
@@ -40,6 +46,19 @@ void prepare_quads(std::vector<render::Vertex>& vertices, std::vector<std::uint3
 }
 
 namespace {
+void prepare_dust_quads(std::vector<render::Vertex>& vertices, std::vector<std::uint32_t>& indices, unsigned count) {
+    // G 10114550/101144b0, 101146c0/10114620: bottom-left first in eye space.
+    constexpr std::array<glm::vec2, 4> uv{{{0, 0}, {1, 0}, {1, 1}, {0, 1}}};
+    constexpr std::array<unsigned, 6> corners{0, 1, 3, 1, 2, 3};
+    vertices.resize(count * 4);
+    indices.reserve(count * 6);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto first = i * 4;
+        for (unsigned corner = 0; corner < 4; ++corner) vertices[first + corner].uv0 = uv[corner];
+        for (auto corner : corners) indices.push_back(first + corner);
+    }
+}
+
 // G 10048670 shades visible flakes, new powder and both ribbon endpoints.
 auto snow_lighting(const CourseScene& scene) {
     const auto contribution = [&scene](unsigned id, glm::vec3 position) {
@@ -70,14 +89,16 @@ void Snowfall::load(const CourseSource& source, CourseScene& scene, const Course
     field_.emplace(source.grid, vector3(settings, "box_size", {50, 40, 50}), number(settings, "speed", .03f), flakes);
     if (quality.enable_texturing) {
         const SnowfallTexture texture(settings);
-        snow_.material.baseTexture = source.textures.texture(texture.name, texture.format);
+        // G 1004103a passes texture_use_mipmap to Get_Texture.
+        snow_.material.baseTexture = source.textures.texture(texture.name, texture.format,
+                                                             {texture.width, texture.height}, texture.mipmaps);
     }
     // G 100411fd: ONE + ONE, no distance fog or depth writes.
     snow_.material.blend = render::BlendMode::Sum;
     snow_.material.fog = render::FogMode::None;
     snow_.material.cull = render::CullMode::None;
     snow_.material.depthWrite = snow_.material.lit = false;
-    // G 1004278f uses the top-left to bottom-right diagonal.
+    // G 1004278f uses the diagonal from UV 00 to UV 11.
     prepare_quads(vertices_, indices_, flakes, {0, 1, 3, 3, 2, 0});
     snow_.mesh = source.renderer.createMesh(
         {.vertices = vertices_, .indices = indices_, .dynamic = true, .debugName = "Course snowfall"});
@@ -90,25 +111,24 @@ void Snowfall::draw(render::IRenderer& renderer, const CourseScene& scene, Scene
     const auto axes = glm::transpose(glm::mat3(camera.view));
     const bool absolute = time.replay || wind != 0;
     if (absolute) field_->seek(camera.cameraPosition, -axes[2], time.ticks, wind);
-    else field_->paint(camera.cameraPosition, -axes[2], time.ticks);
+    else field_->paint(camera.cameraPosition, -axes[2], time.cycles, time.rate);
     const SnowClipPlanes clip(camera.projection, camera.view);
-    const auto sunlight = particle_color(camera.sun.color, 1);
+    const auto sunlight = illuminated_ ? 0u : snowflake_color(clamp_snow_light(camera.sun.color));
     const auto lighting = snow_lighting(scene);
-    const auto right = axes[0] * size_;
-    const auto down = -axes[1] * size_;
+    const SnowflakeQuad shape(axes, size_);
     visible_ = 0;
     for (const auto& flake : field_->particles()) {
         const auto position = flake.position;
         if (absolute && position.y >= flake.ground) continue;
         // G 100429e0 clips the point before lighting it and expanding the quad.
         if (!clip.visible(position)) continue;
-        const auto color = illuminated_ ? particle_color(lighting.sample(position), 1) : sunlight;
+        const auto color = illuminated_ ? snowflake_color(lighting.sample(position)) : sunlight;
         auto* quad = vertices_.data() + visible_ * 4;
-        quad[0].position = position;
-        quad[1].position = position + right;
-        quad[2].position = position + down;
-        quad[3].position = position + right + down;
-        for (unsigned corner = 0; corner < 4; ++corner) quad[corner].color = color;
+        const auto corners = shape.corners(position);
+        for (unsigned corner = 0; corner < corners.size(); ++corner) {
+            quad[corner].position = corners[corner];
+            quad[corner].color = color;
+        }
         ++visible_;
     }
     if (!visible_) return;
@@ -118,35 +138,171 @@ void Snowfall::draw(render::IRenderer& renderer, const CourseScene& scene, Scene
     renderer.draw(snow_);
 }
 
+namespace {
+render::Material snowmark_material(render::TextureHandle texture) {
+    render::Material material;
+    material.baseTexture = texture;
+    material.blend = render::BlendMode::AlphaBlend;
+    material.cull = render::CullMode::None;
+    material.depthWrite = material.lit = false;
+    return material;
+}
+} // namespace
+
+detail::TrailDrawing::~TrailDrawing() {
+    if (draw_.mesh && !renderer_->deviceLost()) renderer_->destroyMesh(draw_.mesh);
+}
+
+void detail::TrailDrawing::create(render::IRenderer& renderer, const TrailSettings& settings,
+                                  render::Material material, const char* label) {
+    renderer_ = &renderer;
+    draw_.material = material;
+    vertices_.resize(3 * (settings.segments + 1) * (settings.retained + 1));
+    indices_.resize(12 * settings.segments * (settings.retained + 1));
+    draw_.mesh = renderer.createMesh({.vertices = vertices_, .indices = indices_, .dynamic = true, .debugName = label});
+    if (!draw_.mesh) throw std::runtime_error("Cannot upload " + std::string(label));
+}
+
+detail::BoardMarks::BoardMarks(const CourseSource& source, glm::vec2 half_extent)
+    : BoardMarks(source, half_extent, read_settings(source.game.require("data/snow_effect/board_trail_config.txt"))) {}
+
+detail::BoardMarks::BoardMarks(const CourseSource& source, glm::vec2 half_extent, const Settings& settings)
+    : history_(TrailSettings::load(settings)), half_extent_(half_extent) {
+    const auto materials = read_settings(source.game.require(board_trail_material_file(settings)));
+    drawing_.create(source.renderer, history_.settings(),
+                    snowmark_material(source.textures.texture(board_trail_texture(materials))), "Original board tracks");
+}
+
+void detail::BoardMarks::reset() {
+    history_.reset();
+    drawing_.reset();
+}
+
+void detail::BoardMarks::reposition() {
+    history_.reposition();
+    drawing_.invalidate();
+}
+
+void detail::BoardMarks::close() {
+    if (history_.close_strip()) drawing_.invalidate();
+}
+
+void detail::BoardMarks::sample(const HeightField& grid, const SnowCover& cover, glm::vec3 center,
+                                const glm::mat3& axes, BoardSlip slip) {
+    history_.sample(grid, cover, center, axes, half_extent_, slip);
+    drawing_.invalidate();
+}
+
+unsigned detail::BoardMarks::draw(render::IRenderer& renderer, const CourseScene& scene) {
+    return drawing_.submit(renderer, scene, history_);
+}
+
+namespace {
+glm::mat3 board_axes(const BoardFrame& board) {
+    const auto& m = board.rotation;
+    return {{m[0], m[3], m[6]}, {m[1], m[4], m[7]}, {m[2], m[5], m[8]}};
+}
+} // namespace
+
+void RiderTrails::load(const CourseSource& source, const CourseScene& scene, std::optional<glm::vec2> board_half_extent) {
+    scene_ = &scene;
+    const auto load_style = [&](std::string_view file, std::span<Strip> strips, const char* label) {
+        const auto settings = read_settings(source.game.require(file));
+        const auto config = TrailSettings::load(settings);
+        const auto imported = read_settings(source.game.require(board_trail_material_file(settings)));
+        // G 1004ea20 selects the import list head. Its shader is carried
+        // into the strip; the shipped material is transparent with a 4444 texture.
+        const auto& selected = trail_material_settings(imported);
+        auto material = snowmark_material(source.textures.texture(trail_material_texture(selected),
+                                                                   mesh_texture_format(selected)));
+        material.mipFilter = source.textures.mesh_filter(selected);
+        for (auto& strip : strips) {
+            strip.history.emplace(config);
+            strip.drawing.create(source.renderer, config, material, label);
+        }
+    };
+    load_style("data/snow_effect/hand_trail_config.txt", std::span(strips_).first(2), "Original hand tracks");
+    load_style("data/snow_effect/body_trail_config.txt", std::span(strips_).last(1), "Original body tracks");
+    if (board_half_extent) board_.emplace(source, *board_half_extent);
+}
+
+void RiderTrails::reset() {
+    visible_ = true;
+    if (board_) board_->reset();
+    for (auto& strip : strips_) {
+        strip.history->reset();
+        strip.drawing.reset();
+    }
+}
+
+void RiderTrails::reposition() {
+    visible_ = true;
+    if (board_) board_->reposition();
+    for (auto& strip : strips_) {
+        strip.history->reposition();
+        strip.drawing.invalidate();
+    }
+}
+
+void RiderTrails::set_visible(bool visible) {
+    if (visible_ && !visible) {
+        if (board_) board_->close();
+        for (auto& strip : strips_)
+            if (strip.history->close_strip()) strip.drawing.invalidate();
+    }
+    visible_ = visible;
+}
+
+bool RiderTrails::sample_due() {
+    // The rider ticks, hides and resets all three marks together, so their
+    // phases coincide. Do not advance the phase while the rider is hidden.
+    return visible_ && strips_[left_hand].history->due();
+}
+
+bool RiderTrails::board_due() {
+    return visible_ && board_ && board_->due();
+}
+
+void RiderTrails::sample(const HeightField& grid, const SnowCover& cover, const TrailPose& pose) {
+    const auto sample = [&](Strip& strip, glm::vec3 first, const glm::vec3* second) {
+        strip.history->sample_contact(grid, cover, first, second);
+        strip.drawing.invalidate();
+    };
+    sample(strips_[left_hand], pose.left_hand, &pose.left_elbow);
+    sample(strips_[right_hand], pose.right_hand, &pose.right_elbow);
+    sample(strips_[body], pose.body, nullptr);
+}
+
+void RiderTrails::sample_board(const HeightField& grid, const SnowCover& cover, const BoardFrame& board,
+                               const TrackPoint& body, glm::vec3 velocity) {
+    const auto axes = board_axes(board);
+    board_->sample(grid, cover, board.position, axes, board_slip(grid, body, velocity, axes[2]));
+}
+
+RiderTrailStats RiderTrails::draw(render::IRenderer& renderer) {
+    const auto board = board_ ? board_->draw(renderer, *scene_) : 0;
+    const auto submit = [&](Strip& strip) {
+        return strip.drawing.submit(renderer, *scene_, *strip.history);
+    };
+    const auto left = submit(strips_[left_hand]);
+    const auto right = submit(strips_[right_hand]);
+    return {left + right, submit(strips_[body]), board};
+}
+
 void BoardEffects::load(const CourseSource& source, const CourseScene& scene, bool original_tracks, bool powder,
                         float wind, glm::vec2 board_half_extent, PoseSampler* recorded_sampler) {
     board_half_extent_ = board_half_extent;
     recorded_sampler_ = recorded_sampler;
     scene_ = &scene;
-    if (original_tracks) {
-        const auto settings = read_settings(source.game.require("data/snow_effect/board_trail_config.txt"));
-        const auto config = TrailSettings::load(settings);
-        marks_.emplace(config);
-        const auto materials = read_settings(source.game.require(board_trail_material_file(settings)));
-        auto& material = mark_draw_.material;
-        material.baseTexture = source.textures.texture(board_trail_texture(materials));
-        material.blend = render::BlendMode::AlphaBlend;
-        material.cull = render::CullMode::None;
-        material.depthWrite = material.lit = false;
-        mark_vertices_.resize(3 * (config.segments + 1) * (config.retained + 1));
-        mark_indices_.resize(12 * config.segments * (config.retained + 1));
-        mark_draw_.mesh = source.renderer.createMesh({.vertices = mark_vertices_, .indices = mark_indices_,
-                                                     .dynamic = true, .debugName = "Original board tracks"});
-        if (!mark_draw_.mesh) throw std::runtime_error("Cannot upload original board tracks");
-    }
+    if (original_tracks) marks_.emplace(source, board_half_extent);
     if (!powder) return;
     const auto settings = [&](std::string_view file) {
         return read_settings(source.game.require("data/snow_effect/particles/" + std::string(file)));
     };
-    auto emitter = DustEmitter::load(settings("tst_board_emitter_config.txt"));
-    // G 10117aaa constructs Dust_Mover, not the similarly named dust mesh.
+    const auto emitter = DustEmitter::load(settings("tst_board_emitter_config.txt"));
+    // G 10117aaa constructs Dust_Mover. Its inherited enable flag is not
+    // read by the rider's launch, update or drawing paths.
     const auto mover = emitter.enabled ? settings("dust_mover_config.txt") : Settings{};
-    if (!number(mover, "thingie_enabled", 1)) emitter.enabled = false;
     const auto stream_settings = settings("snow_stream_config.txt");
     const auto stream = StreamConfig::load(stream_settings);
     if (!emitter.enabled && !stream.enabled) return;
@@ -175,11 +331,12 @@ void BoardEffects::load(const CourseSource& source, const CourseScene& scene, bo
     if (!(limit >= 1 && limit <= 16384 && std::floor(limit) == limit))
         throw std::runtime_error("Invalid dust particle capacity");
     pool_.emplace(unsigned(limit), number(mover, "minimum_alpha", .03125f), number(mover, "resistance_constant", .5f));
-    // G 101146c0: triangles 013/123 in perimeter order. prepare_quads
-    // stores the bottom pair in the opposite order.
-    prepare_quads(vertices_, indices_, unsigned(limit), {0, 1, 2, 1, 3, 2});
+    prepare_dust_quads(vertices_, indices_, unsigned(limit));
+    // G 101140dc/1011403c and 1011444e/101143ae request 8888 without mipmaps.
+    powder_.material.mipFilter = render::MipFilter::None;
     if (!number(mover, "null_texture", 0))
-        powder_.material.baseTexture = source.textures.texture(text(mover, "particle", "data/snow_effect/particles/gfx/particle.tga"));
+        powder_.material.baseTexture = source.textures.texture(
+            text(mover, "particle", "data/snow_effect/particles/gfx/particle.tga"), "8888");
     powder_.mesh = source.renderer.createMesh({.vertices = vertices_, .indices = indices_, .dynamic = true,
                                               .debugName = "Board powder"});
     if (!powder_.mesh) throw std::runtime_error("Cannot upload board powder");
@@ -187,51 +344,57 @@ void BoardEffects::load(const CourseSource& source, const CourseScene& scene, bo
 
 void BoardEffects::reset() {
     if (marks_) marks_->reset();
-    marks_dirty_ = false;
-    mark_draw_.indexCount = 0;
     if (pool_) pool_->reset();
     if (trail_) trail_->reset();
     next_sample_ = recoveries_ = 0;
 }
 
-BoardEffects::Sample BoardEffects::advance(bool airborne, bool emitting) {
-    const auto action = trail_ ? trail_->step(airborne, emitting) : DustTrail::Probe{};
-    if (pool_ && !action.dust) pool_->step();
-    if (!emitting && marks_ && marks_->close_strip()) marks_dirty_ = true;
+BoardEffects::Sample BoardEffects::advance(bool airborne, bool emitting, float dispatch_time) {
+    DustTrail::Probe action;
+    if (trail_) {
+        const float dt = trail_->begin_dispatch(dispatch_time);
+        if (dt != 0) {
+            if (pool_) pool_->accumulate(dt);
+            action = trail_->schedule(dt, airborne, emitting);
+        }
+    }
+    if (!emitting && marks_) marks_->close();
     return {action, emitting && marks_ && marks_->due()};
+}
+
+void BoardEffects::present() {
+    if (pool_) pool_->present();
+    if (trail_) trail_->present();
 }
 
 void BoardEffects::refresh(Sample sample, const HeightField& grid, const SnowCover& cover,
                           const BoardFrame& board, const TrackPoint& body, glm::vec3 velocity) {
-    const auto& m = board.rotation;
-    const glm::mat3 axes{{m[0], m[3], m[6]}, {m[1], m[4], m[7]}, {m[2], m[5], m[8]}};
+    const auto axes = board_axes(board);
     const auto slip = board_slip(grid, body, velocity, axes[2]);
-    if (sample.mark) {
-        marks_->sample(grid, cover, board.position, axes, board_half_extent_, slip);
-        marks_dirty_ = true;
-    }
+    if (sample.mark) marks_->sample(grid, cover, board.position, axes, slip);
     if (!sample.powder) return;
     const auto source = dust_probe(grid, board.position, velocity, axes, board_half_extent_, slip);
     auto birth = trail_->refresh(sample.powder, source, cover);
-    if (!sample.powder.dust) return;
-    if (!birth || !pool_->accepts(birth->alpha)) {
-        pool_->step();
-        return;
-    }
+    if (!birth || !pool_->accepts(birth->alpha)) return;
     const auto color = trail_->tint(snow_lighting(*scene_).sample(birth->position));
     birth->velocity.x += crosswind_;
-    pool_->step(&*birth, color);
+    pool_->admit(*birth, color);
+}
+
+void BoardEffects::reposition() {
+    if (marks_) marks_->reposition();
+    if (pool_) pool_->reset();
+    if (trail_) trail_->reposition();
 }
 
 void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitting) {
     const auto generation = ride.recovery_count();
     if (generation != recoveries_) {
-        // G 10088150 resets both emitters and restores visibility, even
-        // when the pre-move camera test that tick hid the old position.
+        // G 10088150 reopens the emitters after the pre-move visibility
+        // switch. Leave the model/board nodes and rider shadow latched;
+        // the reset does not show those nodes or clear retained marks.
         recoveries_ = generation;
-        if (marks_) marks_->reposition();
-        if (pool_) pool_->reset();
-        if (trail_) trail_->reset();
+        reposition();
         emitting = true;
     }
     const auto action = advance(ride.frame().airborne, emitting);
@@ -240,56 +403,90 @@ void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitt
     refresh(action, ride.terrain(), cover, ride.physics_board(), {p.x, p.y, p.z}, ride.published_velocity());
 }
 
+void BoardEffects::step_remote(const HeightField& grid, const SnowCover& cover, const RemoteRider& remote,
+                               bool leaving) {
+    const auto action = advance(remote.airborne(), remote.effects_before());
+    if (action) {
+        // G 10082e6f: the mover reads the last board publication, but the
+        // current predicted body and +118 sample estimate, not impact velocity.
+        const auto& p = remote.body().position;
+        refresh(action, grid, cover, remote.board_before(), {p.x, p.y, p.z}, remote.estimated_velocity());
+    }
+    if (marks_ && leaving) marks_->close();
+}
+
+void BoardEffects::step_review(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
+                               const ReviewFrame& frame, bool emitting, bool reversing, float dispatch_time) {
+    const auto action = advance(frame.airborne, emitting, dispatch_time);
+    if (action) {
+        // G 10080157/79: current contact, geometry and slip, but the board
+        // published before this dispatch. Reverse strips discard frozen links.
+        if (action.mark && reversing) marks_->reset();
+        const auto& p = frame.origin;
+        refresh(action, grid, cover, rig.published_board(frame.path, frame.board_before),
+                {p.x, p.y, p.z}, frame.velocity);
+    }
+    if (marks_ && frame.visible_before && !frame.visible) marks_->close();
+}
+
 void BoardEffects::seek(const HeightField& grid, const SnowCover& cover, const Trajectory& recording, std::size_t sample) {
-    if (!trail_ && !marks_) return;
+    if (!recorded_sampler_ || (!trail_ && !marks_)) return;
     if (next_sample_ > sample + 1) reset();
+    const auto count = recording.points.size();
     while (next_sample_ <= sample) {
-        const auto i = next_sample_++;
-        const auto action = advance(recording.no_contact.at(i), true);
-        if (action) refresh(action, grid, cover, recorded_sampler_->recorded_board(recording, i),
-                            recording.points[i], replay_velocity(recording.points, i));
+        const auto tick = next_sample_++;
+        // G 10080150/79 reads the new segment before 10080236 places the
+        // next board. At an integral viewer tick the body is at that tick,
+        // but contact and velocity can still come from the preceding segment.
+        const auto pair = replay_pair(count, tick);
+        const auto action = advance(recording.no_contact.at(pair.current), true);
+        if (action) {
+            const auto board = recorded_sampler_->published_board(recording, RecordedRig::before(count, tick));
+            refresh(action, grid, cover, board, recording.points[tick], replay_velocity(recording.points, pair.current));
+        }
+        present();
     }
 }
 
 BoardEffectStats BoardEffects::draw(render::IRenderer& renderer) {
     BoardEffectStats result;
-    if (marks_) result.trail_segments = draw_tracks(renderer);
+    if (marks_) result.trail_segments = marks_->draw(renderer, *scene_);
     if (pool_) result.particles = draw_dust(renderer);
     if (trail_ && trail_->stream()) draw_stream(renderer, *trail_->stream(), result);
     return result;
 }
 
-unsigned BoardEffects::draw_tracks(render::IRenderer& renderer) {
-    if (marks_dirty_) {
+unsigned detail::TrailDrawing::submit(render::IRenderer& renderer, const CourseScene& scene, const BoardTrail& trail) {
+    if (dirty_) {
         unsigned used = 0, count = 0;
-        const float lift = marks_->settings().lift;
-        for (unsigned strip = 0; strip < marks_->strip_count(); ++strip) {
+        const float lift = trail.settings().lift;
+        for (unsigned strip = 0; strip < trail.strip_count(); ++strip) {
             bool first = true;
-            for (const auto& row : marks_->strip(strip)) {
+            for (const auto& row : trail.strip(strip)) {
                 if (!first) {
                     // G 100504c0: two quads with a shared center ridge.
                     constexpr unsigned faces[]{0,3,4, 0,4,1, 1,4,5, 1,5,2};
-                    for (auto offset : faces) mark_indices_[count++] = used - 3 + offset;
+                    for (auto offset : faces) indices_[count++] = used - 3 + offset;
                 }
                 first = false;
                 for (unsigned i = 0; i < 3; ++i) {
                     const auto& lane = row.lanes[i];
-                    auto& vertex = mark_vertices_[used++];
+                    auto& vertex = vertices_[used++];
                     vertex.position = lane.position(lift);
                     vertex.uv0 = {.5f * i, row.v};
-                    const auto rgb = ground_light(lane.surface, lane.light_normal, *scene_,
-                                                  scene_->lighting.ambient, scene_->trail_shadows);
+                    const auto rgb = ground_light(lane.surface, lane.light_normal, scene,
+                                                  scene.lighting.ambient, scene.trail_shadows);
                     vertex.color = particle_color(rgb, lane.alpha);
                 }
             }
         }
-        mark_draw_.indexCount = count;
-        if (count) renderer.updateMesh(mark_draw_.mesh, std::span(mark_vertices_).first(used),
-                                       std::span(mark_indices_).first(count));
-        marks_dirty_ = false;
+        draw_.indexCount = count;
+        if (count) renderer.updateMesh(draw_.mesh, std::span(vertices_).first(used),
+                                       std::span(indices_).first(count));
+        dirty_ = false;
     }
-    if (mark_draw_.indexCount) renderer.draw(mark_draw_);
-    return mark_draw_.indexCount / 12;
+    if (draw_.indexCount) renderer.draw(draw_);
+    return draw_.indexCount / 12;
 }
 
 unsigned BoardEffects::draw_dust(render::IRenderer& renderer) {
@@ -299,12 +496,12 @@ unsigned BoardEffects::draw_dust(render::IRenderer& renderer) {
     for (const auto& particle : pool_->particles()) {
         const auto& motion = particle.motion;
         const auto right = axes[0] * motion.size;
-        const auto down = -axes[1] * motion.size;
-        const auto origin = motion.position - .5f * (right + down);
-        quad[0].position = origin;
-        quad[1].position = origin + right;
-        quad[2].position = origin + down;
-        quad[3].position = origin + down + right;
+        const auto up = axes[1] * motion.size;
+        const auto bottom_left = motion.position - .5f * (right + up);
+        quad[0].position = bottom_left;
+        quad[1].position = bottom_left + right;
+        quad[2].position = bottom_left + right + up;
+        quad[3].position = bottom_left + up;
         for (unsigned corner = 0; corner < 4; ++corner) quad[corner].color = particle.rgba;
         quad += 4;
     }
@@ -363,7 +560,7 @@ void BoardEffects::load_stream_shadow(const CourseSource& source, const StreamCo
     const auto settings = read_settings(source.game.require("data/snow_effect/particles/shadows/stream_shadow_config_1.txt"));
     shadow_blend_ = number(settings, "blend_coef", .5f);
     shadow_lift_ = number(settings, "height_from_ground", .15f);
-    sun_intensity_ = number(block(source.level, "Light_Class"), "sun_intensity", 1);
+    sun_intensity_ = source.light.sun_intensity;
     auto& material = stream_shadow_.item.material;
     material = powder_.material;
     material.blend = render::BlendMode::InverseModulate;

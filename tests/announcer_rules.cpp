@@ -32,7 +32,8 @@ void synthetic() {
                    1 "old.au" };
         revised { 1 first
                   1 second };
-        first { "first.au" }; second { "second.au" };
+        first { "first.au" }; second { "second.au" }; First { "other.au" };
+        repeated { first 360 first First "First.AU" };
         zero { 0 "never.au"
                1 "one.au" };
     )");
@@ -48,6 +49,9 @@ void synthetic() {
     seed = 1;
     check(rules.expand("revised", seed) == Keys{"data/snd/announcer/second.au"},
           "redefinition retained the old choices, weight total or unresolved reference");
+    check(rules.expand("repeated", seed) == Keys{"data/snd/announcer/first.au", "data/snd/announcer/spin.au",
+          "data/snd/announcer/first.au", "data/snd/announcer/other.au", "data/snd/announcer/first.au"},
+          "Repeated references were coalesced, or case-distinct rule names were confused");
 
     rules.bind("CHARACTER_NAME", {});
     rules.bind("EVENT_NAME", {});

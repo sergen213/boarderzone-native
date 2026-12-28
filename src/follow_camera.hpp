@@ -12,6 +12,10 @@ struct ChasePose {
     float roll; // Radians about local +Z, applied after constructing the look basis.
 };
 
+glm::mat4 camera_view_matrix(const ChasePose& pose);
+
+Settings read_observer_settings(const Installation& game);
+
 // Presentation only. Subtract this rise from eye.y to see over terrain
 // without changing the horizontal camera path or moving the rider.
 float sightline_rise(glm::vec3 eye, glm::vec3 rider, const HeightField& ground);
@@ -35,18 +39,17 @@ private:
 // a named head bone. The hidden model refreshes the points every ten ticks.
 class FirstPersonCamera {
 public:
-    FirstPersonCamera(const Settings& camera, const Settings& observer);
+    explicit FirstPersonCamera(const Settings& camera);
     void reset();
     template<class Sample>
     void update_markers(Sample sample) {
         if (marker_phase_ == 0) markers_ = sample();
         marker_phase_ = (marker_phase_ + 1) % 10;
     }
-    ChasePose step(glm::vec3 position, const glm::mat3& rotation, glm::vec3 velocity,
+    ChasePose step(glm::vec3 position, const glm::mat3& rotation, glm::vec3 mean_velocity,
                    bool airborne, const HeightField& terrain);
 
 private:
-    CameraVelocity velocity_;
     glm::vec3 offset_, observer_weight_, target_weight_;
     float minimum_height_;
     unsigned marker_phase_ = 0;
@@ -55,21 +58,19 @@ private:
 };
 
 // The unparented race camera, outside scripted views and camera transitions.
-// Pass one in_game_camera block's children and the observer_config.txt settings.
+// Pass one in_game_camera block's children. The observer averages velocity.
 class ChaseCamera {
 public:
-    ChaseCamera(const Settings& camera, const Settings& observer, float distance = 1.f);
+    explicit ChaseCamera(const Settings& camera, float distance = 1.f);
     void reset();
-    // Once per 100 Hz update. G 10084e90 and 10084f80: physics +3b4 and +37c.
-    ChasePose step(glm::vec3 position, glm::vec3 velocity, const HeightField& terrain);
+    ChasePose step(glm::vec3 position, glm::vec3 mean_velocity, const HeightField& terrain);
 
 private:
-    glm::vec3 direction(glm::vec3 velocity);
+    glm::vec3 direction(glm::vec3 mean);
 
     glm::vec3 offset_, target_, observer_weight_, target_weight_;
     float radius_, minimum_height_, direction_fade_, safe_distance_;
     float roll_scale_, roll_max_, roll_weight_;
-    CameraVelocity velocity_;
     glm::vec3 heading_{0, 0, 1}, observer_{0}, look_{0}, eye_{0};
     float roll_ = 0;
 };
@@ -88,6 +89,7 @@ public:
 private:
     std::span<const TrackPoint> points_;
     const HeightField& terrain_;
+    CameraVelocity velocity_;
     std::variant<ChaseCamera, FirstPersonCamera> camera_;
     const Trajectory* recording_ = nullptr;
     PoseSampler* sampler_ = nullptr;

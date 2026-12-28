@@ -5,6 +5,7 @@
 #include "route_editor.hpp"
 #include "course_project.hpp"
 #include "course_assets.hpp"
+#include "new_downhill.hpp"
 #include "scene_transform.hpp"
 #include "track_validation.hpp"
 #include "world_config.hpp"
@@ -12,6 +13,8 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QKeySequence>
@@ -21,11 +24,13 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <map>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <utility>
 
@@ -50,6 +55,7 @@ std::vector<PointSpan> point_spans(const std::string& value) {
 }
 
 enum class Action { edit, insert, remove };
+enum class Preview { scenery, ride, record };
 
 class Studio final : public QDialog {
     CourseProject course_;
@@ -60,9 +66,10 @@ class Studio final : public QDialog {
     QTreeWidget* properties_ = new QTreeWidget(this);
     QLabel* status_ = new QLabel(this);
     QPushButton *save_, *undo_, *redo_, *preview_, *clone_, *edit_, *insert_, *remove_;
-    QPushButton *terrain_, *materials_, *routes_, *audio_, *play_, *transform_;
-    QPushButton *create_, *open_, *assets_, *checks_;
+    QPushButton *terrain_, *materials_, *routes_, *audio_, *play_, *record_route_, *transform_;
+    QPushButton *create_, *downhill_, *open_, *assets_, *checks_;
     QProcess viewer_;
+    Preview preview_mode_ = Preview::scenery;
 
     static constexpr auto index_role = Qt::UserRole;
     static constexpr int detail_role = Qt::UserRole + 1;
@@ -102,6 +109,7 @@ class Studio final : public QDialog {
     }
     void update_state(const QString& message = {}) {
         const bool dirty = course_.dirty();
+        const auto mode = course_mode(course_.course());
         setWindowModified(dirty);
         undo_->setEnabled(course_.can_undo());
         redo_->setEnabled(course_.can_redo());
@@ -109,11 +117,13 @@ class Studio final : public QDialog {
         preview_->setEnabled(!dirty && viewer_.state() == QProcess::NotRunning);
         terrain_->setEnabled(preview_->isEnabled());
         materials_->setEnabled(preview_->isEnabled());
-        play_->setEnabled(preview_->isEnabled() && course_mode(course_.course()) != CourseMode::Preview);
+        play_->setEnabled(preview_->isEnabled() && mode != CourseMode::Preview);
+        record_route_->setEnabled(preview_->isEnabled() && mode == CourseMode::Downhill);
         routes_->setEnabled(preview_->isEnabled());
         audio_->setEnabled(preview_->isEnabled());
         open_->setEnabled(preview_->isEnabled());
-        create_->setEnabled(preview_->isEnabled() && course_mode(course_.course()) == CourseMode::Downhill);
+        create_->setEnabled(preview_->isEnabled() && mode == CourseMode::Downhill);
+        downhill_->setEnabled(preview_->isEnabled());
         assets_->setEnabled(preview_->isEnabled());
         checks_->setEnabled(preview_->isEnabled());
         status_->setText(!message.isEmpty() ? message : dirty ? tr("Unsaved edits · Save before preview") :
@@ -122,21 +132,47 @@ class Studio final : public QDialog {
     void edit_map(void (*open)(QWidget*, const CourseProject&)) {
         course_.validate();
         open(this, course_);
-        if (!course_.has_overlay()) {
-            // A first map save may have created the project's asset tree.
-            course_.reload();
-            load_weather();
-            rebuild(0, 0);
-        } else update_state();
+        course_.refresh_overlay();
+        update_state();
     }
-    void preview(bool ride) {
+    void preview(Preview mode) {
         course_.validate();
         QStringList arguments{"--game-dir", QString::fromStdString(course_.root().string())};
-        if (course_.has_overlay()) arguments << "--overlay" << QString::fromStdString(course_.project().string());
-        arguments << (ride ? "--play-course" : "--view-course") << QString::fromStdString(course_.course())
-                  << "--weather" << weather_->currentText();
+        if (mode == Preview::record)
+            arguments << "--record-ai-path" << QString::fromStdString(course_.project().string());
+        else if (course_.has_overlay())
+            arguments << "--overlay" << QString::fromStdString(course_.project().string());
+        arguments << (mode == Preview::scenery ? "--view-course" : "--play-course")
+                  << QString::fromStdString(course_.course()) << "--weather" << weather_->currentText();
+        preview_mode_ = mode;
         viewer_.start(QApplication::applicationFilePath(), arguments);
-        update_state(ride ? tr("Playtest · Esc opens the ride menu") : tr("3D viewer · Press F to fly, Esc to close"));
+        update_state(mode == Preview::record ? tr("Recording AI route · Ride through the finish") :
+                     mode == Preview::ride ? tr("Playtest · Esc opens the ride menu") :
+                                             tr("3D viewer · Press F to fly, Esc to close"));
+    }
+    void preview_finished(int code, QProcess::ExitStatus state) {
+        const auto diagnostics = QString::fromUtf8(viewer_.readAllStandardError());
+        const auto output = viewer_.readAllStandardOutput();
+        update_state();
+        const bool recording = preview_mode_ == Preview::record;
+        if (code || state != QProcess::NormalExit) {
+            report((recording ? tr("AI route recording failed.\n") : tr("Course preview failed.\n")) +
+                   diagnostics.right(2000));
+            return;
+        }
+        if (!recording) return;
+        run([&] {
+            const auto result = nlohmann::json::parse(output.begin(), output.end());
+            const auto saved = result.find("ai_route");
+            if (saved == result.end()) {
+                update_state(tr("No AI route saved"));
+                return;
+            }
+            course_.refresh_overlay();
+            update_state(tr("Saved AI route %1 · %2 samples")
+                             .arg(QString::fromStdString(saved->at("key").get<std::string>()))
+                             .arg(saved->at("points").get<qulonglong>()));
+        });
     }
     void load_weather() {
         paths_->setText(QString::fromStdString(course_.course() + "  →  " + course_.project().string()));
@@ -224,6 +260,56 @@ class Studio final : public QDialog {
         rebuild(index(current), detail(current));
         course_.autosave();
     }
+    bool recover(CourseProject& project) {
+        if (!project.has_recovery()) return true;
+        QMessageBox question(QMessageBox::Question, tr("Recover Studio edits"),
+            tr("Restore unsaved object and weather edits from this project? The saved course will not change."),
+            QMessageBox::Discard | QMessageBox::Cancel, this);
+        auto* restore = question.addButton(tr("Restore"), QMessageBox::AcceptRole);
+        question.setDefaultButton(restore);
+        question.exec();
+        if (question.clickedButton() == restore) project.restore_recovery();
+        else if (question.standardButton(question.clickedButton()) == QMessageBox::Discard) project.discard_recovery();
+        else return false;
+        return true;
+    }
+    void track_switched() {
+        load_weather();
+        search_->clear();
+        rebuild(0, 0);
+    }
+    void new_downhill() {
+        const DownhillDesign defaults;
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("New downhill from scratch"));
+        auto* form = new QFormLayout(&dialog);
+        auto* id = new QLineEdit(&dialog);
+        id->setPlaceholderText(tr("Letters, digits, _ or -"));
+        form->addRow(tr("&Level ID"), id);
+        auto* length = new QComboBox(&dialog);
+        for (const int units : {384, 640, 1024}) length->addItem(tr("%1 units").arg(units), units);
+        length->setCurrentIndex(length->findData(defaults.length));
+        form->addRow(tr("&Run length"), length);
+        auto* grade = new QSpinBox(&dialog);
+        grade->setRange(25, 45);
+        grade->setValue(defaults.grade);
+        grade->setSuffix(tr("%"));
+        form->addRow(tr("&Grade"), grade);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        auto* create = buttons->button(QDialogButtonBox::Ok);
+        create->setText(tr("Create"));
+        create->setEnabled(false);
+        form->addRow(buttons);
+        connect(id, &QLineEdit::textChanged, &dialog, [create](const QString& text) {
+            create->setEnabled(!text.trimmed().isEmpty());
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        id->setFocus();
+        if (dialog.exec() != QDialog::Accepted) return;
+        course_.create_downhill(id->text().trimmed().toStdString(), {length->currentData().toInt(), grade->value()});
+        track_switched();
+    }
     void switch_track(bool create) {
         bool accepted = false;
         if (create) {
@@ -234,7 +320,7 @@ class Studio final : public QDialog {
             if (!accepted) return;
             course_.create_track(id.trimmed().toStdString());
         } else {
-            const Installation game(course_.root(), course_.has_overlay() ? std::vector{course_.project()} : std::vector<fs::path>{});
+            const auto game = course_.current_installation();
             QStringList tracks;
             for (const auto& [key, file] : game.files())
                 if (key.starts_with("data/levels/") && key.ends_with("/resource_config.txt"))
@@ -242,11 +328,11 @@ class Studio final : public QDialog {
             const auto key = QInputDialog::getItem(this, tr("Open track"), tr("Installation and current project"),
                 tracks, tracks.indexOf(QString::fromStdString(course_.course())), false, &accepted);
             if (!accepted || key.toStdString() == course_.course()) return;
-            course_ = CourseProject(course_.root(), key.toStdString(), course_.project());
+            CourseProject next(course_.root(), key.toStdString(), course_.project());
+            if (!recover(next)) return;
+            course_ = std::move(next);
         }
-        load_weather();
-        search_->clear();
-        rebuild(0, 0);
+        track_switched();
     }
     void transform() {
         auto* row = properties_->currentItem();
@@ -373,6 +459,7 @@ public:
         project_bar->addWidget(paths_, 1);
         open_ = button(project_bar, tr("Open track…"), [this] { switch_track(false); });
         create_ = button(project_bar, tr("New track…"), [this] { switch_track(true); });
+        downhill_ = button(project_bar, tr("New downhill…"), [this] { new_downhill(); });
         auto* tools = new QHBoxLayout;
         layout->addLayout(tools);
         undo_ = button(tools, tr("Undo"), [this] { course_.undo(); after_change(); }, QKeySequence::Undo);
@@ -395,7 +482,7 @@ public:
         load_weather();
         button(tools, tr("Validate"), [this] { course_.validate(); update_state(tr("Checked editable fields and source files")); });
         button(tools, tr("Reload"), [this] {
-            if (discard()) { course_.reload(); load_weather(); search_->clear(); rebuild(0, 0); }
+            if (discard()) { course_.reload(); track_switched(); }
         });
         save_ = button(tools, tr("Save"), [this] { course_.save(); update_state(tr("Saved to overlay")); }, QKeySequence::Save);
         auto* split = new QSplitter(this);
@@ -426,42 +513,28 @@ public:
         remove_ = button(actions, tr("Remove point"), [this] { change(Action::remove); });
         auto* bottom = new QHBoxLayout;
         layout->addLayout(bottom);
+        status_->setTextFormat(Qt::PlainText);
+        status_->setWordWrap(true);
         bottom->addWidget(status_, 1);
-        preview_ = button(bottom, tr("View 3D"), [this] { preview(false); });
-        play_ = button(bottom, tr("Play course"), [this] { preview(true); }, QKeySequence(Qt::Key_F5));
+        preview_ = button(bottom, tr("View 3D"), [this] { preview(Preview::scenery); });
+        play_ = button(bottom, tr("Play course"), [this] { preview(Preview::ride); }, QKeySequence(Qt::Key_F5));
+        record_route_ = button(bottom, tr("Record AI route"), [this] { preview(Preview::record); });
         button(bottom, tr("Close"), [this] { reject(); });
         connect(search_, &QLineEdit::textChanged, this, [this] { filter(); });
         connect(scene_, &QTreeWidget::currentItemChanged, this, [this] { inspect(); });
         connect(properties_, &QTreeWidget::currentItemChanged, this, [this] { property_actions(); });
         connect(properties_, &QTreeWidget::itemActivated, this, [this] { run([this] { change(Action::edit); }); });
         connect(weather_, &QComboBox::currentIndexChanged, this, [this] { rebuild(weather_index(), 0); });
-        viewer_.setStandardOutputFile(QProcess::nullDevice());
         connect(&viewer_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
             if (error == QProcess::FailedToStart) { update_state(); report(viewer_.errorString()); }
         });
-        connect(&viewer_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus state) {
-            update_state();
-            const auto diagnostics = QString::fromUtf8(viewer_.readAllStandardError());
-            if (code || state != QProcess::NormalExit) report(tr("Course preview failed.\n") + diagnostics.right(2000));
-        });
+        connect(&viewer_, &QProcess::finished, this, &Studio::preview_finished);
         rebuild(0, 0);
     }
 
     void open_project() {
-        if (course_.has_recovery()) {
-            QMessageBox question(QMessageBox::Question, tr("Recover Studio edits"),
-                tr("Restore unsaved object and weather edits from this project? The saved course will not change."),
-                QMessageBox::Discard | QMessageBox::Cancel, this);
-            auto* restore = question.addButton(tr("Restore"), QMessageBox::AcceptRole);
-            question.setDefaultButton(restore);
-            question.exec();
-            if (question.clickedButton() == restore) {
-                course_.restore_recovery();
-                rebuild(0, 0);
-            } else if (question.standardButton(question.clickedButton()) == QMessageBox::Discard) {
-                course_.discard_recovery();
-            } else return;
-        }
+        if (!recover(course_)) return;
+        if (course_.dirty()) rebuild(0, 0);
         exec();
     }
 };

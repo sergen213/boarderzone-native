@@ -139,7 +139,7 @@ public:
 } // namespace
 
 int browse_course_assets(QWidget* parent, const CourseProject& project, std::string_view weather, int selected) {
-    const Installation game(project.root(), project.has_overlay() ? std::vector{project.project()} : std::vector<fs::path>{});
+    const auto game = project.current_installation();
     const ModelAxes axes(game);
     std::optional<RideObjects> scene;
     QDialog dialog(parent);

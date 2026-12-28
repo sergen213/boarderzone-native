@@ -66,8 +66,9 @@ void snow_materials() {
           "Unmapped preview lost default trail depth or solidity");
     const auto base = cover.trail_at(8, 2);
     check(base.softness == .25f && base.width_scale == 1.f, "Missing material map changed base snow");
-    cover.trail_width[0] = 1.2f;
-    check(cover.trail_at(8, 2).width_scale == 1.2f, "Unmapped ground ignored authored width");
+    cover.trail_width[0] = 7;
+    check(cover.filtered_trail_width(8, 2) == 7 && cover.trail_at(8, 2).width_scale == 4,
+          "Original and Persistent did not keep their distinct unmapped widths");
     cover.trail_width[0] = 1.f;
 
     // Constant tiles: mixed snow/powder, then each alone with an unused ID.
@@ -95,8 +96,7 @@ void snow_materials() {
     std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(tiles), sizeof tiles);
     const MaterialMap map(file);
     cover.map = &map;
-    cover.inverse_width = 1.f / map.columns();
-    cover.inverse_depth = 1.f / map.rows();
+    cover.set_world_extent(float(map.columns()), float(map.rows()));
     const auto mixed = cover.trail_at(8, 2);
     check(mixed.softness == cover.at(8, 2) && std::abs(mixed.softness - 1.75f / 3) < 1e-6f &&
           std::abs(mixed.width_scale - 4.4f / 3) < 1e-6f, "Trail did not weight both material properties");
@@ -121,6 +121,13 @@ void snow_materials() {
           "Board trail did not gate the second ID by its origin weight");
     check(std::abs(cover.trail_depth(48, 48) - 4.f / 3) < 1e-6f,
           "Board trail missed the first matching weight for both IDs at the clamped edge");
+    cover.trail_width = {2, 8, 31};
+    check(std::abs(cover.filtered_trail_width(15.25f, 15.25f) - 33. / 8) < 1e-6 &&
+          std::abs(cover.trail_at(15.25f, 15.25f).width_scale - 10.f / 3) < 1e-6f,
+          "Generic trail used the clamped Persistent width or renormalized a missing material");
+    // One quarter material 2 from the right, three quarters material 0 here.
+    check(std::abs(cover.filtered_trail_width(15.25f, 40) - (31. * .25 + 2. * .75)) < 1e-6,
+          "Generic trail excluded the first material when only neighboring tiles supplied it");
     const auto spray = cover.spray_at(8, 2);
     check(std::abs(spray.dust - 2.5f) < 1e-6f && std::abs(spray.stream - .125f) < 1e-6f &&
           cover.spray_at(24, 2).dust == 3 && cover.spray_at(40, 2).dust == 3 &&
@@ -131,6 +138,23 @@ void snow_materials() {
           "Dust used the same rounding for the sample origin and the fraction");
     check(cover.spray_at(30, 31.75f).dust == 9 && std::abs(cover.spray_at(48, 48).dust - 2) < 1e-6f,
           "Dust did not clamp corner indices or prefer the first matching slot");
+
+    constexpr unsigned char boundary_tiles[]{
+        2,0,0,0, 1,0,0,0,
+        1,0,0,0, 255,0,0,1,
+        1,0,0,0, 255,0,1,0
+    };
+    const auto boundary_file = scratch.path / "boundary.bin";
+    std::ofstream(boundary_file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(boundary_tiles), sizeof boundary_tiles);
+    const MaterialMap boundary_map(boundary_file);
+    cover.map = &boundary_map;
+    cover.set_world_extent(61.f, 16.f);
+    // Exact cell 15 borders a different material at 16. The reciprocal
+    // round-trip widens the pitch and puts the fraction just below one.
+    const auto boundary = cover.spray_at(15.f * 61.f / 32.f, 0.f);
+    check(boundary.dust == 3 && boundary.stream == .75f,
+          "Reconstructed world width sampled the wrong side of the material boundary");
 }
 
 void contacts() {

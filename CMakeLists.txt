@@ -23,7 +23,7 @@ add_library(boarder_data STATIC
     src/cue_sheet.cpp src/offline_setup.cpp src/save_data.cpp
     src/score_table.cpp src/record_book.cpp src/snapshot.cpp src/unlocks.cpp
     src/career_roster.cpp src/career_round.cpp src/career_save.cpp src/qualification.cpp src/championship.cpp
-    src/rival_routes.cpp src/rival_pilot.cpp src/rival_evasion.cpp src/race_field.cpp src/arcade.cpp
+    src/rival_routes.cpp src/route_recorder.cpp src/rival_pilot.cpp src/rival_evasion.cpp src/race_field.cpp src/arcade.cpp
     src/rider_bounds.cpp src/rider_impulse.cpp
     src/race_link.cpp src/race_discovery.cpp src/race_messages.cpp src/network_session.cpp src/network_field.cpp
     src/remote_motion.cpp src/remote_pose.cpp src/remote_rotation.cpp src/remote_rider.cpp
@@ -34,9 +34,11 @@ add_library(boarder_data STATIC
     src/announcer_rules.cpp src/ride_announcer.cpp
     src/media.cpp src/music.cpp src/trajectory.cpp src/diagnostics.cpp src/camera.cpp src/world_config.cpp src/model_axes.cpp
     src/pose.cpp src/leg_correction.cpp src/path_report.cpp src/mod_profiles.cpp src/course_project.cpp src/sound.cpp
+    src/new_downhill.cpp src/downhill_terrain.cpp src/downhill_scene.cpp src/downhill_routes.cpp src/downhill_weather.cpp
     src/terrain_brush.cpp src/material_brush.cpp src/route_edit.cpp src/menu_data.cpp src/player_info.cpp src/replay_animation.cpp src/snow_contact.cpp
-    src/replay_transform.cpp src/replay_metrics.cpp src/board_dust.cpp src/dust_launch.cpp src/dust_probe.cpp
+    src/replay_transform.cpp src/review_actor.cpp src/replay_metrics.cpp src/board_dust.cpp src/dust_launch.cpp src/dust_probe.cpp
     src/stream_column.cpp src/snow_stream.cpp src/board_trail.cpp
+    src/trail_projection.cpp src/trail_pose.cpp
     src/ride_surface.cpp src/jump_charge.cpp src/simulation_clock.cpp src/movement.cpp src/motion_trace.cpp
     src/ride_forces.cpp src/ride_controls.cpp src/board_contact.cpp src/contact_response.cpp
     src/start_body.cpp src/ride_impulse.cpp src/ride_finish.cpp src/ride_sweep.cpp src/ride_objects.cpp src/downhill.cpp
@@ -56,13 +58,15 @@ set_source_files_properties(src/movement.cpp src/jump_charge.cpp src/ride_forces
     src/start_body.cpp src/ride_impulse.cpp src/ride_finish.cpp src/ride_sweep.cpp src/ride_objects.cpp src/downhill.cpp
     src/ground_spline.cpp src/fence_layout.cpp src/banner_sequence.cpp src/texture_sequence.cpp
     src/scenery_detail.cpp src/mesh_normals.cpp src/mesh_lighting.cpp src/lamp_grid.cpp src/scenery.cpp
-    src/ground.cpp src/ground_shadows.cpp src/course_view.cpp src/snow_field.cpp src/snow.cpp src/snow_contact.cpp
+    src/ground.cpp src/ground_draw.cpp src/ground_runs.cpp src/ground_seams.cpp src/ground_shadows.cpp
+    src/course_view.cpp src/snow_field.cpp src/snow.cpp src/snow_contact.cpp
     src/shadow_projection.cpp src/rider_shadow.cpp src/rider_detail.cpp src/rider_model.cpp
     src/ground_visibility.cpp src/textures.cpp src/sun_flare.cpp src/light_occlusion.cpp src/dazzle.cpp src/lamp_halos.cpp
     src/shadow_rays.cpp src/shadow_edges.cpp
     src/board_dust.cpp src/dust_launch.cpp src/dust_probe.cpp src/stream_column.cpp src/snow_stream.cpp src/board_trail.cpp
+    src/trail_projection.cpp src/trail_pose.cpp
     src/ride_balance.cpp src/ride_dispatch.cpp src/ride_animation.cpp src/ride_recovery.cpp src/live_ride.cpp src/ride_legs.cpp
-    src/pose.cpp src/bone_math.cpp src/bone_keys.cpp src/leg_correction.cpp src/replay_transform.cpp
+    src/pose.cpp src/bone_math.cpp src/bone_keys.cpp src/leg_correction.cpp src/replay_transform.cpp src/review_actor.cpp
     src/halfpipe.cpp src/trick_judge.cpp src/trick_tracker.cpp
     src/career_roster.cpp src/qualification.cpp src/rival_routes.cpp src/rival_pilot.cpp src/rival_evasion.cpp src/race_field.cpp src/arcade.cpp
     src/network_field.cpp src/model_axes.cpp src/rider_bounds.cpp src/rider_impulse.cpp
@@ -82,52 +86,63 @@ add_library(boarder_launcher STATIC src/launcher.cpp src/menu_progress.cpp src/m
     src/network_flow.cpp src/network_endpoint.cpp src/network_picker.cpp src/network_wait.cpp src/network_summary.cpp
     src/keyboard_menu.cpp src/keyboard_bindings.cpp src/ride_device.cpp src/music_session.cpp src/gamepad.cpp src/gamepad_navigation.cpp)
 target_link_libraries(boarder_launcher PUBLIC boarder_data Qt6::Widgets PRIVATE SDL3::SDL3)
-add_library(boarder_lighting STATIC src/textures.cpp src/light_occlusion.cpp src/sun_flare.cpp src/dazzle.cpp)
+add_library(boarder_lighting STATIC src/textures.cpp src/light_occlusion.cpp src/sun_flare.cpp src/dazzle.cpp
+    src/lamp_halos.cpp
+    src/ground.cpp src/ground_draw.cpp src/ground_runs.cpp src/ground_seams.cpp
+    src/snow.cpp src/rider_model.cpp src/rider_shadow.cpp)
 target_link_libraries(boarder_lighting PUBLIC boarder_data Qt6::Gui hr_render)
 add_executable(boarderzone-native src/main.cpp src/preview.cpp src/course_view.cpp
     src/career_run.cpp src/network_game.cpp src/network_menu.cpp src/ride_music.cpp src/ride_menu.cpp
-    src/ground.cpp src/scenery.cpp src/scenery_motion.cpp src/lamp_halos.cpp src/snow.cpp src/snow_drift.cpp src/cloud_layer.cpp
+    src/scenery.cpp src/scenery_motion.cpp src/snow_drift.cpp src/cloud_layer.cpp
     src/replay_marks.cpp src/replay_video.cpp
-    src/rider_view.cpp src/rider_model.cpp src/rider_shadow.cpp src/replay_hud.cpp src/ride_map.cpp src/ride_meters.cpp)
+    src/rider_view.cpp src/replay_hud.cpp src/ride_map.cpp src/ride_meters.cpp)
 target_link_libraries(boarderzone-native PRIVATE boarder_launcher boarder_lighting)
 
 if(BUILD_TESTING)
     foreach(suite IN ITEMS resources banner_sequence texture_sequence scenery_detail detail_arguments terrain media import camera music pose sound path_report course_project mod_profiles
-                           mesh_normals mesh_lighting lamp_grid ground_strip ground_paint ground_shadows shadow_projection rider_detail snow_field
+                           downhill_terrain downhill_scene downhill_routes downhill_weather
+                           mesh_normals lamp_grid ground_strip ground_paint ground_shadows rider_detail snow_field
                            shadow_rays shadow_edges fence_geometry
-                           terrain_brush material_brush route_edit menu_data player_info replay_animation snow_contact replay_transform replay_metrics
-                           board_dust dust_launch dust_probe stream_column snow_stream board_trail
+                           terrain_brush material_brush route_edit menu_data player_info replay_animation snow_contact replay_transform replay_metrics review_actor
+                           board_dust dust_launch dust_probe stream_column snow_stream board_trail trail_projection trail_pose
                            ride_surface jump_charge simulation_clock movement leg_correction
                            ride_forces ride_controls board_contact contact_response ride_audio race_timing follow_camera replay_director
                            hud_times hud_layout hud_prompts hud_tricks
                            start_body ride_impulse ride_finish ride_sweep ride_objects rider_bounds rider_impulse
-                           ride_balance ride_dispatch ride_animation ride_recovery ride_script live_ride ride_legs rider_sounds downhill_sound sound_bounds
-                           bone_math bone_keys cue_sheet offline_setup save_data font_data movie_data path_summary
+                           ride_balance ride_dispatch ride_animation ride_recovery ride_script live_ride ride_legs rider_sounds downhill_sound sound_bounds sound_residents
+                           bone_math bone_keys cue_sheet offline_setup save_data font_data movie_data path_summary diagnostics
                            ride_replay time_attack halfpipe trick_judge trick_tracker trick_speech announcer_rules ride_announcer
-                           career_roster career_round career_save qualification championship arcade rival_routes rival_pilot rival_evasion
+                           career_roster career_round career_save qualification championship arcade rival_routes route_recorder rival_pilot rival_evasion
                            score_table record_book unlocks race_link race_discovery race_messages network_field network_session
                            remote_motion remote_pose remote_rotation)
         add_executable(test_${suite} tests/${suite}.cpp)
         target_link_libraries(test_${suite} PRIVATE boarder_data)
         add_test(NAME ${suite} COMMAND test_${suite})
     endforeach()
-    foreach(suite IN ITEMS light_occlusion sun_flare dazzle ride_map ride_meters)
+    foreach(suite IN ITEMS light_occlusion sun_flare dazzle mesh_lighting ride_map ride_meters rider_trails rider_model
+                           ground_draw ground_runs ground_seams ground_surface shadow_projection snowfall flake_texture
+                           lamp_halos lens_assets sky_panels)
         add_executable(test_${suite} tests/${suite}.cpp)
         target_link_libraries(test_${suite} PRIVATE boarder_lighting)
         add_test(NAME ${suite} COMMAND test_${suite})
     endforeach()
-    target_sources(test_scenery_detail PRIVATE src/scenery.cpp src/scenery_motion.cpp src/ground.cpp)
+    target_sources(test_scenery_detail PRIVATE src/scenery.cpp src/scenery_motion.cpp)
     target_link_libraries(test_scenery_detail PRIVATE boarder_lighting)
     target_sources(test_ride_map PRIVATE src/ride_map.cpp)
     target_sources(test_ride_meters PRIVATE src/ride_meters.cpp)
     target_link_libraries(test_import PRIVATE LibArchive::LibArchive)
     target_link_libraries(test_media PRIVATE hr_render)
+    target_sources(test_sound PRIVATE src/ride_music.cpp)
+    target_link_libraries(test_sound PRIVATE SDL3::SDL3 Qt6::Core)
     target_link_libraries(test_downhill_sound PRIVATE SDL3::SDL3)
-    foreach(suite IN ITEMS ride_device keyboard_bindings gamepad menu_keys event_standings ceremony_timing network_summary)
+    foreach(suite IN ITEMS ride_device keyboard_bindings gamepad gamepad_navigation menu_keys
+                           event_standings ceremony_timing network_summary)
         add_executable(test_${suite} tests/${suite}.cpp)
         target_link_libraries(test_${suite} PRIVATE boarder_launcher SDL3::SDL3)
         add_test(NAME ${suite} COMMAND test_${suite})
     endforeach()
+    set_tests_properties(gamepad_navigation PROPERTIES ENVIRONMENT
+        "QT_QPA_PLATFORM=offscreen;SDL_VIDEO_DRIVER=dummy;SDL_AUDIO_DRIVER=dummy" TIMEOUT 20)
     set(installed_menu_tests club_menu network_flow detail_menu race_loading keyboard_menu menu_press)
     foreach(suite IN ITEMS ${installed_menu_tests} ride_menu)
         add_executable(test_${suite} tests/${suite}.cpp)
@@ -136,6 +151,12 @@ if(BUILD_TESTING)
     target_sources(test_ride_menu PRIVATE src/ride_menu.cpp)
     target_link_libraries(test_ride_menu PRIVATE boarder_lighting SDL3::SDL3)
     set(BOARDERZONE_TEST_SOURCE "" CACHE FILEPATH "Optional private original installation or archive for launcher test")
+    add_executable(test_ride_schedules tests/ride_schedules.cpp tests/ride_cadence.cpp
+        tests/ride_course_schedule.cpp tests/ride_air.cpp tests/ride_braking.cpp tests/ride_recovery_schedule.cpp)
+    target_link_libraries(test_ride_schedules PRIVATE boarder_data)
+    if(IS_DIRECTORY "${BOARDERZONE_TEST_SOURCE}")
+        add_test(NAME ride_schedules COMMAND test_ride_schedules "${BOARDERZONE_TEST_SOURCE}")
+    endif()
     if(BOARDERZONE_TEST_SOURCE)
         foreach(suite IN LISTS installed_menu_tests)
             add_test(NAME ${suite} COMMAND test_${suite} "${BOARDERZONE_TEST_SOURCE}")

@@ -16,7 +16,8 @@ public:
     void introduce();
     void submit(std::span<const TrickSpeech> requests, unsigned tick);
     void stop();
-    void update(bool paused);
+    void pause(bool paused);
+    void update(); // Called once per course cycle, before that cycle's requests.
     nlohmann::json report() const;
 private:
     const Installation& game_;
@@ -30,5 +31,6 @@ private:
     unsigned starts_ = 0, skipped_ = 0, interruptions_ = 0, last_tick_ = 0;
     std::string last_rule_, last_clip_;
     void queue(std::string_view rule, unsigned tick);
+    void discard_failed_clip(const char* error);
 };
 } // namespace boarder

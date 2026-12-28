@@ -23,8 +23,9 @@ void record_bar() {
     scores[1].components = {1, 0, 0, 2};
     const auto ramp = hud_score(scores);
     check(ramp.rider == "Akiko" && hud_score(ramp.value) == "3.493", "Ramp record uses untruncated total");
-    scores[0].components = {8.125f, 7.125f, 6.125f, 8.125f};
-    check(hud_score(hud_score(scores).value) == "29.500", "Halfpipe record includes both rotation categories");
+    scores[0].components = {8.125f, 7.125f, 6.125f, 8.1875f};
+    check(hud_score(hud_score(scores).value) == "29.563", "Halfpipe record rounds an exact tie up");
+    check(hud_score(-3.5625f) == "-3.563", "negative score tie rounds away from zero");
     check(hud_score(9.999499f) == "9.999" && hud_score(9.999501f) == "10.000", "score rounding across ten");
 }
 

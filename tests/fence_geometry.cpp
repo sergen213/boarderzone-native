@@ -50,6 +50,58 @@ void translated_knots() {
     }
 }
 
+bool rejects_fence_definition(FenceCatalog& catalog, const Settings& definition) {
+    try {
+        catalog.add(definition);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void fence_registration() {
+    const auto default_model = parse_settings("mesh", R"(trimesh_file="panel"; material_file="wood";)");
+    const auto duplicate = parse_settings("mesh", R"(
+        idx=0; trimesh_file="replacement"; material_file="stone"; disable_melt=1; spline_length_offset=-.5;
+    )");
+    const auto below_range = parse_settings("mesh", R"(idx=-1; trimesh_file="panel"; material_file="wood";)");
+    const auto above_range = parse_settings("mesh", R"(idx=256; trimesh_file="panel"; material_file="wood";)");
+    const auto last_model = parse_settings("mesh", R"(
+        idx=255; trimesh_file="panel"; material_file="wood"; disable_melt=1; spline_length_offset=-.5;
+    )");
+    FenceCatalog catalog;
+    catalog.add(default_model);
+    check(rejects_fence_definition(catalog, duplicate), "A repeated ID was accepted before the first placement");
+    check(rejects_fence_definition(catalog, below_range) && rejects_fence_definition(catalog, above_range),
+          "Registration must reject IDs outside the slot range rather than wrap like placement");
+    catalog.add(last_model);
+
+    const glm::vec3 visual[]{{0, 0, 0}, {1, 1, 0}};
+    const auto first = catalog.resolve(0);
+    check(first == 0 && rejects_fence_definition(catalog, duplicate), "Loading a panel allowed its ID to be reused");
+    const auto defaults = fence_panel(catalog.model(*first), visual);
+    check(!defaults.rigid && defaults.spacing == 0, "The repeated definition changed the model's placement");
+    const auto last = catalog.resolve(255);
+    check(last == 255, "The last fence slot could not be placed");
+    const auto placed = fence_panel(catalog.model(*last), visual);
+    check(placed.rigid && placed.spacing == -.5f, "The last slot lost its deformation flag or signed spacing");
+}
+
+void empty_fence_resources() {
+    const auto no_mesh = parse_settings("mesh", R"(idx=7; trimesh_file=""; material_file="wood";)");
+    const auto no_material = parse_settings("mesh", R"(idx=8; trimesh_file="panel"; material_file="";)");
+    const auto mesh = parse_settings("mesh", R"(idx=7; trimesh_file="panel"; material_file="wood";)");
+    const auto material = parse_settings("mesh", R"(idx=8; trimesh_file="panel"; material_file="wood";)");
+    FenceCatalog catalog;
+    catalog.add(no_mesh);
+    catalog.add(no_material);
+    check(!catalog.resolve(7) && !catalog.resolve(8), "Empty resource names were treated as loadable panels");
+    check(rejects_fence_definition(catalog, material), "A named triangle mesh did not reserve its ID");
+    catalog.add(mesh);
+    check(catalog.resolve(7) == 7 && catalog.resolve(8) == 7,
+          "A blank triangle name reserved its ID or an unavailable panel bypassed loaded fallback");
+}
+
 void panel_extent() {
     const HeightField flat{32, 32, 1, std::vector<float>(32 * 32)};
     const auto placement = parse_settings("fence", R"(
@@ -65,7 +117,10 @@ void panel_extent() {
     // extrapolate beyond the visual extent; they do not change that span.
     const auto edge = layout.transform({1.5f, 0, 0});
     check(std::abs(edge.x - 11.025f) < .0001f, "Space edge was clipped to the visual span");
+    const auto first_pose = layout.pose();
     check(layout.place(panel, random), "Second overlapping panel did not advance");
+    check(layout.transform({1.5f, 0, 0}, first_pose) == edge,
+          "Replaying a saved panel changed after placing its successor");
     // The scaled negative gap walks 34 steps back from the right edge.
     check(std::abs(layout.transform(visual[1]).x - 9.f) < .0001f,
           "Fence placement did not walk the scaled gap separately from the visual width");
@@ -94,9 +149,14 @@ void border_height() {
             // weight. Apply the world offset only after sampling the terrain.
             const auto edge = layout.transform({0, 1, 0});
             check(std::abs(edge.y - 13) < .00001f, "Fence lost the far-edge contribution before offset");
-            const auto inner = layout.transform({1, 1, horizontal ? 3.f : -3.f});
+            const glm::vec3 local{1, 1, horizontal ? 3.f : -3.f};
+            const auto inner = layout.transform(local);
             check(std::abs(inner.y - (rigid ? 13 : 3)) < .00001f,
                   "Only rigid panels should reuse the center height across their depth");
+            const auto attachment = layout.attachment_position(local);
+            check(attachment && attachment->x == inner.x && attachment->z == inner.z &&
+                      std::abs(attachment->y - 3) < .00001f,
+                  "A fence lamp must sample below its own position, even on a rigid panel");
         }
     }
 }
@@ -115,6 +175,31 @@ void panel_elevation_rounding() {
         // vertex height before rounding, so the melted panel keeps the tail.
         check(layout.transform({0, -1, 0}).y == (rigid ? 0.f : 0x1p-25f),
               "Rigid and melted fence vertices rounded their elevation at the same stage");
+    }
+}
+
+void panel_depth_rounding() {
+    const HeightField flat{32, 32, 1, std::vector<float>(32 * 32)};
+    const auto unit_depth = parse_settings("fence", R"(
+        control_points={{0,0,-1},{6,0,-1},{12,0,-1},{18,0,-1}};
+    )");
+    const auto scaled_depth = parse_settings("fence", R"(
+        control_points={{0,0,-1},{6,0,-1},{12,0,-1},{18,0,-1}};
+        depth=1.00000011920928955078125;
+    )");
+    for (bool rigid : {false, true}) {
+        FenceLayout unit(unit_depth, flat, glm::vec3(0));
+        FenceLayout scaled(scaled_depth, flat, glm::vec3(0));
+        std::uint32_t random = 1;
+        check(unit.place({0, 1, 0, rigid}, random) && scaled.place({0, 1, 0, rigid}, random),
+              "Depth test panels did not advance");
+        // (1 - 2^-23) * (1 + 2^-23) rounds to 1 before displacing the
+        // spline; cancellation at z=-1 exposes the lost product bit.
+        const glm::vec3 reference{0, 0, 1}, narrowed{0, 0, 1 - 0x1p-23f};
+        check(scaled.transform(narrowed).z == unit.transform(reference).z,
+              "Fence vertices did not round scaled depth before lateral displacement");
+        check(scaled.attachment_position(narrowed)->z == unit.attachment_position(reference)->z,
+              "Fence attachments did not round scaled depth before lateral displacement");
     }
 }
 
@@ -160,9 +245,12 @@ void random_dimensions() {
 
 int main() try {
     translated_knots();
+    fence_registration();
+    empty_fence_resources();
     panel_extent();
     border_height();
     panel_elevation_rounding();
+    panel_depth_rounding();
     group_rounding();
     random_dimensions();
 } catch (const std::exception& error) {

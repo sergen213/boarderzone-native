@@ -3,11 +3,16 @@
 #include "sound.hpp"
 #include "wave_track.hpp"
 
+#include <QCoreApplication>
+#include <QSettings>
+#include <SDL3/SDL.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 
@@ -79,6 +84,37 @@ struct Fixture {
 };
 
 const auto song = "\x17\x42\x00\x04\x62\x06\x9c\xff\x00\x64\x00\x00\x79\x4b"s;
+
+void menu_sample_mix() {
+    // Pull stereo frames synchronously from SDL without opening a device,
+    // changing rate, or counting callbacks.
+    const SDL_AudioSpec source{SDL_AUDIO_S16, 2, 22050};
+    const SDL_AudioSpec output{SDL_AUDIO_F32, 2, 22050};
+    const std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream(
+        SDL_CreateAudioStream(&source, &output), SDL_DestroyAudioStream);
+    check(bool(stream), "Cannot create menu cue test stream");
+
+    constexpr std::array<std::int16_t, 4> pcm{16384, -8192, -16384, 8192};
+    const auto mix = [&](float clip_gain, float master_gain) {
+        const MenuSoundSample sample{nullptr, clip_gain};
+        std::array<float, pcm.size()> frames;
+        check(SDL_SetAudioStreamGain(stream.get(), sample.playback_gain(master_gain)) &&
+              SDL_PutAudioStreamData(stream.get(), pcm.data(), sizeof(pcm)) &&
+              SDL_GetAudioStreamData(stream.get(), frames.data(), sizeof(frames)) == int(sizeof(frames)),
+              "Cannot mix menu cue frames");
+        return frames;
+    };
+
+    constexpr float master = 0x1.000002p-5f;
+    constexpr std::array first_step{1.f / 128, -1.f / 256, -1.f / 128, 1.f / 256};
+    // The first product is (1 - 2^-46)/64: storing it in a float before
+    // truncation would round it to 1/64 and let the quiet cue leak.
+    check(mix(0x1.fffffcp-2f, master) == std::array<float, 4>{} &&
+          mix(0.5f, master) == first_step,
+          "Menu cue crossed the first audible step at the wrong gain");
+    check(mix(0.75f, 3.f / 128) == first_step,
+          "Menu cue did not quantize the product of clip and master gains");
+}
 
 void menu_sounds(const Fixture& fixture) {
     constexpr auto config = "data/main_menu/sounds/sound_config.txt";
@@ -412,16 +448,106 @@ void library(const Fixture& fixture) {
     fixture.write(music, R"(Music { filename = "data/music/first.adp"; rate = 0; };)");
     reject([&] { sound_catalog(game); }, "sample rate");
 }
+void ride_music(const Fixture& fixture) {
+    constexpr auto config = "data/music/music_config.txt";
+    constexpr auto fallback = "data/snd/error_music.adp";
+    auto padded_song = song;
+    padded_song.resize(1024, '\0');
+    fixture.write(config, R"(
+        Music { filename = "data/music/slope.adp"; halfpipe = 0; };
+        Music { filename = "data/music/missing.adp"; halfpipe = 0; };
+        Music { filename = "data/music/pipe.adp"; tracks = 0; };
+    )");
+    {
+        const Installation game(fixture.root);
+        RideMusicCounters counters;
+        RideMusic ride(game, false, .75f, counters);
+        check(ride.can_change() && ride.song().empty() && counters.tracks == 1,
+              "All-missing downhill slots hid the controls or started a song");
+        ride.change(1);
+        check(ride.song().empty() && counters.tracks == 2,
+              "Next did not consume the silent selection");
+        ride.change(-1);
+        check(ride.song().empty() && counters.tracks == 1,
+              "Previous did not consume the silent selection");
+    }
+
+    fixture.write("data/music/slope.adp", padded_song);
+    fixture.write("data/music/pipe.adp", padded_song);
+    const auto gapped = [&](std::string_view missing) {
+        const Installation game(fixture.root);
+        RideMusicCounters counters;
+        RideMusic ride(game, true, .75f, counters);
+        check(ride.can_change() && ride.song() == "data/music/pipe.adp" &&
+              counters.halfpipe == 1 && counters.tracks == 0,
+              "The Halfpipe start opened the downhill list");
+        ride.change(-1);
+        const auto first = ride.song();
+        check(counters.tracks == UINT32_MAX, "First Prev from Halfpipe did not wrap the downhill cursor");
+        ride.change(1);
+        const auto second = ride.song();
+        constexpr std::string_view slope = "data/music/slope.adp";
+        check(((first == slope && second == missing) || (first == missing && second == slope)) &&
+              counters.tracks == 0 && counters.halfpipe == 1,
+              "Pause commands did not cycle the playable and missing downhill slots");
+        ride.change(1);
+        check(ride.song() == first, "The downhill loop did not return to its first slot");
+    };
+    gapped("");
+    auto mono = "\x17\x42\x00\x04\x60\x03\x00\x00\x00\x79"s;
+    mono.resize(1024, '\0');
+    fixture.write(fallback, mono);
+    gapped(fallback);
+    {
+        SoundPlayback clip(fixture.root / fallback, AdpLayout::mono, 16000);
+        check(clip.channels() == 1 && clip.rate() == 16000, "Missing-song playback lost its original format");
+    }
+
+    fixture.write("data/sound_config.txt", "enable_music = 0;");
+    {
+        const Installation game(fixture.root);
+        RideMusicCounters counters;
+        RideMusic ride(game, false, .75f, counters);
+        check(ride.can_change() && ride.song().empty() && counters.tracks == 1,
+              "Disabled music froze the initial cursor or started a stream");
+        ride.change(1);
+        check(ride.song().empty() && counters.tracks == 2,
+              "Disabled music froze Next or started an original or fallback stream");
+    }
+
+    fixture.write("custom/first.adp", padded_song);
+    fixture.write("custom/second.adp", padded_song);
+    QSettings settings("boarderzone-native", "viewer");
+    settings.setValue(ride_music_directory_key, QString::fromStdString((fixture.root / "custom").string()));
+    const Installation game(fixture.root);
+    RideMusicCounters original{7, 11};
+    RideMusic custom(game, false, .75f, original);
+    const auto first = custom.song();
+    custom.change(1);
+    const auto second = custom.song();
+    check((first == "first.adp" && second == "second.adp") || (first == "second.adp" && second == "first.adp"),
+          "Custom Next selected original music instead of the other custom song");
+    custom.change(-1);
+    check(custom.song() == first && original.tracks == 7 && original.halfpipe == 11,
+          "Custom playback changed an original playlist cursor");
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        QCoreApplication app(argc, argv);
+        const Fixture settings;
+        const auto path = QString::fromStdString(settings.root.string());
+        QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, path);
+        QSettings::setPath(QSettings::NativeFormat, QSettings::SystemScope, path);
         check(setenv("SDL_AUDIO_DRIVER", "dummy", 1) == 0, "Cannot select silent test device");
         pcm();
         library(Fixture{});
+        menu_sample_mix();
         menu_sounds(Fixture{});
         wave_streams(Fixture{});
         custom_music(Fixture{});
+        ride_music(Fixture{});
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

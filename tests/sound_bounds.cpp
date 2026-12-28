@@ -1,4 +1,5 @@
 #include "sound_bounds.hpp"
+#include "sound_cells.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -42,6 +43,61 @@ void observer_faces() {
     check(rider_in_sound_range({-99, 0, 0}, {3, 0, 0}), "interior tangency in one leaf missed");
 }
 
+auto leaf_of(glm::vec3 position) {
+    const auto cells = boarder::rider_sound_cells(position);
+    check(cells.count == 1, "Interior rider did not address a single leaf");
+    return cells.ids[0];
+}
+
+void indexed_cells() {
+    // This rider crosses three faces. Each eye box ends or starts
+    // exactly on those faces and must visit just the stated corner.
+    const glm::vec3 split{0, 5.5f, 0};
+    const auto cells = boarder::rider_sound_cells(split);
+    for (float x : {-1.f, 1.f}) {
+        for (float y : {-1.f, 1.f}) {
+            for (float z : {-1.f, 1.f}) {
+                const glm::vec3 side{x, y, z};
+                const auto expected = leaf_of(split + side * 8.f);
+                const auto eye = split + side * 100.f;
+                unsigned hits = 0;
+                for (unsigned i = 0; i < cells.count; ++i) {
+                    if (!boarder::sound_cell_order(cells.ids[i], eye)) continue;
+                    check(cells.ids[i] == expected, "Query crossed an exact leaf face");
+                    ++hits;
+                }
+                check(hits == 1, "Rider's corner leaf was missing or repeated");
+            }
+        }
+    }
+
+    const auto reaches_left = [](float x) {
+        const auto indexed = boarder::rider_sound_cells({x, 10, 8});
+        for (unsigned i = 0; i < indexed.count; ++i)
+            if (boarder::sound_cell_order(indexed.ids[i], {-100, 10, 8})) return true;
+        return false;
+    };
+    check(!reaches_left(2.f), "Source touching the root split entered the left leaf");
+    check(reaches_left(std::nextafter(2.f, 0.f)), "Index missed a one-ULP source overlap");
+
+    const auto edge = leaf_of({8, 6001, 8});
+    check(boarder::sound_cell_order(edge, {8, 6099, 8}).has_value(), "Query missed a clipped top leaf");
+    check(!boarder::sound_cell_order(edge, {8, 6100, 8}), "Query touching the scene ceiling entered it");
+}
+
+void leaf_priority() {
+    const auto order = [](float x, float eye_x) {
+        const auto key = boarder::sound_cell_order(leaf_of({x, 10, 8}), {eye_x, 10, 8});
+        check(key.has_value(), "Priority fixture missed a visited leaf");
+        return *key;
+    };
+    check(order(-8, 0) < order(8, 0), "Partial root did not defer children in LIFO order");
+    check(order(88, -10) < order(72, -10), "Leaf siblings of a partial parent were not visited in octant order");
+    // The eye's upper face at X=96 exactly covers their common parent.
+    check(order(72, -4) < order(88, -4), "Exact subtree enclosure did not reverse the leaf siblings");
+    check(order(88, 110) < order(40, 110), "Deferred child ran before a wholly covered sibling");
+}
+
 void scene_limits() {
     check(!rider_in_sound_range({4095, 0, 0}, {4098, 0, 0}), "outside rider inserted");
     check(!rider_in_sound_range({0, 6100, 0}, {0, 5999, 0}), "observer above the scene selected a rider");
@@ -54,6 +110,8 @@ int main() try {
     shared_cells();
     placement_cells();
     observer_faces();
+    indexed_cells();
+    leaf_priority();
     scene_limits();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

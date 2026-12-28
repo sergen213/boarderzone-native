@@ -30,9 +30,9 @@ bool near_snow(const HeightField& grid, const TrackPoint& point, glm::vec3 along
 }
 
 namespace {
-float blend(const std::array<float, 16>& values, MaterialBlend tile) {
+float blend(MaterialBlend tile, const auto& value) {
     // Either zero-weight layer can carry an unassigned palette index.
-    const auto weighted = [&](unsigned id, unsigned weight) { return weight ? values.at(id) * weight : 0.f; };
+    const auto weighted = [&](unsigned id, unsigned weight) { return weight ? value(id) * weight : 0.f; };
     return (weighted(tile.first, tile.first_weight) + weighted(tile.second, tile.second_weight)) / 255.f;
 }
 } // namespace
@@ -44,13 +44,21 @@ float SnowCover::response(float depth, float player_depth, float solidity) {
     return loose * std::sqrt(thickness);
 }
 
+void SnowCover::set_world_extent(float width, float depth) {
+    inverse_width = 1.f / width;
+    inverse_depth = 1.f / depth;
+    // G 100c6cc0 stores width separately from its reciprocal. The filter
+    // at 100c556c computes the X pitch from that width, not from 1 / inv.
+    material_pitch = map ? double(width) / map->columns() : 0;
+}
+
 MaterialBlend SnowCover::tile_at(float x, float z) const {
     return map->sample(material_index(x, inverse_width, map->columns()),
                        material_index(z, inverse_depth, map->rows()));
 }
 
 float SnowCover::at(float x, float z) const {
-    return map ? blend(softness, tile_at(x, z)) : softness.front();
+    return map ? blend(tile_at(x, z), [&](unsigned id) { return softness.at(id); }) : softness.front();
 }
 
 namespace {
@@ -81,8 +89,7 @@ MaterialFilter filter_at(const SnowCover& cover, float x, float z) {
     const unsigned row = material_index(z, cover.inverse_depth, map.rows());
     const unsigned right = std::min(col + 1, map.columns() - 1);
     const unsigned below = std::min(row + 1, map.rows() - 1);
-    const double pitch = double(1.f / cover.inverse_width) / map.columns();
-    const double u = x / pitch, v = z / pitch;
+    const double u = x / cover.material_pitch, v = z / cover.material_pitch;
     return {map.sample(col, row), map.sample(right, row), map.sample(col, below), map.sample(right, below),
             float(u - std::trunc(u)), v - std::trunc(v)};
 }
@@ -94,8 +101,8 @@ double trail_property(const SnowCover& cover, const std::array<float, 16>& value
         const float fraction = filter.fraction(id);
         return fraction == 0 ? 0. : double(values.at(id)) * fraction;
     };
-    // G 10050d20 / 10050b40: neighbors can supply a zero-weight first ID.
-    // Only the second ID is gated by its origin weight; sum without averaging.
+    // G 10050d20 / 10050b40 / 10050e40: neighbors can supply a zero-weight
+    // first ID. Gate the second by its origin weight and sum without averaging.
     // Only the filter weights are stored to floats before the profile calculation.
     const double first = amount(filter.origin.first);
     return filter.origin.second_weight ? first + amount(filter.origin.second) : first;
@@ -108,6 +115,10 @@ double SnowCover::trail_depth(float x, float z) const {
 
 double SnowCover::trail_solidity(float x, float z) const {
     return trail_property(*this, snow_solidity, x, z);
+}
+
+double SnowCover::filtered_trail_width(float x, float z) const {
+    return trail_property(*this, trail_width, x, z);
 }
 
 SnowCover::Spray SnowCover::spray_at(float x, float z) const {
@@ -128,9 +139,11 @@ SnowCover::Spray SnowCover::spray_at(float x, float z) const {
 }
 
 SnowCover::Trail SnowCover::trail_at(float x, float z) const {
-    if (!map) return {softness.front(), trail_width.front()};
+    // Persistent restricts each material's width before its unfiltered tile blend.
+    const auto width = [&](unsigned id) { return std::clamp(trail_width.at(id), 0.f, 4.f); };
+    if (!map) return {softness.front(), width(0)};
     const auto tile = tile_at(x, z);
-    return {blend(softness, tile), blend(trail_width, tile)};
+    return {blend(tile, [&](unsigned id) { return softness.at(id); }), blend(tile, width)};
 }
 
 float landing_impact(const HeightField& grid, const Trajectory& route, std::size_t index) {

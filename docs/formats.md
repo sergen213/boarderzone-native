@@ -16,6 +16,8 @@ The structural inspector preserves repeated named blocks and assignment order, i
 
 ## Saved players
 
+If the Windows player index is unreadable, the chooser warns and still lists native profiles. A refresh keeps the selected profile by path, not just by name. Numbered saves accept an explicit `+` on numbers and a DOS end-of-file marker after complete records. An incomplete record is still an error.
+
 `--inspect` reads the original `Saved_Data` player index (`Saved_Players.txt`), numbered `Savegame_<N>.sav` files, `Arcade_Player.txt`, `Control_Config.txt` and board/level availability tables. Availability tables outside `Saved_Data` are different settings files. The inspector never follows paths from a profile, rewrites a save or changes progression.
 
 In the US program, the index contains `005` and a list of quoted decimal slot/name pairs (read at `0x44c850`, written at `0x44e0ba`). Numbered saves use the same version, a human record and a list of CPU records (`0x44e2fa`–`0x44e62e`, `0x44e7c0`). Each has rider, character, board and three points/club pairs. The human record ends with four counters; the second counter's meaning is unknown. CPU records end with a rating. The reader maps non-ASCII name bytes to Latin-1 because no code page is recorded. Neither supplied installation contains a user championship save; the schema comes from the original reader and writer, not a demonstrated save round trip.
@@ -38,7 +40,7 @@ A saved `Available_Boards.txt` supplies the ordered list. Without one, the first
 
 `--records CONFIG` displays the installed table; add `--record-book DIR` to use your own results. Supply that same directory to `--play-course CONFIG --time-attack`, `--arcade`, a trick run, or a scored `--career-run`. Add `--keep-ghost` for a Time trial to promote a qualifying replay. Within each edition and course the latest complete snapshot supplies the table. Slot changes refer to the original numbered recordings or to a saved `Player.dat`. No installed recording is renamed or deleted.
 
-B `45e213` writes a name, three cumulative clocks, lighting, local date and replay flag. Equal times retain their previous order. On load only the fastest 100 rows with increasing splits are used. B `43da5a` writes trick scores in amplitude, rotation, non-rotation and technical order without a replay flag. Its local month is zero-based, unlike the one-based month in time records.
+B `45e213` writes a name, three cumulative clocks, lighting, local date and replay flag. Equal times retain their previous order. On load only the fastest 100 rows with increasing splits are used. B `43da5a` writes trick scores in amplitude, rotation, non-rotation and technical order without a replay flag. Big Air and Halfpipe rank repeat submissions against the saved precision of older results. Older ties stay first. Replay highlights the submitted row only if it is in the top 100; lower ranks remain in the book. Its local month is zero-based, unlike the one-based month in time records.
 
 ## Font resources
 

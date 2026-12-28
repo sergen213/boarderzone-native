@@ -1,10 +1,26 @@
 #include "model_axes.hpp"
 #include "installation.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <numbers>
+#include <stdexcept>
 
 namespace boarder {
+namespace {
+bool class_part_fits(const Settings& definition, std::string_view key) {
+    const auto* field = find_setting(definition, key);
+    if (!field) return true;
+    std::string_view value = field->value;
+    if (value.starts_with('+') && !value.starts_with("+-")) value.remove_prefix(1);
+    int flag;
+    const auto* end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, flag);
+    if (result.ec != std::errc{} || result.ptr != end || (flag != 0 && flag != 1))
+        throw std::runtime_error("Invalid scenery switch: " + field->name);
+    return flag != 0;
+}
+}
 ModelAxes::ModelAxes(const Installation& game)
     : ModelAxes(block(read_settings(game.require("data/general/system_classes.txt")), "resource_handler")) {}
 
@@ -40,11 +56,17 @@ bool has_texture_animation(const Settings& definition) {
     return find_setting(definition, "trimesh_file") && !text(definition, "texture_animation_file_list", "").empty();
 }
 
-ModelPolicy model_policy(const Settings& definition, bool billboard, bool second) {
-    // G 100e56e6 and 100d5a43 bake directly against the parent, without
-    // creating an offset frame. Only an animated Trimesh reads enable_melt.
-    if (!billboard && (second || !has_texture_animation(definition)))
-        return {true, true};
+ModelPolicy model_policy(const Settings& definition, ModelSource source, bool second) {
+    const bool billboard = source == ModelSource::billboard;
+    // G 100e56e6 and 100d5a43 both bake against the parent without an
+    // offset frame, but the simple class route checks enable_melt first.
+    if (!billboard && (second || !has_texture_animation(definition))) {
+        if (source != ModelSource::class_part) return {true, true};
+        const bool fit_first = class_part_fits(definition, "enable_melt");
+        const bool fit_part = !second || class_part_fits(definition, "enable_melt_2");
+        // G 100e5676 clears the placement's height, so later parts see zero too.
+        return {true, fit_first && fit_part};
+    }
     // G 100d576b / 100d6487: same unscaled child translation for both
     // live paths. A billboard always passes zero fit height (100d64c9).
     const auto offset = vector3(definition, second ? "location_offset_2" : "location_offset", glm::vec3(0));

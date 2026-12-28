@@ -1,6 +1,9 @@
 #include "replay_marks.hpp"
 #include "live_ride.hpp"
+#include "remote_rider.hpp"
+#include "review_actor.hpp"
 #include "snow.hpp"
+#include "trail_pose.hpp"
 #include "world_config.hpp"
 #include "surface.hpp"
 #include <algorithm>
@@ -142,17 +145,30 @@ struct LiveSnow::Data {
     SnowCover cover;
     std::optional<TrailGeometry> trail;
     std::optional<BoardEffects> effects;
+    struct RiderMarks {
+        RiderTrails trails;
+        TrailPoseSampler poses;
+        unsigned recovery_generation = 0;
+
+        RiderMarks(const CourseSource& source, const CourseScene& scene, const PoseSampler& rig) : poses(rig) {
+            trails.load(source, scene);
+        }
+    };
+    std::optional<RiderMarks> rider_marks;
     std::vector<ScenePart> chunks;
     unsigned active = 0, next = 0;
-    bool dirty = false;
+    bool dirty = false, emitting = true;
+    unsigned remote_resets = 0;
     std::array<TrackPoint, landing_lookback> history{};
     std::size_t samples = 0, air_ticks = 0;
 
-    Data(const CourseSource& source, const CourseScene& scene, BoardTracks tracks, bool spray, float wind, glm::vec2 half_extent)
+    Data(const CourseSource& source, const CourseScene& scene, BoardTracks tracks, bool spray, float wind,
+         glm::vec2 half_extent, const PoseSampler* rider_trail_rig)
         : grid(source.grid), renderer(source.renderer), cover(source.cover) {
         if (tracks == BoardTracks::persistent) trail.emplace(source, true, 0, segments_per_chunk + 1);
         if (spray || tracks == BoardTracks::original)
             effects.emplace().load(source, scene, tracks == BoardTracks::original, spray, wind, half_extent);
+        if (rider_trail_rig) rider_marks.emplace(source, scene, *rider_trail_rig);
     }
 
     void upload() {
@@ -179,6 +195,24 @@ struct LiveSnow::Data {
         dirty = false;
     }
 
+    void step_persistent(glm::vec3 position, const glm::mat3& basis, bool airborne) {
+        if (!trail) return;
+        const TrackPoint point{position.x, position.y, position.z};
+        const auto& previous = samples ? history[(samples - 1) % landing_lookback] : point;
+        auto& oldest = history[samples % landing_lookback];
+        const bool landed = !airborne && air_ticks >= landing_lookback;
+        const float impact = landed ? landing_impact(grid, point, previous, basis, &oldest) : 0;
+        const auto before = trail->vertices.size();
+        trail->append(grid, cover, point, previous, basis, airborne, impact);
+        if (trail->vertices.size() != before) {
+            dirty = true;
+            if (trail->vertices.size() == 2 * (segments_per_chunk + 1)) advance_chunk();
+        }
+        oldest = point;
+        air_ticks = airborne ? air_ticks + 1 : 0;
+        ++samples;
+    }
+
     void advance_chunk() {
         // Isolated contacts separated by jumps need not form any triangles.
         if (!trail->indices.empty()) {
@@ -197,8 +231,8 @@ struct LiveSnow::Data {
 };
 
 LiveSnow::LiveSnow(const CourseSource& source, const CourseScene& scene, BoardTracks tracks, bool powder, float wind,
-                   glm::vec2 board_half_extent)
-    : data_(std::make_unique<Data>(source, scene, tracks, powder, wind, board_half_extent)) {}
+                   glm::vec2 board_half_extent, const PoseSampler* rider_trail_rig)
+    : data_(std::make_unique<Data>(source, scene, tracks, powder, wind, board_half_extent, rider_trail_rig)) {}
 LiveSnow::~LiveSnow() = default;
 
 void LiveSnow::reset() {
@@ -206,33 +240,86 @@ void LiveSnow::reset() {
     data.active = data.next = 0;
     data.samples = data.air_ticks = 0;
     data.dirty = false;
+    data.emitting = true;
+    data.remote_resets = 0;
     if (data.trail) data.trail->clear();
     if (data.effects) data.effects->reset();
+    if (auto& marks = data.rider_marks) {
+        marks->trails.reset();
+        marks->poses.reset(false);
+        marks->recovery_generation = 0;
+    }
+}
+
+void LiveSnow::reposition() {
+    auto& data = *data_;
+    data.emitting = true;
+    if (data.effects) data.effects->reposition();
+    if (auto& marks = data.rider_marks) {
+        marks->trails.reposition();
+        marks->poses.reset(true);
+    }
+    if (data.trail) data.trail->connected = false;
+    data.samples = data.air_ticks = 0;
 }
 
 void LiveSnow::step(const LiveRide& ride, bool emitting) {
     auto& data = *data_;
+    if (auto& marks = data.rider_marks) {
+        const auto generation = ride.recovery_count();
+        if (marks->recovery_generation != generation) {
+            marks->recovery_generation = generation;
+            marks->trails.reposition();
+        }
+        if (marks->trails.sample_due())
+            marks->trails.sample(data.grid, data.cover, marks->poses.live(ride));
+    }
     if (data.effects) data.effects->step(ride, data.cover, emitting);
     // Persistent enhanced marks record the whole route, even off camera.
-    if (!data.trail) return;
     const auto& frame = ride.frame();
-    const auto position = frame.display_position();
-    const TrackPoint point{position.x, position.y, position.z};
-    const auto index = data.samples;
-    const auto& previous = index ? data.history[(index - 1) % landing_lookback] : point;
-    auto& oldest = data.history[index % landing_lookback];
-    const bool landed = !frame.airborne && data.air_ticks >= landing_lookback;
-    const float impact = landed ? landing_impact(data.grid, point, previous, frame.rotation, &oldest) : 0;
-    auto& trail = *data.trail;
-    const auto before = trail.vertices.size();
-    trail.append(data.grid, data.cover, point, previous, frame.rotation, frame.airborne, impact);
-    if (trail.vertices.size() != before) {
-        data.dirty = true;
-        if (trail.vertices.size() == 2 * (Data::segments_per_chunk + 1)) data.advance_chunk();
+    data.step_persistent(frame.display_position(), frame.rotation, frame.airborne);
+}
+
+void LiveSnow::step_review(const PoseSampler& rig, const ReviewFrame& frame, bool reversing, float dispatch_time) {
+    auto& data = *data_;
+    if (data.effects)
+        data.effects->step_review(data.grid, data.cover, rig, frame, data.emitting, reversing, dispatch_time);
+    if (auto& marks = data.rider_marks) {
+        if (marks->trails.sample_due()) {
+            if (reversing) marks->trails.reset();
+            marks->trails.sample(data.grid, data.cover, marks->poses.review(frame));
+        }
+        if (frame.visible_before != frame.visible) marks->trails.set_visible(frame.visible);
     }
-    oldest = point;
-    data.air_ticks = frame.airborne ? data.air_ticks + 1 : 0;
-    ++data.samples;
+    // A reset reopens emitters but leaves the cone latch unchanged. Only
+    // an actual subsequent cone transition can close them again.
+    if (frame.visible_before != frame.visible) data.emitting = frame.visible;
+    data.step_persistent(frame.origin, frame.basis, frame.airborne);
+}
+
+void LiveSnow::step_remote(const RemoteRider& remote, bool visible_before) {
+    auto& data = *data_;
+    if (data.remote_resets != remote.resets()) {
+        data.remote_resets = remote.resets();
+        reposition();
+    }
+    if (!remote.ready()) return;
+    const bool visible = remote.visible_for_presentation();
+    if (data.effects)
+        data.effects->step_remote(data.grid, data.cover, remote, visible_before && !visible);
+    if (auto& marks = data.rider_marks) {
+        if (marks->trails.sample_due()) {
+            const auto pose = marks->poses.placed(remote.helpers_before(), remote.body().position,
+                                                 remote.geometry_basis());
+            marks->trails.sample(data.grid, data.cover, pose);
+        }
+        if (visible_before != visible) marks->trails.set_visible(visible);
+    }
+    if (data.trail) data.step_persistent(remote.body().position, remote.geometry_basis(), remote.airborne());
+}
+
+void LiveSnow::present() {
+    if (data_->effects) data_->effects->present();
 }
 
 std::span<const ScenePart> LiveSnow::prepare_tracks() {
@@ -242,5 +329,9 @@ std::span<const ScenePart> LiveSnow::prepare_tracks() {
 
 BoardEffectStats LiveSnow::draw_effects() {
     return data_->effects ? data_->effects->draw(data_->renderer) : BoardEffectStats{};
+}
+
+RiderTrailStats LiveSnow::draw_rider_trails() {
+    return data_->rider_marks ? data_->rider_marks->trails.draw(data_->renderer) : RiderTrailStats{};
 }
 } // namespace boarder

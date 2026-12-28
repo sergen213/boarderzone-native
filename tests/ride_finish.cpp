@@ -46,6 +46,15 @@ void no_jump() {
     check(close(s.state.smoothed_acceleration.y, -.06f), "jump feedback did not accumulate");
 }
 
+void banked_support_load() {
+    Step s;
+    s.body.rotation = {1, 1, 0, -1, 1, 0, 0, 0, 1};
+    s.velocity.acceleration = {1, -0x1.000002p0f, 0};
+    s.finish({});
+    // On this bank the two products are one float step apart after rounding.
+    check(s.state.support_force == 0x1.9p-19f, "support load retained unrounded X and Y products");
+}
+
 void tap() {
     Step s;
     s.velocity.acceleration = {};
@@ -104,6 +113,7 @@ void spin_and_flip() {
 
 int main() try {
     no_jump();
+    banked_support_load();
     tap();
     transfer_gate();
     spin_and_flip();

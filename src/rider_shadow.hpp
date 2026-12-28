@@ -5,8 +5,10 @@
 namespace boarder {
 class LiveRide;
 class PoseSampler;
+class RemoteRider;
 struct BoardFrame;
 struct ReplayAnimation;
+struct ReviewFrame;
 struct Trajectory;
 
 // The course owns the textures and the renderer owns the dynamic mesh, as
@@ -18,9 +20,14 @@ public:
     void hide() { draw_.indexCount = 0; }
     void prepare(const CourseScene& scene, glm::vec3 eye, const LiveRide& ride, bool first_person = false);
     void prepare(const CourseScene& scene, glm::vec3 eye, PoseSampler& rig, const Trajectory& path,
-                 double sample, const glm::mat4& world, bool first_person);
+                 double sample, bool first_person);
+    void prepare_review(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig,
+                        const ReviewFrame& frame, bool first_person = false);
+    // Cone transitions change submission even between paints; the mesh stays mounted.
+    void observe_remote_visibility(bool visible) { remote_visible_ = visible; }
+    void prepare_remote(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig, const RemoteRider& remote);
     void draw() const;
-    unsigned quads() const { return draw_.indexCount / 6; }
+    unsigned quads() const { return remote_visible_ ? draw_.indexCount / 6 : 0; }
 
 private:
     struct Level {
@@ -36,13 +43,13 @@ private:
     const HeightField* grid_ = nullptr;
     render::IRenderer* renderer_ = nullptr;
     render::DrawItem draw_;
+    bool remote_visible_ = true;
     std::vector<glm::vec3> points_;
     std::vector<ShadowCorner> corners_;
     std::vector<render::Vertex> vertices_;
     std::vector<std::uint32_t> indices_;
 
     void project(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig, const ReplayAnimation& pose,
-                 glm::vec3 origin, const glm::mat3& basis, const BoardFrame& board, glm::vec3 board_origin,
-                 bool first_person);
+                 const ShadowPlacement& placement, const BoardFrame& board, bool force_projected_sun);
 };
 } // namespace boarder

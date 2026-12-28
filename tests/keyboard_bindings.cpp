@@ -107,12 +107,27 @@ void timed_edges() {
     const auto both = keyboard.actions(150);
     check(both.left && both.right, "Queue lost an edge after a timestamp reversal");
     keyboard.synchronize();
-    for (int i = 0; i < 128; ++i) edge(160, SDL_SCANCODE_UP, i % 2 == 0);
-    edge(160, SDL_SCANCODE_DOWN, true);
-    for (int i = 0; i < 128; ++i) {
-        const auto sample = keyboard.actions(160 + i);
-        check(sample.forward == (i % 2 == 0) && !sample.backward, "Overflow displaced an accepted edge");
+    edge(159, SDL_SCANCODE_RCTRL, true);
+    check(keyboard.actions(159).jump, "The overflow fixture did not hold the alternate Control key");
+    // Fill the buffer with quick transitions that fit in fewer than the
+    // 20 catch-up dispatches, leaving the dropped events in the skipped time.
+    for (int i = 0; i < 16; ++i) {
+        for (auto code : {SDL_SCANCODE_UP, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT, SDL_SCANCODE_RSHIFT,
+                          SDL_SCANCODE_LALT, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D})
+            edge(160, code, i % 2 == 0);
     }
+    edge(400, SDL_SCANCODE_RCTRL, false);
+    edge(350, SDL_SCANCODE_DOWN, true);
+    for (int i = 0; i < 16; ++i) {
+        const bool down = i % 2 == 0;
+        check(keyboard.actions(160 + i) ==
+              boarder::RideActions{.left = down, .right = down, .forward = down, .cant = down, .trick = down, .jump = true},
+              "Overflow displaced an accepted edge or released an unrelated key");
+    }
+    for (const auto deadline : {176, 399})
+        check(keyboard.actions(deadline) == boarder::RideActions{.jump = true},
+              "A dropped future release leaked the physical snapshot into a catch-up tick");
+    check(keyboard.actions(400) == boarder::RideActions{}, "Overflow recovery missed the final dropped edge's deadline");
     unsetenv("BZ_KEYBOARD");
 }
 

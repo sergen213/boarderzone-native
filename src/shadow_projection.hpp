@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <glm/mat3x3.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <span>
@@ -12,6 +13,8 @@
 namespace boarder {
 struct HeightField;
 struct BoardFrame;
+struct ReplayPair;
+struct Trajectory;
 
 struct ShadowMarker {
     std::string name, attachment;
@@ -38,9 +41,19 @@ std::vector<ShadowLink> resolve_shadow_links(std::span<const ShadowMarker> marke
 // Index among observer distance bands, before clamping to available assets.
 std::size_t shadow_distance_band(glm::vec3 eye, glm::vec3 rider, std::span<const float> squared_limits);
 
-// The board is relative to the rider at the sampled tick, not the
-// interpolated render origin. Corners run in perimeter order.
+// Corners run in perimeter order, relative to the projection origin.
 std::array<glm::vec3, 4> board_shadow_offsets(const BoardFrame& board, glm::vec2 half_extent, glm::vec3 rider);
+
+struct ShadowPlacement {
+    glm::vec3 origin;
+    glm::mat3 basis;
+
+    static ShadowPlacement recorded(const Trajectory& path, ReplayPair pair);
+    // Turn the rig markers into world-axis offsets. The contact board is
+    // already in world space; only rebase its corners to this origin.
+    std::array<glm::vec3, 4> place(std::span<glm::vec3> markers, const BoardFrame& board,
+                                  glm::vec2 half_extent) const;
+};
 
 // The stream supplies a unit direction, not a light position. Return the
 // world-space terrain receiver without the rider mesh's vertical offset.

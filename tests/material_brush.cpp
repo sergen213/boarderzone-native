@@ -283,6 +283,22 @@ void stale_palette() {
     brush.begin(0, 0, 1, 1);
     brush.end();
     const auto data = brush.recovery_data();
+
+    const std::string alternate = "data/levels/hill/alternate-layers.txt";
+    auto shared_config = f.config;
+    shared_config.replace(shared_config.find(f.layers), f.layers.size(), alternate);
+    write(f.root / f.shared, shared_config);
+    write(f.root / alternate, f.entry("ice") + f.entry("snow") + f.entry("rock"));
+    rejects([&] { brush.save(); }, "Incompatible palette or terrain for shared material map");
+    rejects([&] { MaterialBrush incompatible(course); }, "Incompatible palette or terrain for shared material map");
+    write(f.root / alternate, f.entry("snow") + f.entry("ice") + f.entry("rock"));
+    MaterialBrush compatible(course);
+    compatible.restore_recovery(data);
+    expect(compatible.shared_courses() == std::vector{f.shared} && compatible.dirty() &&
+           same(compatible.sample(0, 0), {1, 1, 255, 0}),
+           "An equivalent explicit palette lost its shared-map warning or the pending paint");
+
+    write(f.root / f.shared, f.config);
     write(f.root / f.layers, f.entry("ice") + f.entry("snow") + f.entry("rock"));
     MaterialBrush reordered(course);
     rejects([&] { reordered.restore_recovery(data); });

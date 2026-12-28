@@ -8,7 +8,7 @@ A mod is a folder containing **only** replacement or additional game resources. 
 2. Name the new profile or **Open** an existing `.json` file. **Add** a folder containing `Data` (not `Data` itself), give it a unique ID and enter its version. **Edit** changes the folder or metadata. Check or uncheck entries to enable or disable them. Removing an entry does not delete its files.
 3. Use **Move up** and **Move down**. Dependencies have to come first. If several enabled mods supply the same resource, the last one wins. The report lists all providers of each conflicting path in order. Replacing a stock file alone is expected and is not a conflict. **Recheck** after editing external files.
 4. **Save** outside the game and all mod folders. Use **Save as** for another combination. Choose a course configuration and weather, then **Preview course**. A normal preview asks to save unsaved changes first. Close the viewer to return to the manager.
-5. To restore the original view, select **Safe mode** and preview again, or start the viewer without a profile or overlays. Safe mode checks and previews the base game without changing the saved profile. There is no persistent global load order.
+5. To restore the original view, select **Safe mode** and preview again, or start the viewer without a profile or overlays. Safe mode checks and previews the base game without changing the saved profile. The manager remembers the course separately for each view, so returning to the profile can restore a mod-only course. There is no persistent global load order.
 
 ```sh
 viewer=build/boarderzone-native

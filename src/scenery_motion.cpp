@@ -1,7 +1,6 @@
 #include "scenery_motion.hpp"
 #include "world.hpp"
 
-#include <algorithm>
 #include <stdexcept>
 
 namespace boarder {
@@ -17,7 +16,7 @@ BannerStream::BannerStream(const Installation& game, const Settings& spec)
 
 void BannerStream::sample(float phase, const CourseScene& scene) {
     if (phase == sampled_) return;
-    if (phase != std::max(0.f, sampled_)) sequence_.sample(phase, positions_, normals_);
+    if (phase != sampled_.value_or(0)) sequence_.sample(phase, positions_, normals_);
 
     // G 10009fd3 writes transformed draw positions to a different buffer.
     // 1000a007 passes the local positions and normals to 10048710, including
@@ -58,8 +57,8 @@ ScenePart BannerStream::place(render::IRenderer& renderer, CourseScene& scene, c
 }
 
 void BannerStream::update(render::IRenderer& renderer, const ScenePart& part, CourseScene& scene,
-                          float& phase, SceneryTime time, double elapsed) {
-    const auto next = time.replay ? sequence_.phase_at(time.ticks) : sequence_.advance(std::max(0.f, phase), elapsed);
+                          std::optional<float>& phase, SceneryTime time, double elapsed) {
+    const auto next = time.replay ? sequence_.phase_at(time.ticks) : sequence_.advance(phase.value_or(0), elapsed, time.rate);
     if (next == phase) return;
     sample(next, scene);
     renderer.updateMesh(part.draw.mesh, vertices_, sequence_.indices);
@@ -76,15 +75,9 @@ std::optional<std::size_t> SceneryMotion::load_textures(TextureLibrary& library,
 }
 
 double SceneryMotion::advance(SceneryTime time, std::span<ScenePart> objects) {
-    if (!time.replay && time.ticks < previous_tick) {
-        // Restart. Mark stale streams even for banners that are off camera.
-        for (auto& banner : banners) banner.phase = -1;
-        for (auto& texture : textures) texture.phase = texture.initial;
-        previous_tick = 0;
-    }
-    const auto elapsed = time.ticks - previous_tick;
-    previous_tick = time.ticks;
+    const double elapsed = time.cycles;
     // G 100d7159 iterates every texture animation, not just visible meshes.
+    // G 1004cab6 uses the unscaled cycle count even when review is stopped or reversing.
     for (auto& texture : textures) {
         const auto& clip = texture_clips[texture.clip];
         texture.phase = time.replay ? clip.sequence.phase_at(texture.initial, time.ticks)

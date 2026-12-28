@@ -1,4 +1,5 @@
 #include "terrain_brush.hpp"
+#include "asset_recovery.hpp"
 
 #include <bit>
 #include <cmath>
@@ -15,9 +16,12 @@ using namespace boarder;
 void expect(bool ok, const char* message) {
     if (!ok) throw std::logic_error(message);
 }
-void rejects(auto operation) {
+void rejects(auto operation, std::string_view reason = {}) {
     try { operation(); }
-    catch (const std::runtime_error&) { return; }
+    catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).contains(reason)) return;
+        throw;
+    }
     throw std::logic_error("Accepted an invalid terrain operation");
 }
 void write(const fs::path& file, std::string_view bytes) {
@@ -194,6 +198,43 @@ void recover_terrain() {
            "Recovered landscape did not save exact control bytes to the overlay");
 }
 
+void stale_base() {
+    Fixture f;
+    CourseProject course(f.root, f.course, f.project);
+    TerrainBrush brush(course);
+    brush.begin(2, 1, TerrainTool::raise, 1, 3);
+    brush.end();
+    AssetRecovery journal(course, StudioAsset::terrain);
+    journal.store(brush.key(), brush.recovery_data());
+
+    // Another tool added a base override without changing the active delta,
+    // the spacing or the sharing set. An old displacement would now apply
+    // to a different effective height.
+    auto changed_base = grid(32);
+    control(changed_base, 2, 1, 48);
+    write(f.project / f.base, changed_base);
+    rejects([&] { brush.save(); }, "Base terrain changed");
+    AssetRecovery pending(course, StudioAsset::terrain);
+    TerrainBrush stale(course);
+    expect(stale.height(2, 1) == 48, "Landscape ignored the active base override");
+    rejects([&] { stale.restore_recovery(pending.data()); }, "Base terrain changed");
+    expect(brush.dirty() && !stale.dirty() && !stale.can_undo() && stale.height(2, 1) == 48 &&
+           !fs::exists(f.project / f.delta) && read(f.root / f.delta) == grid(0),
+           "A stale base consumed or published the pending stroke");
+
+    fs::remove(f.project / f.base);
+    TerrainBrush restored(course);
+    restored.restore_recovery(pending.data());
+    restored.undo();
+    expect(!restored.dirty() && restored.height(2, 1) == 32, "Recovered undo missed the restored base");
+    restored.redo();
+    restored.save();
+    auto expected = grid(0);
+    control(expected, 2, 1, 0.75f);
+    expect(!restored.dirty() && read(f.project / f.delta) == expected && read(f.root / f.delta) == grid(0),
+           "Replayed terrain stroke no longer matches its original base");
+}
+
 void damaged_recovery() {
     Fixture f;
     CourseProject course(f.root, f.course, f.project);
@@ -323,6 +364,7 @@ int main() try {
     round_trip();
     control_precision();
     recover_terrain();
+    stale_base();
     damaged_recovery();
     smoothing();
     smoothing_corner();

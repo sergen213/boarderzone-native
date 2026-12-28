@@ -103,6 +103,13 @@ void levels() {
     const GroundPaint mixed(game, path, base, 24, 20, 2, 5, warnings);
     expect(mixed.sample(1, 3).first_weight == weight(1, 6) && mixed.used_materials() == 7,
            "Row density changed the horizontal paint level");
+    const GroundPaint seam(game, path, base, 12, 20, 4, 5, warnings);
+    expect(seam.sample_seam(3, 5).first_weight == weight(2, 2) &&
+           seam.sample_seam(5, 7).first_weight == weight(2, 4),
+           "Transition paint must round halfway coordinates to even in the selected mip");
+    const auto edge = seam.sample_seam(24, 40);
+    expect(edge.first == 3 && edge.first_weight == weight(11, 19),
+           "Transition paint must clamp logical bounds without repeating the strip edge row");
     expect(warnings.empty() && base.sample(47, 79).first == 1, "Display selection disturbed the base map");
 }
 
@@ -123,10 +130,14 @@ void malformed() {
     rejects(load, "Truncated");
     write(level, solid(1, 254, 3, 1));
     rejects(load, "material ID");
+    write(level, solid(3, 0, 1, 255));
+    rejects(load, "material ID");
     write(level, solid(2, 123, 1, 133));
     rejects(load, "weights");
     write(level, solid(2));
     write(file, solid(3));
+    rejects(load, "material ID");
+    write(file, solid(3, 0, 1, 255));
     rejects(load, "material ID");
     write(file, solid(1, 250));
     rejects(load, "weights");
@@ -161,7 +172,13 @@ void overlays() {
     std::set<std::string> warnings;
     const GroundPaint paint(game, path, base, 8, 8, 2, 5, warnings);
     expect(paint.sample(0, 0).first == 2 && paint.used_materials() == 6 && warnings.empty(),
-           "Failed to use matching overlay level or included a zero-weight ID");
+           "Failed to use matching overlay level or included the unused second ID");
+    write(level, solid(2, 0, 3, 255));
+    const GroundPaint zero_first(game, path, base, 8, 8, 2, 5, warnings);
+    const auto raw = zero_first.sample_seam(0, 0);
+    expect(raw.first == 2 && raw.first_weight == 0 && raw.second == 3 &&
+           zero_first.used_materials() == 14,
+           "A zero-weight first ID still supplies a transition base material");
     write(level, solid(2, 0));
     rejects([&] { GroundPaint invalid(game, path, base, 8, 8, 2, 5, warnings); }, "weights");
 }

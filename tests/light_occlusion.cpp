@@ -11,6 +11,34 @@ void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void terrain_ranges() {
+    boarder::LightOcclusion depth;
+    depth.enabled = true;
+    const glm::vec3 eye(0), forward(0, 0, -1);
+    const glm::vec3 center(1.5f, 0, -4), first(0, 0, -8), second(6, 0, -8);
+    std::array<render::Vertex, 6> vertices;
+    vertices[0].position = {-1, -1, -4};
+    vertices[1].position = {1, -1, -4};
+    vertices[2].position = {0, 1, -4};
+    for (unsigned i = 0; i < 3; ++i) {
+        vertices[i + 3].position = vertices[i].position + glm::vec3(3, 0, 0);
+    }
+    std::array indices{0u, 1u, 2u};
+    depth.begin(eye, forward, .1f);
+    depth.submit_terrain(vertices, indices, center, 4);
+    check(!depth.visible(first) && depth.visible(second), "Unselected terrain blocked a marker");
+
+    depth.begin(eye, forward, .1f);
+    indices = {3u, 4u, 5u};
+    depth.submit_terrain(vertices, indices, center, 4);
+    check(depth.visible(first) && !depth.visible(second), "Camera change retained stale terrain topology");
+
+    depth.begin(eye, forward, .1f);
+    for (unsigned i = 3; i < 6; ++i) vertices[i].position.x += 2;
+    depth.submit_terrain(vertices, indices, center, 5);
+    check(depth.visible(second) && !depth.visible({10, 0, -8}), "Terrain ray used the previous visible vertex positions");
+}
+
 void snow_stream_shadow() {
     // Include snow.hpp as the renderer does: world.hpp brings in Qt before snow_stream.hpp.
     std::array<boarder::StreamPoint, 7> points{};
@@ -27,6 +55,7 @@ void snow_stream_shadow() {
 
 int main() try {
     snow_stream_shadow();
+    terrain_ranges();
     boarder::LightOcclusion depth;
     depth.enabled = true;
     const glm::vec3 eye{12, 4, 10}, forward{0, 0, -1}, marker = eye + forward * 8.f;
@@ -61,13 +90,17 @@ int main() try {
     check(!depth.visible(marker) && depth.visible(marker + glm::vec3(2, 1, 0)), "Incorrect panel silhouette");
     depth.begin(eye, forward, .1f);
     check(depth.visible(marker), "Visibility retained a previous frame's occluders");
-    panel.material.blend = render::BlendMode::AlphaTest;
     panel.material.baseTexture = 1;
     constexpr std::uint8_t pixels[]{255, 255, 255, 0, 0, 0, 0, 1};
     depth.cutout(1, 2, 1, pixels);
-    place(4);
-    check(depth.visible(marker - glm::vec3(.5f, 0, 0)) && !depth.visible(marker + glm::vec3(.5f, 0, 0)),
-          "Alpha-tested cutout ignored its texture coordinates or a nonzero alpha byte");
+    for (auto blend : {render::BlendMode::AlphaTest, render::BlendMode::AlphaCoverage,
+                       render::BlendMode::SumCoverage}) {
+        depth.begin(eye, forward, .1f);
+        panel.material.blend = blend;
+        place(4);
+        check(depth.visible(marker - glm::vec3(.5f, 0, 0)) && !depth.visible(marker + glm::vec3(.5f, 0, 0)),
+              "A depth-writing cutout ignored its texture coordinates or a nonzero alpha byte");
+    }
     depth.begin(eye, forward, .1f);
     for (auto& vertex : vertices) vertex.position.x += 1.5f;
     depth.mesh(panel.mesh, vertices, indices, true);

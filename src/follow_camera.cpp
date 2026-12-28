@@ -3,6 +3,7 @@
 #include "ride_surface.hpp"
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
@@ -27,6 +28,34 @@ glm::vec3 filtered(glm::vec3 previous, glm::vec3 input, glm::vec3 weight) {
                      glm::dvec3(previous) * glm::dvec3(1.f - weight));
 }
 } // namespace
+
+glm::mat4 camera_view_matrix(const ChasePose& pose) {
+    // G 1001407b..100140bd builds the banked basis from the retained
+    // direction. Adding the eye before deriving that direction loses bits.
+    const auto forward = glm::normalize(pose.forward);
+    auto right = glm::normalize(glm::cross(forward, up));
+    auto vertical = glm::cross(right, forward);
+    if (pose.roll != 0) {
+        const float sine = std::sin(pose.roll), cosine = std::cos(pose.roll);
+        const auto level_right = right;
+        right = level_right * cosine - vertical * sine;
+        vertical = vertical * cosine + level_right * sine;
+    }
+    return {{right.x, vertical.x, -forward.x, 0},
+            {right.y, vertical.y, -forward.y, 0},
+            {right.z, vertical.z, -forward.z, 0},
+            {-glm::dot(right, pose.eye), -glm::dot(vertical, pose.eye), glm::dot(forward, pose.eye), 1}};
+}
+
+Settings read_observer_settings(const Installation& game) {
+    constexpr auto path = "data/general/observer_config.txt";
+    const auto& files = game.files();
+    if (const auto file = files.find(path); file != files.end()) return read_settings(file->second);
+
+    // G 100101b0 constructs the observer defaults before opening its overrides.
+    std::cerr << "Missing observer configuration: " << path << "; using defaults\n";
+    return {};
+}
 
 float sightline_rise(glm::vec3 eye, glm::vec3 rider, const HeightField& ground) {
     float rise = 0;
@@ -57,13 +86,13 @@ ChasePose frame_rider(glm::vec3 eye, glm::vec3 rider, const HeightField& ground,
 
 // G 100109c0 seeds each camera before reading its block. Missing filter
 // coefficients take the current sample in full, not the preceding view's history.
-ChaseCamera::ChaseCamera(const Settings& camera, const Settings& observer, float distance)
+ChaseCamera::ChaseCamera(const Settings& camera, float distance)
     : offset_(vector3(camera, "offset")), target_(vector3(camera, "target_offset", glm::vec3(0))),
       observer_weight_(vector3(camera, "filter_coef_observer", glm::vec3(1))),
       target_weight_(vector3(camera, "filter_coef_target", glm::vec3(1))),
       minimum_height_(number(camera, "min_height", 1)), direction_fade_(number(camera, "direction_fade", .1f)),
       safe_distance_(number(camera, "safe_distance", .1f)), roll_scale_(number(camera, "roll_scale", .1f)),
-      roll_max_(number(camera, "roll_max", .8f)), roll_weight_(number(camera, "filter_coef_roll", 1)), velocity_(observer) {
+      roll_max_(number(camera, "roll_max", .8f)), roll_weight_(number(camera, "filter_coef_roll", 1)) {
     // Distance is the viewer's optional Z multiplier; stock uses one.
     offset_.z *= distance;
     // G 100135d4: unlike normalization, the radius adds X² to Z² first.
@@ -87,7 +116,6 @@ void CameraVelocity::reset() {
 }
 
 void ChaseCamera::reset() {
-    velocity_.reset();
     heading_ = downhill;
     observer_ = look_ = eye_ = glm::vec3(0);
     roll_ = 0;
@@ -108,8 +136,7 @@ glm::vec3 CameraVelocity::update(glm::vec3 velocity) {
     return mean;
 }
 
-glm::vec3 ChaseCamera::direction(glm::vec3 velocity) {
-    auto mean = velocity_.update(velocity);
+glm::vec3 ChaseCamera::direction(glm::vec3 mean) {
     // G 10013338–100134e6: direction_fade is a threshold, NOT a divisor.
     // The blend can extrapolate: its weights are speed² and 1 - speed².
     const float squared = squared_length(mean);
@@ -121,9 +148,9 @@ glm::vec3 ChaseCamera::direction(glm::vec3 velocity) {
     return heading_;
 }
 
-ChasePose ChaseCamera::step(glm::vec3 position, glm::vec3 velocity, const HeightField& terrain) {
+ChasePose ChaseCamera::step(glm::vec3 position, glm::vec3 mean_velocity, const HeightField& terrain) {
     // G 100134e6–100136ab: basis columns are right, down and travel.
-    const auto travel = direction(velocity);
+    const auto travel = direction(mean_velocity);
     const auto right = unit(glm::cross(travel, up));
     const auto down = glm::vec3(glm::cross(glm::dvec3(travel), glm::dvec3(right)));
     const glm::dmat3 basis(right, down, travel);
@@ -140,7 +167,8 @@ ChasePose ChaseCamera::step(glm::vec3 position, glm::vec3 velocity, const Height
     // G 100136b0–10013860: clearance corrects the scaled, filtered offset
     // BEFORE restoring the radius. The corrected offset isn't filter history.
     auto offset = observer_ * radius_;
-    // G 10013750 -> 10014200 -> 100c8e30 uses the rounded collision spline.
+    // G 10013750 -> 10014200 -> 100c8e30 samples only the terrain
+    // under the candidate eye, not scenery or the line to the rider.
     const auto ground = ride_surface_height(terrain, position.x + offset.x, position.z + offset.z);
     const double highest_y = ground - minimum_height_;
     if (float(position.y + double(observer_.y) * radius_) > highest_y)
@@ -169,27 +197,25 @@ ChasePose ChaseCamera::step(glm::vec3 position, glm::vec3 velocity, const Height
     return {eye_, forward, roll_};
 }
 
-FirstPersonCamera::FirstPersonCamera(const Settings& camera, const Settings& observer)
-    : velocity_(observer), offset_(vector3(camera, "offset", glm::vec3(0))),
+FirstPersonCamera::FirstPersonCamera(const Settings& camera)
+    : offset_(vector3(camera, "offset", glm::vec3(0))),
       observer_weight_(vector3(camera, "filter_coef_observer", glm::vec3(1))),
       target_weight_(vector3(camera, "filter_coef_target", glm::vec3(1))),
       minimum_height_(number(camera, "min_height", 1)) {}
 
 void FirstPersonCamera::reset() {
-    velocity_.reset();
     marker_phase_ = 0;
     local_up_ = look_ = glm::vec3(0);
 }
 
-ChasePose FirstPersonCamera::step(glm::vec3 position, const glm::mat3& rotation, glm::vec3 velocity,
+ChasePose FirstPersonCamera::step(glm::vec3 position, const glm::mat3& rotation, glm::vec3 mean_velocity,
                                   bool airborne, const HeightField& terrain) {
     // G 10012937: use the shifted root and animated head, without filtering
     // translation. The two filters act on directions in different spaces.
     const glm::dmat3 basis(rotation);
     glm::vec3 eye(basis * glm::dvec3(markers_.head) + glm::dvec3(position));
     const float height = float(ride_surface_height(terrain, eye.x, eye.z) - eye.y);
-    auto motion = velocity_.update(velocity);
-    if (motion == glm::vec3(0)) motion = downhill;
+    const auto motion = mean_velocity == glm::vec3(0) ? downhill : mean_velocity;
 
     // G 1007bea4, 1008f400, 10012983: corners 0,1,3 yield +X and
     // +Z in board-local axes. Their cross product is the local up axis.
@@ -224,13 +250,13 @@ ChasePose FirstPersonCamera::step(glm::vec3 position, const glm::mat3& rotation,
 
 RecordedChaseCamera::RecordedChaseCamera(std::span<const TrackPoint> points, const HeightField& terrain,
                                          const Settings& camera, const Settings& observer, float distance)
-    : points_(points), terrain_(terrain), camera_(std::in_place_type<ChaseCamera>, camera, observer, distance) {
+    : points_(points), terrain_(terrain), velocity_(observer), camera_(std::in_place_type<ChaseCamera>, camera, distance) {
     if (points.empty()) throw std::runtime_error("Empty chase camera recording");
 }
 
 RecordedChaseCamera::RecordedChaseCamera(const Trajectory& recording, PoseSampler& sampler, const HeightField& terrain,
                                          const Settings& camera, const Settings& observer)
-    : points_(recording.points), terrain_(terrain), camera_(std::in_place_type<FirstPersonCamera>, camera, observer),
+    : points_(recording.points), terrain_(terrain), velocity_(observer), camera_(std::in_place_type<FirstPersonCamera>, camera),
       recording_(&recording), sampler_(&sampler) {
     if (points_.empty() || recording.orientations.size() != points_.size() || recording.no_contact.size() != points_.size())
         throw std::runtime_error("First person requires a rider and a v5 recording");
@@ -242,13 +268,14 @@ ChasePose RecordedChaseCamera::sample(double at) {
     const auto index = std::size_t(at);
     const float fraction = float(at - index);
     if (next_ > index + 2) {
+        velocity_.reset();
         std::visit([](auto& camera) { camera.reset(); }, camera_);
         next_ = 0;
     }
     while (next_ <= index + (fraction > 0)) {
         const auto& point = points_[next_];
         const glm::vec3 position(point.x, point.y, point.z);
-        const auto velocity = replay_velocity(points_, next_);
+        const auto mean_velocity = velocity_.update(replay_velocity(points_, next_));
         previous_ = current_;
         if (auto* head = std::get_if<FirstPersonCamera>(&camera_)) {
             // G 10080236 -> 1009f3de copies the target record, not the
@@ -256,9 +283,9 @@ ChasePose RecordedChaseCamera::sample(double at) {
             head->update_markers([&] {
                 return sampler_->recorded_head_markers(std::min(next_ + 1, points_.size() - 1));
             });
-            current_ = head->step(position, recording_->orientations[next_], velocity, recording_->no_contact[next_], terrain_);
+            current_ = head->step(position, recording_->orientations[next_], mean_velocity, recording_->no_contact[next_], terrain_);
         } else {
-            current_ = std::get<ChaseCamera>(camera_).step(position, velocity, terrain_);
+            current_ = std::get<ChaseCamera>(camera_).step(position, mean_velocity, terrain_);
         }
         ++next_;
     }

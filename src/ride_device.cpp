@@ -1,12 +1,16 @@
 #include "ride_device.hpp"
 #include "installation.hpp"
 #include <QSettings>
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_video.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 
@@ -22,13 +26,19 @@ std::optional<ControlDevice> device_named(std::string_view name) {
     return {};
 }
 
-// DI 10002790 accumulates signed counts; 10001190 clamps and writes back
-// on read. Keep SDL's sub-count motion until it makes a whole count.
+// DI 10002790 adds a dword; 10001190 reads it as signed and clamps in place.
 void move_axis(std::uint16_t& counter, float& fraction, float motion) {
     const float total = fraction + motion;
     const float counts = std::trunc(total);
     fraction = total - counts;
-    counter = std::uint16_t(std::clamp(counter + counts, 0.f, float(MouseAxes::maximum)));
+    const double position = double(counter) + counts;
+    constexpr double signed_limit = double(std::numeric_limits<std::int32_t>::max()) + 1;
+    if (counts < signed_limit && position >= signed_limit) {
+        // A valid positive DI delta wrapped negative. Larger SDL-only deltas still saturate.
+        counter = 0;
+        return;
+    }
+    counter = std::uint16_t(std::clamp(position, 0., double(MouseAxes::maximum)));
 }
 } // namespace
 
@@ -79,7 +89,7 @@ void select_control_device(ControlDevice device) {
 }
 
 void MouseCounters::resume(bool primary_down) {
-    // A click used to return from the menu must not start a jump.
+    // A button held across focus, restart or menu transitions cannot start a jump.
     wait_for_release_ = primary_down;
     jumping_ = false;
 }
@@ -99,6 +109,11 @@ RideActions MouseCounters::sample(float dx, float dy, bool primary_down) {
     return {.jump = jump, .mouse = position_};
 }
 
+bool MouseCaptureRelease::rejects_menu_button(const SDL_Event& event) const {
+    return timestamp && (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+           event.button.windowID == window_id && event.button.timestamp <= timestamp;
+}
+
 void RideMouse::capture(bool active) {
     if (active == captured_) return;
     if (!SDL_SetWindowRelativeMouseMode(window_, active)) throw std::runtime_error(SDL_GetError());
@@ -107,6 +122,9 @@ void RideMouse::capture(bool active) {
         float dx, dy;
         const auto held = SDL_GetRelativeMouseState(&dx, &dy);
         counters_.resume(held & SDL_BUTTON_LMASK);
+    } else {
+        // Switching modes discards pending motion, not button events with old ride coordinates.
+        release_ = {SDL_GetWindowID(window_), SDL_GetTicksNS()};
     }
 }
 

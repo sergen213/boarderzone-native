@@ -1,10 +1,22 @@
 #include "shadow_projection.hpp"
 #include "installation.hpp"
+#include "pose.hpp"
+#include "recorded_rig.hpp"
+#include "remote_rider.hpp"
+#include "replay_clock.hpp"
+#include "ride_legs.hpp"
 #include "ride_objects.hpp"
+#include "rider_shadow.hpp"
+#include "rival_pilot.hpp"
+#include "trajectory.hpp"
+#include "workspace.hpp"
 
+#include <bit>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -58,6 +70,270 @@ void board_offsets() {
           "Board offsets did not follow the physical side and forward axes");
 }
 
+void recorded_placement() {
+    Trajectory path;
+    path.points = {{8, 1, 8}, {12, 1, 12}};
+    path.orientations = {glm::mat3(1), {{0,0,-1}, {0,1,0}, {1,0,0}}};
+    const auto placement = ShadowPlacement::recorded(path, replay_pair(path.points.size(), .5));
+    const BoardFrame contact{{13, 1, 12}, {1,0,0, 0,1,0, 0,0,1}};
+    glm::vec3 markers[]{{0, 0, 0}, {2, 0, 0}};
+    const auto board = placement.place(markers, contact, {1, 2});
+    const ShadowLight sun{{10, -999, 10}, {0, -1, 0}, {1, 1, 1}, sunlight, 0};
+    const ShadowLink links[]{{0, 1, 0, 0}};
+    ShadowCorner corners[8];
+    check(project_shadow(flat, sun, placement.origin, markers, links, board, corners) == 8,
+          "Recorded caster lost body or board projection");
+    const float reach = std::sqrt(2.f);
+    position(corners[0].position, {10, -.15f, 10});
+    position(corners[2].position, {10 + reach, -.15f, 10 - reach});
+    // The interpolated root and the destination record are two units apart on both
+    // axes, but the board's stored contact corners must stay rooted at (13, 12).
+    position(corners[4].position, {12, -.15f, 14});
+    position(corners[6].position, {14, -.15f, 10});
+}
+
+void recorded_caster_cadence() {
+    Trajectory path;
+    for (unsigned i = 0; i < 12; ++i) {
+        path.points.push_back({4.f + i, 1, 16});
+        path.orientations.emplace_back(1);
+    }
+    const ShadowLink links[]{{0, 1, 0, 0}};
+    const auto check_caster = [&](double sample, unsigned period, float marker_x, float deck_x) {
+        const auto count = path.points.size();
+        const auto published = RecordedRig::after(count, std::size_t(sample), period);
+        const auto caster = ShadowPlacement::recorded(path, replay_pair(count, sample));
+        // Each authored rig frame offsets the body and all three board
+        // helpers, while the placement record translates the whole board.
+        const float x = .25f * published.helpers.value();
+        const auto& p = path.points[published.placement.value()];
+        RideBody body{};
+        body.position = {p.x, p.y, p.z};
+        body.rotation = {1,0,0, 0,1,0, 0,0,1};
+        RideLegPose feet{};
+        feet.left_helper = {x, 0, 1};
+        feet.right_helper = {x, 0, -1};
+        feet.triangle = {x + 1, 0, -1};
+        const auto contact = board_frame(body, feet, {}, false);
+        glm::vec3 markers[]{{x, 0, 0}, {x + 1, 0, 0}};
+        const auto deck = caster.place(markers, contact, {1, 2});
+        const ShadowLight sun{caster.origin + glm::vec3(0, -1000, 0), {0, -1, 0}, {1, 1, 1}, sunlight, 0};
+        ShadowCorner corners[8];
+        check(project_shadow(flat, sun, caster.origin, markers, links, deck, corners) == 8,
+              "Held markers or moving board lost their shadow");
+        position(corners[0].position, {marker_x, -.15f, 16});
+        position(corners[4].position, {deck_x, -.15f, 18});
+    };
+    // At tick 6 the published record advances to 7, but the contact feet and
+    // body points still use record 5 when seen from outside the rider.
+    check_caster(5.5, 4, 10.75f, 9.25f);
+    check_caster(6.5, 4, 11.75f, 11.25f);
+    // FPS still projects the shadow, holding record 1 until tick 10.
+    check_caster(6.5, 10, 10.75f, 10.25f);
+    check_caster(10, 10, 16.75f, 16.75f);
+}
+
+void make_shadow_rig(const fs::path& root) {
+    const auto save = [&](std::string_view path, std::string_view bytes) {
+        const auto file = root / path;
+        fs::create_directories(file.parent_path());
+        std::ofstream output(file, std::ios::binary);
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output << bytes;
+    };
+    save("data/general/system_classes.txt", "resource_handler { object_default_x_angle=0; };");
+    save("data/general/observer_config.txt", "lod_distance1=5;");
+    save("data/characters/player_types.txt", R"(
+        player { player_config_file="rider.txt"; bone_config_file="bones.txt"; mesh_config_file="skin.txt"; };
+    )");
+    save("rider.txt", R"(uniform_scale=.015625; shadow_file="caster";)");
+    save("skin.txt", R"(skin { skin_file="feet.skn"; skin_name="boots"; };)");
+    save("bones.txt", R"(
+        bone_config { def_skl="legs.skl"; info_skin="feet.skn"; };
+        sequence_data { seq { handle="canting_down0"; filename="legs.skl"; }; };
+        info_skin {
+            skin_point { handle="point_lfoot"; };
+            skin_point { handle="point_rfoot"; };
+            skin_point { handle="point_board_triangle"; };
+        };
+    )");
+    save("caster_lod0.txt", R"(
+        Bonemesh { max_shadows=2; };
+        Point { name="point_lfoot"; attach_name="point_rfoot"; radius=0; };
+        Point { name="point_rfoot"; radius=0; };
+    )");
+
+    std::string asset;
+    const auto word = [&](std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) asset.push_back(static_cast<char>(value >> (8 * i)));
+    };
+    const auto number = [&](float value) { word(std::bit_cast<std::uint32_t>(value)); };
+    const auto name = [&](std::string_view value) { asset += value; asset.push_back('\0'); };
+    const auto finish = [&](std::string_view path) {
+        name("SIGN");
+        name("SIGN");
+        save(path, asset);
+        asset.clear();
+    };
+    name("BONE"); word(7); number(1.f);
+    const auto track = [&](std::string_view bone, std::string_view parent, bool is_root, float x, float y) {
+        name("SIGN"); name(bone); name(parent); word(2); word(is_root);
+        for (const auto t : {0.f, 1.f}) {
+            number(t); number(0); number(0);
+            number(is_root ? t * (-1.5f * std::numbers::pi_v<float>) : 0);
+            number(x); number(y); number(0);
+        }
+    };
+    track("root", "scene", true, 0, 0);
+    track("Bip01 L Thigh", "root", false, 20, 0);
+    track("Bip01 L Calf", "Bip01 L Thigh", false, 24, -32);
+    track("Bip01 L Foot", "Bip01 L Calf", false, -24, -32);
+    track("Bip01 R Thigh", "root", false, -20, 0);
+    track("Bip01 R Calf", "Bip01 R Thigh", false, 24, -32);
+    track("Bip01 R Foot", "Bip01 R Calf", false, -24, -32);
+    finish("legs.skl");
+
+    name("SKIN"); word(4); word(2);
+    word(0); name("Bip01 L Foot");
+    word(1); name("Bip01 R Foot");
+    const auto influence = [&](unsigned bone, float y, unsigned vertex) {
+        word(bone); number(0); number(y); number(0); number(1); word(vertex);
+    };
+    name("SIGN"); name("boots"); word(2);
+    influence(0, 0, 0); influence(1, 0, 1);
+    const auto point = [&](std::string_view label, unsigned bone, float y) {
+        name("SIGN"); name(label); word(1); influence(bone, y, 0);
+    };
+    point("point_lfoot", 0, -8);
+    point("point_rfoot", 1, -8);
+    point("point_board_triangle", 0, 0);
+    finish("feet.skn");
+}
+
+class ShadowPictures final : public render::IRenderer {
+    [[noreturn]] static void unexpected() { throw std::logic_error("Unexpected rider shadow renderer call"); }
+public:
+    render::MeshHandle createMesh(const render::MeshDesc&) override { return 1; }
+    void updateMesh(render::MeshHandle, std::span<const render::Vertex> points,
+                    std::span<const std::uint32_t>) override {
+        ++uploads;
+        vertices.assign(points.begin(), points.end());
+    }
+    void draw(const render::DrawItem& item) override { ++draws; submitted += item.indexCount; }
+    void destroyMesh(render::MeshHandle) override { unexpected(); }
+    bool deviceLost() const override { return false; }
+    render::Backend backend() const override { unexpected(); }
+    const render::Capabilities& capabilities() const override { unexpected(); }
+    render::TextureHandle createTexture(const render::TextureDesc&) override { unexpected(); }
+    void destroyTexture(render::TextureHandle) override { unexpected(); }
+    void updateTexture(render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
+    bool beginFrame(const glm::vec4&) override { unexpected(); }
+    void setViewport(const render::Rect&) override { unexpected(); }
+    void setScene(const render::SceneParams&) override { unexpected(); }
+    void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
+    void sprite(const render::Sprite&) override { unexpected(); }
+    void endFrame() override { unexpected(); }
+    bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
+    void resize(int, int) override { unexpected(); }
+    void setVsync(bool) override { unexpected(); }
+    render::FrameStats stats() const override { unexpected(); }
+    render::RendererProfile profile() const override { unexpected(); }
+
+    std::vector<render::Vertex> vertices;
+    unsigned uploads = 0, draws = 0, submitted = 0;
+};
+
+void remote_caster() {
+    const Workspace assets(fs::temp_directory_path() / "boarderzone-remote-shadow");
+    make_shadow_rig(assets.root);
+    const Installation game(assets.root);
+    ReplayAnimation neutral{};
+    PoseSampler rig(game, "rider.txt", neutral);
+    ShadowPictures renderer;
+    TextureLibrary textures(game, renderer);
+    const CourseSource source{game, flat, {}, {}, "day",
+        parse_settings("course.txt", "Light_Class { sun_shadow_color={1,1,1}; };"), textures, renderer};
+    CourseScene scene;
+    scene.enable_texturing = false;
+    scene.lighting.shadows = false; // Start with projected sun, then enable the moving map.
+    scene.lighting.sun.direction = {0, 1, 0};
+    scene.lamps.push_back({{{16, -12, 16}, {.25f, .5f, .75f}, 30}, 16});
+    constexpr LampGrid::Lamp lamp_grid[]{{16, 16, 30}};
+    constexpr glm::vec2 half_extent{.25f, .5f};
+    constexpr RideBasis turn{0,0,1, 0,1,0, -1,0,0};
+    const RecoveryView toward{{16, 3, 0}}, away{{16, 3, 48}};
+    RiderShadow shadow;
+    shadow.load(source, scene, rig, half_extent);
+    RemoteRider remote;
+    remote.prime_presentation(rig);
+
+    const auto receive = [&](unsigned tick, float x, unsigned generation, const ReplayAnimation& pose,
+                             const RecoveryView& observer) {
+        const bool before = remote.visible_for_presentation();
+        remote.receive(tick, {x, 3, 16}, turn, pose, generation, false, rig);
+        remote.step();
+        remote.observe_for_presentation(observer);
+        const bool after = remote.visible_for_presentation();
+        if (before != after) shadow.observe_remote_visibility(after);
+    };
+    const auto paint = [&](unsigned quads, const char* reason) {
+        shadow.prepare_remote(scene, toward.eye, rig, remote);
+        renderer.draws = renderer.submitted = 0;
+        shadow.draw();
+        check(shadow.quads() == quads && renderer.draws == (quads ? 1u : 0u) &&
+                  renderer.submitted == quads * 6, reason);
+    };
+    paint(0, "The cold cone latch alone must not create a shadow");
+    check(renderer.uploads == 0, "A cold shadow overwrote its not-yet-published mesh");
+    receive(10, 14, 0, neutral, toward);
+    paint(2, "One valid timestamp must project the rider and published board");
+
+    ReplayAnimation next{};
+    next.pose.first.first.phase = 1;
+    next.flip_output_z = true;
+    next.left_leg_adjustment = .25f;
+    next.right_leg_adjustment = -.06f;
+    receive(20, 18, 0, next, toward);
+    rig.set_live_pose(remote.accepted_animation());
+    paint(2, "The projected body strip disappeared when the display pose changed");
+    const auto ground = [](glm::vec3 point) { return glm::vec3(point.x, -.15f, point.z); };
+    const auto& deck = remote.presented_board();
+    const auto& m = deck.rotation;
+    const auto board_corner = deck.position - half_extent.x * glm::vec3(m[0], m[3], m[6]) +
+                                              half_extent.y * glm::vec3(m[2], m[5], m[8]);
+    const std::array point_ids{rig.info_point("point_lfoot"), rig.info_point("point_rfoot")};
+    std::array<glm::vec3, 2> held;
+    rig.info_points(point_ids, held, neutral);
+    position(renderer.vertices.at(0).position, ground(remote.body().position + remote.geometry_basis() * held[0]));
+    position(renderer.vertices.at(2).position, ground(remote.body().position + remote.geometry_basis() * held[1]));
+    position(renderer.vertices.at(4).position, ground(board_corner));
+
+    scene.lamp_grid = LampGrid(lamp_grid);
+    scene.lighting.shadows = true;
+    paint(2, "The moving sun map must replace sunlight but retain both lamp quads");
+    check(renderer.vertices.front().color != 0xffffffffu, "Moving sunlight suppressed the lamp instead of the sun");
+
+    const auto last_corner = renderer.vertices.front().position;
+    const auto last_uploads = renderer.uploads;
+    receive(30, 21, 1, neutral, toward);
+    paint(2, "Invalidating the newest timestamp must retain the warm visible mesh");
+    check(renderer.uploads == last_uploads, "Timestamp reset reprojected the old mesh at the warped origin");
+    position(renderer.vertices.front().position, last_corner);
+
+    receive(31, 20, 1, neutral, toward);
+    paint(2, "The first post-reset timestamp did not restore ordinary lamp projection");
+    receive(32, 20, 1, neutral, away); // Hide occurs without a paint before the next reset.
+    const auto uploads_before_hide = renderer.uploads;
+    receive(33, 22, 2, neutral, away);
+    paint(0, "A recovery between paints resurrected the shadow hidden by the cone edge");
+    check(renderer.uploads == uploads_before_hide, "Hidden invalidation uploaded a replacement shadow mesh");
+
+    receive(34, 22, 2, neutral, away);
+    check(!remote.visible_for_presentation(), "The fixture unexpectedly restored the opaque caster");
+    paint(4, "The hidden model must leave both the projected sun fallback and lamp quads after a reset");
+    check(renderer.vertices.front().color == 0xffffffffu, "The fallback did not submit the authored sun first");
+}
+
 void strips() {
     const glm::vec3 origin(16, 1, 16);
     const ShadowLight sun{{16, -999, 16}, {0, -1, 0}, {.2f, .4f, .8f}, sunlight, 0};
@@ -73,6 +349,20 @@ void strips() {
         position(corners[i].position, expected[i]);
         check(corners[i].color == 0xffcc6633u, "Sunlight channel order or alpha");
     }
+}
+
+void secondary_strip_rounding() {
+    const ShadowLight lamp{{0, -3, 0}, {0, -1, 0}, {1, 1, 1}, 1, 64};
+    const glm::vec3 points[]{{0, 0, 0}, {1, 0, 1}};
+    const ShadowLink links[]{{0, 1, .3f, .3f}};
+    const Board board{};
+    ShadowCorner corners[8];
+    check(project_shadow(flat, lamp, {0, 1, 0}, points, links, board, corners) == 8,
+          "Oblique lamp strip or board is missing");
+    // The squared length is 2, so HTL stores 0x1.6a09e6p-1f for each
+    // diagonal component. The longitudinal product is stored before the
+    // transverse subtraction; rounding both products would give zero.
+    check(corners[0].position.z == 0x1.5352ep-29f, "Lamp strip lost the residual at its first corner");
 }
 
 ShadowCorner corner(const HeightField& terrain, glm::vec3 origin, const ShadowLight& light) {
@@ -134,6 +424,9 @@ void lamps() {
     ShadowLight lamp{{16, -2, 16}, {0, -1, 0}, {.8f, .4f, 3}, 2, 4};
     const auto color = [&] { return corner(flat, origin, lamp).color; };
     check(color() == 0xffff3366u, "Lamp attenuation, saturation or inclusive range before lift");
+    lamp.position.z += 0x1p-12f;
+    check(color() == 0, "Live lamp distance above range rounded onto the boundary");
+    lamp.position.z = origin.z;
     lamp.range_squared = 3.99f;
     check(color() == 0, "Out-of-range lamp must be transparent");
     lamp.range_squared = 4;
@@ -144,6 +437,9 @@ void lamps() {
     lamp.position.y = -.01f;
     lamp.intensity = .0005f;
     check(color() == 0xffff3366u, "Near lamp must floor squared distance only after normalization");
+
+    lamp = {{16, -3, 16}, {0, -1, 0}, {.79411763f, 0, 0}, .2f, 9};
+    check(color() == 0xff000004u, "Attenuation rounded before the final channel store");
 }
 } // namespace
 
@@ -151,7 +447,11 @@ int main() try {
     marker_links();
     distance_bands();
     board_offsets();
+    recorded_placement();
+    recorded_caster_cadence();
+    remote_caster();
     strips();
+    secondary_strip_rounding();
     terrain();
     stream_receivers();
     lamps();

@@ -4,7 +4,7 @@
 #include "save_data.hpp"
 #include "world_config.hpp"
 #include <algorithm>
-#include <array>
+#include <iostream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -17,12 +17,19 @@ std::string_view character_display_name(const Installation& game, std::string_vi
 }
 
 std::string arcade_name(const Installation& game, std::string_view character) {
+    // US 44a831 / EU 44a821 seed the load with nonlocalized "Player".
+    // Only a successfully loaded empty setting falls back to the rider ID
+    // in Arcade Race, Time Attack, Halfpipe and Ramp.
     const auto saved = game.files().find("saved_data/arcade_player.txt");
     if (saved != game.files().end()) {
-        auto name = inspect_save_data(saved->second).at("name").get<std::string>();
-        if (!name.empty()) return name;
+        try {
+            auto name = inspect_save_data(saved->second).at("name").get<std::string>();
+            return name.empty() ? std::string(character) : std::move(name);
+        } catch (const std::runtime_error&) {
+            // An unreadable save does not replace the initial setting.
+        }
     }
-    return std::string(character);
+    return "Player";
 }
 
 std::string solo_rider_name(const Installation& game, CourseMode mode, std::string character) {
@@ -34,8 +41,24 @@ std::string solo_rider_name(const Installation& game, CourseMode mode, std::stri
     return character;
 }
 
+std::array<float, 5> course_rival_ratings(const Installation& game, std::string_view course) {
+    const auto path = course_content_directory(course) + "ai_ratings.txt";
+    std::array<float, 5> ratings;
+    const auto file = game.files().find(path);
+    if (file == game.files().end()) {
+        // Both hosts bind defaults before attempting to open the course file.
+        std::cerr << "Missing rival ratings: " << path << "; using defaults\n";
+        ratings.fill(1.f);
+        return ratings;
+    }
+    const auto config = read_settings(file->second);
+    for (std::size_t i = 0; i < ratings.size(); ++i)
+        ratings[i] = number(config, "player_" + std::to_string(i), 1.f);
+    return ratings;
+}
+
 ArcadeRace arcade_race(const Installation& game, std::string_view course, std::string_view character_config,
-                       std::string_view board_config, std::uint32_t seed) {
+                       std::string_view board_config, std::uint32_t seed, std::string_view session_name) {
     ArcadeRace race;
     race.seed = seed;
     race.course = resource_key(course);
@@ -51,14 +74,11 @@ ArcadeRace arcade_race(const Installation& game, std::string_view course, std::s
     game.require(character);
     race.human.board = board_config;
     auto boards = race_boards(game, race.human.board);
-    race.human.name = arcade_name(game, race.human.character);
+    race.human.name = session_name.empty() ? arcade_name(game, race.human.character) : std::string(session_name);
 
-    const auto config = read_settings(game.require(course_content_directory(race.course) + "ai_ratings.txt"));
-    std::array<float, 5> ratings;
-    for (std::size_t i = 0; i < ratings.size(); ++i)
-        ratings[i] = number(config, "player_" + std::to_string(i), 1.f);
+    const auto ratings = course_rival_ratings(game, race.course);
 
-    // B 418d52..418ec9: both cursors advance even for the human's slot;
+    // B/E 418d52: both cursors advance even for the human's slot;
     // the sixth character wraps to player_0, never player_5.
     const auto count = std::min(menu.size(), boards.size());
     race.opponents.reserve(std::min(count, menu.size() - 1));

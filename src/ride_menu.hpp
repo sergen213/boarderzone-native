@@ -4,11 +4,20 @@
 #include <SDL3/SDL_events.h>
 
 namespace boarder {
+struct RideMenuState {
+    bool replaying = false;
+    bool terminal = false;
+    bool running_out = false;
+
+    bool continue_starts_replay() const { return terminal && !running_out && !replaying; }
+};
+
 class RideMenu {
 public:
     RideMenu(const CourseSource&, std::string_view prefix, bool allow_restart, bool has_music, bool can_save_ghost);
     void offer_ghost();
-    void open(bool finish, bool can_restart = true);
+    void open(RideMenuState state = {}, bool can_restart = true);
+    bool open_for_shortcut(SDL_Keycode shortcut, RideMenuState state, bool can_restart);
     bool visible() const { return visible_; }
     bool command_visible() const { return visible_ && !saving_ghost_; }
     std::string_view input(const SDL_Event& event, int width, int height);
@@ -37,6 +46,7 @@ private:
     Dialog confirmation_, ghost_;
     Picture pause_label_{};
     bool visible_ = false, finished_ = false, saving_ghost_ = false;
+    bool back_released_ = true;
     int focus_ = -1, pending_ = -1;
     enum class Press { idle, inside, outside };
     Press press_ = Press::idle;

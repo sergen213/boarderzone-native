@@ -37,8 +37,8 @@ public:
     glm::vec3 center;
     float radius;
 
-    // One visible paint, before sampling. A negative tick delta runs in reverse.
-    float advance(float phase, double ticks) const;
+    // One visible paint. A signed rate can leave the phase negative after one wrap.
+    float advance(float phase, double cycles, float rate = 1) const;
     // Absolute replay/video seek from tick zero, without the per-paint cap.
     float phase_at(double ticks) const;
     void sample(float phase, std::span<glm::vec3> positions, std::span<glm::vec3> normals) const;

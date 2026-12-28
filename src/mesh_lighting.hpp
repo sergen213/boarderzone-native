@@ -21,6 +21,7 @@ struct MeshCoefficients {
 };
 MeshCoefficients mesh_coefficients(const Settings& settings, unsigned lod);
 std::uint32_t vertex_color(glm::vec3 rgb);
+glm::vec3 offset_emissive_normal(glm::vec3 normal, glm::vec3 offset, const glm::mat3& orientation);
 
 // G 10048ce7..10048e0c: for positive melt distances, light the terrain
 // contact, not the vertex. Only the ground color is saturated before blending.

@@ -40,6 +40,7 @@ std::size_t sample_channel_count(const Installation& game) {
 
 struct SampleChannel;
 using SamplePool = std::vector<SampleChannel*>;
+enum class ReplacementOrder { stop_then_select, select_then_stop };
 
 // The pool has a fixed size and outlives all voices. Only the game thread
 // changes its slots. A stolen voice loses its stream, not its trigger timer.
@@ -64,8 +65,9 @@ struct SampleChannel {
         return stream && (!flushed || SDL_GetAudioStreamAvailable(stream.get()) != 0);
     }
 
-    bool open(SamplePool& pool, unsigned request, const SDL_AudioSpec& spec) {
-        stop();
+    bool open(SamplePool& pool, unsigned request, const SDL_AudioSpec& spec,
+              ReplacementOrder order = ReplacementOrder::stop_then_select) {
+        if (order == ReplacementOrder::stop_then_select) stop();
         // HMG_Sound 10002b9a..10002c21: the first free or finished slot
         // beats any active candidate. Keep the earliest lowest eligible tie.
         SampleChannel** best = nullptr;
@@ -77,6 +79,7 @@ struct SampleChannel {
             if (current->priority <= request && (!best || current->priority < (*best)->priority))
                 best = &current;
         }
+        if (order == ReplacementOrder::select_then_stop) stop();
         if (!best) return false;
         if (*best) (*best)->stop();
         stream.reset(SDL_CreateAudioStream(&spec, &spec));
@@ -217,11 +220,11 @@ struct RiderVoice {
         ratio = next;
     }
 
-    bool start(SamplePool& pool, RiderBus& target, const Sample& sample, float gain, float rate, bool loop, float output) {
+    bool start(SamplePool& pool, RiderBus& target, const Sample& sample, float gain, float rate, bool loop, float output,
+               ReplacementOrder order = ReplacementOrder::stop_then_select, unsigned priority = 0) {
         nominal_rate = playback_rate(sample, rate);
         const SDL_AudioSpec spec{SDL_AUDIO_F32, 2, std::max(200, nominal_rate)};
-        // G 100a0e45..86 reserves priority 1000 for the two material loops.
-        if (!channel.open(pool, loop ? 1000 : 0, spec)) return false;
+        if (!channel.open(pool, priority, spec, order)) return false;
         bus = &target;
         clip = &sample;
         remaining = sample.pcm;
@@ -301,10 +304,16 @@ struct StationaryVoice {
     glm::vec3 position{};
     std::uint64_t started = 0;
 
-    void follow(const Listener& listener, bool attenuate) {
-        if (!voice.channel.stream || voice.channel.flushed) return;
-        bus.mix = listener.position(position, {}, attenuate);
-        voice.update_mix();
+    void observe(const Listener& listener, const std::optional<glm::vec3>& previous_eye, bool attenuate) {
+        if (!voice.channel.stream) return;
+        if (placement_in_sound_range(listener.eye, position)) {
+            if (!voice.channel.flushed) {
+                bus.mix = listener.position(position, {}, attenuate);
+                voice.update_mix();
+            }
+        } else if (previous_eye && placement_in_sound_range(*previous_eye, position)) {
+            voice.channel.stop(); // The trigger timer belongs to the placement.
+        }
     }
 };
 
@@ -369,8 +378,9 @@ struct WindVoice {
     void volume(float gain, float output) {
         if (!loop.channel.stream) return;
         if (loop.failed) throw std::runtime_error("Cannot queue wind loop");
-        // G 1010fe56 and 1010fefc start Sample handles, not music streams.
-        if (!SDL_SetAudioStreamGain(loop.channel.stream.get(), channel_gain(gain, output)))
+        // The sample handle quantizes after the master, without a unity cap.
+        const float mixed = channel_steps(double(gain) * output);
+        if (!SDL_SetAudioStreamGain(loop.channel.stream.get(), std::max(0.f, mixed)))
             audio_error("Cannot set wind volume");
     }
 };
@@ -379,14 +389,12 @@ struct WindCurve {
     float minimum, maximum, height_factor, speed_factor;
 
     WindCurve(const Settings& fields, const std::string& prefix)
-        : minimum(number(fields, prefix + "vol_min")), maximum(number(fields, prefix + "vol_max")),
-          height_factor(number(fields, prefix + "h_vol_fact")), speed_factor(number(fields, prefix + "v_vol_fact")) {
-        if (maximum < minimum) throw std::runtime_error("Invalid wind volume range: " + prefix);
-    }
+        : minimum(number(fields, prefix + "vol_min", 0)), maximum(number(fields, prefix + "vol_max", 0)),
+          height_factor(number(fields, prefix + "h_vol_fact", 0)), speed_factor(number(fields, prefix + "v_vol_fact", 0)) {}
 
     float advance(float gain, float height, float speed, float inertia) const {
-        const double target =
-            std::clamp(double(height) * height_factor + double(speed) * speed_factor, double(minimum), double(maximum));
+        const double weighted = double(height) * height_factor + double(speed) * speed_factor;
+        const double target = std::min(std::max(weighted, double(minimum)), double(maximum));
         return static_cast<float>(gain * (1.0 - inertia) + target * inertia);
     }
 };
@@ -399,9 +407,13 @@ struct Wind {
     WindGains gains;
 
     Wind(const fs::path& hum_file, const fs::path& whistle_file, const Settings& fields)
-        : hum(hum_file), whistle(whistle_file), inertia(number(fields, "sound_inertia")), ride_hum(fields, "humm_"),
-          ride_whistle(fields, "whistle_"), camera_hum(fields, "camera_humm_"),
+        : hum(hum_file), whistle(whistle_file), inertia(number(fields, "sound_inertia", 0)),
+          ride_hum(fields, "humm_"), ride_whistle(fields, "whistle_"), camera_hum(fields, "camera_humm_"),
           camera_whistle(fields, "camera_whistle_") {}
+
+    bool owns(const SampleChannel* channel) const {
+        return channel == &hum.loop.channel || channel == &whistle.loop.channel;
+    }
 
     void start(SDL_AudioDeviceID device, SamplePool& pool) {
         // G US 100e0c39 / EU 100e0b99: start both loops silent during
@@ -456,6 +468,7 @@ struct DownhillSound::State {
     Milliseconds milliseconds;
     std::uint64_t race_start;
     SDL_AudioDeviceID device;
+    bool network_paused = false;
 
     State(const Installation& installation, Milliseconds clock, float floor, std::size_t count)
         : game(installation), player_floor(floor), channels(sample_channel_count(game)), riders(count),
@@ -477,6 +490,11 @@ struct DownhillSound::State {
         device = audio.open_device();
     }
     ~State() { SDL_CloseAudioDevice(device); }
+
+    template<std::size_t N>
+    void bind_ride_samples(SampleChannel* (&starts)[N], std::size_t pending = N) {
+        if (!network_paused) bind_samples(device, starts, pending);
+    }
 
     const Sample& sample(std::string_view file) {
         auto it = samples.find(file);
@@ -503,7 +521,7 @@ struct DownhillSound::State {
         if (!source.voice.start(channels, source.bus, clip, volume, rate == 0 ? 1 : rate, false, effects_gain))
             return false;
         SampleChannel* starts[]{&source.voice.channel};
-        bind_samples(device, starts);
+        bind_ride_samples(starts);
         return true;
     }
 
@@ -518,9 +536,14 @@ struct DownhillSound::State {
             for (const auto& [id, gate] : gates)
                 if (gate.bus.failed) throw std::runtime_error("Cannot queue gate sound");
         }
-        auto play = [&](RiderVoice& slot, const RideAudioVoice& voice, bool loop) {
+        // G 100a1814/100a18d9 give the HUD rider priority 2000 on a new loop.
+        // Other riders use 1000; updating a playing loop only changes its gain.
+        const unsigned loop_priority = index == 0 ? 2000 : 1000;
+        auto play = [&](RiderVoice& slot, const RideAudioVoice& voice, bool loop,
+                        ReplacementOrder order = ReplacementOrder::stop_then_select) {
             if (const auto* clip = optional_sample(voice.file)) {
-                if (slot.start(channels, rider.board, *clip, voice.base_volume, voice.base_rate, loop, effects_gain))
+                if (slot.start(channels, rider.board, *clip, voice.base_volume, voice.base_rate,
+                               loop, effects_gain, order, loop ? loop_priority : 0))
                     starts[count++] = &slot.channel;
             } else {
                 slot.channel.stop();
@@ -540,13 +563,19 @@ struct DownhillSound::State {
         loop(rider.canting, event.canting);
         const auto loops = count;
         if (event.impact.start) {
-            if (event.edge == RideAudioEdge::jump) play(rider.jump, event.impact, false);
-            else if (event.edge == RideAudioEdge::crunch) play(rider.crunch, event.impact, false);
-            else play(rider.landing, event.impact, false);
+            if (event.edge == RideAudioEdge::crunch) {
+                play(rider.crunch, event.impact, false);
+            } else {
+                // Both editions: takeoff and landing call 100a3e80 directly,
+                // selecting a channel before replacing the old material handle.
+                // Crunch and changed loops release their previous handle first.
+                auto& slot = event.edge == RideAudioEdge::jump ? rider.jump : rider.landing;
+                play(slot, event.impact, false, ReplacementOrder::select_then_stop);
+            }
         }
         if (event.full_stop.start) play(rider.full_stop, event.full_stop, false);
         // Effects requested together start on the same device buffer.
-        bind_samples(device, starts, count);
+        bind_ride_samples(starts, count);
         unsigned shots = 0;
         for (auto i = loops; i < count; ++i)
             if (starts[i]->stream) ++shots;
@@ -563,6 +592,13 @@ void DownhillSound::set_effects_gain(float gain) { state_->effects_gain = gain; 
 std::uint32_t DownhillSound::device() const { return state_->device; }
 std::string_view DownhillSound::output_warning() const { return state_->audio.output_warning; }
 unsigned DownhillSound::update(const RideAudioUpdate& update, std::size_t slot) { return state_->update(update, slot); }
+
+DownhillSound::MaterialPlayback DownhillSound::update_material(const RideAudioUpdate& event, const RideSoundEvent& line,
+                                                               float voices_gain, std::size_t slot) {
+    // G 100a1ace/100a1b8e request the line after the full-stop or takeoff effect.
+    const auto effects = update(event, slot);
+    return {effects, rider_voice(line, voices_gain, slot)};
+}
 
 void DownhillSound::position_rider(std::size_t slot, glm::vec3 position, glm::vec3 velocity) {
     if (state_->listener)
@@ -581,23 +617,23 @@ void DownhillSound::update_listener(const RideListener& view, bool dispatch) {
         const double inverse = ride_inverse_root(squared);
         right = {float(right.x * inverse), 0, float(right.z * inverse)};
     }
-    const auto& listener = state.listener.emplace(view.eye, right, view.chase ? view.velocity : glm::vec3(0));
-    if (!dispatch) return;
+    state.listener.emplace(view.eye, right, view.chase ? view.velocity : glm::vec3(0));
     // G 100a1c7d, 100a41b4: both use the published rider velocity. Only
     // board effects get the player's attenuation floor.
-    position_rider(0, view.rider, view.velocity);
-    // G US 1010a0e7 / EU 1010a047: entry doesn't start a voice. A hit
+    if (dispatch) position_rider(0, view.rider, view.velocity);
+}
+
+const glm::vec3& DownhillSound::listener_eye() const { return state_->listener->eye; }
+
+void DownhillSound::finish_spatial_dispatch() {
+    auto& state = *state_;
+    const auto& listener = *state.listener;
+    // G US 1010a0e7 / EU 1010a047: entry doesn't start a voice. A cue
     // can start between scans, so recover the previous membership from
     // the last query, even for placements that had no stream then.
-    for (auto& [id, hit] : state.collisions) {
-        if (!hit.voice.channel.stream) continue;
-        if (placement_in_sound_range(view.eye, hit.position))
-            hit.follow(listener, true);
-        else if (state.last_dispatch_eye && placement_in_sound_range(*state.last_dispatch_eye, hit.position))
-            hit.voice.channel.stop(); // Leave the placement's timer running.
-    }
-    state.last_dispatch_eye = view.eye;
-    for (auto& [id, gate] : state.gates) gate.follow(listener, false);
+    for (auto& [id, hit] : state.collisions) hit.observe(listener, state.last_dispatch_eye, true);
+    for (auto& [id, gate] : state.gates) gate.observe(listener, state.last_dispatch_eye, false);
+    state.last_dispatch_eye = listener.eye;
 }
 
 bool DownhillSound::collision(const RideSoundEvent& event) {
@@ -631,31 +667,35 @@ bool DownhillSound::rider_voice(const RideSoundEvent& event, float voices_gain, 
     if (!rider.line.start(state_->channels, rider.speech, *clip, event.volume, event.rate, false, voices_gain))
         return false;
     SampleChannel* starts[]{&rider.line.channel};
-    bind_samples(device(), starts);
+    state_->bind_ride_samples(starts);
     return true;
+}
+
+bool DownhillSound::gate(std::size_t index, glm::vec3 position) {
+    auto& state = *state_;
+    if (!state.beep) return false;
+    // G 101068ab, 10106a8e: each physical gate has one real-time timer,
+    // independent of the crossing rider and whether a channel is available.
+    auto [entry, inserted] = state.gates.try_emplace(index);
+    auto& gate = entry->second;
+    if (inserted) gate.started = state.race_start;
+    const auto now = state.milliseconds();
+    if (now - gate.started < 2000) return false;
+    gate.started = now;
+    // G 10106b26 performs the initial spatial update. The gate callback
+    // then disables attenuation, not pan or Doppler, for later updates.
+    return state.play_at(gate, position, *state.beep, 1, 1);
 }
 
 unsigned DownhillSound::update_race(const LiveFrame& frame, std::span<const int> gate_ticks,
                                     std::span<const CourseGate> gates) {
-    auto& state = *state_;
+    const auto& state = *state_;
     if (!state.beep || !frame.tick) return 0;
     if (state.listener && gates.size() != gate_ticks.size()) throw std::invalid_argument("Missing race gate positions");
     unsigned started = 0;
     for (std::size_t i = 0; i < gate_ticks.size(); ++i) {
         if (gate_ticks[i] != int(frame.tick - 1)) continue;
-        // G 101068ab, 10106a8e: an OSD timer, not race time. Two successive
-        // plane hits and shared-start callbacks cannot stack the same gate.
-        auto [entry, inserted] = state.gates.try_emplace(i);
-        auto& gate = entry->second;
-        if (inserted) gate.started = state.race_start;
-        const auto now = state.milliseconds();
-        if (now - gate.started < 2000) continue;
-        gate.started = now;
-        // G 10106b26 invokes the first spatial update at the gate position
-        // with zero velocity. G 10052504 then disables only attenuation for
-        // subsequent observer updates; pan and Doppler remain enabled.
-        const auto origin = state.listener ? glm::vec3(gates[i].center) : glm::vec3(0);
-        if (state.play_at(gate, origin, *state.beep, 1, 1)) ++started;
+        started += gate(i, state.listener ? glm::vec3(gates[i].center) : glm::vec3(0));
     }
     return started;
 }
@@ -664,6 +704,7 @@ bool DownhillSound::has_wind() const { return state_->wind.has_value(); }
 
 WindGains DownhillSound::update_wind(glm::vec3 eye, float surface_height, bool camera_mode) {
     if (!has_wind()) return {};
+    if (state_->network_paused) return state_->wind->gains;
     return state_->wind->update(eye, surface_height, camera_mode, state_->effects_gain);
 }
 
@@ -672,11 +713,33 @@ void DownhillSound::pause(bool paused) {
         audio_error("Cannot change rider playback state");
 }
 
-void DownhillSound::reset() {
+void DownhillSound::pause_network(bool paused) {
+    auto& state = *state_;
+    if (paused == state.network_paused) return;
+
+    // The network pause holds the wind observer, not its sample clock.
+    // Detach the other streams without draining or replacing them.
+    std::vector<SDL_AudioStream*> streams;
+    for (const auto* channel : state.channels)
+        if (channel && (!state.wind || !state.wind->owns(channel))) streams.push_back(channel->stream.get());
+    if (!streams.empty()) {
+        const auto count = static_cast<int>(streams.size());
+        if (paused) SDL_UnbindAudioStreams(streams.data(), count);
+        else if (!SDL_BindAudioStreams(device(), streams.data(), count))
+            audio_error("Cannot resume network rider playback");
+    }
+    state.network_paused = paused;
+}
+
+void DownhillSound::restart_round() {
     stop_rider();
     state_->gates.clear();
     state_->collisions.clear();
     state_->race_start = state_->milliseconds();
+}
+
+void DownhillSound::reset() {
+    restart_round();
     if (auto& wind = state_->wind) {
         wind->stop();
         wind->start(device(), state_->channels);
@@ -695,9 +758,15 @@ void DownhillSound::stop_board() {
 }
 
 void DownhillSound::stop_rider() {
-    for (auto& rider : state_->riders) rider.stop();
-    for (auto& [id, hit] : state_->collisions) hit.voice.channel.stop();
-    state_->listener.reset();
-    state_->last_dispatch_eye.reset();
+    auto& state = *state_;
+    for (auto& rider : state.riders) rider.stop();
+    for (auto& [id, hit] : state.collisions) hit.voice.channel.stop();
+    if (state.last_dispatch_eye) {
+        for (auto& [id, gate] : state.gates)
+            if (gate.voice.channel.stream && placement_in_sound_range(*state.last_dispatch_eye, gate.position))
+                gate.voice.channel.stop();
+    }
+    state.listener.reset();
+    state.last_dispatch_eye.reset();
 }
 } // namespace boarder

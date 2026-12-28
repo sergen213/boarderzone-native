@@ -4,10 +4,12 @@
 #include "save_data.hpp"
 #include "trajectory.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <locale>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -136,12 +138,26 @@ std::string encode_table(std::span<const Row> rows) {
 } // namespace
 
 float TrickRow::total() const {
-    // US 43e50c / EU 43e4fc add live grades in file order. The loaders
+    // US 43e1df / EU 43e1cf add live grades in file order. The loaders
     // (43d640 / 43d630) start at the last column and work backwards.
     constexpr std::array saved_order{3, 1, 2, 0};
     long double sum = 0;
     for (auto i : sum_order == SumOrder::saved ? saved_order : judge_order) sum += components[i];
     return static_cast<float>(sum);
+}
+
+std::size_t trick_score_place(std::span<const TrickRow> sorted_scores, float total) {
+    const auto position = std::ranges::upper_bound(sorted_scores, total, std::greater{}, &TrickRow::total);
+    return position - sorted_scores.begin() + 1;
+}
+
+TrickTopWindow trick_top_window(std::size_t count, std::size_t place, std::size_t visible) {
+    // US 45b4a9 / EU 45b379 limit presentation, not the saved book.
+    count = std::min(count, std::size_t{100});
+    const bool selected = place != 0 && place <= count;
+    const auto first = selected && place > visible ? place - visible : 0;
+    const auto end = std::min(count, first + visible);
+    return {first, end, selected ? place - 1 - first : end - first};
 }
 
 std::string standings_clock(float seconds) {

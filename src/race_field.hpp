@@ -54,10 +54,14 @@ public:
     RaceField(const Installation& game, const ArcadeRace& arcade, LiveRide& human);
     ~RaceField();
     void restart();
-    // The finish grace period can move opponents many times in one step.
-    // Observe each resulting pose and its pre-move location, never the draw rate.
-    using RivalUpdate = std::function<void(std::size_t, const LiveRide&, glm::vec3)>;
+    // The observer sees every rival update with its pre-move gameplay visibility.
+    using RivalUpdate = std::function<void(std::size_t, const LiveRide&, bool visible)>;
+    // Accelerated callers project the remaining field once the local ride ends.
     void step(RideActions keys, bool recover, const RivalUpdate& observe = {});
+    // The interactive host advances one tick, then resolves only when its paint clock is due.
+    void step_live(RideActions keys, bool recover, const RivalUpdate& observe = {});
+    bool finish_pending() const { return finish_latched_ && !result_count_; }
+    void resolve_live();
     unsigned rank() const; // zero for an ineligible final result
     enum class End { scored, quit };
     void end_round(End how);
@@ -88,8 +92,9 @@ private:
     std::vector<Opponent> opponents_;
     std::array<RaceResult, 6> results_;
     std::size_t human_lane_, result_count_ = 0;
-    std::optional<float> finish_wait_;
+    bool finish_latched_ = false;
+    float projected_wait_ = 0;
     void line_up(const Installation& game, std::string_view course, std::span<const float> ratings);
-    void advance(RideActions keys, bool recover, const RivalUpdate& observe);
+    void advance(RideActions keys, bool recover, const RivalUpdate& observe, bool projecting = false);
 };
 } // namespace boarder

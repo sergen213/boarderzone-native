@@ -13,6 +13,16 @@ From the launcher, select a track, then **Tools → Edit selected course**. Choo
  
 ## Create a downhill track
 
+### Start from scratch
+
+Open any course in a separate project, save pending edits and close the preview. Choose **New downhill…** and enter an unused level ID (1–32 letters, digits, underscores or hyphens). Choose a horizontal run of 384, 640 or 1,024 world units and a grade of 25–45%. A 35% grade drops 35 units per 100 horizontal units; it is not a 35° angle. Select **Create** to open the new track. For example, `iris` opens `data/levels/iris/tracks/easy/resource_config.txt`.
+
+The starter run is straight, with raised banks, two fences, a recovery path, eight grid positions, a start, two checkpoints and a finish. It has its own base terrain, editable height and material maps, eight AI routes, minimap and four weather settings. Studio does not copy the open course. Choose **Landscape** to sculpt the slope or **Materials** to paint it. If you move a gate or change the run, adjust the routes and check the minimap separately; Studio does not redraw them. Use **Check track** and **Play course** before sharing.
+
+The renderer generates ground shadows and reads the editable material map at each detail level. Messages about absent baked shadows or `.bin1`–`.bin3` paint levels are expected for a new course. Riders still need their own installed game for skies, textures, object classes, sounds and other shared assets. Share only the new level folder under `data/levels/` in a clean mod folder, not the game installation or recovery files.
+
+### Start from a template
+
 Open a downhill course as your template and save any pending changes. Choose **New track**, then enter a new level ID such as `ridge_north`. Studio switches to `data/levels/ridge_north/tracks/easy/resource_config.txt` in your project. **Open track** switches between installed and project courses. To reopen this track directly, supply its new path and the same project to `--studio`.
 
 The new track starts with the template's placements, weather, AI routes, map and editable height and material grids. It still uses installed base terrain, models, textures, shared material definitions and other resources. It does not copy the template's replays. Start with **Check track**, edit placements and terrain, then **Play course**. For a race with opponents:
@@ -61,13 +71,13 @@ The US `Supreme_Game.dll` references the four sound names at `0x100c3373`, `0x10
 
 ## Recover interrupted edits
 
-Studio keeps recovery files inside the project, separate from playable assets. Reopen the same project with the same course and installation. For object and weather edits, the prompt appears when you open Studio. For **Landscape**, **Materials**, **AI routes** or **Surface sounds**, reopen the tool you were using. **Restore** brings back unsaved changes for review. **Save** publishes them to the project. **Discard** removes the recovery copy, and **Cancel** leaves it for later.
+Studio keeps recovery files inside the project, separate from playable assets. Reopen the same project with the same course and installation. For object and weather edits, the prompt appears when you open Studio or switch to a track with a draft. Cancelling the switch or failing to restore leaves the current track open. For **Landscape**, **Materials**, **AI routes** or **Surface sounds**, reopen the tool you were using. **Restore** brings back unsaved changes for review. **Save** publishes them to the project. **Discard** removes the recovery copy, and **Cancel** leaves it for later.
 
-- Objects and weather retain their edit history in `.boarder-studio-recovery`.
+- Objects and weather have a separate `.boarder-studio-recovery.scene.*` draft for each course. Studio still recognizes a matching older `.boarder-studio-recovery` file. Opening another track leaves that file alone.
 - Each tool has a separate `.boarder-studio-recovery.*` file per course. Completed brush strokes and route edits are restored as one undoable change. A drag still in progress is not included. Correct any recovered invalid AI parameters before saving.
 - Surface sounds retain the selected material, AU choices and multiplier text, even an unfinished number. Saving still checks sample availability and valid playback rates.
 
-Studio refuses to apply stale or damaged changes. If the source changed or an AU was removed, back up the project before resolving the conflict. Use separate project directories for concurrent work.
+Studio refuses to apply stale or damaged changes. Landscape also checks the underlying height grid and spacing. Older Landscape drafts without that information cannot be restored automatically. If the source changed or an AU was removed, back up the project before resolving the conflict. Use separate project directories for concurrent work.
 
 ## File boundaries
 
@@ -75,7 +85,7 @@ The selected `Resource_Config.txt` is never edited. Studio targets `Object_Data.
 
 Avoid symlinks, parent traversal, case aliases and directories nested inside one another. Studio refuses conflicting changes on disk instead of silently replacing another editor's work. If that happens, record your unsaved values before reloading. Each changed file is published by rename; a set of files is not a single crash-proof transaction.
 
-Studio does not replace every [original editor command](https://sites.google.com/site/supremesnowboarding/tracks/tutorials/text-tutorial). It cannot edit class definitions, build new base terrain from scratch or create new trick events. See the [original-editor research](research.md#the-original-in-game-editor) and [scenery limits](scenery.md).
+Studio does not replace every [original editor command](https://sites.google.com/site/supremesnowboarding/tracks/tutorials/text-tutorial). It cannot edit class definitions or create new trick events. See the [original-editor research](research.md#the-original-in-game-editor) and [scenery limits](scenery.md).
 
 ## Original format evidence
 

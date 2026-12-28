@@ -38,6 +38,13 @@ using Components = std::array<float, 4>;
 
 glm::quat quaternion(const Components& v) { return {v[0], v[1], v[2], v[3]}; }
 
+std::from_chars_result read_component(const char* first, const char* last, float& value) {
+    // Match the runtime's formatted input without losing the token's leading
+    // plus in the saved text when only another component is edited.
+    if (last - first >= 2 && first[0] == '+' && first[1] != '-') ++first;
+    return std::from_chars(first, last, value);
+}
+
 QString decimal(float value) {
     char buffer[32];
     const auto end = std::to_chars(buffer, buffer + sizeof buffer, value).ptr;
@@ -253,7 +260,7 @@ bool edit_scene_transform(QWidget* parent, CourseProject& project, std::size_t d
     std::size_t cursor = 0;
     for (int i = 0; i < count; ++i) {
         begin[i] = source.find_first_not_of("{, \t\r\n", cursor);
-        const auto result = std::from_chars(source.data() + begin[i], source.data() + source.size(), initial[i]);
+        const auto result = read_component(source.data() + begin[i], source.data() + source.size(), initial[i]);
         end[i] = cursor = result.ptr - source.data();
     }
 
@@ -302,7 +309,7 @@ bool edit_scene_transform(QWidget* parent, CourseProject& project, std::size_t d
         for (int i = 0; i < count; ++i) {
             const auto text = edits[i]->text().trimmed().toLatin1();
             const auto* last = text.constData() + text.size();
-            const auto result = std::from_chars(text.constData(), last, next[i]);
+            const auto result = read_component(text.constData(), last, next[i]);
             if (result.ec != std::errc{} || result.ptr != last || !std::isfinite(next[i])) return validate(next, false);
         }
         validate(next, true);

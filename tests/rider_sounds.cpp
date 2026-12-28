@@ -243,6 +243,19 @@ void contact_and_finish(const Installation& game) {
     check(r.step(8, 10, 1).file.empty(), "Unselected victory skipped its cooldown");
     expect(r.voice.request(contact, 8.01, true), "hit_by_other2.au");
     expect(r.voice.request(contact, 11, true), "hit_by_other1.au");
+
+    r.voice.reset(20);
+    check(r.voice.request(victory, 23, true).file.starts_with("victory") &&
+          r.voice.request(contact, 23, true).file.empty(),
+          "A contact at the finish ignored the cooldown already claimed by victory");
+
+    r.voice.reset(20);
+    check(r.voice.request(contact, 23, true).file.starts_with("hit_by_other") &&
+          r.voice.request(victory, 23, true).file.starts_with("victory"),
+          "A preceding contact prevented a same-tick victory line");
+    check(r.voice.request(contact, 25, true).file.empty() &&
+          r.voice.request(contact, 25.01, true).file.starts_with("hit_by_other"),
+          "The shared timer did not reopen strictly after the last accepted ordinary request");
 }
 
 void installed(const fs::path& root) {

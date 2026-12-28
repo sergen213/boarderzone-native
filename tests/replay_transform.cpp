@@ -96,10 +96,13 @@ void check_fractional_clock() {
     // Rounding either product, or retaining a double complement, gives
     // the next larger float. Both the camera and the rider use HTL's sum.
     constexpr float expected = 0x1.88c28ep+1f;
-    check(position_at(route.points, .17).x == expected && replay_transform(route, .17, false)[3].x == expected,
+    const auto classic = [&route](double sample) {
+        return replay_transform(route, replay_pair(route.points.size(), sample), false);
+    };
+    check(position_at(route.points, .17).x == expected && classic(.17)[3].x == expected,
           "Replay placement rounded a product before adding");
     route.points[3].y = 1;
-    check(replay_transform(route, 2.1, false)[3].y == 0x1.99998p-4f,
+    check(classic(2.1)[3].y == 0x1.99998p-4f,
           "Replay fraction was rounded after subtracting the tick index");
 
     // One third rounds up in the stored cursor. Rounding its complement
@@ -109,22 +112,31 @@ void check_fractional_clock() {
     check(replay_cant_at({}, 0) == 0 && replay_cant_at(angles, -1) == -.25f && replay_cant_at(angles, 2) == .5f,
           "Replay cant extrapolated or read outside the recording");
 
-    // The pose sampler treats a binary32 timestamp of 0.15 s as tick 15.
-    // Do not turn to the next heading before the corresponding stance switch.
+    // Smooth Rider keeps an exact named basis even if the timestamp reached
+    // the viewer through binary32 seconds.
     route.orientations[16] = {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
-    check(glm::mat3(replay_transform(route, double(.15f) * 100, false)) == route.orientations[15] &&
-          glm::mat3(replay_transform(route, 15.001, false)) == route.orientations[16],
-          "Replay heading and pose disagree at a tick boundary");
+    const auto named = named_pair(route.points.size(), double(.15f) * 100);
+    check(glm::mat3(replay_transform(route, named, true)) == route.orientations[15] &&
+          glm::mat3(classic(15.001)) == route.orientations[16],
+          "Replay heading crossed the named or fractional tick boundary early");
 }
-void check_placement() {
-    check(std::floor(live_speed_kmh({0, 0, -3.5f})) == 12, "Goofy launch showed a negative speed");
-    check(std::floor(live_speed_kmh({-2, 2, -4})) == 17, "Live speed omitted vertical or sideways motion");
+void check_replay_readout() {
+    using namespace std::chrono_literals;
     Trajectory route;
-    route.points = {{10, -20, 30}, {12, -22, 34}};
-    route.orientations = {glm::mat3(1), {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}}};
-    const auto speed = replay_readout(route, 0).speed_kmh;
-    check(speed && std::abs(*speed - 360 * std::sqrt(24.0)) < 1e-6, "Speed lacks vertical or 100 Hz component");
-    check(!replay_readout(route, 1).speed_kmh, "Last sample read surplus record");
+    route.points = {{0,0,0}, {.1f,0,0}, {.1f,0,2}, {.1f,0,3}};
+    const auto speed_digits = [&](double sample) {
+        return std::floor(replay_readout(route, sample).speed_kmh.value_or(-1));
+    };
+    ReplayPlayback cursor(2, false, -1);
+    cursor.advance(10ms, 3);
+    check(speed_digits(cursor.sample) == 35, "Rewind changed the signed speed or skipped the odd-tick pair");
+    cursor.seek(1);
+    check(speed_digits(cursor.sample) == 35 && speed_digits(1.25) == 719,
+          "Seek used the wrong pair or skipped the float velocity stores");
+    check(speed_digits(3) == 359, "An odd final tick lost its valid preceding segment");
+    route.points.push_back({.1f,0,4});
+    check(!replay_readout(route, 4).speed_kmh, "Final even tick read an undeclared following record");
+
     Trajectory timed;
     timed.points.resize(100);
     timed.markers = {8, 21, 93};
@@ -132,16 +144,47 @@ void check_placement() {
           replay_readout(timed, 99).elapsed_ticks == 85, "Intro or runout counted against the split clock");
     check(replay_readout(timed, 34).displayed_centiseconds() == 25,
           "Marked clock did not reload the original single-precision time");
+    cursor.seek(34.75);
+    const auto fractional = replay_readout(timed, cursor.sample);
+    check(fractional.elapsed_ticks == 26.75 && fractional.displayed_centiseconds() == 26,
+          "Fractional seek was truncated before converting marker-relative time");
+    timed.markers = {0, 0, 0};
+    check(replay_readout(timed, 34.75).elapsed_ticks == 34.75, "Unset finish marker capped playback");
     timed.markers = {93};
-    check(replay_readout(timed, 26).displayed_centiseconds() == 26,
-          "The unmarked file clock should be sample-exact");
-    check(!replay_readout(timed, 21).marked_clock && replay_readout(timed, 21).elapsed_ticks == 21,
-          "Single-marker guide given an invented start time");
-    const auto classic = replay_transform(route, .25, false);
-    check(glm::mat3(classic) == route.orientations[1] && classic[3] == glm::vec4(10.5, -20.5, 31, 1),
-          "Original playback must blend position without turning the board through an intermediate heading");
-    check(glm::mat3(replay_transform(route, 0, false)) == route.orientations[0], "Exact sample advanced early");
-    auto pose = replay_transform(route, .25, true);
+    check(marker_ticks({}, 72) == 0 && marker_ticks(timed.markers, 95) == 0,
+          "An unmarked or single-marker review substituted file time");
+    const std::uint32_t split[] = {8, 34}, incomplete[] = {8, 0};
+    check(marker_ticks(split, 6) == 0 && marker_ticks(split, 33.75f) == 25.75 &&
+          marker_ticks(split, 98) == 26 && marker_ticks(incomplete, 98) == 90,
+          "Review lost the fractional cursor or used an absent finish as a cap");
+    const auto file_time = replay_readout(timed, 26.75);
+    check(!file_time.marked_clock && file_time.elapsed_ticks == 26 && file_time.displayed_centiseconds() == 26,
+          "A guide did not retain whole-tick file time");
+}
+
+void check_placement() {
+    check(std::floor(live_speed_kmh({0, 0, -3.5f})) == 12, "Goofy launch showed a negative speed");
+    check(std::floor(live_speed_kmh({-2, 2, -4})) == 17, "Live speed omitted vertical or sideways motion");
+    Trajectory route;
+    route.points = {{10, -20, 30}, {12, -22, 34}, {14, -23, 36}};
+    route.orientations = {glm::mat3(1), {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}}, {{0,1,0}, {0,0,1}, {1,0,0}}};
+    const auto classic = [&route](double sample) {
+        return replay_transform(route, replay_pair(route.points.size(), sample), false);
+    };
+    const auto smooth = [&route](double sample) {
+        return replay_transform(route, named_pair(route.points.size(), sample), true);
+    };
+    const auto fractional = classic(.25);
+    check(glm::mat3(fractional) == route.orientations[1] && fractional[3] == glm::vec4(10.5, -20.5, 31, 1),
+          "Classic heading blended when only the position should");
+    const auto even = classic(0);
+    check(glm::mat3(even) == route.orientations[1] && even[3] == glm::vec4(10, -20, 30, 1),
+          "Zero fraction used the position record's basis");
+    const auto odd = classic(1);
+    check(glm::mat3(odd) == route.orientations[1] && odd[3] == glm::vec4(12, -22, 34, 1),
+          "Unit fraction skipped the destination or used the previous position");
+    check(glm::mat3(smooth(0)) == route.orientations[0], "Smooth Rider lost its exact named basis");
+    auto pose = smooth(.25);
     check(pose[3] == glm::vec4(10.5, -20.5, 31, 1), "Wrong sub-tick position");
     const auto facing = glm::vec3(pose[2]);
     check(glm::distance(facing, glm::normalize(glm::vec3(1, 0, 3))) < 1e-5f, "Board heading transposed");
@@ -149,8 +192,16 @@ void check_placement() {
     // round the X component one float above division by a rounded sqrt.
     check(pose[0].x == 0x1.e5b9d2p-1f, "Smoothed heading rounded the row length before normalization");
     check(std::abs(glm::determinant(glm::mat3(pose)) - 1) < 1e-5f, "Blending shrank the rider");
-    check(replay_transform(route, -1, false)[3].x == 10 && replay_transform(route, 2, true)[3].z == 34,
-          "Sample extrapolated past endpoints");
+    const auto final = classic(3);
+    check(classic(-1)[3].x == 10 && final[3] == glm::vec4(14, -23, 36, 1) &&
+          glm::mat3(final) == route.orientations[2] && smooth(3)[3].z == 36,
+          "Sample extrapolated past a declared endpoint");
+    Trajectory singleton;
+    singleton.points = {{1, -2, 3}};
+    singleton.orientations = {route.orientations[2]};
+    const auto only = replay_transform(singleton, replay_pair(1, .5), false);
+    check(only[3] == glm::vec4(1, -2, 3, 1) && glm::mat3(only) == singleton.orientations[0],
+          "Single-record playback read a successor");
     const glm::vec4 point(1, 2, 3, 1);
     check(skeleton_to_recording(false) * point == glm::vec4(-2, -3, 1, 1), "Wrong SKL import axes");
     check(skeleton_to_recording(true) * point == glm::vec4(-2, -3, -1, 1), "Mirrored wrong output axis");
@@ -161,16 +212,22 @@ void check_placement() {
     check(reversed[3].z == -.25f && reversed[2].z == -.01f, "Scaled the offset or mirrored board twice");
     check(glm::determinant(skeleton_to_recording(true) * reversed) > 0, "Board handedness changed on flip");
     route.orientations[1] = {{0,1,0}, {0,0,1}, {1,0,0}};
-    pose = replay_transform(route, .5, true);
+    pose = smooth(.5);
     check(glm::distance(glm::vec3(glm::transpose(pose)[0]), glm::normalize(glm::vec3(1,0,1))) < 1e-5f,
           "Orthonormalized columns instead of rows");
     route.orientations[1] = {{-1,0,0}, {0,1,0}, {0,0,-1}};
-    try { (void)replay_transform(route, .5, true); }
+    try { (void)smooth(.5); }
     catch (const std::runtime_error&) { return; }
     throw std::logic_error("Singular midpoint accepted");
 }
 } // namespace
 int main() {
-    try { check_placement(); check_fractional_clock(); check_interactive_playback(); check_mirrored_skin(); }
+    try {
+        check_placement();
+        check_fractional_clock();
+        check_interactive_playback();
+        check_replay_readout();
+        check_mirrored_skin();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

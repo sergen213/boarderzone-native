@@ -4,10 +4,12 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <span>
 
 namespace boarder {
 class LiveRide;
+class RemoteRider;
 struct TrackPoint;
 
 class RideMap {
@@ -18,9 +20,17 @@ public:
         glm::vec3 velocity;
 
         static Rider live(unsigned slot, const LiveRide& ride);
-        // A nonempty comparison or guide DAT, independent of mesh visibility.
-        static std::size_t ghost_end(std::span<const TrackPoint> points);
-        static Rider ghost(unsigned slot, std::span<const TrackPoint> points, std::size_t sample, std::size_t end);
+        // Position and segment come from the same dispatch, independent of visibility.
+        static Rider ghost(unsigned slot, const TrackPoint& body, std::span<const TrackPoint> points,
+                           std::size_t segment);
+    };
+
+    // One remote slot for the lifetime of a race, independent of mesh visibility.
+    class RemoteMarker {
+    public:
+        const std::optional<Rider>& update(unsigned slot, const RemoteRider& rider);
+    private:
+        std::optional<Rider> marker_;
     };
 
     // 1024 x 768 HUD units relative to the bottom right, Y down.

@@ -4,6 +4,8 @@
 #include <span>
 
 namespace boarder {
+struct ReplayPair;
+
 // Raw ghost segment: index must have a successor unless fraction is zero.
 // A secondary ghost can keep its rolled-back clock but switch segments.
 glm::vec3 interpolate_position(std::span<const TrackPoint> points, std::size_t index, float fraction);
@@ -11,7 +13,11 @@ glm::vec3 interpolate_position(std::span<const TrackPoint> points, std::size_t i
 // Sample index in 100 Hz recording time. Never extrapolate past either end.
 glm::vec3 position_at(std::span<const TrackPoint> points, double sample);
 float replay_cant_at(std::span<const float> angles, double sample);
-glm::mat4 replay_transform(const Trajectory& recording, double sample, bool smooth_heading);
+
+// Recorder geometry blends and corrects the basis even at a pair endpoint.
+glm::mat3 interpolate_replay_basis(const glm::mat3& current, const glm::mat3& next, float fraction);
+// Classic body and board both take the destination basis; Smooth Rider blends a named pair.
+glm::mat4 replay_transform(const Trajectory& recording, ReplayPair pair, bool smooth_heading);
 
 // Map skinned, uniformly scaled SKL positions to the recorded local frame.
 glm::mat4 skeleton_to_recording(bool flip_z);

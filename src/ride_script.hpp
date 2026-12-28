@@ -41,8 +41,6 @@ private:
 
 class RideRecorder {
 public:
-    RideRecorder() = default; // In-memory result playback, without an output file.
-    std::span<const RideCommand> commands() const { return changes_; }
     RideRecorder(std::filesystem::path file, const RideIdentity& identity);
     // Record the effective input, including each individual return-to-track request.
     void record(unsigned tick, RideActions keys, bool recover);

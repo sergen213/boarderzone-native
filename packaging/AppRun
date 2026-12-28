@@ -1,7 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Keep the caller's working directory so relative import paths still work.
-appdir=$(dirname "$(readlink -f -- "$0")")
+# Keep the caller's working directory for relative paths. Extract-and-run
+# leaves it intact and may pass through an unrelated AppImage's OWD.
+apprun=$(readlink -f -- "$0")
+appdir=$(dirname -- "$apprun")
 unset QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH
 exec "$appdir/usr/bin/boarderzone-native" "$@"

@@ -9,7 +9,8 @@ namespace hr::render {
 
 bool blendWritesDepth(BlendMode b)
 {
-    return b == BlendMode::Opaque || b == BlendMode::AlphaTest || b == BlendMode::AlphaCoverage;
+    return b == BlendMode::Opaque || b == BlendMode::AlphaTest ||
+           b == BlendMode::AlphaCoverage || b == BlendMode::SumCoverage;
 }
 
 bool castsShadow(const Material& m)
@@ -81,8 +82,11 @@ DrawUBO makeDrawUBO(const DrawItem& item)
     d.color = m.color;
     d.specular = glm::vec4(m.specularColor, m.specularPower);
     d.params = glm::vec4(m.envAmount, m.alphaRef, m.lightScale.x, m.lightScale.y);
-    const int alphaTest = m.blend == BlendMode::AlphaCoverage ? 2 : int(m.blend == BlendMode::AlphaTest);
-    d.flags0 = glm::ivec4(alphaTest, m.lit, int(m.fog), int(m.blend));
+    const bool coverage = m.blend == BlendMode::AlphaCoverage || m.blend == BlendMode::SumCoverage;
+    const int alphaTest = coverage ? 2 : int(m.blend == BlendMode::AlphaTest);
+    // Coverage changes the discard/depth policy, not the additive fog or lighting equation.
+    const auto shading = m.blend == BlendMode::SumCoverage ? BlendMode::Sum : m.blend;
+    d.flags0 = glm::ivec4(alphaTest, m.lit, int(m.fog), int(shading));
     // Receivers of sun shadows and spot lights: lit draws and every depth-writing (opaque / alpha-tested) one.
     const int second = m.secondTexture ? (m.decalBlend ? 2 : 1) : 0;
     const int env = m.envTexture ? (m.envMapping == EnvMapping::ReflectionLerp ? 2 : 1) : 0;

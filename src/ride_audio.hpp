@@ -82,6 +82,8 @@ class RideAudioState {
 public:
     explicit RideAudioState(const RideAudioBank& bank) : bank_(bank) {}
     RideAudioState(RideAudioBank&&) = delete;
+    // Only this transition needs a projected board axis.
+    bool entering_contact(bool airborne) const { return !airborne && !grounded_; }
     RideAudioUpdate update(const RideAudioInput& input, const HeightField* terrain);
     // Stop this rider's mixer voices separately when leaving the observer list.
     // A stopped loop keeps its sample key and cannot restart until the key changes.

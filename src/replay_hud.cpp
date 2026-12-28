@@ -172,7 +172,7 @@ void ReplayHud::load(const CourseSource& source, const Settings& font) {
             const auto key = metrics.texture(source.game, code);
             const auto& image = source.textures.image(key);
             if (image.width() > 128 || image.height() > 128) throw std::runtime_error("Oversized HUD glyph: " + key);
-            glyph = {source.textures.texture(key), metrics.advance(code)};
+            glyph = {source.textures.texture(key), metrics.outer_bounds(code)};
         }
     };
     include("0123456789:km/h");
@@ -208,23 +208,28 @@ void ReplayHud::load(const CourseSource& source, const Settings& font) {
 
 float ReplayHud::text_width(std::string_view text) const {
     float width = 0;
-    for (unsigned char code : text) width += glyphs_[code].advance;
+    for (unsigned char code : text) width += glyphs_[code].bounds.width();
     return width;
 }
 
 void ReplayHud::label(const Canvas& canvas, std::string_view text, float x, float y,
-                      Align align, float available, float scale, glm::vec4 tint, float fixed_advance) const {
+                      Align align, float available, float scale, glm::vec4 tint, HudSpacing spacing) const {
     if (text.empty()) return;
-    // Original numeric lines keep their authored pitch, including wider DAT cells.
-    const float width = fixed_advance ? fixed_advance * text.size() : text_width(text);
-    if (!fixed_advance && width > 0 && double(width) * scale > available) scale = available / width;
-    if (align == Align::right) x -= width * scale;
-    if (align == Align::center) x -= width * scale / 2;
+    const bool fixed = spacing != HudSpacing::proportional;
+    const float pitch = fixed ? layout_.fixed_pitch(spacing, scale) : 0;
+    float width = pitch * text.size();
+    if (!fixed) {
+        const float advance = text_width(text);
+        if (advance > 0 && double(advance) * scale > available) scale = available / advance;
+        width = advance * scale;
+    }
+    if (align == Align::right) x -= width;
+    if (align == Align::center) x -= width / 2;
     for (unsigned char code : text) {
         const auto& glyph = glyphs_[code];
-        const float offset = layout_.glyph_offset(glyph.advance, fixed_advance);
-        canvas.sprite(glyph.texture, {x + offset * scale, y}, layout_.cell * scale, tint);
-        x += (fixed_advance ? fixed_advance : glyph.advance) * scale;
+        const float offset = layout_.glyph_offset(glyph.bounds, spacing, scale);
+        canvas.sprite(glyph.texture, {x + offset, y}, layout_.cell * scale, tint);
+        x += fixed ? pitch : glyph.bounds.width() * scale;
     }
 }
 
@@ -243,7 +248,7 @@ void ReplayHud::readout(const Canvas& canvas, std::string_view name, std::string
     const float offset = right ? canvas.x - 1024 : 0;
     plate(canvas, time.y, right);
     label(canvas, name, offset + title.x, title.y - layout_.baseline, align, 166, 1, hud_ink);
-    label(canvas, value, offset + time.x, time.y - layout_.baseline, align, 166, 1, hud_ink, layout_.clock_pitch());
+    label(canvas, value, offset + time.x, time.y - layout_.baseline, align, 166, 1, hud_ink, HudSpacing::clock);
 }
 
 void ReplayHud::ghost_clock(const Canvas& canvas, std::string_view name, unsigned ticks, std::string_view sign) const {
@@ -251,7 +256,7 @@ void ReplayHud::ghost_clock(const Canvas& canvas, std::string_view name, unsigne
     label(canvas, name, canvas.x - 36, 153, Align::right, 166, 1, hud_ink);
     char buffer[64];
     const auto end = std::format_to(buffer, "{}{:02}:{:02}:{:02}", sign, ticks / 6000, ticks / 100 % 60, ticks % 100);
-    label(canvas, {buffer, end}, canvas.x - 26, 185, Align::right, 166, 1, hud_ink, layout_.clock_pitch());
+    label(canvas, {buffer, end}, canvas.x - 26, 185, Align::right, 166, 1, hud_ink, HudSpacing::clock);
 }
 
 void ReplayHud::speed(const Canvas& canvas, double kmh) const {
@@ -259,10 +264,10 @@ void ReplayHud::speed(const Canvas& canvas, double kmh) const {
     char buffer[64];
     const auto end = std::format_to(buffer, "{:03.0f}km/h", std::floor(kmh));
     label(canvas, {buffer, end}, layout_.speed.x, layout_.speed.y - layout_.baseline,
-          Align::left, 166, 1, hud_ink, layout_.speed_pitch());
+          Align::left, 166, 1, hud_ink, HudSpacing::speed);
 }
 
-void ReplayHud::draw(render::IRenderer& renderer, int width, int height, float scale, std::size_t sample) const {
+void ReplayHud::draw(render::IRenderer& renderer, int width, int height, float scale, double sample) const {
     const Canvas canvas(renderer, width, height, scale, 300);
     renderer.setCanvas({width, height}, {0, 0, width, height});
     const auto draw_clock = [&](const Trajectory& recording, std::string_view rider, bool right) {
@@ -318,26 +323,33 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
     if (!records_ || (tricks_ ? !frame.score : !place)) return;
     const auto times = records_->times();
     const auto scores = records_->scores();
+    float trick_total = 0;
     if (tricks_) {
-        const float total = frame.score->total;
-        if (!published) {
-            const auto position = std::ranges::upper_bound(scores, total, std::greater{}, &TrickRow::total);
-            place = unsigned(position - scores.begin()) + 1;
-        }
+        trick_total = published ? scores[place - 1].total() : TrickRow{{}, {}, {}, frame.score->components}.total();
+        if (!published) place = unsigned(trick_score_place(scores, trick_total));
         // B 426674–4266b2, 426edf: the host refreshes the first score
         // when entering replay, not during the preceding finish runout.
-        if (place == 1) replay_score_ = hud_score(total);
+        if (place == 1) replay_score_ = hud_score(trick_total);
     }
 
     // The caller has either already inserted the finish, or is inspecting
     // a read-only book. Insert a display row only in the latter case.
     const auto count = (tricks_ ? scores.size() : times.size()) + !published;
-    const auto first = place > visible_rows_ ? place - visible_rows_ : 0;
-    human_row_ = place - 1 - first;
+    std::size_t first, end;
+    if (tricks_) {
+        const auto window = trick_top_window(count, place, visible_rows_);
+        first = window.first;
+        end = window.end;
+        human_row_ = window.selected;
+    } else {
+        first = place > visible_rows_ ? place - visible_rows_ : 0;
+        end = std::min(count, first + visible_rows_);
+        human_row_ = place - 1 - first;
+    }
     first_place_ = place == 1;
     results_.reserve(std::min(count, visible_rows_));
     for (std::size_t j = 0; j < columns_; ++j) column_widths_[j] = text_width(headings_[j]) + 32;
-    for (auto i = first; i < std::min(count, first + visible_rows_); ++i) {
+    for (auto i = first; i < end; ++i) {
         auto& row = results_.emplace_back();
         row[0] = std::to_string(i + 1);
         const auto index = i - (!published && i + 1 > place);
@@ -351,7 +363,7 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
                 row[4] = points(parts[2]);
             }
             row[columns_ - 2] = points(parts[3]);
-            row[columns_ - 1] = points(insert ? frame.score->total : scores[index].total());
+            row[columns_ - 1] = points(insert ? trick_total : scores[index].total());
         } else if (insert) {
             row[1] = left_name_;
             // B 45c819–45c890 formats the stored score, even when the
@@ -370,8 +382,7 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
     }
 }
 
-void ReplayHud::draw_replay(const Canvas& canvas, unsigned ticks, bool show_table, bool captions) const {
-    const ReplayClock replay(ticks);
+void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_table, bool captions) const {
     if (replay.blink())
         label(canvas, "R", layout_.status.x, layout_.status.y - layout_.baseline * 1.75f,
               Align::left, 80, 1.75f, {1, 1, 0, 1});
@@ -390,7 +401,7 @@ void ReplayHud::draw_replay(const Canvas& canvas, unsigned ticks, bool show_tabl
         // the menu's table. Space clears them; Escape only covers the table.
         label(canvas, instructions_, left + layout_.instructions.x, canvas.y - 768 + layout_.instructions.y -
               layout_.baseline / 2, Align::center, 768, 1, {1, 1, 1, .5f});
-        if (!field_ && !results_.empty()) {
+        if (!field_ && human_row_ < results_.size()) {
             const auto& value = results_[human_row_][tricks_ ? columns_ - 1 : 2];
             const float x = left + layout_.result.x, y = layout_.result.y - layout_.baseline;
             label(canvas, caption_, x, y, Align::left, 450, 1);
@@ -422,13 +433,13 @@ void ReplayHud::draw_replay(const Canvas& canvas, unsigned ticks, bool show_tabl
 void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, float scale,
                           const LiveRide& ride, bool paused, std::span<const TrialClock> ghosts,
                           std::span<const RideMap::Rider> markers, unsigned place, std::string_view status,
-                          bool playback, bool replay_results, bool menu_open, unsigned replay_ticks,
+                          std::optional<ReplayClock> replay, bool replay_results, bool menu_open,
                           bool replay_captions, bool runout) {
-    if (playback) {
+    if (replay) {
         const Canvas canvas(renderer, width, height, std::min({scale, 1.f, width * .75f / height}), 768);
         map_->draw(renderer, width, height, canvas.pixels_per_unit, 144, markers);
         renderer.setCanvas({width, height}, {0, 0, width, height});
-        draw_replay(canvas, replay_ticks, replay_results && !menu_open, replay_captions);
+        draw_replay(canvas, *replay, replay_results && !menu_open, replay_captions);
         return;
     }
     const auto& frame = ride.frame();
@@ -464,10 +475,9 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
         label(canvas, status.empty() ? controls : status, middle, y + 12, Align::center, canvas.x - 64);
         return;
     }
-    const bool complete = frame.phase == RacePhase::finished;
     const bool failed = frame.phase == RacePhase::missed_checkpoint;
-    if (!failed) {
-        const auto times = hud_times(mode_, frame.elapsed, frame.results, frame.checkpoints, complete,
+    if (!failed || runout) {
+        const auto times = hud_times(mode_, frame.elapsed, frame.results, frame.checkpoints, frame.crossed_finish(),
                                      target_, place, last_clock_ ? &*last_clock_ : nullptr);
         last_clock_ = times.current;
         char digits[32];
@@ -480,7 +490,7 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
             plate(canvas, layout_.gap.y, false);
             if (times.gap)
                 label(canvas, times.gap->text(digits), layout_.gap.x, layout_.gap.y - layout_.baseline,
-                      Align::left, 166, 1, hud_ink, layout_.clock_pitch());
+                      Align::left, 166, 1, hud_ink, HudSpacing::clock);
         }
         if (times.place) {
             // G 10046545–100465a7: suffix chosen solely from the last digit.
@@ -490,7 +500,7 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
             const std::string_view rank(digits, end);
             // Centering uses advances, but the last bitmap extends past
             // its advance. Reserve that overhang on both sides at high HUD scale.
-            const float overhang = std::max(0.f, layout_.cell.x - glyphs_[rank.back()].advance);
+            const float overhang = std::max(0.f, layout_.cell.x - glyphs_[rank.back()].bounds.right);
             const float available = canvas.x - 400;
             const float size = std::min(layout_.place_scale, available / (text_width(rank) + 2 * overhang));
             label(canvas, rank, canvas.x / 2 + layout_.place.x - 512, layout_.place.y - size * layout_.baseline / 2,
@@ -536,7 +546,7 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
                 plate(canvas, y + 32 + layout_.baseline, true);
                 label(canvas, splits[i], canvas.x - 36, y, Align::right, 166, 1, hud_ink);
                 label(canvas, HudClock::time(frame.results[i]).text(digits), canvas.x - 26, y + 32,
-                      Align::right, 166, 1, hud_ink, layout_.clock_pitch());
+                      Align::right, 166, 1, hud_ink, HudSpacing::clock);
             }
         }
     }
@@ -554,7 +564,7 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
     else if (terminal) prompt = failed ? missed : finished;
     else if (frame.ready || frame.go)
         prompts_.draw(ride.prompt_seconds(), frame.ready, frame.go, canvas.x, canvas.y,
-                      [&](unsigned char code) { return glyphs_[code].advance; },
+                      [&](unsigned char code) { return glyphs_[code].bounds.width(); },
                       [&](unsigned char code, float x, float y, float w, float h) {
                           canvas.sprite(glyphs_[code].texture, {x, y}, {w, h}, hud_ink);
                       });

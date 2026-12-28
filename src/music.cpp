@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -57,12 +58,23 @@ bool ride_music_enabled(const Installation& game) {
     return enabled == 1;
 }
 
-MusicTrack::MusicTrack(const std::filesystem::path& path, int rate_override)
-    : rate(rate_override ? rate_override : sample_rate(path)),
+float music_stream_gain(float volume, float master) {
+    // Both HMG_Sound builds multiply by the stream master before truncating.
+    return static_cast<float>(std::trunc(double(master) * volume * 64)) / 64.f;
+}
+
+float menu_music_gain(double elapsed_seconds, float master) {
+    // Both hosts fade to 0.2 over two seconds, then pass the volume as a float.
+    const auto volume = static_cast<float>(std::min(.2, elapsed_seconds / 2 * .2));
+    return music_stream_gain(volume, master);
+}
+
+MusicTrack::MusicTrack(const std::filesystem::path& path, int rate_override, AdpLayout layout)
+    : rate(rate_override ? rate_override : sample_rate(path)), channels(static_cast<int>(layout)),
       size_(std::filesystem::file_size(path)), remaining_(size_), input_(path, std::ios::binary) {
     if (!input_) throw std::runtime_error("cannot open music: " + path.string());
     if (!size_ || size_ > 16 * 1024 * 1024) throw std::runtime_error("empty or oversized ADP file");
-    if (size_ <= header_size) throw std::runtime_error("incomplete ADP block");
+    if (size_ <= header_size()) throw std::runtime_error("incomplete ADP block");
 }
 
 void MusicTrack::rewind() {
@@ -89,30 +101,32 @@ std::int16_t MusicTrack::Channel::decode(int code, int underflow) {
 }
 
 void MusicTrack::start_block() {
-    if (remaining_ <= header_size) throw std::runtime_error("incomplete ADP block");
-    std::uint8_t data[header_size];
-    if (!input_.read(reinterpret_cast<char*>(data), header_size))
+    const auto header = header_size();
+    if (remaining_ <= header) throw std::runtime_error("incomplete ADP block");
+    std::uint8_t data[stereo_header_size];
+    if (!input_.read(reinterpret_cast<char*>(data), static_cast<std::streamsize>(header)))
         throw std::runtime_error("cannot read ADP header");
-    remaining_ -= header_size;
+    remaining_ -= header;
     const std::size_t length = data[2] | (data[3] << 8);
-    if (data[0] != 0x17 || data[1] != 0x42 || length <= header_size || data[5] != 6)
-        throw std::runtime_error("invalid ADP stereo block header");
+    if (data[0] != 0x17 || data[1] != 0x42 || length <= header || (channels == 2 && data[5] != 6))
+        throw std::runtime_error(channels == 2 ? "invalid ADP stereo block header" : "invalid ADP mono block header");
     std::uint8_t sum = 0;
-    for (std::size_t i = 0; i < header_size; ++i) if (i != 4) sum += data[i];
+    for (std::size_t i = 0; i < header; ++i) if (i != 4) sum += data[i];
     if (sum != data[4]) throw std::runtime_error("ADP header checksum mismatch");
 
     left_.reset(data + 6);
-    right_.reset(data + 9);
+    if (channels == 2) right_.reset(data + 9);
     // HMG_Sound 10012dc4: the length includes the header. The last block
     // can declare more payload than the file contains; don't synthesize frames.
-    payload_remaining_ = std::min<std::uintmax_t>(length - header_size, remaining_);
+    payload_remaining_ = std::min<std::uintmax_t>(length - header, remaining_);
     ++blocks_read_;
 }
 
 std::span<const std::int16_t> MusicTrack::next() {
-    std::uint8_t data[refill_frames];
+    std::uint8_t data[refill_bytes];
     auto* out = pcm_.data();
-    std::size_t space = refill_frames;
+    std::size_t space = refill_bytes;
+    auto& low_nibble = channels == 1 ? left_ : right_;
     while (remaining_ && space) {
         if (!payload_remaining_) start_block();
         const auto bytes = std::min(payload_remaining_, space);
@@ -122,9 +136,9 @@ std::span<const std::int16_t> MusicTrack::next() {
         payload_remaining_ -= bytes;
         space -= bytes;
         for (std::size_t i = 0; i < bytes; ++i) {
-            // Only strict negative overflow differs between the channels.
+            // Mono shares one predictor. Only strict negative overflow differs between the nibbles.
             *out++ = left_.decode(data[i] >> 4, -32767);
-            *out++ = right_.decode(data[i] & 15, -32768);
+            *out++ = low_nibble.decode(data[i] & 15, -32768);
         }
     }
     return {pcm_.data(), out};
@@ -143,10 +157,10 @@ nlohmann::json inspect_music(const std::filesystem::path& path) {
         minimum = std::min(minimum, *low);
         maximum = std::max(maximum, *high);
         last = {samples[samples.size() - 2], samples.back()};
-        frames += samples.size() / MusicTrack::channels;
+        frames += samples.size() / track.channels;
         samples = track.next();
     } while (!samples.empty());
-    return {{"format", "adp"}, {"encoding", "IMA ADPCM"}, {"sample_rate", rate}, {"channels", MusicTrack::channels},
+    return {{"format", "adp"}, {"encoding", "IMA ADPCM"}, {"sample_rate", rate}, {"channels", track.channels},
             {"blocks", track.blocks_read()}, {"frames", frames}, {"duration_seconds", static_cast<double>(frames) / rate},
             {"pcm16_range", {minimum, maximum}}, {"first_frame", first}, {"last_frame", last}};
 }

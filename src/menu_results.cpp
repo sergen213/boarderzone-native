@@ -14,25 +14,40 @@ namespace {
 constexpr float row_height = 40;
 std::string latin(const std::string& text) { return QString::fromStdString(text).toLatin1().toStdString(); }
 std::string points(float value) {
-    // B 45bc85: truncate before formatting with six significant figures.
+    // US 45a9d2 / EU 45a8a2: truncate the widened product, multiply by
+    // the stored .01f, then format the resulting single-precision value.
     const auto hundredths = std::trunc(double(value) * 100.);
-    return std::format("{:.6g}", float(hundredths * .01));
+    return std::format("{:.6g}", float(hundredths * .01f));
 }
 
-std::vector<std::string> judge_headings(const MenuStrings& strings, bool pipe) {
-    std::vector<std::string> row{strings.at("TEXT_ID_POS"), strings.at("TEXT_ID_NAME"), strings.at("TEXT_ID_AMP")};
-    if (pipe) row.insert(row.end(), {strings.at("TEXT_ID_NON_ROT"), strings.at("TEXT_ID_ROT")});
-    row.insert(row.end(), {strings.at("TEXT_ID_TECH_MERITS"), strings.at("TEXT_ID_TOTAL")});
+std::vector<std::string> judge_headings(const MenuStrings& strings, bool pipe, bool ranked) {
+    std::vector<std::string> row;
+    row.reserve(4 + 2 * pipe + ranked);
+    if (ranked) row.push_back(strings.at("TEXT_ID_POS"));
+    row.push_back(strings.at("TEXT_ID_NAME"));
+    row.push_back(strings.at("TEXT_ID_AMP"));
+    if (pipe) {
+        row.push_back(strings.at("TEXT_ID_NON_ROT"));
+        row.push_back(strings.at("TEXT_ID_ROT"));
+    }
+    row.push_back(strings.at("TEXT_ID_TECH_MERITS"));
+    row.push_back(strings.at("TEXT_ID_TOTAL"));
     return row;
 }
 
-std::vector<std::string> judge_row(std::size_t place, const std::string& name, bool pipe,
-                                   const std::array<float, 4>& score, float total) {
-    // B 45a9d2..45aabd: Air skips the two rotation fields. The last
-    // column is the stored judge total, not a sum of displayed values.
-    std::vector<std::string> row{std::to_string(place), latin(name), points(score[0])};
-    if (pipe) row.insert(row.end(), {points(score[1]), points(score[2])});
-    row.insert(row.end(), {points(score[3]), points(total)});
+std::vector<std::string> judge_row(const std::string& name, bool pipe, const std::array<float, 4>& score,
+                                   float total, std::size_t place = 0) {
+    std::vector<std::string> row;
+    row.reserve(4 + 2 * pipe + (place != 0));
+    if (place) row.push_back(std::to_string(place));
+    row.push_back(latin(name));
+    row.push_back(points(score[0]));
+    if (pipe) {
+        row.push_back(points(score[1]));
+        row.push_back(points(score[2]));
+    }
+    row.push_back(points(score[3]));
+    row.push_back(points(total));
     return row;
 }
 } // namespace
@@ -61,10 +76,10 @@ MenuResults::MenuResults(const Installation& game, const MenuStrings& strings, M
                                  latin(row.date), latin(row.light)});
         } else {
             const bool pipe = course.contains("/halfpipe/");
-            rows_.push_back(judge_headings(strings, pipe));
+            rows_.push_back(judge_headings(strings, pipe, true));
             for (const auto& row : book.scores()) {
                 if (rows_.size() > 100) break;
-                rows_.push_back(judge_row(rows_.size(), row.rider, pipe, row.components, row.total()));
+                rows_.push_back(judge_row(row.rider, pipe, row.components, row.total(), rows_.size()));
             }
         }
     }
@@ -74,11 +89,13 @@ MenuResults::MenuResults(const Installation& game, const MenuStrings& strings, M
 EventStandings::EventStandings(const MenuStrings& strings, Discipline discipline, const nlohmann::json& results) {
     const bool pipe = discipline == Discipline::Halfpipe;
     rows.reserve(results.size() + 1);
-    rows.push_back(judge_headings(strings, pipe));
+    // US 45a21e / EU 45a0ee: the event table starts at Name. The
+    // separate Hall of Fame formatter starts at Pos.
+    rows.push_back(judge_headings(strings, pipe, false));
     for (const auto& rider : results) {
         if (rider.at("human").get<bool>()) human_row = rows.size();
-        rows.push_back(judge_row(rider.at("place").get<std::size_t>(), rider.at("name").get_ref<const std::string&>(),
-                                 pipe, rider.at("components").get<std::array<float, 4>>(), rider.at("score").get<float>()));
+        rows.push_back(judge_row(rider.at("name").get_ref<const std::string&>(), pipe,
+                                 rider.at("components").get<std::array<float, 4>>(), rider.at("score").get<float>()));
     }
 }
 

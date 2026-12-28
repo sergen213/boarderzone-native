@@ -74,13 +74,20 @@ void banners() {
     const BannerSequence banner(spec, morph, defaults, frames);
     expect(banner.advance(.75f, 2) == 1 && banner.advance(1, 2) == .25f, "Strict paint wrap");
     expect(banner.advance(.75f, 2.00000001) == 1, "Paint cycles must round before the wrap comparison");
-    expect(banner.advance(.25f, 14) == .25f && banner.advance(.125f, -2) == .875f, "Paint cap and reverse");
+    expect(banner.advance(.75f, 2, 0x1.000002p0f) == 0x1p-25f, "Rounded the signed advance before wrapping");
+    expect(banner.advance(.25f, 7, 2) == .25f && banner.advance(.125f, 2, -1) == .875f, "Paint cap and reverse");
+    const float reverse = banner.advance(.125f, 20, -1);
+    const float held = banner.advance(reverse, 20, 0);
+    expect(reverse == -1.375f && held == -.375f && banner.advance(held, 0, -1) == .625f &&
+           banner.advance(.625f, 20, 0) == .625f, "Signed paints must keep a deep reverse overshoot after one wrap");
     expect(banner.phase_at(0) == 0 && banner.phase_at(16) == 1 && banner.phase_at(21) == .625f,
            "Seek must not apply paint cap");
     expect(banner.indices == std::vector<std::uint32_t>{0, 1, 2, 0, 3, 4} &&
            banner.uv.size() == 5 && banner.uv[4] == glm::vec2(1, -.5f), "Default mesh UV seam");
 
     std::vector<glm::vec3> p(5), n(5);
+    banner.sample(held, p, n);
+    expect(p[0].x == -3, "A still-negative phase must extrapolate the first morph pair");
     const auto minimal = parse_settings("spec", R"(object_name = "cloth"; sequence_name = "wave";)");
     const BannerSequence implicit(minimal, morph, defaults, frames);
     implicit.sample(implicit.advance(0, 25), p, n);

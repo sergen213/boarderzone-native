@@ -33,7 +33,8 @@ private:
         bool charged = false;
     } airborne_, longest_, jump_;
     glm::vec3 launch_{};
-    unsigned flights_ = 0, brake_start_ = 0, quiet_ = 0, stopped_ = 0;
+    unsigned flights_ = 0, brake_start_ = 0, quiet_ = 0, stop_confirmed_ = 0;
+    float previous_speed_ = 0;
     double brake_origin_ = 0, stop_distance_ = 0;
 };
 } // namespace boarder

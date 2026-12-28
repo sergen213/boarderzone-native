@@ -185,19 +185,25 @@ int main() try {
     unavailable(fixture, false);
     fixture.write({1, 4, 3});
     unavailable(fixture, false);
+    // A complete incompatible field takes priority over later missing fields.
     fixture.write({2});
+    unavailable(fixture, false);
+    fixture.write({1, 2});
+    unavailable(fixture, false);
+    fixture.write({}, {1, 0, 0});
+    malformed(fixture);
+    fixture.write({1});
     malformed(fixture);
     fixture.write({1, 3});
     malformed(fixture);
     fixture.write({1, 3, 4}, {0, 1, 2});
     malformed(fixture);
-    fixture.write({1, 3, 4}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-    malformed(fixture);
     fixture.write({1, 2048, 2049});
     fs::resize_file(fixture.root / "Shade.BIN", 12 + 2048 * 2049);
     malformed(fixture, {2048, 2049, 2, {}});
 
-    fixture.write({1, 3, 4}, {0, 64, 1, 128, 255, 2, 3, 255, 255, 4, 255, 255});
+    // The grid is authoritative even when the file has extra trailing bytes.
+    fixture.write({1, 3, 4}, {0, 64, 1, 128, 255, 2, 3, 255, 255, 4, 255, 255, 17, 221});
     std::set<std::string> warnings;
     auto shadows = fixture.load(warnings);
     if (shadows.begin_bake(grid, towards_sun) || shadows.generated())

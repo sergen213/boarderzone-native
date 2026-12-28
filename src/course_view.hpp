@@ -15,6 +15,7 @@ namespace boarder {
 inline constexpr float original_vertical_fov = 73.739795f; // 2 atan(0.75), degrees
 inline constexpr float original_near_clip = .1f, original_far_clip = 320.f;
 
+class CourseProject;
 struct ViewOptions {
     std::string course;
     std::string weather = "night";
@@ -43,7 +44,7 @@ struct ViewOptions {
     std::vector<std::string> comparisons;
     std::vector<fs::path> local_comparisons;
     double seconds = 0, speed = 1;
-    int camera = 1;
+    std::optional<int> camera; // Unset follows the live course's authored default; the viewer starts at 1.
     float distance = 1, wind = 0;
     std::optional<BoardTracks> tracks;
     std::optional<bool> powder;
@@ -52,6 +53,7 @@ struct ViewOptions {
     int snow_density = 0, haze = 0, sunlight = 100; // Zero density follows the installed quality.
     std::optional<bool> course_fog; // Unset follows the installation's detail settings.
     fs::path ride_script, record_ride, record_replay;
+    const CourseProject* ai_route_project = nullptr;
     fs::path record_book;
     bool keep_ghost = false;
     bool simulate_only = false;

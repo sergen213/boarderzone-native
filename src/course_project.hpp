@@ -4,8 +4,12 @@
 #include "installation.hpp"
 
 #include <deque>
+#include <span>
 
 namespace boarder {
+struct AiRoutePoint;
+struct DownhillDesign;
+
 // Index zero is the shared object document. Other documents are the available
 // weather variants; record and property indices preserve authored order.
 struct CourseDocument {
@@ -27,6 +31,7 @@ public:
     const fs::path& project() const { return project_; }
     const std::string& course() const { return course_; }
     bool has_overlay() const { return has_overlay_; }
+    void refresh_overlay();
     // Rescan after a tool saves its first asset. Recovery files alone do
     // not make the project a playable overlay.
     Installation current_installation() const;
@@ -42,6 +47,7 @@ public:
     void clone(std::size_t object, std::string location);
     // Create and switch to an independent downhill variant in this overlay.
     void create_track(std::string id);
+    void create_downhill(std::string id, const DownhillDesign& design);
     void validate() const;
     void save();
     void reload();
@@ -63,7 +69,17 @@ private:
     std::string clone_text(std::size_t object, const std::string& location) const;
     static void encode_change(std::string& bytes, const Change& change, bool forward);
     void replay_change(std::string_view& bytes, bool prefix);
+    void validate(const Installation& current) const;
+    friend void append_ai_route(const CourseProject& course, std::string_view expected_key,
+                                std::span<const AiRoutePoint> points);
+    void publish_track(std::string id, auto stage_course);
+    struct Recovery {
+        std::string name, bytes;
+        bool operator==(const Recovery&) const = default;
+    };
     std::string recovery_header() const;
+    std::string recovery_slot() const;
+    Recovery read_recovery(int parent) const;
     void clear_recovery(int parent);
     fs::path root_, project_;
     std::string course_;
@@ -76,7 +92,7 @@ private:
     // Checked commands from the saved documents to the oldest undo state.
     std::string history_base_;
     std::size_t base_commands_ = 0;
-    mutable std::string recovery_;
+    mutable Recovery recovery_;
     bool owns_recovery_ = false;
 };
 } // namespace boarder

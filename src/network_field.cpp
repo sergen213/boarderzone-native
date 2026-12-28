@@ -34,6 +34,7 @@ NetworkField::NetworkField(const Installation& game, const LobbyState& lobby, Li
         } else {
             const auto& player = lobby.seats[lane].rider;
             remote_[lane].reset(new LiveRide(game, local_, player.player, player.board, starts[lane], 0, player.goofy));
+            snapshots_[lane].prime_presentation(remote_[lane]->sampler());
         }
         observers_.emplace_back(game, rider(lane), directory);
     }
@@ -54,7 +55,8 @@ void NetworkField::restart() {
     for (unsigned lane = 0; lane < size(); ++lane) {
         rider(lane).restart();
         snapshots_[lane] = {};
-        observers_[lane].reset(rider(lane), false);
+        if (remote_[lane]) snapshots_[lane].prime_presentation(remote_[lane]->sampler());
+        observers_[lane].reset(rider(lane));
     }
     tick_ = disconnected_ = 0;
     active_ = lane_mask();
@@ -91,26 +93,34 @@ void NetworkField::step(const FieldTick& input) {
     if (finished()) return;
 
     disconnected_ = input.disconnected;
-    active_ &= ~disconnected_;
-    const bool leading = (lane_mask() & ~disconnected_ & ~(1u << lobby_.local_lane)) && rank() == 1;
+    const unsigned connected = lane_mask() & ~disconnected_;
+    active_ &= connected;
+    const bool leading = (connected & ~(1u << lobby_.local_lane)) && rank() == 1;
     apply_handicaps();
-    // G 10121a49 consumes deliveries before movement. G 10121c45 sends
-    // after movement on ticks 0, 7, 14, ... . Native transport fixes delivery
-    // to the following tick on every peer, independent of real packet timing.
+    // G 10121a49 consumes deliveries before movement. G 10121c45 still
+    // sends after a local finish. Deliver the previous sample on ticks
+    // 1, 8, 15, ... even for a lane that has already posted a result.
     for (unsigned lane = 0; lane < size(); ++lane) {
-        if (!(active_ & (1u << lane))) continue;
+        if (!(connected & (1u << lane))) continue;
         auto& remote = snapshots_[lane];
         if (tick_ % 7 == 1) rider(lane).send_snapshot(remote, tick_ - 1);
         remote.step();
     }
-    // All participants observe the first start crossing on the same tick.
+    // All competitors observe the first start crossing on the same tick.
     bool shared_start = false;
     for (unsigned lane = 0; lane < size(); ++lane) {
-        if (!(active_ & (1u << lane))) continue;
+        const unsigned seat = 1u << lane;
+        if (!(connected & seat)) continue;
         auto& ride = rider(lane);
-        const auto& controls = input.inputs[lane];
-        ride.move(controls.keys, controls.recover, lane == lobby_.local_lane && leading);
-        shared_start |= ride.started();
+        if (active_ & seat) {
+            const auto& controls = input.inputs[lane];
+            ride.move(controls.keys, controls.recover, lane == lobby_.local_lane && leading);
+            shared_start |= ride.started();
+        } else {
+            // Keep physical motion separate from the frozen result and its
+            // tick. Buffered controls and returns cannot steer the ride-out.
+            ride.ride_out({});
+        }
     }
     for (unsigned lane = 0; lane < size(); ++lane) {
         if (!(active_ & (1u << lane))) continue;
@@ -118,19 +128,20 @@ void NetworkField::step(const FieldTick& input) {
         ride.end_tick(shared_start);
         if (ride.frame().terminal()) active_ &= ~(1u << lane);
     }
-    // Each lane sees itself as the local player followed by the remote
-    // list in head-insertion order. Remote/remote pairs have no response.
-    // Keep the same default observer even during headless or spectator play.
+    // Each connected lane sees itself as the local player followed by the
+    // remote list in head-insertion order. Only racing lanes take contacts.
     for (unsigned lane = 0; lane < size(); ++lane) {
-        if (!(active_ & (1u << lane))) continue;
+        if (!(connected & (1u << lane))) continue;
         auto& observer = observers_[lane];
         const RecoveryView view{observer.pose.eye, observer.pose.forward, observer.cone_depth};
         auto& local = rider(lane);
+        const bool racing = (active_ & (1u << lane)) && local.frame().released;
         for (unsigned other = size(); other-- > 0;) {
-            if (lane == other || !(active_ & (1u << other))) continue;
+            const unsigned seat = 1u << other;
+            if (lane == other || !(connected & seat)) continue;
             auto& remote = snapshots_[other];
             remote.observe(lane, view);
-            if (local.frame().released) local.collide_with(remote, lane);
+            if (racing && (active_ & seat)) local.collide_with(remote, lane);
         }
         observer.follow(local);
     }
@@ -142,13 +153,18 @@ bool NetworkField::ahead(unsigned lane, unsigned other) const {
     const auto& b = rider(other).frame();
     if (a.phase == RacePhase::finished || b.phase == RacePhase::finished) {
         if (a.phase != b.phase) return a.phase == RacePhase::finished;
-        // The server awards places as finishes arrive. In lockstep each
-        // lane freezes on its finish tick, processed in ascending lane order.
+        // The original server awards places as reports arrive. Lockstep
+        // orders by the immutable finish tick, then by lane.
         if (a.tick != b.tick) return a.tick < b.tick;
     }
     return lane < other;
 }
 
+const RemoteRider& NetworkField::observe_presentation(std::size_t lane, const RecoveryView& view) {
+    auto& remote = snapshots_.at(lane);
+    if (!disconnected(lane)) remote.observe_for_presentation(view);
+    return remote;
+}
 unsigned NetworkField::rank() const {
     unsigned place = 1;
     for (unsigned lane = 0; lane < size(); ++lane) {

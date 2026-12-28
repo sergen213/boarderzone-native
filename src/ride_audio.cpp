@@ -171,7 +171,7 @@ RideAudioUpdate RideAudioState::update(const RideAudioInput& input, const Height
 
     // G 100a19bb..100a1ad1: saved velocity is from the previous selected
     // audio update, not the immediately preceding physics call.
-    if (grounded && !grounded_) {
+    if (entering_contact(input.airborne)) {
         const auto cosine = transverse_cosine(input, terrain);
         // G 100a1a70..100a1ace: both impact branches reach the same
         // angle check. Only the effect gain needs the saved velocity.

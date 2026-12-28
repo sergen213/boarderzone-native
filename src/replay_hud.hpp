@@ -4,6 +4,7 @@
 #include "race_timing.hpp"
 #include "ride_map.hpp"
 #include "ride_meters.hpp"
+#include "font_data.hpp"
 #include "hud_layout.hpp"
 #include "hud_prompts.hpp"
 #include "hud_times.hpp"
@@ -29,14 +30,14 @@ public:
     void draw_live(render::IRenderer& renderer, int width, int height, float scale,
                    const LiveRide& ride, bool paused, std::span<const TrialClock> ghosts,
                    std::span<const RideMap::Rider> markers, unsigned place, std::string_view status,
-                   bool playback, bool replay_results, bool menu_open, unsigned replay_ticks,
+                   std::optional<ReplayClock> replay, bool replay_results, bool menu_open,
                    bool replay_captions, bool runout);
     ReplayHud(const CourseSource& source, const Trajectory& primary, const Trajectory* comparison);
-    void draw(render::IRenderer& renderer, int width, int height, float scale, std::size_t sample) const;
+    void draw(render::IRenderer& renderer, int width, int height, float scale, double sample) const;
 private:
     struct Glyph {
         render::TextureHandle texture = 0;
-        float advance = 0;
+        GlyphBounds bounds{};
     };
     std::array<Glyph, 256> glyphs_{};
     const Trajectory* primary_ = nullptr;
@@ -73,8 +74,8 @@ private:
     float text_width(std::string_view text) const;
     void label(const Canvas& canvas, std::string_view text, float x, float y,
                Align align, float available = 166, float scale = 1.25f, glm::vec4 tint = glm::vec4(1),
-               float fixed_advance = 0) const;
-    void draw_replay(const Canvas& canvas, unsigned ticks, bool show_table, bool captions) const;
+               HudSpacing spacing = HudSpacing::proportional) const;
+    void draw_replay(const Canvas& canvas, ReplayClock replay, bool show_table, bool captions) const;
     void plate(const Canvas& canvas, float anchor_y, bool right, float width = 0,
                glm::vec4 tint = glm::vec4(1)) const;
     void readout(const Canvas& canvas, std::string_view name, std::string_view value, bool right) const;

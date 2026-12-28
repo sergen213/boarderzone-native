@@ -225,7 +225,8 @@ class MaterialAudioEditor final : public QDialog {
         updateState();
     }
 
-    void reload() {
+    void reload(bool replace_edits) {
+        if (replace_edits && !confirm_discard()) return;
         const auto game = course_.current_installation();
         std::vector<Material> loaded;
         int selected = 0;
@@ -243,6 +244,7 @@ class MaterialAudioEditor final : public QDialog {
         }
         if (loaded.empty()) throw std::runtime_error("This course has no ground materials.");
         const auto sources = playable_sources(game);
+        if (replace_edits && !recovery_.discard()) return;
         active_ = -1;
         const QSignalBlocker guard(palette_);
         materials_ = std::move(loaded);
@@ -308,13 +310,16 @@ class MaterialAudioEditor final : public QDialog {
             showError(tr("Cannot save surface sounds"), error);
         }
     }
-    bool discard() {
-        if (!isWindowModified()) return recovery_.discard();
+    bool confirm_discard() {
+        if (!isWindowModified()) return true;
         QMessageBox prompt(QMessageBox::Question, tr("Unsaved surface sounds"), tr("Discard unsaved sound edits?"),
                            QMessageBox::Discard | QMessageBox::Cancel, this);
         prompt.setObjectName("materialAudioDiscardPrompt");
         prompt.setDefaultButton(QMessageBox::Cancel);
-        return prompt.exec() == QMessageBox::Discard && recovery_.discard();
+        return prompt.exec() == QMessageBox::Discard;
+    }
+    bool discard() {
+        return confirm_discard() && recovery_.discard();
     }
     void reject() override {
         if (discard()) QDialog::reject();
@@ -387,8 +392,7 @@ public:
         refresh->setObjectName("materialAudioReload");
         refresh->setShortcut(QKeySequence::Refresh);
         connect(refresh, &QPushButton::clicked, this, [this] {
-            if (!discard()) return;
-            try { reload(); }
+            try { reload(true); }
             catch (const std::exception& error) { showError(tr("Cannot reload surface sounds"), error); }
         });
         auto* close = new QPushButton(tr("Close"), this);
@@ -402,7 +406,7 @@ public:
         actions->addStretch();
         actions->addWidget(save_);
         actions->addWidget(close);
-        reload();
+        reload(false);
         resize(QSize(810, sizeHint().height()).boundedTo(screen()->availableGeometry().size() * 0.9));
     }
 };

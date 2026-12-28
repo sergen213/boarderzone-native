@@ -53,11 +53,20 @@ void LightOcclusion::submit(const render::DrawItem& draw, glm::vec3 center, floa
     auto indices = std::span(mesh.indices).subspan(draw.firstIndex);
     if (draw.indexCount) indices = indices.first(draw.indexCount);
     const Coverage* coverage = nullptr;
-    if (draw.material.blend == render::BlendMode::AlphaCoverage || draw.material.blend == render::BlendMode::AlphaTest) {
+    const auto blend = draw.material.blend;
+    if (blend == render::BlendMode::AlphaCoverage || blend == render::BlendMode::SumCoverage ||
+        blend == render::BlendMode::AlphaTest) {
         const auto found = cutouts_.find(draw.material.baseTexture);
         if (found != cutouts_.end()) coverage = &found->second;
     }
-    blockers_.push_back({center - eye_, radius * radius, &mesh, coverage, indices, draw.model, draw.material.cull});
+    blockers_.push_back({center - eye_, radius * radius, &mesh, coverage, {}, indices, draw.model, draw.material.cull});
+}
+
+void LightOcclusion::submit_terrain(std::span<const render::Vertex> vertices, std::span<const std::uint32_t> indices,
+                                    glm::vec3 center, float radius) {
+    if (!enabled) return;
+    blockers_.push_back({center - eye_, radius * radius, nullptr, nullptr, vertices, indices, glm::mat4(1),
+                         render::CullMode::Back});
 }
 
 bool LightOcclusion::visible(glm::vec3 sample) const {
@@ -70,10 +79,11 @@ bool LightOcclusion::visible(glm::vec3 sample) const {
         const float closest = std::clamp(glm::dot(blocker.from_eye, direction) * inverse_squared, minimum, 1.f);
         const auto separation = blocker.from_eye - closest * direction;
         if (glm::dot(separation, separation) > blocker.radius_squared) continue;
-        const auto& mesh = *blocker.mesh;
         const auto indices = blocker.indices;
         const auto position = [&](std::size_t i) {
-            return glm::vec3(blocker.model * glm::vec4(mesh.positions[indices[i]], 1));
+            const auto index = indices[i];
+            return blocker.mesh ? glm::vec3(blocker.model * glm::vec4(blocker.mesh->positions[index], 1))
+                                : blocker.terrain_vertices[index].position;
         };
         // Intersect the finite camera-to-marker segment. The aperture test
         // belongs to the marker, not to every pixel of the resulting sprite.
@@ -92,7 +102,7 @@ bool LightOcclusion::visible(glm::vec3 sample) const {
             const float distance = glm::dot(ac, q) / determinant;
             if (!(distance >= minimum && distance < 1)) continue;
             if (!blocker.coverage) return false;
-            const auto& uv = mesh.uv;
+            const auto& uv = blocker.mesh->uv;
             if (blocker.coverage->covers((1 - u - v) * uv[indices[i]] + u * uv[indices[i + 1]] + v * uv[indices[i + 2]]))
                 return false;
         }

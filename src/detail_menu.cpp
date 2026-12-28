@@ -1,6 +1,8 @@
 #include "detail_menu.hpp"
+#include "detail_settings.hpp"
 #include "menu_keys.hpp"
 #include "scenery_detail.hpp"
+#include <QSettings>
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -27,7 +29,8 @@ int DetailMenu::Panel::index(std::string_view id) const {
 }
 
 DetailMenu::DetailMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
-                       OriginalGraphics settings) : font_(font), settings_(settings) {
+                       QSettings& preferences)
+    : font_(font), preferences_(preferences), settings_(read_original_graphics(preferences)) {
     basic_.layout = menu_selection_page(game, strings, "ID_OPTIONS_GRAPHICS");
     custom_.layout = menu_selection_page(game, strings, configure_id);
     configure_ = basic_.index(configure_id);
@@ -94,8 +97,8 @@ DetailMenu::DetailMenu(const Installation& game, MenuFont& font, MenuSprites& sp
         quality = original_course_quality(game, draft);
     }
 
-    // B 4438a0/443a40 and 443c10/443db0 use the IDs, not the captions:
-    // the English label for resolution LOW, for instance, is Standard.
+    // B 4438a0/443c10 and E 443890/443c00 map the four IDs in each
+    // group to ordinals, regardless of the localized captions.
     const auto resolution = [&](std::string_view id, TextureResolution value) {
         const int index = custom_.index(id);
         auto& item = custom_.items[index];
@@ -127,18 +130,26 @@ DetailMenu::DetailMenu(const Installation& game, MenuFont& font, MenuSprites& sp
     font.include(lighting_hint);
     font.include(override_hint);
 
-    // B 4462a0/4463a0: selecting or clearing a box writes a single flag.
+    // The checkbox factories bind these five IDs to slots 0–4; slot 5
+    // (fog) isn't placed in either supplied Advanced menu.
     const auto checkbox = [&](std::string_view id, std::optional<bool> OriginalGraphics::*field, bool selected) {
         auto& item = custom_.items[custom_.index(id)];
         item.toggle = field;
         item.enabled = true;
         item.selected = selected;
     };
-    checkbox("ID_PLAYER_SHADOWS_CHECK_BOX", &OriginalGraphics::player_shadow, quality.player_shadow);
-    checkbox("ID_SNOWBOARD_TRAIL_CHECK_BOX", &OriginalGraphics::player_trail, quality.player_trail);
-    checkbox("ID_PLAYER_LIT_CHECK_BOX", &OriginalGraphics::player_lit, quality.player_lit);
-    checkbox("ID_VOLUMETRIC_SHADOWS_CHECK_BOX", &OriginalGraphics::volumetric_shadows, quality.volumetric_shadows);
     checkbox("ID_SNOWFLAKES_LIT_CHECK_BOX", &OriginalGraphics::snowflakes_lit, quality.snowflakes_lit);
+    checkbox("ID_SNOWBOARD_TRAIL_CHECK_BOX", &OriginalGraphics::player_trail, quality.player_trail);
+    checkbox("ID_PLAYER_SHADOWS_CHECK_BOX", &OriginalGraphics::player_shadow, quality.player_shadow);
+    checkbox("ID_VOLUMETRIC_SHADOWS_CHECK_BOX", &OriginalGraphics::volumetric_shadows, quality.volumetric_shadows);
+    checkbox("ID_PLAYER_LIT_CHECK_BOX", &OriginalGraphics::player_lit, quality.player_lit);
+}
+
+void DetailMenu::save_settings() {
+    if (read_original_graphics(preferences_) == settings_) return;
+    save_original_graphics(preferences_, settings_);
+    preferences_.sync();
+    if (preferences_.status() != QSettings::NoError) throw std::runtime_error("Cannot save graphics detail");
 }
 
 QRectF DetailMenu::focus_bounds(int index) const {
@@ -192,7 +203,10 @@ DetailMenu::Action DetailMenu::choose(int index) {
     if (focus_bounds(index).isEmpty()) return Action::update;
     const auto& c = page().controls[index];
     if (c.id == "ID_BACK") return back();
-    if (c.id == display_id) return Action::modern;
+    if (c.id == display_id) {
+        save_settings();
+        return Action::modern;
+    }
     if (c.id == configure_id) {
         advanced_ = true;
         return Action::page;
@@ -203,6 +217,8 @@ DetailMenu::Action DetailMenu::choose(int index) {
         item.selected = !item.selected;
         settings_.preset = GameDetail::custom;
         settings_.*item.toggle = item.selected;
+        // B 4462a0/4463a0 save the changed flag in the selection callback.
+        save_settings();
     } else if (!item.selected) {
         for (int i = 0; i < int(current.items.size()); ++i)
             if (current.layout.controls[i].group == c.group) current.items[i].selected = i == index;
@@ -219,6 +235,9 @@ DetailMenu::Action DetailMenu::choose(int index) {
             settings_.preset = GameDetail::custom;
             if (item.resolution) settings_.resolution = item.resolution;
             if (item.depth) settings_.depth = item.depth;
+            // B 443a40/443db0 save here. Native course texture lookup starts
+            // from the saved choice on the next load, without a global cache.
+            save_settings();
         }
         current.focus = index;
     }
@@ -226,7 +245,10 @@ DetailMenu::Action DetailMenu::choose(int index) {
 }
 
 DetailMenu::Action DetailMenu::back() {
-    if (!advanced_) return Action::back;
+    if (!advanced_) {
+        save_settings();
+        return Action::back;
+    }
     advanced_ = false;
     basic_.focus = configure_;
     return Action::page;

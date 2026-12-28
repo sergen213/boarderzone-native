@@ -248,11 +248,13 @@ void BannerSequence::build(const Morph& morph, const surrender::Database& defaul
     }
 }
 
-float BannerSequence::advance(float phase, double ticks) const {
-    // G 1013feba/1014056e latch a float cycle count per paint. G 10009e37
-    // compares before rounding the sum: exactly 1 is still the last key.
-    const double p = phase + std::min(1.0, double(float(ticks)) * speed_);
-    return float(p > 1 ? p - 1 : p < 0 ? p + 1 : p);
+float BannerSequence::advance(float phase, double cycles, float rate) const {
+    // G 10009e3c..60 uses the float count latched by Paint and multiplies
+    // the current rate by the clip speed before multiplying the count.
+    // Compare before rounding the sum: exactly 1 is still the last key.
+    const double advance = double(rate) * speed_ * float(cycles);
+    const double next = phase + std::min(1.0, advance);
+    return float(next > 1 ? next - 1 : next < 0 ? next + 1 : next);
 }
 
 float BannerSequence::phase_at(double ticks) const {

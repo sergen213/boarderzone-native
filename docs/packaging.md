@@ -75,14 +75,14 @@ sudo apt install qt6-svg-plugins qt6-xdgdesktopportal-platformtheme desktop-file
   librsvg2-bin squashfs-tools tar zstd
 ```
 
-Use either the combined Qt Wayland platform or the split generic and EGL plugins provided by that build's Qt. Check the `GLIBC_` and `GLIBCXX_` requirements in `RELEASE-NOTES.txt` before copying a build to another machine. They cover the launcher, bundled libraries and plugins, not the graphics drivers. Rebuild for an older baseline rather than replacing system libraries.
+Use either the combined Qt Wayland platform or the split generic and EGL plugins provided by that build's Qt. Check the `GLIBC_` and `GLIBCXX_` requirements in `RELEASE-NOTES.txt` before copying a build to another machine. The shared payload covers the launcher, bundled libraries and plugins, not the graphics drivers. The AppImage runtime is listed separately and is not required for the archive. Rebuild for an older baseline rather than replacing system libraries.
 
 **Running the Debian-built package:** use a desktop system with X11 or Wayland, OpenGL, fonts, ALSA and PipeWire client libraries. The package is not a self-contained operating system. For minimal Debian or Ubuntu installations, see also the [ZIP converter requirement](import.md#what-to-select). Debian 13 and Ubuntu 26.04 could not load the earlier Arch build; the [compatibility checks](progress.md#release-gate-audit) apply only to the tested binaries.
 
 
 Provision the build machine with trusted local copies of `linuxdeploy` and `appimagetool` on `PATH` (the Arch package names used here are `linuxdeploy-appimage` and `appimagetool-bin`, not official repository packages). The script does not fetch them or the runtime. By default it takes the Type 2 runtime from the local `linuxdeploy` AppImage and clears that tool's digest, signatures and update address in the staged copy only. For a standalone `linuxdeploy` binary, set `APPIMAGETOOL_RUNTIME_FILE` to an unpopulated, matching local Type 2 runtime file. Do not point it at a complete AppImage.
 
-Use a clean Release build and the matching system `qmake6`. The package includes Qt's X11 (`xcb`), Wayland and offscreen platforms, input, shell, image and SVG plugins and their library dependencies. No `linuxdeploy-plugin-qt` is required. The packager accepts only the launcher, licenses, attribution, desktop entry and icon from CMake. It never copies the source tree, game directories or a pre-existing AppDir. AppImage's raster icon is generated from the project's SVG.
+Use a clean Release build and the matching system `qmake6`. The package includes Qt's X11 (`xcb`), Wayland and offscreen platforms, input, shell, image and SVG plugins and their library dependencies. No `linuxdeploy-plugin-qt` is required. The packager accepts only the launcher, licenses, attribution, desktop entry and icon from CMake. It never copies the source tree, game directories or a pre-existing AppDir. The packager checks the deployed files, loader paths and symlinks, then uses `unsquashfs` to compare the AppImage contents with the archive payload before replacing any output. The raster icon comes from the project's SVG. These checks do not establish license clearance.
 
 ```sh
 packaging/build-appimage.sh build

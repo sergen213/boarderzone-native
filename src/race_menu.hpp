@@ -60,7 +60,7 @@ private:
     std::size_t step_ = 0;
     std::string event_, name_;
     fs::path records_;
-    bool editing_ = false;
+    bool editing_ = false, name_edited_ = false;
     std::vector<std::string> boards_, reserved_names_;
     std::size_t character_ = 0, board_ = 0;
     mutable double quality_start_ = -1;

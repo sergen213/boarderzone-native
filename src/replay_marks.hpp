@@ -23,17 +23,26 @@ private:
 };
 
 class LiveRide;
+class RemoteRider;
+class PoseSampler;
+struct ReviewFrame;
+struct RiderTrailStats;
 // Record contact on simulation ticks, upload only the changed end of the
 // trail on presentation frames. The course owns all mesh handles.
 class LiveSnow {
 public:
     LiveSnow(const CourseSource& source, const CourseScene& scene, BoardTracks tracks, bool powder, float wind,
-             glm::vec2 board_half_extent);
+             glm::vec2 board_half_extent, const PoseSampler* rider_trail_rig);
     ~LiveSnow();
     void reset();
+    void reposition();
     void step(const LiveRide& ride, bool emitting = true);
+    void step_review(const PoseSampler& rig, const ReviewFrame& frame, bool reversing, float dispatch_time);
+    void step_remote(const RemoteRider& remote, bool visible_before);
+    void present();
     std::span<const ScenePart> prepare_tracks();
     BoardEffectStats draw_effects();
+    RiderTrailStats draw_rider_trails();
 private:
     struct Data;
     std::unique_ptr<Data> data_;

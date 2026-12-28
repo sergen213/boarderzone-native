@@ -1,7 +1,9 @@
 #include "world.hpp"
+#include "ground_bands.hpp"
 #include "ground_paint.hpp"
 #include "ground_row.hpp"
 #include "ground_shadows.hpp"
+#include "ride_forces.hpp"
 #include "ride_surface.hpp"
 #include "shadow_geometry.hpp"
 #include "surface.hpp"
@@ -17,9 +19,8 @@
 
 namespace boarder {
 namespace {
-constexpr unsigned chunk_cells = 16;
-constexpr unsigned max_chunk_vertices = (chunk_cells + 1) * (chunk_cells + 1);
 constexpr unsigned visible_row_samples = 256;
+constexpr MaterialBlend unpainted_ground{0, 0, 255, 0};
 
 struct GroundMaterial {
     std::string config, blend_map;
@@ -45,9 +46,6 @@ std::vector<GroundMaterial> material_list(const Installation& game, const Settin
     return materials;
 }
 
-struct Chunk {
-    unsigned x, z, width, height;
-};
 
 // A small stratified average of the actual RGBA8 artwork. Squaring the
 // normalized channels approximates linear reflectance without assuming white snow.
@@ -79,7 +77,7 @@ void bind_ground_texture(const CourseSource& source, GroundMaterial& material, b
             explicit_depth = true;
         } else if (field.name == "snow_solidity") material.solidity = number(field);
         else if (field.name == "snow_depth_player") player_depth = number(field);
-        else if (field.name == "snow_trail_width") material.trail_width = std::clamp(number(field), 0.f, 4.f);
+        else if (field.name == "snow_trail_width") material.trail_width = number(field);
         else if (field.name == "dust_amount") material.spray.dust = number(field);
         else if (field.name == "stream_amount") material.spray.stream = number(field);
     }
@@ -113,16 +111,22 @@ glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const Course
     auto rgb = ambient + light.sun.color * (incidence * sun_visibility);
     for (const auto id : scene.lamp_grid.at(p.x, p.z)) {
         const auto& lamp = scene.lamps[id];
-        const auto delta = lamp.light.position - p;
-        const float squared = glm::dot(delta, delta);
-        // G 1000c653–1000c703 includes the radius boundary. The distance
-        // floor applies only to attenuation, not to the direction vector.
-        if (squared == 0 || squared > lamp.light.range * lamp.light.range) continue;
-        const auto direction = delta * (1.f / std::sqrt(squared));
-        const float cosine = glm::dot(normal, direction);
-        if (cosine <= 0) continue;
-        const float strength = cosine * (lamp.intensity / std::max(squared, .001f));
-        rgb += glm::clamp(lamp.light.color * strength, 0.f, 1.f);
+        const auto delta = glm::dvec3(lamp.light.position) - glm::dvec3(p);
+        // G 1000c600 stores X before squaring it, but spills the Y and Z squares instead.
+        const glm::vec3 offset(delta);
+        const float y2 = float(delta.y * delta.y), z2 = float(delta.z * delta.z);
+        const float squared = float((double(y2) + z2) + double(offset.x) * offset.x);
+        const double range = lamp.light.range;
+        if (squared == 0 || squared > range * range) continue;
+
+        // The .001 floor is only for attenuation. Normalize first with the HTL root,
+        // store the direction, then keep the normal dot product wide through tinting.
+        const glm::vec3 direction(glm::dvec3(offset) * ride_inverse_root(squared));
+        const double cosine = double(direction.z) * normal.z + double(direction.y) * normal.y +
+                              double(direction.x) * normal.x;
+        if (!(cosine > 0)) continue;
+        const double strength = (double(lamp.intensity) / std::max(squared, .001f)) * cosine;
+        rgb += glm::clamp(glm::vec3(glm::dvec3(lamp.light.color) * strength), 0.f, 1.f);
     }
     return rgb;
 }
@@ -133,7 +137,7 @@ void reflect_snow(SnowPatch& patch, const SnowCover& cover, std::span<const Grou
     const auto* map = cover.map;
     const auto tile = map ? map->sample(material_index(x, cover.inverse_width, map->columns()),
                                          material_index(z, cover.inverse_depth, map->rows()))
-                          : MaterialBlend{0, 0, 255, 0};
+                          : unpainted_ground;
     glm::vec3 albedo(0);
     patch.cover = 0;
     const auto add = [&](unsigned id, unsigned weight) {
@@ -148,158 +152,6 @@ void reflect_snow(SnowPatch& patch, const SnowCover& cover, std::span<const Grou
     patch.reflect(ambient, albedo);
 }
 
-GroundRegion sample_chunk(const Chunk& chunk, float step, std::span<render::Vertex> vertices, const auto& shade) {
-    float low = std::numeric_limits<float>::max(), high = std::numeric_limits<float>::lowest();
-    for (unsigned row = 0; row <= chunk.height; ++row) {
-        for (unsigned column = 0; column <= chunk.width; ++column) {
-            auto& vertex = vertices[row * (chunk.width + 1) + column];
-            vertex.position.x = (chunk.x + column) * step;
-            vertex.position.z = (chunk.z + row) * step;
-            shade(vertex, column, row);
-            low = std::min(low, vertex.position.y);
-            high = std::max(high, vertex.position.y);
-        }
-    }
-    // Alpine has a finite but enormous delta on its last row. Squaring in float overflows.
-    const glm::dvec3 minimum(vertices.front().position.x, low, vertices.front().position.z);
-    const glm::dvec3 maximum(vertices.back().position.x, high, vertices.back().position.z);
-    GroundRegion part;
-    part.center = (minimum + maximum) * 0.5;
-    part.half_span = glm::vec2(chunk.width, chunk.height) * (step * .5f);
-    const glm::dvec3 center(part.center);
-    part.radius = float(glm::length(glm::max(maximum - center, center - minimum)));
-    return part;
-}
-
-// A region shares positions and lighting across its three material grids.
-// Batch triangles by pass and material; reuse a vertex only if its selected
-// texture and quantized weight also agree at the adjoining cell.
-class GroundBatch {
-    struct Cached {
-        unsigned id = 16, weight = 0, index = 0;
-    };
-    std::array<std::vector<std::uint32_t>, 32> passes_;
-    std::vector<render::Vertex> vertices_;
-    std::vector<std::uint32_t> indices_;
-    std::size_t first_ = 0, vertex_count_ = 0, index_count_ = 0;
-public:
-    void flush(render::IRenderer& renderer, CourseScene& scene) {
-        if (indices_.empty()) return;
-        render::MeshDesc desc;
-        desc.vertices = vertices_;
-        desc.indices = indices_;
-        desc.debugName = "Course ground";
-        const auto mesh = renderer.createMesh(desc);
-        if (!mesh) throw std::runtime_error("Cannot upload ground mesh");
-        scene.occlusion.mesh(mesh, vertices_, indices_, false);
-        while (first_ < scene.terrain.size()) scene.terrain[first_++].draw.mesh = mesh;
-        vertices_.clear();
-        indices_.clear();
-    }
-
-    void add(const Chunk& chunk, std::span<const render::Vertex> samples, const GroundPaint* paint,
-             unsigned step, std::span<const GroundMaterial> materials, CourseScene& scene,
-             std::vector<glm::vec3>* casters) {
-        std::array<std::array<Cached, max_chunk_vertices>, 2> cache;
-        const unsigned stride = chunk.width + 1;
-        std::array<MaterialBlend, max_chunk_vertices> tiles;
-        for (unsigned z = 0; z <= chunk.height; z += step)
-            for (unsigned x = 0; x <= chunk.width; x += step)
-                tiles[z * stride + x] = paint ? paint->sample((chunk.x + x) / step, (chunk.z + z) / step)
-                                             : MaterialBlend{0, 0, 255, 0};
-
-        for (unsigned z = 0; z < chunk.height; z += step) {
-            for (unsigned x = 0; x < chunk.width; x += step) {
-                const unsigned a = z * stride + x, b = a + step * stride;
-                const auto pair = GroundPair::choose(tiles[b], tiles[b + step], tiles[a], tiles[a + step]);
-                const bool mixed = pair.base != pair.overlay;
-                // G 100b2037, 100b225d: pure Void strips are holes. Boundaries
-                // still use the two-pass path and the authored Void texture.
-                if (!mixed && materials[pair.base].void_surface) continue;
-                const std::array corners{a, a + step, b + step, b};
-                const std::array weights{pair.weights(tiles[a]), pair.weights(tiles[a + step]),
-                                         pair.weights(tiles[b + step]), pair.weights(tiles[b])};
-                const bool border = step > 1 && (!x || !z || x + step == chunk.width || z + step == chunk.height);
-                for (unsigned pass = 0; pass <= unsigned(mixed); ++pass) {
-                    const unsigned id = pass ? pair.overlay : pair.base;
-                    const auto& material = materials[id];
-                    auto& list = passes_[pass * 16 + id];
-                    const auto vertex = [&](unsigned i, unsigned weight) {
-                        auto& last = cache[pass][i];
-                        if (last.id != id || last.weight != weight) {
-                            last = {id, weight, unsigned(vertices_.size())};
-                            auto& v = vertices_.emplace_back(samples[i]);
-                            v.uv0 = glm::vec2(v.position.x, v.position.z) * material.scale + material.offset;
-                            v.color = ground_tint(v.color, weight);
-                        }
-                        return last.index;
-                    };
-                    std::array<unsigned, 4> quad;
-                    for (unsigned i = 0; i < 4; ++i) quad[i] = vertex(corners[i], weights[i][pass]);
-                    if (!border) {
-                        // G 100b3153: current, previous, current-next, previous-next.
-                        list.insert(list.end(), {quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]});
-                        if (casters && !pass) {
-                            const auto triangle = [&](unsigned i, unsigned j) {
-                                append_shadow_triangle(*casters, samples[a].position, samples[corners[i]].position,
-                                                       samples[corners[j]].position);
-                            };
-                            triangle(1, 2);
-                            triangle(2, 3);
-                        }
-                        continue;
-                    }
-                    // Keep every outer edge on the finest spline grid so two
-                    // independently chosen strides meet without a T-junction.
-                    const auto middle = vertex(a + step / 2 * (stride + 1), (weights[0][pass] + weights[2][pass]) / 2);
-                    const bool split[]{z == 0, x + step == chunk.width, z + step == chunk.height, x == 0};
-                    for (unsigned i = 0; i < 4; ++i) {
-                        const auto j = (i + 1) % 4;
-                        auto previous = quad[i];
-                        if (split[i]) {
-                            for (unsigned k = 1; k < step; ++k) {
-                                const auto point = (corners[i] * (step - k) + corners[j] * k) / step;
-                                const auto weight = (weights[i][pass] * (step - k) + weights[j][pass] * k) / step;
-                                const auto edge = vertex(point, weight);
-                                list.insert(list.end(), {middle, previous, edge});
-                                previous = edge;
-                            }
-                        }
-                        list.insert(list.end(), {middle, previous, quad[j]});
-                    }
-                }
-            }
-        }
-        for (unsigned pass = 0; pass < passes_.size(); ++pass) {
-            auto& list = passes_[pass];
-            if (list.empty()) continue;
-            auto& layer = scene.terrain.emplace_back();
-            layer.material = pass % 16;
-            auto& draw = layer.draw;
-            draw.material.lit = false;
-            draw.material.baseTexture = materials[layer.material].texture;
-            if (pass >= 16) {
-                draw.material.blend = render::BlendMode::Sum;
-                draw.material.depthWrite = false;
-                draw.sortDepth = std::numeric_limits<float>::max();
-            }
-            draw.firstIndex = indices_.size();
-            draw.indexCount = list.size();
-            indices_.insert(indices_.end(), list.begin(), list.end());
-            list.clear();
-        }
-        if (vertex_count_ + vertices_.size() > 3'400'000 || index_count_ + indices_.size() > 19'000'000)
-            throw std::runtime_error("Terrain exceeds ground mesh budget");
-    }
-
-    void finish_region(render::IRenderer& renderer, CourseScene& scene) {
-        if (vertices_.size() < 65536) return;
-        vertex_count_ += vertices_.size();
-        index_count_ += indices_.size();
-        flush(renderer, scene);
-    }
-};
-
 int visible_row_stride(const HeightField& grid, float step, unsigned columns, unsigned rows) {
     if (step < 1.f || step != std::trunc(step)) return 0;
     const float ratio = step / grid.spacing;
@@ -310,106 +162,147 @@ int visible_row_stride(const HeightField& grid, float step, unsigned columns, un
     return int(step);
 }
 
-void sample_visible_row(const HeightField& grid, int stride, unsigned z, std::span<GroundSample> samples) {
-    // Use a fresh operation for each aligned block. One longer operation would
-    // repeat the first 256 samples. Do not pad the last block: its count
-    // selects the original fractional and scalar tail paths.
+void sample_visible_row(const HeightField& grid, int stride, int world_z, std::span<GroundSample> samples) {
+    // Restart each bounded sampler operation. Do not pad the tail: its
+    // count selects the original fractional and scalar sampling paths.
     for (unsigned x = 0; x < samples.size(); x += visible_row_samples)
-        sample_ground_row(grid, int(x) * stride, stride, int(z) * stride,
+        sample_ground_row(grid, int(x) * stride, stride, world_z,
                           samples.subspan(x, std::min<std::size_t>(visible_row_samples, samples.size() - x)));
 }
 
-void upload_chunks(const CourseSource& source, CourseScene& scene, const GroundShadows& shadows, float step,
-                   unsigned columns, unsigned rows, std::span<const GroundMaterial> materials,
-                   std::span<const GroundPaint> paint, bool occlusion) {
-    auto* casters = scene.shadow_batch(std::size_t(columns) * rows * 6);
-    std::vector<SnowPatch> snow;
+void cache_ground(const CourseSource& source, CourseScene& scene, unsigned columns, unsigned rows,
+                  std::span<const GroundMaterial> materials, std::span<const GroundPaint> paint,
+                  const auto& ambient) {
+    const unsigned levels = scene.ground_detail.levels();
+    auto& surface = scene.ground_surface;
+    const float step = surface.step;
+    const auto& grid = source.grid;
+    std::array<int, 3> strides{};
+    for (unsigned level = 0; level < levels; ++level) {
+        auto& lattice = surface.levels[level];
+        lattice.columns = columns >> level;
+        lattice.rows = rows >> level;
+        const auto count = std::size_t(lattice.columns + 1) * (lattice.rows + 1);
+        lattice.points.reserve(count);
+        if (!paint.empty() && level + 1 < levels) lattice.seam_paint.reserve(count);
+        strides[level] = visible_row_stride(grid, step * float(1u << level), lattice.columns, lattice.rows);
+    }
+    if (levels > 1) surface.seam_colors.reserve(std::size_t(surface.levels[1].columns + 1) * (rows / 2));
+
+    std::vector<GroundSample> samples(std::size_t(columns) + 1);
+    const auto sample_row = [&](unsigned level, unsigned near_z) {
+        const float stride = step * float(1u << level), z = near_z * step;
+        auto row = std::span(samples).first(surface.levels[level].columns + 1);
+        if (strides[level]) {
+            sample_visible_row(grid, strides[level], int(z), row);
+        } else {
+            for (unsigned x = 0; x < row.size(); ++x) {
+                const auto point = surface_point(grid, x * stride, z);
+                row[x] = {float(point.height), glm::vec3(point.normal)};
+            }
+        }
+        return row;
+    };
+    const auto light = [&](float x, float z, const GroundSample& sample) {
+        return ground_light({x, sample.height, z}, sample.normal, scene, ambient(x, z), source.ground_shadows);
+    };
+    const auto append_row = [&](unsigned level, unsigned z, const auto& point_at) {
+        auto& lattice = surface.levels[level];
+        for (unsigned x = 0; x <= lattice.columns; ++x)
+            lattice.points.push_back(point_at(x, paint.empty() ? unpainted_ground : paint[level].sample(x, z)));
+        if (!paint.empty() && level + 1 < levels)
+            for (unsigned x = 0; x <= lattice.columns; ++x)
+                lattice.seam_paint.push_back(paint[level + 1].sample_seam(x, z));
+    };
+    const auto shade_row = [&](unsigned z, std::span<const SnowPatch> snow, std::span<const glm::vec3> bounce) {
+        if (!snow.empty()) {
+            append_row(0, z, [&](unsigned x, MaterialBlend blend) {
+                const auto& patch = snow[x];
+                return GroundPoint{patch.height, patch.normal, vertex_color(patch.light + bounce[x]), blend};
+            });
+        }
+        for (unsigned level = snow.empty() ? 0 : 1; level < levels; ++level) {
+            const unsigned increment = 1u << level;
+            if (z % increment) continue;
+            // G 100b5df4/100adb2d: sample positions, normals and lighting
+            // at the drawing stride. Aligned coarse samples need not match level zero.
+            const auto row = sample_row(level, z);
+            append_row(level, z >> level, [&](unsigned x, MaterialBlend blend) {
+                auto rgb = light(x * (step * increment), z * step, row[x]);
+                if (!bounce.empty()) rgb += bounce[x << level];
+                return GroundPoint{row[x].height, row[x].normal, vertex_color(rgb), blend};
+            });
+        }
+        if (levels > 1 && (z & 1u)) {
+            // The near sidewalls ask the four-unit row bank for lighting.
+            // Even near rows share their colors with the middle lattice.
+            const auto row = sample_row(1, z);
+            for (unsigned x = 0; x < row.size(); ++x) {
+                auto rgb = light(x * (step * 2), z * step, row[x]);
+                if (!bounce.empty()) rgb += bounce[x * 2];
+                surface.seam_colors.push_back(vertex_color(rgb));
+            }
+        }
+    };
     const bool bounce = scene.snow_bounce && std::ranges::any_of(materials, [](const GroundMaterial& material) {
         return material.snow_albedo != glm::vec3(0);
     });
-    std::optional<TerrainOcclusion> horizon;
-    if (occlusion) horizon.emplace(source.grid);
-    const unsigned border = bounce ? snow_radius : 0;
-    const int stride = visible_row_stride(source.grid, step, columns, rows);
-    const auto row_width = std::size_t(columns) + 1;
-    const unsigned cached_rows = std::min(rows + 1, chunk_cells + 1 + 2 * border);
-    std::vector<GroundSample> geometry(stride ? row_width * cached_rows : 0);
-    const auto geometry_row = [&](unsigned z) {
-        return std::span(geometry).subspan(z % cached_rows * row_width, row_width);
-    };
-    const auto visible_at = [&](unsigned x, unsigned z) -> const GroundSample& { return geometry_row(z)[x]; };
-    const auto continuous_at = [&](unsigned x, unsigned z) -> GroundSample {
-        const auto surface = surface_point(source.grid, x * step, z * step);
-        return {float(surface.height), glm::vec3(surface.normal)};
-    };
-    unsigned next_row = 0;
-    GroundBatch batch;
-    std::array<render::Vertex, max_chunk_vertices> vertices;
-    const auto upload = [&](Chunk chunk, const auto& surface_at) {
-        const auto base = std::span(vertices).first((chunk.width + 1) * (chunk.height + 1));
-        // Include a halo of donors and their lamps across chunk boundaries.
-        const unsigned left = chunk.x - std::min(chunk.x, border), top = chunk.z - std::min(chunk.z, border);
-        const unsigned right = std::min(columns, chunk.x + chunk.width + border);
-        const unsigned bottom = std::min(rows, chunk.z + chunk.height + border);
-        // Select once per chunk; the original path has no per-vertex AO work.
-        const auto sample = [&](const auto& ambient) {
-            if (!bounce) {
-                return sample_chunk(chunk, step, base, [&](render::Vertex& v, unsigned x, unsigned z) {
-                    const auto& surface = surface_at(chunk.x + x, chunk.z + z);
-                    v.position.y = surface.height;
-                    v.normal = surface.normal;
-                    const auto sky = ambient(v.position.x, v.position.z);
-                    v.color = vertex_color(ground_light(v.position, v.normal, scene, sky, shadows));
-                });
+    if (!bounce) {
+        for (unsigned z = 0; z <= rows; ++z) shade_row(z, {}, {});
+        return;
+    }
+
+    // Keep only one stripe of snow donors, including a halo across each
+    // stripe edge. All strides use the same finest-grid bounced irradiance.
+    constexpr unsigned stripe_rows = 32, halo = snow_radius;
+    const std::size_t width = std::size_t(columns) + 1;
+    std::vector<SnowPatch> snow;
+    snow.reserve(width * std::min(rows + 1, stripe_rows + 2 * halo));
+    std::vector<glm::vec3> reflected(width);
+    for (unsigned top = 0; top <= rows; top += stripe_rows) {
+        const unsigned end = std::min(top + stripe_rows, rows + 1);
+        const unsigned first_donor = top - std::min(top, halo);
+        const unsigned end_donor = std::min(end + halo, rows + 1);
+        snow.clear();
+        for (unsigned z = first_donor; z < end_donor; ++z) {
+            const auto row = sample_row(0, z);
+            for (unsigned x = 0; x <= columns; ++x) {
+                const float world_x = x * step, world_z = z * step;
+                const auto sky = ambient(world_x, world_z);
+                auto& patch = snow.emplace_back(row[x].height, row[x].normal,
+                    ground_light({world_x, row[x].height, world_z}, row[x].normal, scene, sky, source.ground_shadows),
+                    glm::vec3(0), 0.f);
+                reflect_snow(patch, source.cover, materials, world_x, world_z, sky);
             }
-            const unsigned width = right - left + 1;
-            snow.resize(width * (bottom - top + 1));
-            for (unsigned row = top; row <= bottom; ++row) {
-                for (unsigned column = left; column <= right; ++column) {
-                    auto& patch = snow[(row - top) * width + column - left];
-                    const auto& surface = surface_at(column, row);
-                    const glm::vec3 p(column * step, surface.height, row * step);
-                    const auto sky = ambient(p.x, p.z);
-                    patch.light = ground_light(p, surface.normal, scene, sky, shadows);
-                    patch.height = surface.height;
-                    patch.normal = surface.normal;
-                    reflect_snow(patch, source.cover, materials, p.x, p.z, sky);
-                }
-            }
-            return sample_chunk(chunk, step, base, [&](render::Vertex& v, unsigned column, unsigned row) {
-                const unsigned x = chunk.x + column - left, z = chunk.z + row - top;
-                const auto& patch = snow[z * width + x];
-                v.position.y = patch.height;
-                v.normal = patch.normal;
-                v.color = vertex_color(patch.light + snow_irradiance(snow, width, x, z, step));
-            });
-        };
-        auto& region = scene.regions.emplace_back(horizon
-            ? sample([&](float x, float z) { return scene.lighting.ambient * horizon->visibility(x, z); })
-            : sample([&](float, float) { return scene.lighting.ambient; }));
-        region.ranges[0] = scene.terrain.size();
-        for (unsigned level = 0; level < scene.ground_detail.levels; ++level) {
-            batch.add(chunk, base, paint.empty() ? nullptr : &paint[level], 1u << level, materials, scene,
-                      level == 0 ? casters : nullptr);
-            region.ranges[level + 1] = scene.terrain.size();
         }
-        batch.finish_region(source.renderer, scene);
-    };
-    for (unsigned z = 0; z < rows; z += chunk_cells) {
-        const unsigned height = std::min(chunk_cells, rows - z);
-        if (stride) {
-            const unsigned bottom = std::min(rows, z + height + border);
-            // Retain the shared border and any donor rows needed by the next band.
-            for (; next_row <= bottom; ++next_row)
-                sample_visible_row(source.grid, stride, next_row, geometry_row(next_row));
-        }
-        for (unsigned x = 0; x < columns; x += chunk_cells) {
-            const Chunk chunk{x, z, std::min(chunk_cells, columns - x), height};
-            if (stride) upload(chunk, visible_at);
-            else upload(chunk, continuous_at);
+        for (unsigned z = top; z < end; ++z) {
+            const auto local_z = z - first_donor;
+            for (unsigned x = 0; x <= columns; ++x)
+                reflected[x] = snow_irradiance(snow, int(width), int(x), int(local_z), step);
+            shade_row(z, std::span(snow).subspan(local_z * width, width), reflected);
         }
     }
-    batch.flush(source.renderer, scene);
+}
+
+void cache_ground_casters(CourseScene& scene) {
+    const auto& surface = scene.ground_surface;
+    const auto& near = surface.levels[0];
+    auto* casters = scene.shadow_batch(std::size_t(near.columns) * near.rows * 6);
+    if (!casters) return;
+    for (unsigned z = 0; z < near.rows; ++z) {
+        for (unsigned x = 0; x < near.columns; ++x) {
+            const auto& a = near.at(x, z);
+            const auto& b = near.at(x + 1, z);
+            const auto& c = near.at(x + 1, z + 1);
+            const auto& d = near.at(x, z + 1);
+            const auto pair = GroundPair::choose(d.paint, c.paint, a.paint, b.paint);
+            if (pair.base == pair.overlay && surface.palette[pair.base].void_surface) continue;
+            const float left = x * surface.step, right = (x + 1) * surface.step;
+            const float top = z * surface.step, bottom = (z + 1) * surface.step;
+            append_shadow_triangle(*casters, {left, a.height, top}, {right, b.height, top}, {right, c.height, bottom});
+            append_shadow_triangle(*casters, {left, a.height, top}, {right, c.height, bottom}, {left, d.height, bottom});
+        }
+    }
 }
 } // namespace
 
@@ -432,7 +325,8 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
     }
     if (std::uint64_t(columns) * rows > 1024 * 1024)
         throw std::runtime_error("Terrain exceeds ground mesh budget");
-    if (columns % 4 || rows % 4) scene.ground_detail = {};
+    if (step != 2 || columns % 4 || rows % 4) scene.ground_detail = {};
+    scene.ground_surface.step = step;
     std::vector<GroundPaint> paint;
     if (!path.empty()) {
         if (!map) map = &source.replay_materials.emplace(source.game.require(path));
@@ -440,8 +334,9 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         if (map->columns() != grid.columns * scale.x || map->rows() != grid.rows * scale.y)
             throw std::runtime_error("Ground material map dimensions do not match terrain: " + path);
         unsigned used = 0;
-        paint.reserve(scene.ground_detail.levels);
-        for (unsigned level = 0; level < scene.ground_detail.levels; ++level) {
+        const unsigned levels = scene.ground_detail.levels();
+        paint.reserve(levels);
+        for (unsigned level = 0; level < levels; ++level) {
             const unsigned validated = paint.empty() ? 0 : paint.front().base_materials();
             used |= paint.emplace_back(source.game, path, *map, columns >> level, rows >> level,
                                        step * (1u << level), materials.size(), scene.warnings, validated).used_materials();
@@ -474,8 +369,7 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
             bind_ground_texture(source, materials.front(), scene.snow_bounce);
         }
     }
-    source.cover.inverse_width = 1.f / (grid.columns * grid.spacing);
-    source.cover.inverse_depth = 1.f / (grid.rows * grid.spacing);
+    source.cover.set_world_extent(grid.columns * grid.spacing, grid.rows * grid.spacing);
     for (unsigned i = 0; i < materials.size(); ++i) {
         source.cover.softness[i] = materials[i].softness;
         source.cover.snow_depth[i] = materials[i].depth;
@@ -486,8 +380,17 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         }
         source.cover.trail_width[i] = materials[i].trail_width;
         source.cover.spray[i] = materials[i].spray;
+        scene.ground_surface.palette[i] = {materials[i].scale, materials[i].offset, materials[i].texture,
+                                           materials[i].void_surface};
     }
-    scene.regions.reserve(((columns + chunk_cells - 1) / chunk_cells) * ((rows + chunk_cells - 1) / chunk_cells));
-    upload_chunks(source, scene, source.ground_shadows, step, columns, rows, materials, paint, occlusion);
+    if (occlusion) {
+        const TerrainOcclusion horizon(grid);
+        cache_ground(source, scene, columns, rows, materials, paint,
+                     [&](float x, float z) { return scene.lighting.ambient * horizon.visibility(x, z); });
+    } else {
+        cache_ground(source, scene, columns, rows, materials, paint,
+                     [&](float, float) { return scene.lighting.ambient; });
+    }
+    cache_ground_casters(scene);
 }
 } // namespace boarder

@@ -79,7 +79,7 @@ struct Fixture {
     }
 };
 
-void landing_reactions() {
+void contact_reactions() {
     Fixture fixture;
     fixture.populate(true);
     const Installation game(fixture.root);
@@ -114,8 +114,37 @@ void landing_reactions() {
     check(!softer.falling && softer.pending_state == 2 && softer.recovery_state == 1 && softer.direction == 1,
           "Reversed landing lost the tumble or used the wrong axis sign");
     check(!land(15, false, 2).falling, "Another impact replaced a queued tumble");
-}
 
+    DownhillState rider{};
+    rider.body = {{6, -3, 6}, {0, 0, 650}, {}, identity, identity, .02f};
+    rider.velocity.linear = {0, 0, 13};
+    rider.inertia = identity;
+    rider.motion.no_contact = true;
+    RideAnimation pose{};
+    pose.state = pose.entry_state = 1;
+    pose.pending_state = 12;
+    pose.heights = {1, 1, 1};
+    const SweepHit walls[]{{.25f, {0, 0, -1}, {0, .8f, 0}, {"front.au"}},
+                           {.75f, {-1, 0, 1}, {}, {"rear.au"}}};
+    const auto hit = step_downhill(rider, settings, surface, {}, pose, {{walls, 2}, {}, {}, {}});
+    check(hit.collision_sound.file == "front.au" && hit.integrated_seconds == .012f &&
+          rider.motion.speed < 2 && rider.motion.published_velocity.x == 0 && rider.motion.published_velocity.z < 0,
+          "The residual step re-swept into the rear wall instead of publishing the front-wall rebound");
+    check(rider.body.angular_momentum.x < 0 && hit.falling && !hit.response.started_fall,
+          "The sweep fall must retain the vertical lever before any terrain contact");
+    RideDispatch dispatch;
+    dispatch.accept(hit);
+    const auto next = dispatch_ride(dispatch, {}, settings, rider, {}, 1, false);
+    check(next.entry_state == 2 && next.state == 2 && next.falling && dispatch.recovery_state == 11,
+          "The sweep must queue the impact animation for the next dispatch");
+    pose.entry_state = next.entry_state;
+    pose.state = next.state;
+    pose.pending_state = next.pending_state;
+    pose.falling = next.falling;
+    const auto release = step_downhill(rider, settings, surface, {}, pose, {{walls, 1}, {}, {}, {}});
+    check(release.collision_sound.file.empty() && !release.reaction && release.falling,
+          "A receding wall must release without replacing the fall");
+}
 void trace_roundtrip() {
     using nlohmann::json;
     Fixture fixture;
@@ -297,7 +326,7 @@ int main(int argc, char** argv) {
         synthetic();
         material_defaults();
         material_scale_defaults();
-        landing_reactions();
+        contact_reactions();
         trace_roundtrip();
         for (int i = 1; i < argc; ++i) installed(argv[i]);
     } catch (const std::exception& error) {

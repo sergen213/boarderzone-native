@@ -1,17 +1,22 @@
 #include "club_menu.hpp"
 #include "club_session.hpp"
 #include "menu_model.hpp"
+#include "menu_results.hpp"
 #include "profile_menu.hpp"
 #include "race_menu.hpp"
+#include <QAbstractButton>
 #include <QApplication>
 #include <QKeyEvent>
+#include <QMessageBox>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <algorithm>
 #include <array>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 
 namespace {
@@ -380,6 +385,91 @@ void check_selector_lighting(const fs::path& root, const fs::path& overlay) {
     require(zero_rejected, "Zero directional vector was accepted");
 }
 
+void check_results_heading(const Installation& game, const fs::path& fixture, MenuFont& font,
+                           const MenuSprites& sprites, MenuStrings strings) {
+    strings.at("TEXT_ID_NAME") = "W";
+    strings.at("TEXT_ID_POS") = "I";
+    strings.at("TEXT_ID_AMP") = "A";
+    strings.at("TEXT_ID_TECH_MERITS") = "T";
+    strings.at("TEXT_ID_TOTAL") = "S";
+    const auto control = menu_selection_page(game, strings, "ID_IN_GAME_RESULTS").controls.front();
+    const QPointF origin(control.position.x, control.position.y);
+    // Only sample the first column of the header, before the next cell can start.
+    const auto paint = [&](auto draw) {
+        QImage image(28, 36, QImage::Format_ARGB32);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.translate(-origin);
+        draw(painter);
+        painter.end();
+        return image;
+    };
+    const auto header = [&](const MenuResults& results) {
+        return paint([&](QPainter& painter) { results.draw(painter, font, sprites, control, 0, true); });
+    };
+    const auto glyph = [&](std::string_view text) {
+        return paint([&](QPainter& painter) { font.draw(painter, origin, text, 1, 1024); });
+    };
+
+    constexpr auto course = "data/levels/village/ramp/resource_config.txt";
+    fs::create_directories((fixture / course).parent_path());
+    std::ofstream empty_course(fixture / course);
+    empty_course.close();
+    require(bool(empty_course), "Cannot create a venue with no saved leaderboard");
+    const MenuResults event(font, control, EventStandings(strings, Discipline::BigAir, nlohmann::json::array()));
+    const MenuResults hall(Installation(fixture), strings, font, control, {}, course);
+    const auto name = glyph("W"), place = glyph("I");
+    require(name != place && header(event) == name && header(hall) == place,
+            "Exhibition results and the Hall of Fame must start with different columns");
+}
+
+void check_failed_next_exhibition(const fs::path& root, const fs::path& work, const MenuStrings& strings,
+                                  MenuFont& font, MenuSprites& sprites) {
+    constexpr auto venue = "data/levels/forest/ramp/resource_config.txt";
+    const auto overlay = work / "Overlay";
+    const auto broken_tile = overlay / course_content_directory(venue) / "load0.tga";
+    fs::create_directories(broken_tile.parent_path());
+    std::ofstream broken(broken_tile);
+    broken << "not a TGA";
+    broken.close();
+    require(bool(broken), "Cannot prepare the broken venue loading tile");
+
+    const Installation game(root, {overlay});
+    const PlayerProfiles profiles(game, root);
+    const auto folder = work / "Player";
+    auto player = new_championship(game, root, 26, "Probe", "data/characters/akiko/plrcnf.txt",
+                                   "data/boards/board_1/boardcnf.txt");
+    player.career.completed = {1, 41, 2, 1};
+    player.career.human.standings = {{{7, 1}, {1, 3}, {14, 1}}};
+    for (auto& opponent : player.career.opponents) opponent.standings[1] = {16, 1};
+    for (std::size_t i = 0; i < 3; ++i) player.career.opponents.at(i).standings[1].club = 3;
+    save_championship(folder, player);
+
+    ClubSession session(game, root, profiles, folder, Discipline::BigAir);
+    ClubMenu old(game, font, sprites, strings, session.player(), session.discipline());
+    const auto order = race_grid(player.career, Discipline::BigAir);
+    const auto round = award_race(player.career, order, player.seed, player.standings, Discipline::BigAir);
+    require(round.ceremony && round.standing == 4 && ceremony_club(round.previous_club, round.standing) == 3,
+            "A four-rider top club should keep the original ceremony wording at the transfer boundary");
+    save_championship(folder, player);
+
+    auto [menu, action] = resume_club(game, font, sprites, strings, session, "ID_IN_GAME_NEXT_EXHIBITION");
+    require(action == Action::compete, "Next Event did not request another Exhibition");
+    const auto loading = session.loading(strings, "event");
+    require(loading.course == venue, "Next Event used the old club's venue after relegation");
+    reject([&] { race_loading_picture(game, font, loading); });
+
+    const auto saved = profiles.read(folder);
+    require(saved.revision == player.revision && saved.seed == player.seed &&
+            saved.career.completed == std::array<std::uint32_t, 4>{1, 41, 0, 1} &&
+            saved.career.human.standings == std::array{ClubStanding{7, 1}, ClubStanding{0, 2}, ClubStanding{14, 1}},
+            "Failed next event lost the completed round or altered another series");
+    require(old.page().title_id == "ID_LABEL_ONE_EVENT_EXHIBITION_3_HEADLINE" &&
+            menu->page().title_id == "ID_LABEL_ONE_EVENT_EXHIBITION_2_HEADLINE" &&
+            menu->initial_focus() == target(*menu, "ID_OEE_RACE_SEQUENCE"),
+            "Failed next event left the old competition page or lost focus on the new club");
+}
+
 void check_club(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
                 const Championship& player, Discipline discipline) {
     const bool downhill = discipline == Discipline::Downhill;
@@ -428,6 +518,17 @@ void check_player_draft(const Installation& game, const fs::path& root, const Pl
     draft.edit(change_case);
     require(draft.choose(forward) == RaceMenu::Action::page && draft.back() == RaceMenu::Action::page &&
             draft.new_player().name == "ProbE", "Case-distinct draft was rejected or lost on Back");
+    draft.choose(field);
+    QKeyEvent slash(QEvent::KeyPress, Qt::Key_Slash, Qt::NoModifier, "/");
+    require(draft.edit(slash) == RaceMenu::KeyAction::update && draft.new_player().name == "ProbE",
+            "Profile input accepted a byte outside the editor mask");
+    QKeyEvent digits(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, "123");
+    QKeyEvent accented(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, QStringLiteral("ä"));
+    require(draft.edit(digits) == RaceMenu::KeyAction::typed && draft.edit(accented) == RaceMenu::KeyAction::typed &&
+            draft.new_player().name == "ProbE123ä", "Profile input rejected a Latin-1 ninth byte");
+    QKeyEvent tenth(QEvent::KeyPress, Qt::Key_0, Qt::NoModifier, "0");
+    require(draft.edit(tenth) == RaceMenu::KeyAction::update && draft.new_player().name == "ProbE123ä",
+            "Profile input accepted a tenth byte");
 
     auto other = new_championship(game, root, 27, "Second", "data/characters/akiko/plrcnf.txt",
                                   "data/boards/board_1/boardcnf.txt");
@@ -446,6 +547,95 @@ void check_player_draft(const Installation& game, const fs::path& root, const Pl
     require(!std::ranges::contains(chooser.names(), std::string_view{"Probe"}) &&
             profiles.read(folder).career.human.name == "Probe",
             "Forgetting a player kept the name reserved or removed the saved career");
+}
+
+void check_installed_players(const Installation& game, const fs::path& folder, const Championship& profile,
+                             MenuFont& font, MenuSprites& sprites, const MenuStrings& strings) {
+    const auto fixture = folder.parent_path() / "PlayerIndex";
+    const auto copy_resource = [&](const std::string& key) {
+        const auto file = fixture / key;
+        if (fs::exists(file)) return;
+        fs::create_directories(file.parent_path());
+        fs::copy_file(game.require(key), file);
+    };
+    // The draft test has loaded the chooser artwork into the shared sprites.
+    for (const auto* name : {"id_choose_player.txt", "menu_text_offsets.txt", "sequences/id_championship_sequence.txt"})
+        copy_resource(std::string("supreme/main_menu/main_menu/") + name);
+    const auto copy_equipment = [&](const CareerPlayer& rider) {
+        copy_resource(career_character(rider));
+        copy_resource(career_board(rider));
+    };
+    copy_equipment(profile.career.human);
+    for (const auto& rider : profile.career.opponents) copy_equipment(rider);
+    const auto saves = fixture / "saved_data";
+    fs::create_directories(saves);
+    const auto slot = saves / "savegame_41.sav";
+    auto windows = profile.career;
+    windows.human.name = "Inside";
+    const auto saved_slot = encode_career(windows);
+    std::ofstream(slot, std::ios::binary) << saved_slot;
+    std::ofstream(saves / "savegame_42.sav") << "unreadable slot";
+    const auto index = saves / "saved_players.txt";
+    const auto write_index = [&](std::string_view version) {
+        std::ofstream file(index);
+        file << version << R"( {"41","Probe","42","Unready"})";
+        file.close();
+        require(bool(file), "Cannot write test player index");
+    };
+    const auto contents = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>{file}, {});
+    };
+    write_index("005");
+    const auto saved_index = contents(index);
+    const Installation indexed(fixture);
+    const PlayerProfiles profiles(indexed, fixture);
+    require(profiles.remember(folder), "Could not list the native copy");
+    ProfileMenu chooser(indexed, fixture, font, sprites, strings, Discipline::Downhill);
+    const int forward = control(chooser, "ID_OK");
+    const int remove = control(chooser, "ID_DELETE_PLAYER");
+    require(std::ranges::count(chooser.names(), std::string_view{"Probe"}) == 2 &&
+            std::ranges::contains(chooser.names(), std::string_view{"Unready"}),
+            "Installed rows lost their index names or stopped reserving unreadable names");
+    const auto first_row = int(chooser.page().controls.size());
+    require(chooser.select_row(first_row) &&
+            chooser.navigate(first_row, 0, 1) == first_row + 1, "Cannot select the colliding Windows row");
+    chooser.reload();
+    require(chooser.focus_bounds(remove).isEmpty() && !chooser.focus_bounds(forward).isEmpty(),
+            "Reload selected the same-named native folder instead of the read-only slot");
+
+    bool prompted = false;
+    auto reply = QMessageBox::Cancel;
+    QTimer answer;
+    answer.setSingleShot(true);
+    QObject::connect(&answer, &QTimer::timeout, [&] {
+        if (auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            prompted = true;
+            question->button(reply)->click();
+        }
+    });
+    answer.start(0);
+    require(!chooser.open(nullptr) && prompted && chooser.focus_bounds(remove).isEmpty() &&
+            contents(slot) == saved_slot && contents(index) == saved_index,
+            "Cancel opened a copy, changed the selected slot, or altered original data");
+
+    write_index("004");
+    chooser.reload();
+    require(!chooser.warning().isEmpty() && !chooser.focus_bounds(remove).isEmpty() &&
+            !chooser.focus_bounds(forward).isEmpty() && chooser.names() == std::vector<std::string>{"Probe"},
+            "An invalid Windows index blocked the native player chooser");
+    write_index("005");
+    chooser.reload();
+    require(!chooser.focus_bounds(remove).isEmpty(), "Restoring Windows slots displaced the same-named native player");
+
+    prompted = false;
+    reply = QMessageBox::Yes;
+    answer.start(0);
+    require(chooser.choose(nullptr, remove) == ProfileMenu::Action::update && prompted &&
+            chooser.focus_bounds(remove).isEmpty() && !chooser.focus_bounds(forward).isEmpty() &&
+            profiles.read(folder).career.human.name == "Probe" &&
+            contents(slot) == saved_slot && contents(index) == saved_index,
+            "Removing a native listing lost its save or failed to select the colliding original slot");
 }
 
 void check_loading(const ClubSession& session, const MenuStrings& strings) {
@@ -581,6 +771,7 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     const auto strings = menu_captions(game);
     check_captions(game, font, strings);
     check_track_captions(game, root, folder.parent_path() / "TrackCaptions", strings);
+    check_results_heading(game, folder.parent_path() / "ResultsHall", font, sprites, strings);
     check_character_description_layout(game, font);
     check_rider_preview(game, strings);
     check_selector_lighting(root, folder.parent_path() / "SelectorLighting");
@@ -595,7 +786,10 @@ void check_installation(const fs::path& root, const fs::path& folder) {
         require(methods.initial_focus() == target(methods, "ID_QUALIFICATION_METHOD_HALF_PIPE"),
                 "Invalid saved method focused Back instead of falling back to Half Pipe");
         methods.choose(target(methods, "ID_QUALIFICATION_METHOD_TIME_RACE"));
-        methods.choose(target(methods, "ID_BACK"));
+        require(methods.back() == Action::page &&
+                methods.choose(target(methods, "ID_CHAMPIONSHIP_RACE_SEQUENCE")) == Action::page &&
+                methods.initial_focus() == target(methods, "ID_QUALIFICATION_METHOD_TIME_RACE"),
+                "Escape did not return to the club or preserved the wrong method");
 
         ClubMenu next(game, font, sprites, strings, profile, Discipline::Downhill);
         next.choose(target(next, "ID_CHAMPIONSHIP_RACE_SEQUENCE"));
@@ -628,6 +822,7 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     profile.career.human.standings[2].club = 3;
     save_championship(folder, profile);
     check_player_draft(game, root, profiles, folder, font, sprites, strings);
+    check_installed_players(game, folder, profile, font, sprites, strings);
     check_board_quality(game, root, folder.parent_path() / "BoardQuality", font, sprites, strings, profile);
     for (auto discipline : disciplines) {
         ClubSession session(game, root, profiles, folder, discipline);
@@ -666,6 +861,7 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     require(qualified.focus_bounds(control(qualified, "ID_CHAMPIONSHIP_EQUIPMENT")).isEmpty() &&
             qualified.choose(target(qualified, "ID_CHAMPIONSHIP_RACE_SEQUENCE")) == Action::race,
             "Qualified rider can change boards or must qualify again");
+    check_failed_next_exhibition(root, folder.parent_path() / "FailedNextExhibition", strings, font, sprites);
 }
 } // namespace
 
@@ -674,6 +870,7 @@ int main(int argc, char** argv) try {
     QTemporaryDir temporary;
     if (!temporary.isValid() || argc != 2) return 1;
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, temporary.path());
+    qputenv("XDG_DATA_HOME", temporary.path().toUtf8());
     const fs::path work(temporary.path().toStdString());
     fs::path root = fs::canonical(argv[1]);
     if (!fs::is_directory(root)) {

@@ -206,7 +206,8 @@ void RideMetrics::resume(glm::vec3 position) {
     grounded_ = transferred_ = false;
     turning_ = 0;
     airborne_ = {};
-    if (!stopped_) brake_start_ = quiet_ = 0;
+    if (!stop_confirmed_) brake_start_ = quiet_ = 0;
+    previous_speed_ = 0;
 }
 
 void RideMetrics::observe(unsigned tick, glm::vec3 position, float speed, bool grounded, bool steering,
@@ -220,18 +221,22 @@ void RideMetrics::observe(unsigned tick, glm::vec3 position, float speed, bool g
     }
     const auto step = glm::dvec3(position) - glm::dvec3(previous_);
     const double length = std::sqrt(step.x * step.x + step.y * step.y + step.z * step.z);
-    if (!stopped_) {
+    if (!stop_confirmed_) {
         if (!braking || !grounded) brake_start_ = quiet_ = 0;
-        else if (!brake_start_ && speed >= 10) {
-            brake_start_ = tick;
-            brake_origin_ = distance_;
-        } else if (brake_start_) {
-            if (speed > .5f) quiet_ = 0;
-            else {
-                if (!quiet_) stop_distance_ = distance_ + length - brake_origin_;
-                if (++quiet_ == 25) stopped_ = tick - 24;
+        else {
+            if (!brake_start_ && previous_speed_ >= 10) {
+                brake_start_ = tick;
+                brake_origin_ = distance_;
+            }
+            if (brake_start_) {
+                if (speed > .5f) quiet_ = 0;
+                else {
+                    if (!quiet_) stop_distance_ = distance_ + length - brake_origin_;
+                    if (++quiet_ == 25) stop_confirmed_ = tick;
+                }
             }
         }
+        previous_speed_ = speed;
     }
     distance_ += length;
     if (grounded && steering) {
@@ -262,6 +267,9 @@ void RideMetrics::observe(unsigned tick, glm::vec3 position, float speed, bool g
         if (duration > longest_.end - longest_.start) longest_ = airborne_;
         if (airborne_.charged && duration > jump_.end - jump_.start) jump_ = airborne_;
         airborne_ = {};
+    } else if (transfer && airborne_.start) {
+        // Takeoff motion can lift the board before the jump impulse transfers.
+        airborne_.charged = true;
     }
     transferred_ = transfer;
     previous_ = position;
@@ -283,7 +291,9 @@ json RideMetrics::report() const {
     json turn = nullptr, stop = nullptr;
     if (turn_end_) turn = {{"start_tick", turn_end_ - span}, {"end_tick", turn_end_}, {"radius_xz", radius_},
                            {"entry_speed", entry_speed_}, {"exit_speed", exit_speed_}, {"speed_loss", entry_speed_ - exit_speed_}};
-    if (stopped_) stop = {{"brake_tick", brake_start_}, {"stopped_tick", stopped_}, {"distance", stop_distance_}};
+    if (stop_confirmed_)
+        stop = {{"brake_tick", brake_start_}, {"stopped_tick", stop_confirmed_ - 24},
+                {"confirmed_tick", stop_confirmed_}, {"distance", stop_distance_}};
     return {{"distance_3d", distance_}, {"speed_thresholds", std::move(milestones)},
             {"peak_speed", peak_}, {"peak_tick", peak_tick_ ? json(peak_tick_) : json(nullptr)},
             {"tightest_carve", std::move(turn)}, {"first_braking_stop", std::move(stop)},

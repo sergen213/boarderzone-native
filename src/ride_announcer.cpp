@@ -46,7 +46,7 @@ void RideAnnouncer::submit(std::span<const TrickSpeech> requests, unsigned tick)
             // G 1010ca20..1010ca44 checks the queue first, then Still_Playing.
             // The last word can finish between frame updates and this request.
             if (!pending_.empty()) continue;
-            if (current_ && !paused_) update(false);
+            if (current_ && !paused_) update();
             if (current_) continue;
         }
         if (request.clear) stop();
@@ -57,11 +57,20 @@ void RideAnnouncer::submit(std::span<const TrickSpeech> requests, unsigned tick)
     }
 }
 
-void RideAnnouncer::update(bool paused) {
+void RideAnnouncer::pause(bool paused) {
+    if (paused_ == paused) return;
+    paused_ = paused;
+    if (!current_) return;
     try {
-        if (current_ && paused != paused_) current_->pause(paused);
-        paused_ = paused;
-        if (paused) return;
+        current_->pause(paused);
+    } catch (const std::runtime_error& error) {
+        discard_failed_clip(error.what());
+    }
+}
+
+void RideAnnouncer::update() {
+    if (paused_) return;
+    try {
         // G 1010c8d0 dequeues only after the previous sample has stopped.
         if (current_ && current_->update(gain_, false)) return;
         current_.reset();
@@ -73,10 +82,14 @@ void RideAnnouncer::update(bool paused) {
         last_clip_ = std::move(key);
         ++starts_;
     } catch (const std::runtime_error& error) {
-        current_.reset();
-        ++skipped_;
-        std::cerr << "Announcer clip unavailable: " << error.what() << '\n';
+        discard_failed_clip(error.what());
     }
+}
+
+void RideAnnouncer::discard_failed_clip(const char* error) {
+    current_.reset();
+    ++skipped_;
+    std::cerr << "Announcer clip unavailable: " << error << '\n';
 }
 
 nlohmann::json RideAnnouncer::report() const {

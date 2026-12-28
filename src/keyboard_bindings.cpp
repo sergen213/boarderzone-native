@@ -149,7 +149,7 @@ void RideKeyboard::resolve() {
 void RideKeyboard::reset() {
     // 40fb70: restarting a race clears pending and held keys together.
     count_ = 0;
-    overflow_ = false;
+    resynchronize_at_.reset();
     held_.reset();
 }
 
@@ -166,16 +166,16 @@ void RideKeyboard::enqueue(const SDL_KeyboardEvent& key) {
     if (key.repeat || !key.scancode) return;
     // 40f65b / 410950: a full keyboard buffer rejects the new edge.
     if (count_ == pending_.size()) {
-        overflow_ = true;
+        resynchronize_at_ = std::max(resynchronize_at_.value_or(0), key.timestamp);
         return;
     }
     pending_[count_++] = {key.timestamp, key.scancode, key.down};
 }
 
 RideActions RideKeyboard::actions(std::uint64_t deadline) {
-    // Recover from a dropped release only after the accepted edges have
-    // been sampled. Ordinary ticks never look ahead at SDL's final state.
-    if (overflow_ && !count_) synchronize();
+    // SDL's snapshot includes the dropped edges. Don't read it during an
+    // older catch-up tick, even if all accepted edges have been sampled.
+    if (!count_ && resynchronize_at_ && *resynchronize_at_ <= deadline) synchronize();
     if (count_ && pending_[0].time <= deadline) {
         // 40f7a0: defer a second edge of the same key, not the other keys
         // behind it. A future event stops the scan even if timestamps tie

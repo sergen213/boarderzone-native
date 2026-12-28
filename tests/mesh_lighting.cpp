@@ -1,5 +1,7 @@
 #include "mesh_lighting.hpp"
+#include "world.hpp"
 
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -37,6 +39,26 @@ void levels() {
     expect(light.sample({}, up), sky, "static ambient with missing green");
     light.reset(Path::Moving, {}, sky, up, black, {}, 0);
     expect(light.sample({}, up), black, "moving model zero-channel branch");
+}
+
+void emissive_normals() {
+    const glm::mat3 turn{{.6f,.8f,0}, {-.8f,.6f,0}, {0,0,1}};
+    // The halfway X addition rounds to 1 before the reciprocal length.
+    // The two affine dot products then round only after summing.
+    const auto tilted = offset_emissive_normal({1,0,0}, {0x1p-24f,.125f,0}, turn);
+    if (tilted != vec3(0x1.fc0bdap-2f, 0x1.bc8a5ep-1f, 0))
+        throw std::runtime_error("emissive normal add, normalization or rotation rounded at the wrong stage");
+
+    const glm::mat3 identity(1);
+    const vec3 offset{1,0,0};
+    const auto tiny = offset_emissive_normal({-1,-0x1p-76f,0}, offset, identity);
+    if (tiny != up) throw std::runtime_error("emissive normalization rounded the squared length to zero");
+
+    MeshLighting light;
+    light.reset(Path::Moving, {.base = vec3(.125f)}, vec3(.25f), up, white, {}, 0);
+    light.add_lamp(up, white, 1, .5f);
+    expect(light.sample({}, offset_emissive_normal(-offset, offset, identity)), vec3(.375f),
+           "a cancelled emissive normal must keep base and ambient but not directional or lamp light");
 }
 
 void terrain_contact() {
@@ -78,6 +100,36 @@ void fitted_live_contact() {
         throw std::runtime_error("one-unit live contact lost its mesh color or skipped the sample");
     if (fitted_live_color(mesh, {2, -0x1p-23f, 3}, 1, ground) != vertex_color(mesh) || samples != 1)
         throw std::runtime_error("live contact sampled beyond the one-unit band");
+}
+
+void fitted_point_lamp() {
+    // Village night Lamp: sqrt(50 / .04f), tinted warm. At exact tangency
+    // the stored distance square rounds up to 1250, above the wide range square.
+    constexpr float range = 0x1.1ad7bcp+5f;
+    constexpr std::uint32_t unlit = 0xff333333u;
+    CourseScene scene;
+    scene.lighting.sun.color = black;
+    scene.lamp_grid = LampGrid(std::array{LampGrid::Lamp{2, 3, range}});
+    auto& lamp = scene.lamps.emplace_back(CourseLamp{{{2, -range, 3}, {1, .5f, .2f}, range}, 50});
+    const auto color = [&](vec3 normal) {
+        return fitted_live_color(black, {2, .25f, 3}, 0, [&](vec3 contact) {
+            return ground_light(contact, normal, scene, vec3(.2f), 1.f);
+        });
+    };
+
+    if (color(up) != unlit) throw std::runtime_error("Rounded lamp range admitted a fitted contact outside the cutoff");
+    lamp.light.position.y = std::nextafter(-range, 0.f);
+    if (color(up) != 0xff35383du) throw std::runtime_error("Fitted contact just inside the lamp cutoff lost its tint");
+    if (color(-up) != unlit) throw std::runtime_error("A back-facing fitted contact received diffuse lamp light");
+
+    lamp.light.position.y = -.01f;
+    lamp.intensity = .0004f;
+    if (color(up) != 0xff476699u) throw std::runtime_error("Fitted contact used the attenuation floor to normalize the lamp");
+    lamp.intensity = -lamp.intensity;
+    if (color(up) != unlit) throw std::runtime_error("A negative diffuse lamp subtracted after its channel clamp");
+    lamp.intensity = -lamp.intensity;
+    scene.lamp_grid = {};
+    if (color(up) != unlit) throw std::runtime_error("A disabled lamp still illuminated the fitted contact");
 }
 
 void lamp_precision() {
@@ -160,6 +212,9 @@ void lamps() {
 } // namespace
 
 int main() {
-    try { levels(); lamps(); lamp_precision(); terrain_contact(); fitted_live_contact(); signed_lamps(); }
+    try {
+        levels(); lamps(); lamp_precision(); emissive_normals(); terrain_contact(); fitted_live_contact();
+        fitted_point_lamp(); signed_lamps();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

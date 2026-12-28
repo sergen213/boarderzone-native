@@ -86,15 +86,18 @@ void synthetic() {
     require(equipment.character == "Keith" && equipment.board == "Board_3" &&
             initial.character == "Akiko" && initial.board == "Board_1", "Wrong player creation equipment");
     for (auto invalid : {"default_environment=\"ID_ENVIRONMENT_SELECTION_ENVIRONMENT_0\";",
+                         "default_environment=\"Forest\";",
                          "default_hall_of_fame_track=\"ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_5\";",
+                         "default_hall_of_fame_track=\"ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_1_EXTRA\";",
                          "default_board=Board_3;", "default_character=\"\";", "default_character=\"   \";",
                          "default_board=\"..\";", "default_character=\"Data/Keith\";", "default_board=\"C:deck\";",
                          "default_board=\"..\\deck\";", "default_character=\"Mike\" \"Keith\";",
                          "default_board=\"Board\t1\";", "default_character=\"Mi\r\nke\";",
                          "default_character=\"Mike\";DEFAULT_CHARACTER=\"Keith\";",
                          "default_board=\"Board_1\";DEFAULT_BOARD=\"Board_3\";",
-                         "default_level=\"ID_TRACK_SELECTION_TRACK_4\";", "default_level=2;",
+                         "default_level=\"ID_TRACK_SELECTION_TRACK_4\";", "default_level=\"Medium\";", "default_level=2;",
                          "default_daytime=\"night\";", "default_daytime=\"ID_DAYTIME_SELECTION_DAWN\";",
+                         "default_stance=\"ID_STANCE_SELECTION_REGULAR_EXTRA\";",
                          "default_level=\"ID_TRACK_SELECTION_TRACK_1\";DEFAULT_LEVEL=\"ID_TRACK_SELECTION_TRACK_2\";"}) {
         file(defaults) << invalid;
         reject([&] { read_course_defaults(partial); }, "Accepted invalid course button");

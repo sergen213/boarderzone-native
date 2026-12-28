@@ -1,6 +1,7 @@
 #include "ride_device.hpp"
 #include "installation.hpp"
 #include <QSettings>
+#include <SDL3/SDL_events.h>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -25,11 +26,64 @@ void counters() {
     check(held.jump && held.mouse == MouseAxes{411, 533}, "Held button recentered or lost motion");
     const auto released = mouse.sample(1, -32, false);
     check(!released.jump && released.mouse == MouseAxes{412, 501}, "Release changed counters");
+}
+
+void signed_counter_wrap() {
+    MouseCounters mouse;
+    // The largest signed 32-bit count representable as an SDL float.
+    constexpr float delta = 0x1.fffffep30f;
+    mouse.sample(127, 128, false);
+    check(mouse.sample(delta, delta, false).mouse == MouseAxes{1023, 0}, "DI overflow did not wrap before clamp");
+    check(mouse.sample(-1, 1, false).mouse == MouseAxes{1022, 1}, "Clamp did not write back after overflow");
+    check(mouse.sample(-0x1p31f, 0x1p31f, false).mouse == MouseAxes{0, 1023},
+          "Large negative or SDL-only positive delta changed direction");
+}
+
+void focus_and_menu() {
+    MouseCounters mouse;
+    const auto press = mouse.sample(40, -28, true);
+    check(press.jump && press.mouse == MouseAxes{512, 512}, "Jump failed to center");
+    check(mouse.sample(84, -130, true).mouse == MouseAxes{596, 382}, "Held motion was not sampled");
+
+    // After focus returns, a held primary can steer but must not re-trigger jump.
     mouse.resume(true);
-    const auto confirm = mouse.sample(0, 0, true);
-    check(!confirm.jump && confirm.mouse == released.mouse, "Menu click also charged jump");
+    const auto refocused = mouse.sample(-16, 28, true);
+    check(!refocused.jump && refocused.mouse == MouseAxes{580, 410}, "Refocus recentered a held jump");
+    const auto released = mouse.sample(0, 0, false);
+    check(released == refocused, "Release after refocus did not preserve the counters");
+    check(mouse.sample(39, -20, true) == press, "New press after refocus did not recenter");
+
+    const auto before_restart = mouse.sample(10, -25, true);
+    mouse.resume(false);
+    const auto restarted = mouse.sample(0, 0, false);
+    check(!restarted.jump && restarted.mouse == before_restart.mouse, "Restart lost the hardware counters");
+
+    // Resuming from a replay/menu with the confirmation click still down has the same boundary.
+    mouse.resume(true);
+    check(mouse.sample(0, 0, true) == restarted, "Menu click also charged jump");
     mouse.sample(0, 0, false);
-    check(mouse.sample(1, 2, true) == press, "Second press failed to recenter");
+    check(mouse.sample(1, 2, true) == press, "First new press after menu failed to recenter");
+}
+
+void queued_menu_buttons() {
+    const MouseCaptureRelease release{5, 100};
+    SDL_Event event{};
+    event.button.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    event.button.windowID = 5;
+    event.button.timestamp = 99;
+    check(!MouseCaptureRelease{}.rejects_menu_button(event), "An uncaptured ride ate the menu click");
+    check(release.rejects_menu_button(event), "Old ride press leaked into the menu");
+    event.button.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    event.button.timestamp = 100;
+    check(release.rejects_menu_button(event), "Release at the capture boundary leaked into the menu");
+    event.button.windowID = 6;
+    check(!release.rejects_menu_button(event), "Capture suppressed another window's button");
+    event.button.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    event.button.windowID = 5;
+    event.button.timestamp = 101;
+    check(!release.rejects_menu_button(event), "New menu press was suppressed");
+    event.type = SDL_EVENT_KEY_DOWN;
+    check(!release.rejects_menu_button(event), "Capture suppressed a keyboard command");
 }
 
 void preferences() {
@@ -84,6 +138,9 @@ void preferences() {
 
 int main() try {
     counters();
+    signed_counter_wrap();
+    focus_and_menu();
+    queued_menu_buttons();
     preferences();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -2,16 +2,26 @@
 
 #include "world.hpp"
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
 
 namespace boarder {
 struct DazzleTextures {
-    std::string glow, glow_format;
-    std::string centre, centre_format; // Empty centre reuses the loaded glow.
+    struct Request {
+        std::string name, format;
+        std::array<int, 2> extent{};
+        bool mipmaps = true;
+    };
+    Request glow, centre; // An unnamed centre reuses the loaded glow.
 };
 DazzleTextures dazzle_textures(const std::vector<Setting>& light);
+
+inline bool has_dazzle_source(const CourseLamp& lamp) {
+    // Both original dimensions are compared to exact zero; signed sizes qualify.
+    return lamp.halo.glow.scale.x && lamp.halo.glow.scale.y;
+}
 
 // Only a change to the observer cube re-registers lamps. Rotation,
 // animation and changes in occlusion do not release a slot.
@@ -37,8 +47,25 @@ struct DazzleSizes {
 };
 DazzleSizes dazzle_sizes(const LampHalo& halo, glm::vec4 eye);
 
-// The visibility marker is a separate pass. Its biased depth and its
-// one-pixel offset must not alter the size or position of either sprite.
-std::optional<glm::vec3> dazzle_sample(glm::vec4 clip, float bias, const render::Rect& viewport,
-                                       const glm::mat4& inverse_projection);
+// Lamp centres and sun samples share one ordered batch. Finish appending
+// both groups before querying any source row's visibility.
+class DazzleProbes {
+public:
+    void begin(const render::SceneParams& camera, render::Rect viewport, const LightOcclusion& occlusion);
+    void append(glm::vec4 clip, float bias);
+    std::size_t size() const { return rows_.size(); }
+    bool visible(std::size_t row) const { return rows_[row].visible; }
+
+private:
+    struct Row {
+        bool admitted, visible = false;
+    };
+    std::vector<Row> rows_;
+    std::size_t packed_ = 0;
+    render::Rect viewport_;
+    const render::SceneParams* camera_ = nullptr;
+    const LightOcclusion* occlusion_ = nullptr;
+    std::optional<glm::mat4> inverse_projection_;
+    glm::mat3 eye_to_world_;
+};
 } // namespace boarder

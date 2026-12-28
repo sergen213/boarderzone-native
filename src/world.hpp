@@ -1,7 +1,8 @@
 #pragma once
 
-#include "config.hpp"
+#include "world_config.hpp"
 #include "ground_strip.hpp"
+#include "ground_bands.hpp"
 #include "ground_shadows.hpp"
 #include "mesh_lighting.hpp"
 #include "lamp_grid.hpp"
@@ -17,8 +18,11 @@
 
 #include <QImage>
 #include <algorithm>
+#include <array>
 #include <glm/glm.hpp>
+#include <map>
 #include <set>
+#include <tuple>
 
 namespace boarder {
 namespace render = hr::render;
@@ -74,18 +78,6 @@ struct SceneryInstance {
     float radius = 0, scale = 1;
 };
 
-struct GroundRegion {
-    glm::vec3 center;
-    float radius;
-    glm::vec2 half_span;
-    std::array<unsigned, 4> ranges{}; // Contiguous draw ranges for the three strides.
-};
-
-struct GroundLayer {
-    render::DrawItem draw;
-    unsigned material;
-};
-
 class SkyPerspective {
 public:
     void read(const std::vector<Setting>& environment);
@@ -96,8 +88,7 @@ private:
 };
 
 struct CourseScene {
-    std::vector<GroundLayer> terrain;
-    std::vector<GroundRegion> regions;
+    GroundSurface ground_surface;
     GroundDetail ground_detail;
     std::array<glm::vec2, 16> ground_velocity{};
     unsigned scrolling_materials = 0;
@@ -107,6 +98,7 @@ struct CourseScene {
     SceneryMotion motion;
     SkyPerspective sky_perspective;
     std::vector<render::DrawItem> sky; // Relative to the environment cube center.
+    float sky_radius = 0; // Bounds only panels that can write scene depth.
     std::vector<CourseLamp> lamps;
     std::vector<LampCarrier> lamp_carriers;
     LightOcclusion occlusion;
@@ -158,23 +150,31 @@ struct CourseScene {
 // The renderer owns GPU allocations. Never load arbitrary OS paths from a game file.
 class TextureLibrary {
 public:
-    TextureLibrary(const Installation& game, render::IRenderer& renderer, TextureChoice choice = {});
+    TextureLibrary(const Installation& game, render::IRenderer& renderer, TextureChoice choice = {},
+                   bool enable_mipmaps = true, bool smooth_mips = false);
+    render::MipFilter mesh_filter(const std::vector<Setting>& settings) const;
     const QImage& image(std::string_view game_path); // top-down RGBA8888, throws for missing/unsupported input
-    render::TextureHandle texture(std::string_view game_path, std::string_view format = {});
+    // A zero axis retains the source extent; callers validate authored overrides.
+    // Mips also require the library-wide option.
+    render::TextureHandle texture(std::string_view game_path, std::string_view format = {}, std::array<int, 2> extent = {},
+                                  bool mipmaps = true);
     void mark_cutout(render::TextureHandle texture) { cutouts_.insert(texture); }
     void load_coverage(LightOcclusion& occlusion) const;
 private:
     const Installation& game_;
     render::IRenderer& renderer_;
     TextureChoice choice_;
+    render::Filter filter_;
     std::set<render::TextureHandle> cutouts_;
     struct Entry {
         QImage image;
-        render::TextureHandle handle = 0;
+        std::array<int, 2> source_extent;
+        std::array<render::TextureHandle, 2> handles{}; // base-only and mipmapped uploads of the same pixels
     };
-    // Keys borrow the installation's normalized names, never the request string.
-    std::map<std::pair<std::string_view, TexturePrecision>, Entry> cache_;
-    Entry& cached(const TextureFile& file, std::string_view format);
+    // Keys borrow the installation's normalized names; an unchanged axis is zero.
+    using CacheKey = std::tuple<std::string_view, TexturePrecision, std::array<int, 2>>;
+    std::map<CacheKey, Entry> cache_;
+    Entry& cached(const TextureFile& file, std::string_view format, std::array<int, 2> extent = {});
 };
 
 struct MeshSurface {
@@ -198,6 +198,7 @@ struct CourseSource {
     SnowCover cover{};
     GroundShadows ground_shadows{};
     ShadowBake* shadow_bake = nullptr; // Active only while placing objects for a missing map.
+    const CourseLight light = course_light(level);
 };
 
 glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,

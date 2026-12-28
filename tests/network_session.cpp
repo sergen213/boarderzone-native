@@ -254,9 +254,12 @@ void replace_closing_rider(const Installation& game, NetworkOptions settings) {
         until([&] { host.poll_lobby(); original.poll_lobby(); return !original.lobby().seats.empty(); });
         original.ready(true);
         until([&] { host.poll_lobby(); original.poll_lobby(); return original.lobby().seats[1].ready; });
-        original.ready(false);
+        original.ready(true); // A final ready status can be queued ahead of EOF.
     }
     replacement.send(encode_message(JoinRace{settings.rules.edition, settings.rider}));
+    until([&] { return replacement.flush(); });
+    host.start();
+    require(!host.poll_lobby(), "A ready rider was replaced without confirming the new seat");
     std::optional<std::string> reply;
     until([&] { host.poll_lobby(); reply = replacement.receive(); return reply.has_value(); });
     const auto message = decode_message(*reply);
@@ -265,6 +268,8 @@ void replace_closing_rider(const Installation& game, NetworkOptions settings) {
             !lobby->seats[1].ready && !host.can_start(), "Closing rider blocked a fresh lobby seat");
     replacement.send(encode_message(SetReady{true}));
     until([&] { host.poll_lobby(); return host.can_start(); });
+    host.start();
+    require(host.poll_lobby(), "A replacement that confirmed readiness could not start");
 }
 
 void disconnect_during_load(const Installation& game, NetworkOptions settings) {
@@ -374,7 +379,11 @@ void run() {
             "Character, board or stance changed between lobby seats");
     guest.ready(true);
     until([&] { pump(); return host.can_start() && guest.lobby().seats[1].ready; });
+    rejected([&] { guest.start(); }, "ready");
     guest.ready(false);
+    guest.poll_lobby(); // Flush the cancellation without advancing the host's cached lobby.
+    host.start();
+    require(!host.poll_lobby(), "A queued ready cancellation did not keep the race in the lobby");
     until([&] { pump(); return !host.can_start() && !guest.lobby().seats[1].ready; });
     guest.ready(true);
     settings.rider.name = "Leaving";

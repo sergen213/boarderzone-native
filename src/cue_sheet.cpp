@@ -77,8 +77,8 @@ CueTrack parse_cue_sheet(std::string_view text) {
     std::size_t file_count = 0, data_file = 0, file_frame_size = 0;
     std::optional<unsigned> previous_frame;
     enum class Track { none, audio, data } track = Track::none;
+    enum class Gap { none, pre, post } gap = Gap::none;
     int track_number = 0, index = -1;
-    bool pregap = false;
     while (!text.empty()) {
         auto line = text.substr(0, text.find_first_of("\r\n"));
         text.remove_prefix(line.size());
@@ -121,18 +121,23 @@ CueTrack parse_cue_sheet(std::string_view text) {
                 data.mode_ = same(mode, "MODE2/2352") ? std::byte{2} : std::byte{1};
             }
             index = -1;
-            pregap = false;
+            gap = Gap::none;
         } else if (same(command, "PREGAP")) {
-            // Synthetic silence occupies no frames in the BIN, unlike INDEX 00.
-            if (track == Track::none || pregap || index >= 0)
+            // Explicit gaps are synthetic and don't change stored frame offsets.
+            if (track == Track::none || gap != Gap::none || index >= 0)
                 throw std::runtime_error("Misplaced CUE pregap");
             frame_number(word(line));
-            pregap = true;
+            gap = Gap::pre;
+        } else if (same(command, "POSTGAP")) {
+            if (index < 1 || gap == Gap::post)
+                throw std::runtime_error("Misplaced CUE postgap");
+            frame_number(word(line));
+            gap = Gap::post;
         } else if (same(command, "INDEX")) {
             int next = two_digits(word(line));
             auto frame = frame_number(word(line));
-            if (track == Track::none || (index < 0 ? next > 1 : next != index + 1) ||
-                (pregap && next == 0) || (previous_frame && frame <= *previous_frame))
+            if (track == Track::none || gap == Gap::post || (index < 0 ? next > 1 : next != index + 1) ||
+                (gap == Gap::pre && next == 0) || (previous_frame && frame <= *previous_frame))
                 throw std::runtime_error("Invalid or out-of-order CUE index");
             index = next;
             previous_frame = frame;

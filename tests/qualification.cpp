@@ -38,12 +38,15 @@ void synthetic() {
         << "score_0=24; score_1=14; variance=2; min=0; max=40;";
     const Installation game(temp.root);
     Career career;
+    career.human.name = "Nora";
     career.human.standings[0].club = 2;
     std::uint32_t seed = 1;
     const auto solo = qualify(game, course, career, Qualifier::Time, {.seconds = 23, .finished = true}, seed);
     if (solo.order != std::vector<std::size_t>{0} || solo.results.at(0).seconds != 23 || seed != 1)
         throw std::runtime_error("A solo run must not simulate opponents");
     career.opponents.resize(4);
+    career.opponents[0].name = "Nora"; // The namesake in another club isn't in this heat.
+    career.opponents[1].name = "nora";
     career.opponents[1].standings[0].club = career.opponents[3].standings[0].club = 2;
     const std::vector<std::size_t> original{1, 3, 4};
     const auto skipped = qualify(game, course, career, Qualifier::Skip, {}, seed);
@@ -80,6 +83,13 @@ void synthetic() {
     near(parts[1], 12.040989f * 0.334f);
     near(parts[0] + parts[2], 12.040989f);
     near(parts[1] + parts[3], 12.040989f);
+
+    career.opponents[1].name = "Nora";
+    seed = 1;
+    const auto namesake = qualify(game, course, career, Qualifier::Time, {.seconds = 19, .finished = true}, seed);
+    if (namesake.order != original || namesake.results[0].seconds != dnf.results[0].seconds ||
+        namesake.results.back().finished || namesake.results.back().seconds != 0 || seed != 3357800067u)
+        throw std::runtime_error("A namesake's simulated time must replace the posted finish");
 }
 
 void exhibition() {
@@ -96,6 +106,7 @@ void exhibition() {
         << "score_0=29; score_1=33; variance=0; min=0; max=40;";
     const Installation game(temp.root);
     Career career;
+    career.human.name = "Nora";
     std::uint32_t seed = 1;
     if (event_course(career, Discipline::BigAir) != "data/levels/alpine/ramp/resource_config.txt")
         throw std::runtime_error("The first Big Air club must use Alpine");
@@ -133,6 +144,13 @@ void exhibition() {
     const auto& parts = halfpipe.results.at(0).components;
     near(parts[0] + parts[2], 14.5f);
     near(parts[1] + parts[3], 14.5f);
+
+    career.opponents[2].name = "Nora";
+    seed = 1;
+    const auto namesake = judge_event(game, career, Discipline::Halfpipe, {.score = 34, .finished = true}, seed);
+    if (namesake.order != std::vector<std::size_t>{2, 0, 4} || namesake.results[1].score != 33 ||
+        namesake.results.back().finished || namesake.results.back().score != 0 || seed != 1030492215u)
+        throw std::runtime_error("A namesake's simulated marks must replace the posted finish");
 }
 
 void judge_settings() {
@@ -154,6 +172,7 @@ void judge_settings() {
         << "score_0=20; score_1=bad;";
     const Installation game(temp.root);
     Career career;
+    career.human.name = "Nora";
     career.opponents.resize(2);
 
     std::uint32_t seed = 1;
@@ -231,9 +250,14 @@ void installed(const fs::path& root) {
     const Installation game(root);
     constexpr auto course = "data/levels/alpine/tracks/hard/resource_config.txt";
     Career career;
-    career.opponents.resize(5);
-    for (auto& opponent : career.opponents) opponent.standings[0].club = 3;
+    career.human.name = "Nora";
     career.human.standings[0].club = 3;
+    career.opponents.resize(5);
+    for (std::size_t i = 0; i < career.opponents.size(); ++i) {
+        auto& opponent = career.opponents[i];
+        opponent.name = "Rival " + std::to_string(i + 1);
+        opponent.standings[0].club = 3;
+    }
     std::uint32_t seed = 1;
     const auto times = qualify(game, course, career, Qualifier::Time, {.seconds = 30, .finished = true}, seed);
     if (times.order != std::vector<std::size_t>{0, 2, 3, 5, 1, 4} || seed != 3403800452u)

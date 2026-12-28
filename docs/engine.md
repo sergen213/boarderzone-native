@@ -8,7 +8,7 @@ Zword's references to `%d.%d.%d.%d` identify `srCore::srCore`. The 32-bit x86 in
 
 ## What crosses the Hot Rod boundary?
 
-Compared with [Hot Rod 1900dc56](https://github.com/sergen213/hotrod-native/tree/1900dc56a494867e5af72ccd9b7a46e5697fe968). Its `src/formats/cmx.h` specifies Cine chunks, `0xBABEBABE` footer, `0x648D9409` parameter block and class-specific fields. **None** of the 326 RIP HX resources has the footer; each starts with a SurRender database label and has a linked chunk table at 428. Sharing an engine name does not make scene readers interchangeable.
+[Hot Rod 1900dc56](https://github.com/sergen213/hotrod-native/tree/1900dc56a494867e5af72ccd9b7a46e5697fe968) uses Cine chunks, a `0xBABEBABE` footer, a `0x648D9409` parameter block and class-specific fields. None of the 326 RIP or 350 imported European disc HX files ends in the required footer magic. All start with `SurRender database file` followed by byte `1A`. The RIP files have a linked chunk table at 428. Sharing an engine name does not make scene readers interchangeable.
 
 | Boundary | Decision |
 |---|---|

@@ -8,11 +8,13 @@
 #include "ride_metrics.hpp"
 #include "ride_recovery.hpp"
 #include "ride_replay.hpp"
+#include "review_recording.hpp"
 #include "remote_rider.hpp"
 #include "rider_bounds.hpp"
 #include "rider_config.hpp"
 #include "rider_impulse.hpp"
 #include "rider_sounds.hpp"
+#include "route_recorder.hpp"
 #include "halfpipe.hpp"
 #include "rival.hpp"
 #include "trick_tracker.hpp"
@@ -126,6 +128,8 @@ struct LiveRide::Data : RiderMotion {
     PoseSampler sampler;
     float half_width;
     std::unique_ptr<RiderSounds> voice_rules;
+    RideSoundCapture* sound_capture = nullptr;
+    std::optional<std::size_t> sound_slot;
     bool material_only = false;
     float time_target = 0;
     struct RunoutHit { unsigned step; glm::vec3 impulse; };
@@ -134,6 +138,8 @@ struct LiveRide::Data : RiderMotion {
     std::size_t next_hit = 0;
     bool projecting = false;
     std::optional<RideReplay> recording;
+    std::unique_ptr<ReviewRecording> review_recording;
+    RouteRecorder* route_recorder = nullptr;
     std::array<int, 4> markers;
     std::vector<int> gate_ticks;
     std::array<int, 3> centiseconds;
@@ -170,6 +176,8 @@ struct LiveRide::Data : RiderMotion {
     }
 
     void reset_pose() {
+        // G 10097b90 invalidates the rider's obstacle lookup on placement.
+        scene.obstacle_cache.reset();
         // G 100982eb..10098342: a reset overwrites any pre-move handicap.
         settings.impulse.reference_speed = board_reference_speed;
         balance = {};
@@ -204,6 +212,7 @@ struct LiveRide::Data : RiderMotion {
         frame.checkpoints = checkpoint_count(gates);
         timer = RaceTiming(countdown, frame.checkpoints, distance);
         if (recording) recording->clear();
+        if (review_recording) review_recording->restart(frame.checkpoints);
         markers.fill(-1);
         gate_ticks.assign(gates.size(), -1);
         centiseconds.fill(-1);
@@ -238,15 +247,18 @@ struct LiveRide::Data : RiderMotion {
     }
 
     void publish_timer() {
+        const bool completes_trick_ride = judge && !frame.terminal() && race_ended(timer.phase());
         frame.phase = timer.phase();
         frame.ready = timer.ready_visible();
         frame.go = timer.go_visible();
         frame.released = timer.player_released();
         frame.seconds_to_release = timer.seconds_to_release();
         frame.elapsed = timer.elapsed_seconds();
-        if (judge && mode != CourseMode::Practice && frame.phase == RacePhase::finished) {
-            frame.score = judge_tricks(*judge, tricks.hits());
-            tricks.finish(*judge, *frame.score);
+        if (completes_trick_ride) {
+            if (mode != CourseMode::Practice && frame.phase == RacePhase::finished) {
+                frame.score = judge_tricks(*judge, tricks.hits());
+                tricks.finish(*judge, *frame.score);
+            } else tricks.clear_caption();
         }
         std::ranges::copy(timer.results(), frame.results.begin());
     }
@@ -264,6 +276,16 @@ struct LiveRide::Data : RiderMotion {
         older = frame.position = rider.body.position;
     }
 
+    void capture_cue(RideSoundCapture::Kind kind, const RideSoundEvent& event) {
+        if (sound_capture && sound_capture->enabled && sound_slot && !event.file.empty())
+            sound_capture->cues.push_back({kind, *sound_slot, event});
+    }
+
+    void capture_gate(std::size_t index, RaceGate stage) {
+        if (sound_capture && sound_capture->enabled && (sound_slot || stage == RaceGate::start))
+            sound_capture->cues.push_back({RideSoundCapture::Kind::gate, 0, {.file = {}, .source = index}});
+    }
+
     void hit_by_rider(glm::vec3 impulse) {
         if (projecting) runout_hits.push_back({runout_step, impulse});
         ++contacts;
@@ -273,30 +295,66 @@ struct LiveRide::Data : RiderMotion {
         frame.velocity = rider.velocity.linear;
         if (voice_rules && !material_only) {
             const auto line = voice_rules->request(RiderLine::hit_by_other, sound_seconds(), true);
-            if (!line.file.empty()) voice = line;
+            if (!line.file.empty()) {
+                voice = line;
+                capture_cue(RideSoundCapture::Kind::speech, line);
+            }
         }
     }
 
-    void score(bool leads_field) {
+    void score(bool leads_field, ReviewRecording* review, std::span<ReviewRecording* const> review_grid,
+               bool feedback_only = false, bool checkpoint_feedback = false) {
         // G 10084ae6 uses the position from two updates ago. Repeated
         // checkpoint callbacks refresh the score but do not reset the clock.
+        const auto previous = older;
+        older = frame.position;
+        const bool checkpoint_sound = checkpoint_feedback && sound_capture && sound_capture->enabled && sound_slot;
+        if (feedback_only && !checkpoint_sound && !review) return;
         for (std::size_t index = 0; index < gates.size(); ++index) {
             const auto& gate = gates[index];
-            if (!crosses_race_gate(gate, older, rider.body.position)) continue;
             const auto stage = static_cast<RaceGate>(gate.stage);
+            // The sweep still refreshes review markers during runout, but
+            // settled results, v5 markers and finish feedback stay frozen.
+            if (feedback_only && (stage == RaceGate::start || stage == RaceGate::finish)) continue;
+            if (!crosses_race_gate(gate, previous, rider.body.position)) continue;
+            if (review && stage != RaceGate::start) {
+                if (stage != RaceGate::finish) review->mark(gate.stage);
+                else if (!race_ended(timer.phase())) review->mark_finish();
+            }
+            if (feedback_only) {
+                if (checkpoint_sound) capture_gate(index, stage);
+                continue;
+            }
             const bool accepted = timer.cross(stage);
-            if (!accepted && (stage == RaceGate::start || stage == RaceGate::finish)) continue;
+            if (accepted && stage == RaceGate::start) {
+                // G 1005252f/d2 stamps each recorder at its own cursor.
+                // A lane already dispatched in this cycle can be one ahead.
+                if (review_grid.empty()) {
+                    if (review) review->mark_start();
+                } else {
+                    for (auto* track : review_grid) track->mark_start();
+                }
+            }
+            if (!accepted && (stage == RaceGate::start || stage == RaceGate::finish)) {
+                // G 10052fd6: a finish still beeps before the clock has
+                // started; the original callback tests the finish latch.
+                if (stage == RaceGate::finish && timer.phase() == RacePhase::awaiting_start)
+                    capture_gate(index, stage);
+                continue;
+            }
             if (stage == RaceGate::finish && voice_rules && !material_only) {
                 // G 100855f0..10085680: use the previous HUD rank, or the
                 // unrounded time argument (zero on a missed split) in mode 7.
                 const float result = timer.phase() == RacePhase::finished ? timer.elapsed_seconds() : 0.f;
-                if (leads_field || result < time_target)
+                if (leads_field || result < time_target) {
                     voice = voice_rules->request(RiderLine::victory, sound_seconds(), true);
+                    capture_cue(RideSoundCapture::Kind::speech, voice);
+                }
             }
+            capture_gate(index, stage);
             gate_ticks[index] = markers[gate.stage] = int(frame.tick);
             if (gate.stage > 0) centiseconds[gate.stage - 1] = int(double(timer.elapsed_seconds()) * 100);
         }
-        older = frame.position;
     }
 
     glm::vec3 geometry_position() const {
@@ -305,14 +363,35 @@ struct LiveRide::Data : RiderMotion {
         return has_captured_pose ? frame.display_position() : frame.position;
     }
 
+    void sample_route(RouteRecorder& recorder, float jump_pulse, std::optional<float> scenery_radius) const {
+        const auto position = geometry_position();
+        recorder.sample(position.x, position.z, jump_pulse, scenery_radius);
+    }
+
+    ReviewRecording* review_sink() {
+        return review_recording && !review_recording->overflowed() ? review_recording.get() : nullptr;
+    }
+
+    void capture_review(ReviewRecording* review) const {
+        if (review) review->append(frame.display_position(), frame.rotation, display, cant_angle(), frame.airborne);
+    }
+
     enum class Driver { human, rival, hidden_rival };
 
-    void move(Driver driver, bool return_to_track, std::uint32_t& seed, bool leads_field = false) {
+    void move(Driver driver, bool return_to_track, std::uint32_t& seed, ReviewRecording* review,
+              std::span<ReviewRecording* const> review_grid = {}, bool leads_field = false,
+              bool checkpoint_feedback = false) {
+        auto* const recorder = route_recorder && driver == Driver::human && !projecting && !race_ended(timer.phase())
+            ? route_recorder : nullptr;
         // G 10084a3d precedes the release gate. Even on countdown,
         // 10084b9e publishes the primed pose before the next pilot runs.
         has_captured_pose = true;
         vibration = {};
-        if (!timer.player_released()) return;
+        if (!timer.player_released()) {
+            capture_review(review);
+            if (recorder) sample_route(*recorder, 0.f, std::nullopt);
+            return;
+        }
         // G 10084a3d swaps the two pose buffers before 10095f40 dispatches
         // controls. The high-air voice reads the recycled pose (two moves
         // back); a recovery resets physics but does not erase those poses.
@@ -327,11 +406,14 @@ struct LiveRide::Data : RiderMotion {
         }
         const auto& terrain = surface.terrain();
         update_ride_balance(balance, predictions, terrain, rider.body.position, rider.motion);
+        const bool slowing_down = driver == Driver::human && keys.longitudinal < 0 && !dispatch.falling;
         const auto input = dispatch_ride(dispatch, controls, settings, rider, keys, animator.state(), balance.ready);
-        if (voice_rules && !material_only)
+        if (voice_rules && !material_only) {
             voice = voice_rules->dispatch(input, dispatch, frame.previous_display_position,
                                           rider.motion.published_velocity, settings.finish.jump.max_load_time,
                                           terrain, sound_seconds(), true);
+            capture_cue(RideSoundCapture::Kind::speech, voice);
+        }
         frame.previous_display_position = last_origin;
         if (input.reset_requested) reset(RecoveryCause::fall);
         if (input.damp_rotation) break_ride_trick(rider.body, controls);
@@ -345,22 +427,32 @@ struct LiveRide::Data : RiderMotion {
         const RideAnimation pose{input.entry_state, input.state, input.pending_state, input.animation_state,
                                  input.state_seconds, input.first_offset, input.second_offset, input.pitch,
                                  rival ? 1.5f : 1.f, input.reversed, input.falling, rival, heights, balance.target, input.jump};
-        if (judge) tricks.begin_tick(*judge, input.state == 6 ? dispatch.trick : 0, goofy);
+        // G 1009ac94 and 1009bb12 still visit the trick observer after
+        // crossing. A pending landing can give feedback, not rescore the run.
+        auto* const observer = judge && !projecting ? &tricks : nullptr;
+        if (observer) observer->begin_tick(*judge, input.state == 6 ? dispatch.trick : 0, goofy);
         RideIntersections intersections{};
         intersections.scene = &scene;
-        intersections.event = {pipe ? &*pipe : nullptr, judge && !frame.terminal() ? &tricks : nullptr, input.reversed,
+        intersections.select_scene_contact = recorder != nullptr;
+        intersections.event = {pipe ? &*pipe : nullptr, observer, input.reversed,
                                input.state == 6 && dispatch.trick != 0};
         const auto result = step_downhill(rider, settings, surface, keys, pose, intersections);
         collision = result.collision_sound;
+        capture_cue(RideSoundCapture::Kind::impact, collision);
         if (voice_rules && !material_only) voice_rules->accept(result);
         dispatch.accept(result);
         if (!std::isfinite(rider.motion.speed) || !std::isfinite(rider.body.position.y))
             throw std::runtime_error("Invalid rider motion at tick " + std::to_string(frame.tick));
         if (!frame.terminal()) {
-            score(leads_field);
+            score(leads_field, review, review_grid);
             // The finish callback sets the turn after physics, but before
-            // this tick's pose reads it (G 10084b36, 100855cf, 1008aa56).
-            if (timer.phase() == RacePhase::finished) keys = keys.finish_turn();
+            // this tick's pose reads it, even when it validated zero seconds.
+            // G 10084b36, 100855cf, 1008aa56.
+            const auto phase = timer.phase();
+            if (phase == RacePhase::finished || phase == RacePhase::missed_checkpoint)
+                keys = keys.finish_turn();
+        } else if (checkpoint_feedback || review) {
+            score(false, review, {}, true, checkpoint_feedback);
         }
         processed_steering = result.input.steering;
         const RidePoseInput animation{dispatch.state, keys.steering, result.input.squatting, dispatch.reversed,
@@ -377,13 +469,16 @@ struct LiveRide::Data : RiderMotion {
         frame.display_y = legs.step(display, animator.allows_foot_probes(), feet, half_width, surface, rider, result, seed);
         if (frame.terminal()) {
             publish_motion();
+            capture_review(review);
             return;
         }
         // AI_Player discards the safety tracker (US 10129bb5 / EU 10129b15).
         // On a fall, 100851b4 relaunches from the body rather than a marker.
         if (!rival) recovery.observe(track->paths, rider.body.position);
         metrics.observe(frame.tick, rider.body.position, rider.motion.speed, !rider.motion.no_contact,
-                        result.input.steering != 0 && !dispatch.falling, keys.longitudinal < 0, input.jump.pulse > 0);
+                        result.input.steering != 0 && !dispatch.falling,
+                        slowing_down && !dispatch.falling && !result.contact.scenery_contact,
+                        input.jump.pulse > 0);
         ++steps;
         air += rider.motion.no_contact;
         pushes += result.released_push;
@@ -391,6 +486,11 @@ struct LiveRide::Data : RiderMotion {
         impacts += result.impact.has_value();
         falls += !frame.falling && dispatch.falling;
         publish_motion();
+        capture_review(review);
+        // G 10084bec samples the captured pose after gates and before the clock.
+        // The finish callback disarms recording before this tick can contribute.
+        if (recorder && !race_ended(timer.phase()))
+            sample_route(*recorder, input.jump.pulse, result.selected_scene_radius);
     }
 };
 
@@ -442,6 +542,8 @@ RivalFrame LiveRide::snapshot() const {
 
 LiveRide::~LiveRide() = default;
 const LiveFrame& LiveRide::frame() const { return data_->frame; }
+unsigned LiveRide::scene_tick() const { return data_->frame.tick + data_->runout_step; }
+void LiveRide::record_route(RouteRecorder& recorder) { data_->route_recorder = &recorder; }
 std::span<const int> LiveRide::gate_ticks() const { return data_->gate_ticks; }
 std::span<const CourseGate> LiveRide::gates() const { return data_->gates; }
 glm::vec3 LiveRide::published_velocity() const { return data_->rider.motion.published_velocity; }
@@ -463,6 +565,13 @@ void LiveRide::save_replay(const fs::path& file, std::string_view rider) const {
     data_->recording->save(file, rider, std::span(markers).first(checkpoints + 1));
 }
 
+void LiveRide::enable_review() {
+    if (!data_->review_recording) data_->review_recording = std::make_unique<ReviewRecording>(frame().checkpoints);
+}
+const ReviewRecording& LiveRide::review() const { return *data_->review_recording; }
+ReviewRecording* LiveRide::review_sink() { return data_->review_sink(); }
+
+PoseSampler& LiveRide::sampler() { return data_->sampler; }
 const PoseSampler& LiveRide::sampler() const { return data_->sampler; }
 const BoardConfig& LiveRide::board_config() const { return data_->board_config; }
 const BoardFrame& LiveRide::physics_board() const { return data_->scene.board; }
@@ -479,13 +588,14 @@ RiderPose LiveRide::pose(std::optional<unsigned> level) {
 }
 std::span<const TrickSpeech> LiveRide::speech() const { return data_->tricks.speech(); }
 float LiveRide::prompt_seconds() const { return data_->timer.prompt_seconds(); }
-std::string_view LiveRide::trick_caption() const {
-    // G 10085527 clears the HUD before either score calculation.
-    return frame().terminal() ? std::string_view{} : data_->tricks.caption();
-}
+std::string_view LiveRide::trick_caption() const { return data_->tricks.caption(); }
 void LiveRide::enable_rider_voice(const Installation& game, std::string_view player, bool material_only) {
     data_->voice_rules = std::make_unique<RiderSounds>(game, player, sound_seconds());
     data_->material_only = material_only;
+}
+void LiveRide::capture_sound(RideSoundCapture* capture, std::optional<std::size_t> slot) {
+    data_->sound_capture = capture;
+    data_->sound_slot = slot;
 }
 void LiveRide::set_time_attack_target(float finish_seconds) { data_->time_target = finish_seconds; }
 RideVibration LiveRide::vibration() const { return data_->vibration; }
@@ -522,22 +632,28 @@ void LiveRide::project_runout(const std::function<void()>& advance_field) {
     // CPU finishing times need a moving human, not a frozen obstacle.
     // Present the crossing first, then replay just the contacts at 100 Hz.
     auto& data = *data_;
-    const RiderMotion crossing = data;
+    RiderMotion crossing = data;
     auto speaker = std::move(data.voice_rules);
+    // All riders share this capture. Projected ticks are for scoring only;
+    // the visible runout will submit its own movement and contact requests.
+    const bool capture_enabled = data.sound_capture && data.sound_capture->enabled;
+    if (capture_enabled) data.sound_capture->enabled = false;
     data.projecting = true;
     advance_field();
     data.projecting = false;
+    if (capture_enabled) data.sound_capture->enabled = true;
     data.runout_step = 0;
     data.voice_rules = std::move(speaker);
-    static_cast<RiderMotion&>(data) = crossing;
+    static_cast<RiderMotion&>(data) = std::move(crossing);
 }
 
 void LiveRide::ride_out(RideActions actions) {
     auto& data = *data_;
-    if (frame().phase != RacePhase::finished && !data.projecting) return;
+    if (!data.frame.crossed_finish()) return;
     data.keys.poll(actions);
     data.keys = data.keys.finish_turn();
-    data.move(Data::Driver::human, false, data.random_state);
+    data.move(Data::Driver::human, false, data.random_state, data.projecting ? nullptr : data.review_sink(),
+              {}, false, !data.projecting);
     ++data.runout_step;
     if (!data.projecting) {
         while (data.next_hit < data.runout_hits.size() && data.runout_hits[data.next_hit].step == data.runout_step)
@@ -579,9 +695,10 @@ void LiveRide::collide_with(const RemoteRider& remote, unsigned lane) {
     if (hits) data.hit_by_rider(hits->first);
 }
 
-void LiveRide::move(RideActions actions, bool return_to_track, bool leads_field) {
+void LiveRide::move(RideActions actions, bool return_to_track, bool leads_field,
+                    std::span<ReviewRecording* const> review_grid) {
     data_->keys.poll(actions);
-    data_->move(Data::Driver::human, return_to_track, data_->random_state, leads_field);
+    data_->move(Data::Driver::human, return_to_track, data_->random_state, review_sink(), review_grid, leads_field);
 }
 
 void LiveRide::end_unfinished_race() {
@@ -595,7 +712,8 @@ void LiveRide::set_reference_speed(float speed) {
 
 std::uint32_t& LiveRide::simulation_seed() { return data_->random_state; }
 
-void LiveRide::drive(const RivalCommand& command, std::uint32_t& seed) {
+void LiveRide::drive(const RivalCommand& command, std::uint32_t& seed,
+                     std::span<ReviewRecording* const> review_grid, bool projecting) {
     auto& data = *data_;
     data.keys = command.keys;
     data.frame.blink_hidden = command.blink_hidden;
@@ -622,9 +740,10 @@ void LiveRide::drive(const RivalCommand& command, std::uint32_t& seed) {
     // A simplified rider must clear geometry before solid contacts resume.
     const auto objects = data.track->objects.objects();
     data.simplified = (!command.teleport && command.simplify) || (data.simplified &&
-        inside_ride_object(state.body, data.scene.previous_shape, objects, terrain()));
+        inside_ride_object(state.body, data.scene.previous_shape, objects, terrain(), &data.scene.obstacle_cache));
     data.scene.objects = data.simplified ? std::span<const RideObject>{} : objects;
-    data.move(command.pose_hidden ? Data::Driver::hidden_rival : Data::Driver::rival, false, seed);
+    data.move(command.pose_hidden ? Data::Driver::hidden_rival : Data::Driver::rival, false, seed,
+              projecting ? nullptr : data.review_sink(), review_grid);
 }
 
 bool LiveRide::started() const { return data_->timer.phase() != RacePhase::awaiting_start; }

@@ -109,6 +109,17 @@ bool detail_switch(const Setting& field) {
     return value != 0;
 }
 
+std::optional<bool> resource_handler_mipmaps(std::span<const Setting> settings) {
+    for (const auto& entry : settings) {
+        if (entry.name != "Resource_Handler" || !entry.value.empty()) continue;
+        bool enabled = true;
+        for (const auto& field : entry.children)
+            if (field.name == "enable_mipmaps") enabled = detail_switch(field);
+        return enabled;
+    }
+    return std::nullopt;
+}
+
 // G 100cec00/100cef60 (EU 100ceb60/100ceec0): unknown or empty names
 // resolve to 256 Colors and High. An omitted name keeps the previous choice.
 TextureResolution texture_resolution(std::string_view name) {
@@ -211,10 +222,19 @@ glm::vec3 object_location_offset(const Installation& game) {
     return offset;
 }
 
+bool CourseQuality::enable_mipmaps(std::span<const Setting> level) const {
+    // G US 100daae1/100dad4e (EU 100daa41/100dacae) reads System_Classes
+    // before Level_Data. The initializer keeps the first installed handler.
+    if (system_resource_mipmaps) return *system_resource_mipmaps;
+    return resource_handler_mipmaps(level).value_or(true);
+}
+
 CourseQuality original_course_quality(const Installation& game, const OriginalGraphics& options) {
     // G 100cd2fc–100cd7d1 reads both files into the same config. HTL
     // 10001950 replaces only the named keys. Custom skips the second file.
     CourseQuality result;
+    if (const auto file = game.files().find("data/general/system_classes.txt"); file != game.files().end())
+        result.system_resource_mipmaps = resource_handler_mipmaps(read_settings(file->second));
     result.preset = options.preset == GameDetail::installed ? installed_preset(game) : options.preset;
     if (const auto file = game.files().find(detail_file); file != game.files().end())
         load_quality(file->second, result);
@@ -379,9 +399,14 @@ void SceneryDetail::resize(float projection_pixels) {
     float largest = 0;
     for (auto& level : levels) {
         largest = std::max(largest, level.radius);
-        const float cutoff = level.pixels == 0 ? std::numeric_limits<float>::infinity() :
-                                                float(distance(level.radius, level.pixels));
-        level.distance_squared = cutoff * cutoff;
+        if (level.pixels == 0) {
+            // The original division is unordered only if the sphere is also zero.
+            level.distance_squared = level.radius == 0 ? std::numeric_limits<float>::quiet_NaN()
+                                                       : std::numeric_limits<float>::infinity();
+        } else {
+            const float cutoff = float(distance(level.radius, level.pixels));
+            level.distance_squared = cutoff * cutoff;
+        }
     }
     if (largest && minimum_pixels) {
         const auto cutoff = distance(largest, minimum_pixels);
@@ -396,8 +421,9 @@ std::size_t SceneryDetail::select(const SceneryView& camera, glm::vec3 center, f
         // union box center. Instance scale does not alter switch distances.
         const float squared = length_squared(glm::dvec3(center) - glm::dvec3(camera.eye));
         if (squared > limit_squared) return levels.size();
+        // G 1013aca2 / EU 1013ac02 accepts a smaller or unordered cutoff.
         for (auto i = levels.size() - 1; i; --i)
-            if (squared > levels[i].distance_squared) return i;
+            if (!(squared <= levels[i].distance_squared)) return i;
     } else {
         // HMG 10011223 / EU 100111e3 saves a float for the reverse
         // scan, but tests the minimum with the value still on the FPU.

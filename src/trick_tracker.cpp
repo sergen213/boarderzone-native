@@ -51,7 +51,7 @@ void TrickTracker::begin_tick(const TrickJudge& judge, int gesture, bool goofy) 
 }
 
 void TrickTracker::finish(const TrickJudge& judge, const TrickScore& score) {
-    caption_.clear(); // G 10085527 calls 100aa240 before either verdict, even a silent one.
+    clear_caption(); // G 10085527 calls 100aa240 before either verdict, even a silent one.
     auto verdict = score_speech(judge, score);
     if (verdict.clear) speech_.push_back(std::move(verdict));
 }

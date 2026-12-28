@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <span>
 #include <cstdint>
 #include <string>
@@ -12,6 +13,13 @@
 #include <nlohmann/json_fwd.hpp>
 
 namespace boarder {
+struct AiRoutePoint { std::uint32_t tag; float x, z, parameter; };
+inline constexpr std::size_t max_ai_route_points = 16 * 1024 * 1024 / 16;
+
+// Headerless DAT records. Preserve every supplied word; the caller validates new recordings.
+std::string encode_ai_route(std::span<const AiRoutePoint> points);
+void append_ai_route_point(std::string& bytes, const AiRoutePoint& point);
+
 struct TrackPoint { float x, y, z; };
 // At 2^20 a float has already lost 1/8 m precision. Larger values are
 // unsafe for the camera, map and 100 Hz speed arithmetic.
@@ -22,7 +30,7 @@ inline bool playable_replay_position(TrackPoint point) {
 // G 1009efd0: forward difference at 100 Hz. Hold the last position
 // instead of reading a trailing, unused DAT record.
 inline glm::vec3 replay_velocity(std::span<const TrackPoint> points, std::size_t index) {
-    if (index + 1 == points.size()) return glm::vec3(0);
+    if (index >= points.size() || index + 1 == points.size()) return glm::vec3(0);
     const auto& here = points[index];
     const auto& next = points[index + 1];
     return glm::vec3(next.x - here.x, next.y - here.y, next.z - here.z) * 100.f;

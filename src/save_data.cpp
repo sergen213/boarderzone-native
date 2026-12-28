@@ -1,4 +1,5 @@
 #include "save_data.hpp"
+#include "grandma_literal.hpp"
 #include "installation.hpp"
 
 #include <algorithm>
@@ -79,31 +80,13 @@ class Reader {
             fail("Expected save version 005");
         remaining_.remove_prefix(3);
     }
-    char numeric_escape(int base, std::size_t max_digits) {
-        unsigned value = 0;
-        const auto digits = remaining_.substr(0, max_digits);
-        const auto next = std::from_chars(digits.data(), digits.data() + digits.size(), value, base).ptr;
-        // Grandma accepts zero hex digits and accumulates both bases in a
-        // byte. The first non-digit, including a closing quote, is not eaten.
-        remaining_.remove_prefix(next - digits.data());
-        return static_cast<char>(static_cast<unsigned char>(value));
-    }
     char escaped_byte() {
         if (remaining_.empty()) fail("Unterminated save escape");
         const char byte = remaining_.front();
-        if (byte >= '0' && byte <= '7') return numeric_escape(8, 3);
         remaining_.remove_prefix(1);
-        switch (byte) {
-            case 'x': return numeric_escape(16, 2);
-            case 'a': return '\a';
-            case 'b': return '\b';
-            case 'f': return '\f';
-            case 'n': return '\n';
-            case 'r': return '\r';
-            case 't': return '\t';
-            case 'v': return '\v';
-            default: return byte; // Includes quotes, backslash and unrecognized escapes.
-        }
+        return grandma_escaped_byte(byte, [&] {
+            return remaining_.empty() ? -1 : static_cast<unsigned char>(remaining_.front());
+        }, [&] { remaining_.remove_prefix(1); });
     }
     // Windows fields use Grandma Get_Literal; native snapshots through v3
     // used raw backslashes. Convert while the unescaped bytes are in scope.
@@ -132,6 +115,11 @@ class Reader {
     template<class T> T number() {
         expect(',');
         space();
+        // Formatted Windows extraction accepts a leading plus; from_chars does not.
+        if (mode_ == SaveLiteralMode::Windows && remaining_.starts_with('+')) {
+            remaining_.remove_prefix(1);
+            if (remaining_.starts_with('-')) fail("Invalid save number");
+        }
         T value;
         const auto [next, error] = std::from_chars(remaining_.data(), remaining_.data() + remaining_.size(), value);
         if (error != std::errc{}) fail("Invalid save number");
@@ -187,7 +175,8 @@ public:
 
     json inspect(std::string_view key) {
         json report;
-        if (const auto slot = slot_file(key)) {
+        const auto slot = slot_file(key);
+        if (slot) {
             version();
             expect('{');
             report = {{"format", "Championship save"}, {"version", "005"}, {"slot", *slot}};
@@ -228,7 +217,10 @@ public:
             });
         }
         space();
-        if (!remaining_.empty()) fail("Trailing save data");
+        // The numbered file opens in Windows text mode (US 44eb33, EU 44eb23).
+        // Ctrl-Z is EOF, but it cannot stand in for a missing field or delimiter.
+        if (!remaining_.empty() && !(slot && mode_ == SaveLiteralMode::Windows && remaining_.starts_with('\x1a')))
+            fail("Trailing save data");
         return report;
     }
 };

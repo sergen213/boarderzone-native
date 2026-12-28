@@ -1,6 +1,10 @@
 #include "rider_shadow.hpp"
+#include "follow_camera.hpp"
 #include "live_ride.hpp"
+#include "recorded_rig.hpp"
+#include "remote_rider.hpp"
 #include "replay_clock.hpp"
+#include "review_actor.hpp"
 #include "ride_forces.hpp"
 #include "ride_objects.hpp"
 #include "snow.hpp"
@@ -61,7 +65,7 @@ void RiderShadow::load(const CourseSource& source, const CourseScene& scene, con
         points_.resize(std::max(points_.size(), markers.size()));
     }
     if (levels_.empty()) return;
-    const auto observer = read_settings(game.require("data/general/observer_config.txt"));
+    const auto observer = read_observer_settings(game);
     constexpr std::array distances{5.f, 10.f, 25.f, 50.f, 100.f};
     for (unsigned i = 0; i < distances.size(); ++i) {
         const auto distance = number(observer, "lod_distance" + std::to_string(i + 1), distances[i]);
@@ -70,7 +74,7 @@ void RiderShadow::load(const CourseSource& source, const CourseScene& scene, con
     grid_ = &source.grid;
     renderer_ = &source.renderer;
     half_extent_ = half_extent;
-    sun_color_ = vector3(block(source.level, "Light_Class"), "sun_shadow_color", glm::vec3(1));
+    sun_color_ = source.light.sun_shadow_color;
     auto& material = draw_.material;
     material.blend = render::BlendMode::InverseModulate;
     material.fog = render::FogMode::None;
@@ -88,36 +92,62 @@ void RiderShadow::prepare(const CourseScene& scene, glm::vec3 eye, const LiveRid
     const auto& frame = ride.frame();
     // At the live endpoint both the node and the origin subtracted from
     // physical board corners use the same displayed pose (G 1008f270).
-    const auto origin = frame.display_position();
-    project(scene, eye, ride.sampler(), ride.foot_animation(), origin, frame.rotation,
-            ride.physics_board(), origin, first_person);
+    project(scene, eye, ride.sampler(), ride.foot_animation(), {frame.display_position(), frame.rotation},
+            ride.physics_board(), first_person);
 }
 
 void RiderShadow::prepare(const CourseScene& scene, glm::vec3 eye, PoseSampler& rig, const Trajectory& path,
-                          double sample, const glm::mat4& world, bool first_person) {
+                          double sample, bool first_person) {
     if (!enabled()) return;
-    // The board helper subtracts the destination position at fraction 1,
-    // even while the node is being drawn between recorded positions.
-    const auto index = std::size_t(std::ceil(replay_display_tick(sample)));
-    const auto& p = path.points[index];
-    project(scene, eye, rig, rig.recorded_animation(index), world[3], glm::mat3(world),
-            rig.recorded_board(path, index), {p.x, p.y, p.z}, first_person);
+    const auto count = path.points.size();
+    const auto placement = ShadowPlacement::recorded(path, replay_pair(count, sample));
+    // G 1008e138 restores the raw marker frame before shadow projection.
+    // G 10080236/4c/65 publishes the board from those held markers and the
+    // following record's placement. FPS hides the model, slowing the marker
+    // refresh, but leaves the effect eligible (G 1001272f, 1008eb70).
+    const auto published = RecordedRig::after(count, std::size_t(sample), first_person ? 10 : 4);
+    project(scene, eye, rig, rig.helper_animation(published.helpers), placement,
+            rig.published_board(path, published), first_person);
+}
+
+void RiderShadow::prepare_review(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig,
+                                 const ReviewFrame& frame, bool first_person) {
+    if (!enabled()) return;
+    if (!frame.visible) {
+        hide();
+        return;
+    }
+    // The shadow uses corrected Geometry and the raw published rig, not
+    // the visible destination basis or the previous board used by snow.
+    project(scene, eye, rig, rig.helper_animation(frame.rig.helpers), {frame.origin, frame.basis},
+            rig.published_board(frame.path, frame.rig), first_person);
+}
+
+void RiderShadow::prepare_remote(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig,
+                                 const RemoteRider& remote) {
+    // G 10082f53 skips Paint without clearing the mounted geometry or its flags.
+    if (!enabled() || !remote.has_sample()) return;
+    // G 10087f65 gates projection on +40, not the model cone. Recovery can
+    // reopen projection without showing a model to cast the moving sun shadow.
+    remote_visible_ = remote.effects_enabled();
+    if (!remote_visible_) return;
+    project(scene, eye, rig, remote.presented_helpers(), {remote.body().position, remote.geometry_basis()},
+            remote.presented_board(), !remote.visible_for_presentation());
 }
 
 void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig, const ReplayAnimation& pose,
-                          glm::vec3 origin, const glm::mat3& basis, const BoardFrame& board, glm::vec3 board_origin,
-                          bool first_person) {
+                          const ShadowPlacement& placement, const BoardFrame& board, bool force_projected_sun) {
+    const auto origin = placement.origin;
     const auto lod = shadow_distance_band(eye, origin, distance_squared_);
     const auto& level = levels_[std::min(lod, levels_.size() - 1)];
     auto lamps = scene.lamp_grid.at(origin.x, origin.z);
     lamps = lamps.first(std::min(lamps.size(), std::size_t(level.max_lights - 1)));
     hide();
-    const bool project_sun = first_person || !scene.lighting.shadows;
+    const bool project_sun = force_projected_sun || !scene.lighting.shadows;
     if (!project_sun && lamps.empty()) return;
     auto points = std::span(points_).first(level.markers.size());
-    rig.shadow_points(level.markers, points, pose);
-    for (auto& point : points) point = basis * point;
-    const auto deck = board_shadow_offsets(board, half_extent_, board_origin);
+    rig.info_points(level.markers, points, pose);
+    const auto deck = placement.place(points, board, half_extent_);
     std::size_t used = 0;
     const auto append = [&](const ShadowLight& source) {
         const auto count = project_shadow(*grid_, source, origin, points, level.links, deck, corners_);
@@ -137,12 +167,16 @@ void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSam
     for (const auto id : lamps) {
         const auto& lamp = scene.lamps[id];
         const auto& light = lamp.light;
-        const auto offset = light.position - origin;
-        const auto squared = glm::dot(offset, offset);
-        const auto limit = light.range * light.range;
+        const auto delta = glm::dvec3(light.position) - glm::dvec3(origin);
+        const auto offset = glm::vec3(delta);
+        const double xx = double(offset.x) * offset.x, yy = delta.y * delta.y, zz = double(offset.z) * offset.z;
+        const double squared = (zz + xx) + yy;
+        const double limit = double(light.range) * light.range;
         if (squared == 0 || squared > limit) continue;
-        const glm::vec3 direction(glm::dvec3(offset) * ride_inverse_root(squared));
-        append({light.position, direction, light.color, lamp.intensity, limit});
+        // G 100a8059 compares before the X/Z squares are reloaded from float.
+        const auto root_input = float((double(float(zz)) + float(xx)) + yy);
+        const glm::vec3 direction(glm::dvec3(offset) * ride_inverse_root(root_input));
+        append({light.position, direction, light.color, lamp.intensity, float(limit)});
     }
     if (!used) return;
     draw_.indexCount = std::uint32_t(used / 4 * 6);
@@ -151,6 +185,6 @@ void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSam
 }
 
 void RiderShadow::draw() const {
-    if (draw_.indexCount) renderer_->draw(draw_);
+    if (remote_visible_ && draw_.indexCount) renderer_->draw(draw_);
 }
 } // namespace boarder

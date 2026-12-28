@@ -118,17 +118,20 @@ void SnowStream::prune() {
     }
 }
 
-void SnowStream::step(bool airborne, const DustSource* due) {
-    if (!config_.enabled) return;
+void SnowStream::begin_dispatch(bool airborne) {
     if (pending_break_) start_strip();
     pending_break_ = airborne;
-    if (due) launch(*due);
+}
+
+void SnowStream::present(float dt) {
+    // G 10119e70 / EU 10119dd0 age all columns with the saved paint time,
+    // including columns inserted since the last paint and hidden riders.
     for (unsigned i = strip_count_; i > 0; --i) {
         const auto& strip = strips_[i - 1];
         unsigned slot = strip.newest;
         for (unsigned j = 0; j < strip.count; ++j) {
             auto& column = columns_[slot];
-            config_.move(column.opacity, points(slot));
+            config_.move(column.opacity, points(slot), dt);
             slot = column.older;
         }
     }

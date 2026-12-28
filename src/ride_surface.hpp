@@ -10,6 +10,10 @@ struct Setting;
 double ride_surface_height(const HeightField& grid, float x, float z);
 // For probes that already run in grid cells. Both inputs and result are in cells.
 double ride_surface_cell_height(const HeightField& grid, float x, float z);
+// Search opposite the supplied direction. Stride and budget are in world units;
+// the penetration tolerance is in cells.
+glm::vec3 trace_ride_surface(const HeightField& grid, glm::vec3 point, glm::vec3 direction,
+                            float stride, float budget, float tolerance);
 SurfacePoint ride_surface_point(const HeightField& grid, float x, float z);
 glm::vec3 ride_surface_normal(const HeightField& grid, float x, float z);
 unsigned material_index(double position, float reciprocal, unsigned samples);

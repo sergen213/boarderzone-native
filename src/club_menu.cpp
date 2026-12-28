@@ -1,4 +1,5 @@
 #include "club_menu.hpp"
+#include "club_session.hpp"
 #include "menu_keys.hpp"
 #include "player_info.hpp"
 #include <QSettings>
@@ -184,12 +185,32 @@ ClubMenu::Action ClubMenu::choose(int index) {
 }
 
 ClubMenu::Action ClubMenu::back() {
-    // B 449840 / E 449830: Escape finds Back or Continue before either disk button.
+    // B 449840 / E 449830 put Back or Continue before Championship and OEE
+    // Disk Operations. The methods and disk pages have those exits; the club does not.
     screen_ = screen_ == club ? disk : club;
     return Action::page;
 }
 
 void ClubMenu::qualification() {
     if (panels_[methods].focus >= 0) screen_ = methods;
+}
+
+ClubResume resume_club(const Installation& game, MenuFont& font, MenuSprites& sprites,
+                       const MenuStrings& strings, ClubSession& session, const QString& next_action) {
+    using Action = ClubMenu::Action;
+    session.refresh();
+    if (next_action == "ID_QUIT_CHAMPIONSHIP" || next_action == "ID_QUIT_OEE") return {nullptr, Action::back};
+
+    // B/E 43841c and 438423 rebuild the venue and standings after a transfer.
+    // Keep that page ready even when the next event is requested immediately.
+    auto menu = std::make_unique<ClubMenu>(game, font, sprites, strings, session.player(), session.discipline());
+    auto action = Action::page;
+    if (next_action == "ID_IN_GAME_QUALIFICATION_RACE" || next_action == "ID_IN_GAME_SKIP_QUALIFICATION")
+        action = Action::race;
+    else if (next_action == "ID_IN_GAME_NEXT_EXHIBITION")
+        action = Action::compete;
+    else if (next_action == "ID_IN_GAME_NEXT_RACE")
+        menu->qualification();
+    return {std::move(menu), action};
 }
 } // namespace boarder

@@ -1,9 +1,12 @@
 #include "installation.hpp"
+#include "replay_clock.hpp"
 #include "replay_metrics.hpp"
+#include "replay_readout.hpp"
 #include "trajectory.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -49,13 +52,14 @@ struct Fixture {
         fs::remove_all(root, error);
     }
 
-    void save(const std::vector<TrackPoint>& points, unsigned clip = 1, float axis = 1) const {
-        std::ofstream stream(root / file, std::ios::binary);
+    void save(const std::vector<TrackPoint>& points, unsigned clip = 1, float axis = 1,
+              const char* path = file, bool boundary_marker = true) const {
+        std::ofstream stream(root / path, std::ios::binary);
         word(stream, 5);
         word(stream, points.size());
-        for (auto field : {2, 1, 1, 4}) word(stream, field);
+        for (auto field : {2, 1, int(boundary_marker), 4}) word(stream, field);
         stream.write("a", 2);
-        word(stream, points.size()); // boundary marker, not a finish time
+        if (boundary_marker) word(stream, points.size()); // boundary marker, not a finish time
         for (const auto& p : points) {
             word(stream, clip);
             for (int i = 0; i < 10; ++i) word(stream, 0);
@@ -72,6 +76,77 @@ struct Fixture {
 void close_to(double actual, double expected) {
     if (std::abs(actual - expected) > 1e-4)
         throw std::runtime_error("Expected " + std::to_string(expected) + ", got " + std::to_string(actual));
+}
+
+void playback_pairs(const Fixture& fixture) {
+    using boarder::named_pair;
+    using boarder::replay_pair;
+    const auto require_pair = [](boarder::ReplayPair actual, std::size_t current, std::size_t next, float fraction) {
+        if (actual.current != current || actual.next != next || actual.fraction != fraction)
+            throw std::runtime_error("Incorrect DAT playback endpoints or fraction");
+    };
+
+    require_pair(replay_pair(6, 0), 0, 1, 0);
+    require_pair(replay_pair(6, 1), 0, 1, 1);
+    require_pair(replay_pair(6, 2), 2, 3, 0);
+    require_pair(replay_pair(6, 2.5), 2, 3, .5f);
+    require_pair(replay_pair(6, 3), 2, 3, 1);
+    require_pair(replay_pair(6, -3), 0, 1, 0);
+    require_pair(replay_pair(6, 50), 4, 5, 1);
+    require_pair(replay_pair(5, 50), 4, 4, 0);
+    require_pair(replay_pair(1, 0), 0, 0, 0);
+    require_pair(named_pair(6, 1), 1, 1, 0);
+    require_pair(named_pair(6, 2.5), 2, 3, .5f);
+    require_pair(named_pair(6, 50), 5, 5, 0);
+
+    constexpr TrackPoint samples[] = {{1, 1, 1}, {0, 0, 0}, {3, 1, 1}, {7, 1, 1}, {9, 1, 1}, {10, 1, 1}};
+    const boarder::LiveGhostClock live(samples);
+    require_pair(live.pair_at(0), 0, 1, 0);
+    require_pair(live.pair_at(1), 0, 1, 1);
+    require_pair(live.pair_at(2), 2, 3, 0);
+    require_pair(live.pair_at(6), 4, 5, 1);
+    if (live.sample_at(1) != 1 || live.sample_at(5) != 5 || live.sample_at(6))
+        throw std::runtime_error("A live ghost reported a hold as a named sample or started one tick late");
+
+    const boarder::LiveGhostClock even_tail{std::span(samples).first<5>()};
+    require_pair(even_tail.pair_at(3), 2, 3, 1);
+    require_pair(even_tail.pair_at(4), 3, 4, 0);
+    require_pair(named_pair(5, 4), 4, 4, 0);
+
+    constexpr TrackPoint zero_start[] = {{0, 0, 0}, {1, 2, 3}, {4, 5, 6}, {7, 8, 9}};
+    const boarder::LiveGhostClock zero(zero_start);
+    require_pair(zero.pair_at(1), 2, 3, -2);
+    const boarder::LiveGhostClock singleton{std::span(samples).first<1>()};
+    require_pair(singleton.pair_at(1), 0, 0, 0);
+
+    const double after_one = std::nextafter(1.f, 2.f);
+    require_pair(replay_pair(6, after_one), 1, 2, std::numeric_limits<float>::epsilon());
+    require_pair(named_pair(6, after_one), 1, 1, 0);
+
+    const int mode = std::fegetround();
+    if (mode == -1 || std::fesetround(FE_UPWARD) != 0)
+        throw std::runtime_error("Could not set rounding mode for DAT playback test");
+    const auto upward = replay_pair(6, 3);
+    if (std::fesetround(mode) != 0) throw std::runtime_error("Could not restore rounding mode");
+    require_pair(upward, 2, 3, 1);
+
+    // The Alpine Easy Halfpipe Guide has a pose change at 1126/1127.
+    // Give that pair and the following segment different speeds in a synthetic DAT.
+    constexpr auto guide = "track/replays/Guide.dat";
+    std::vector<TrackPoint> points(1129, {1, 0, 0});
+    points[1127].x = 2;
+    points[1128].x = 4;
+    fixture.save(points, 1, 1, guide, false);
+    const auto route = boarder::read_replay_motion(fixture.root / guide);
+    const auto first = boarder::replay_readout(route, 1126);
+    const auto second = boarder::replay_readout(route, 1127);
+    const auto tail = boarder::replay_readout(route, 1128);
+    require_pair(replay_pair(route.points.size(), 1126), 1126, 1127, 0);
+    require_pair(replay_pair(route.points.size(), 1127), 1126, 1127, 1);
+    if (first.marked_clock || second.displayed_centiseconds() != 1127 || tail.speed_kmh)
+        throw std::runtime_error("Guide HUD used a race clock or read the surplus record");
+    close_to(first.speed_kmh.value_or(-1), 360);
+    close_to(second.speed_kmh.value_or(-1), 360);
 }
 
 void straight(const Fixture& fixture) {
@@ -192,6 +267,7 @@ void malformed(const Fixture& fixture) {
 
 int main() try {
     Fixture fixture;
+    playback_pairs(fixture);
     straight(fixture);
     arc_and_flight(fixture);
     malformed(fixture);

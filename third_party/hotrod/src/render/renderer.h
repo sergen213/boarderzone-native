@@ -25,7 +25,8 @@ using TextureHandle = std::uint32_t;
 using MeshHandle = std::uint32_t;
 
 enum class TextureFormat : std::uint8_t { RGBA8 };
-enum class Filter : std::uint8_t { Nearest, Linear, Trilinear };
+// Linear uses level zero; BilinearMip samples four texels from the nearest mip.
+enum class Filter : std::uint8_t { Nearest, Linear, Trilinear, BilinearMip };
 enum class Wrap : std::uint8_t { Repeat, Clamp, Mirror };
 enum class MipRounding : std::uint8_t { Nearest, UpForExactHalves };
 
@@ -59,6 +60,7 @@ struct MeshDesc {
     PrimitiveTopology topology = PrimitiveTopology::Triangles;
     bool dynamic = false; // updated every frame via updateMesh
     std::string debugName;
+    bool retainUpdates = false; // dynamic mesh updated before drawing; reuse its last upload across frames
 };
 
 enum class BlendMode : std::uint8_t {
@@ -70,6 +72,7 @@ enum class BlendMode : std::uint8_t {
     AlphaCoverage, // discard zero alpha, blend nonzero coverage and write depth
     Sum,           // src + dst, independent of source alpha
     InverseModulate, // dst*(1-src) (projected shadows)
+    SumCoverage,     // discard zero alpha, add source RGB and write depth
 };
 
 enum class CullMode : std::uint8_t { None, Back, Front };
@@ -85,7 +88,7 @@ enum class EnvMapping : std::uint8_t {
 
 // Mip selection of the base/second texture (D3D8 D3DTSS_MIPFILTER, docs/RENDERING.md "Scene shading").
 enum class MipFilter : std::uint8_t {
-    Linear, // the texture's own sampler (trilinear when it has mips)
+    Linear, // the texture's own sampler
     Point,  // nearest mip level: floor(lod + mipBias + 0.5), clamped to >= minMipLevel
     None,   // always level minMipLevel (D3D MIPFILTER NONE samples the MAXMIPLEVEL level)
 };

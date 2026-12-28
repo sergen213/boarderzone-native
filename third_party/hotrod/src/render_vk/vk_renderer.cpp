@@ -78,6 +78,7 @@ void blendState(BlendMode b, VkPipelineColorBlendAttachmentState& cb)
         cb.colorBlendOp = cb.alphaBlendOp = VK_BLEND_OP_ADD;
     };
     switch (b) {
+    case BlendMode::SumCoverage:
     case BlendMode::Sum: set(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE); break;
     case BlendMode::AlphaCoverage:
     case BlendMode::AlphaBlend: set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA); break;
@@ -121,12 +122,20 @@ struct Texture {
     std::uint64_t serial = 0;
 };
 
+// The front version supplies all draws until the next update. Its most
+// recent draw, not its upload, determines when the bytes can be reused.
+struct MeshVersion {
+    Buffer data;
+    std::uint64_t reusableFrame = 0;
+};
+
 struct Mesh {
     Buffer vb, ib;
     std::uint32_t vertexCount = 0, indexCount = 0;
     PrimitiveTopology topology = PrimitiveTopology::Triangles;
     bool dynamic = false;
-    // Dynamic meshes: CPU copy re-streamed into the frame ring the first time it is drawn each frame.
+    std::vector<MeshVersion> versions; // Only for dynamic geometry retained between updates.
+    // Other dynamic meshes: CPU copy streamed into the ring on the first draw each frame.
     std::vector<Vertex> cpuVertices;
     std::vector<std::uint32_t> cpuIndices;
     std::uint64_t streamedFrame = ~0ull;
@@ -289,6 +298,7 @@ private:
     bool uploadTexture(Texture& t, std::span<const std::uint8_t> rgba, bool mips);
     bool createModule(std::span<const std::uint32_t> code, VkShaderModule& module);
     bool uploadMeshStatic(Mesh& m, std::span<const Vertex> v, std::span<const std::uint32_t> idx);
+    bool uploadMeshVersion(Mesh& m, std::span<const Vertex> v, std::span<const std::uint32_t> idx);
 
     RingAlloc ringAlloc(VkDeviceSize size, VkDeviceSize align);
     VkDescriptorSet allocSet(VkDescriptorSetLayout layout);
@@ -771,6 +781,8 @@ void VkRendererImpl::shutdown()
     meshes_.forEach([&](Mesh& m) {
         destroyBuffer(m.vb);
         destroyBuffer(m.ib);
+        for (auto& version : m.versions)
+            destroyBuffer(version.data);
     });
     meshes_.clear();
     destroyTargets();
@@ -1091,7 +1103,7 @@ VkSampler VkRendererImpl::sampler(Filter f, Wrap u, Wrap v, bool mips, bool anis
                                   : VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
     };
     VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    // docs/RENDERING.md "Textures": Nearest/Linear sample the base level only; Trilinear uses mips + aniso.
+    // Nearest and Linear use level zero. Only Trilinear blends levels and uses anisotropy.
     const bool tri = f == Filter::Trilinear && mips;
     ci.magFilter = f == Filter::Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     ci.minFilter = ci.magFilter;
@@ -1100,7 +1112,7 @@ VkSampler VkRendererImpl::sampler(Filter f, Wrap u, Wrap v, bool mips, bool anis
     ci.addressModeV = addr(v);
     ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     ci.minLod = 0.0f;
-    ci.maxLod = tri ? VK_LOD_CLAMP_NONE : 0.0f;
+    ci.maxLod = mips && (tri || f == Filter::BilinearMip) ? VK_LOD_CLAMP_NONE : 0.0f;
     const float maxAniso = std::min(opts_.anisotropy, caps_.maxAnisotropy);
     ci.anisotropyEnable = aniso && tri && anisotropySupported_ && maxAniso > 1.0f;
     ci.maxAnisotropy = ci.anisotropyEnable ? maxAniso : 1.0f;
@@ -1243,6 +1255,43 @@ bool VkRendererImpl::uploadMeshStatic(Mesh& m, std::span<const Vertex> v, std::s
     return true;
 }
 
+bool VkRendererImpl::uploadMeshVersion(Mesh& m, std::span<const Vertex> v, std::span<const std::uint32_t> idx)
+{
+    // beginFrame waits for the slot fence. Before then, even the slot
+    // matching frameNumber_ may still be executing on the device.
+    auto& versions = m.versions;
+    auto next = std::find_if(versions.begin(), versions.end(), [&](const MeshVersion& slot) {
+        return !slot.reusableFrame || (inFrame_ && slot.reusableFrame <= frameNumber_);
+    });
+    const auto bytes = v.size_bytes() + idx.size_bytes();
+    if (next == versions.end() || next->data.size < bytes) {
+        Buffer fresh;
+        const auto capacity = (bytes + 65535) & ~VkDeviceSize(65535);
+        if (!createBuffer(capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                          true, fresh))
+            return false;
+        if (next != versions.end()) {
+            destroyBuffer(next->data);
+        } else if (versions.size() < kFramesInFlight) {
+            versions.emplace_back();
+            next = versions.end() - 1;
+        } else {
+            // Multiple updates after drawing in the same frame: preserve
+            // the bytes already referenced by queued draws until retirement.
+            next = versions.end() - 1;
+            deferDestroy([this, old = next->data]() mutable { destroyBuffer(old); });
+        }
+        next->data = fresh;
+    }
+    next->reusableFrame = 0;
+    auto* dst = static_cast<char*>(next->data.mem.mapped);
+    std::memcpy(dst, v.data(), v.size_bytes());
+    if (!idx.empty())
+        std::memcpy(dst + v.size_bytes(), idx.data(), idx.size_bytes());
+    std::iter_swap(versions.begin(), next);
+    return true;
+}
+
 MeshHandle VkRendererImpl::createMesh(const MeshDesc& desc)
 {
     if (desc.vertices.empty())
@@ -1252,7 +1301,10 @@ MeshHandle VkRendererImpl::createMesh(const MeshDesc& desc)
     m.indexCount = std::uint32_t(desc.indices.size());
     m.topology = desc.topology;
     m.dynamic = desc.dynamic;
-    if (m.dynamic) {
+    if (m.dynamic && desc.retainUpdates) {
+        if (!uploadMeshVersion(m, desc.vertices, desc.indices))
+            return 0;
+    } else if (m.dynamic) {
         m.cpuVertices.assign(desc.vertices.begin(), desc.vertices.end());
         m.cpuIndices.assign(desc.indices.begin(), desc.indices.end());
     } else if (!uploadMeshStatic(m, desc.vertices, desc.indices)) {
@@ -1272,7 +1324,10 @@ void VkRendererImpl::updateMesh(MeshHandle h, std::span<const Vertex> vertices, 
         return;
     m->vertexCount = std::uint32_t(vertices.size());
     m->indexCount = std::uint32_t(indices.size());
-    if (m->dynamic) {
+    if (!m->versions.empty()) {
+        if (!uploadMeshVersion(*m, vertices, indices))
+            throw std::runtime_error("Cannot update retained Vulkan mesh");
+    } else if (m->dynamic) {
         m->cpuVertices.assign(vertices.begin(), vertices.end());
         m->cpuIndices.assign(indices.begin(), indices.end());
         m->streamedFrame = ~0ull;
@@ -1294,6 +1349,8 @@ void VkRendererImpl::destroyMesh(MeshHandle h)
     Mesh* m = meshes_.get(h);
     if (!m)
         return;
+    for (const auto& version : m->versions)
+        deferDestroy([this, old = version.data]() mutable { destroyBuffer(old); });
     Buffer vb = m->vb, ib = m->ib;
     deferDestroy([this, vb, ib]() mutable {
         destroyBuffer(vb);
@@ -1815,7 +1872,13 @@ void VkRendererImpl::draw(const DrawItem& item)
         return;
     d.first = item.firstIndex;
     d.count = item.indexCount ? std::min(item.indexCount, total - item.firstIndex) : total - item.firstIndex;
-    if (m->dynamic) {
+    if (!m->versions.empty()) {
+        auto& version = m->versions.front();
+        version.reusableFrame = frameNumber_ + kFramesInFlight;
+        d.vb = d.ib = version.data.buffer;
+        d.vOff = 0;
+        d.iOff = VkDeviceSize(m->vertexCount) * sizeof(Vertex);
+    } else if (m->dynamic) {
         if (m->streamedFrame != frameNumber_) {
             const VkDeviceSize vs = m->cpuVertices.size() * sizeof(Vertex), is = m->cpuIndices.size() * 4;
             RingAlloc a = ringAlloc(vs + is, 16);

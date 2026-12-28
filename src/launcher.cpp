@@ -56,7 +56,9 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace boarder {
@@ -242,11 +244,24 @@ struct Inspection {
     QStringList files;
     QString error;
     bool present = false;
+
+    bool complete() const { return present && error.isEmpty() && catalog.missing.empty(); }
 };
 
 class Launcher final : public QWidget {
+    enum class Location { Open, Migrate, Default, Restore };
+    struct PendingLocation {
+        fs::path path;
+        QString source;
+        int language;
+        int page;
+        bool use_default;
+        QString proposed_source;
+    };
+
 public:
-    explicit Launcher(fs::path destination) : destination_(std::move(destination)) {
+    explicit Launcher(const fs::path& destination)
+        : destination_(destination.empty() ? default_installation() : fs::absolute(destination)) {
         setWindowTitle("Boarder Zone  /  Supreme Snowboarding");
         setAcceptDrops(true);
         setObjectName("launcher");
@@ -315,19 +330,15 @@ public:
         storage_menu->addAction("Install or migrate to another drive…", this, [this] {
             const auto parent = QFileDialog::getExistingDirectory(this, "Choose a parent folder for BoarderZone/game");
             if (parent.isEmpty()) return;
-            const auto next = fs::path(QFile::encodeName(parent).toStdString()) / "BoarderZone/game";
-            if (next == destination_) return;
-            if (present_) {
-                select_source(QFile::decodeName(destination_.c_str()));
-                disc_language_->setCurrentIndex(0);
-            }
-            change_location(next);
+            change_location(fs::path(QFile::encodeName(parent).toStdString()) / "BoarderZone/game", Location::Migrate);
         });
         storage_menu->addAction("Open existing game folder…", this, [this] {
             const auto path = QFileDialog::getExistingDirectory(this, "Choose the existing game folder");
-            if (!path.isEmpty()) change_location(QFile::encodeName(path).toStdString());
+            if (!path.isEmpty()) change_location(QFile::encodeName(path).toStdString(), Location::Open);
         });
-        storage_menu->addAction("Use default location", this, [this] { change_location(default_installation()); });
+        storage_menu->addAction("Use default location", this, [this] {
+            change_location(default_installation(), Location::Default);
+        });
         storage_->setMenu(storage_menu);
         location->addWidget(storage_);
         layout->addLayout(location);
@@ -335,6 +346,7 @@ public:
         source_->setPlaceholderText("Drop a disc image, archive or game folder here");
         source_->setAccessibleName("Import source");
         source_->setAcceptDrops(false);
+        source_->setText(preferences_.value("importSource").toString());
         controls->addWidget(source_);
         controls->addWidget(file_);
         controls->addWidget(folder_);
@@ -376,21 +388,27 @@ public:
         layout->addWidget(pages_, 1);
 
         connect(file_, &QPushButton::clicked, this, [this] {
-            select_source(QFileDialog::getOpenFileName(this, "Choose game media", {},
+            select_source(QFileDialog::getOpenFileName(this, "Choose game media", source_directory(),
                 "Game media (*.iso *.ISO *.cue *.CUE *.bin *.BIN *.zip *.ZIP *.7z *.7Z *.exe *.EXE *.cab *.CAB);;All files (*)"));
         });
         connect(folder_, &QPushButton::clicked, this, [this] {
-            select_source(QFileDialog::getExistingDirectory(this, "Choose game folder or disc"));
+            select_source(QFileDialog::getExistingDirectory(this, "Choose game folder or disc", source_directory()));
         });
         connect(source_, &QLineEdit::textChanged, this, [this] { update_import_button(); });
         connect(verify_, &QPushButton::clicked, this, [this] { inspect({}, true); });
         connect(import_, &QPushButton::clicked, this, [this] {
-            if (present_ && QMessageBox::question(this, "Reimport game data",
+            if (!pending_location_ && present_ && QMessageBox::question(this, "Reimport game data",
                     "Replace the imported game data? The previous managed copy will be kept as a backup.",
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
             inspect(QFile::encodeName(source_->text()).toStdString());
         });
         connect(cancel_, &QPushButton::clicked, this, [this] {
+            if (!busy_) {
+                close_pending_location();
+                set_busy(false);
+                status_->setText("Storage change cancelled");
+                return;
+            }
             cancelled_ = true;
             cancel_->setEnabled(false);
             status_->setText("Cancelling import…");
@@ -399,7 +417,11 @@ public:
         // Serialize disk access so reimport cannot swap a tree under a terrain read.
         worker_.setMaxThreadCount(1);
         resize(QSize(960, 650).boundedTo(screen()->availableGeometry().size() * 0.9));
-        inspect();
+        const auto saved = preferences_.value("gameFolder").toString();
+        if (destination.empty() && !saved.isEmpty())
+            change_location(QFile::encodeName(saved).toStdString(), Location::Restore);
+        else
+            inspect();
     }
 
     ~Launcher() override {
@@ -717,7 +739,7 @@ private:
         course_rider_->setEnabled(available);
         const auto* track = tracks_->currentItem();
         const bool unlocked = track && track->data(Qt::UserRole + 1).toBool();
-        race_->setEnabled(unlocked && race_rider_->currentIndex() >= 0 && race_board_->currentIndex() >= 0);
+        race_->setEnabled(ready_ && unlocked && race_rider_->currentIndex() >= 0 && race_board_->currentIndex() >= 0);
         race_->setToolTip(!unlocked && course_mode_ == CourseMode::Downhill
             ? "Locked difficulty. Earn promotion in Championship. The 3D preview remains available."
             : "Arrows to ride, Shift to edge, Ctrl to jump, Alt for tricks, Space to pause, Backspace to recover, R to restart.");
@@ -812,11 +834,11 @@ private:
         offer_recorded_pose();
         const int default_clip = clips_->findData(skeleton);
         if (default_clip >= 0) clips_->setCurrentIndex(default_clip);
-        show_rider_->setEnabled(clips_->count() && rider_boards_->count());
+        show_rider_->setEnabled(ready_ && clips_->count() && rider_boards_->count());
     }
 
     void run_tool(QStringList arguments) {
-        if (busy_) return;
+        if (busy_ || !ready_ || pending_location_) return;
         if (arguments.contains("--menu")) {
             graphics_->save();
             preferences_.sync();
@@ -974,13 +996,96 @@ private:
         relief_->show_route({});
     }
 
-    void change_location(const fs::path& next) {
-        if (next == destination_) return;
-        ++preview_request_;
-        destination_ = next;
-        destination_path_->setText(QFile::decodeName(next.c_str()));
-        remember_location_ = true;
-        inspect();
+    void remember_location(bool use_default) {
+        default_after_restore_failure_ = false;
+        if (use_default) preferences_.remove("gameFolder");
+        else preferences_.setValue("gameFolder", destination_path_->text());
+    }
+
+    void change_location(const fs::path& path, Location action) {
+        const auto next = fs::absolute(path);
+        std::error_code equivalent_error;
+        if (next == destination_ || fs::equivalent(next, destination_, equivalent_error)) {
+            if (action == Location::Restore) inspect();
+            else if (action == Location::Default && ready_) remember_location(true);
+            return;
+        }
+        set_busy(true);
+        errors_->hide();
+        status_->setText("Checking selected game data folder…");
+        worker_.start([this, next, action] {
+            Inspection result;
+            std::unique_ptr<Installation> candidate;
+            bool prepare = false;
+            try {
+                const bool exists = fs::symlink_status(next).type() != fs::file_type::not_found;
+                prepare = !exists && (action == Location::Migrate || action == Location::Default);
+                if (action == Location::Migrate && exists)
+                    result.error = "The destination already exists. Open it separately or choose a new location.";
+                else if (!prepare)
+                    result = read_inspection(next, true, candidate);
+            } catch (const std::exception& exception) {
+                result.error = QString::fromUtf8(exception.what());
+            }
+            if (result.complete()) installation_ = std::move(candidate);
+            QMetaObject::invokeMethod(this, [this, next, action, prepare, result = std::move(result)] {
+                if (prepare) {
+                    prepare_location(next, action);
+                } else if (result.complete()) {
+                    set_location(next);
+                    if (action != Location::Restore) remember_location(action == Location::Default);
+                    show_inspection(result, false, true);
+                } else if (action == Location::Restore) {
+                    // An unplugged drive must not become a new installation on the underlying filesystem.
+                    default_after_restore_failure_ = true;
+                    inspect();
+                } else {
+                    set_busy(false);
+                    status_->setText("Could not open the selected game data folder.");
+                    auto reason = result.error;
+                    if (reason.isEmpty())
+                        reason = result.catalog.missing.empty() ? QString("No game data found.")
+                            : "Missing required game file: " + QString::fromStdString(result.catalog.missing.front());
+                    errors_->setPlainText(QFile::decodeName(next.c_str()) + '\n' + reason);
+                    errors_->show();
+                }
+            });
+        });
+    }
+
+    void set_location(const fs::path& path) {
+        destination_ = path;
+        destination_path_->setText(QFile::decodeName(path.c_str()));
+    }
+
+    void prepare_location(const fs::path& path, Location action) {
+        const auto proposed = action == Location::Migrate && ready_ ? QFile::decodeName(destination_.c_str()) : QString{};
+        pending_location_.emplace(path, source_->text(), disc_language_->currentIndex(), pages_->currentIndex(),
+                                  action == Location::Default, proposed);
+        destination_path_->setText(QFile::decodeName(path.c_str()));
+        if (!proposed.isEmpty()) {
+            select_source(proposed);
+            disc_language_->setCurrentIndex(0);
+        }
+        pages_->setCurrentIndex(0);
+        set_busy(false);
+        status_->setText(proposed.isEmpty() ? "Select a source to install at the new location."
+                                            : "Import to copy the current game to the new location.");
+    }
+
+    void close_pending_location() {
+        const auto previous = std::move(*pending_location_);
+        pending_location_.reset();
+        destination_path_->setText(QFile::decodeName(destination_.c_str()));
+        source_->setText(previous.source);
+        disc_language_->setCurrentIndex(previous.language);
+        pages_->setCurrentIndex(previous.page);
+    }
+
+    QString source_directory() const {
+        if (source_->text().isEmpty()) return {};
+        const QFileInfo source(source_->text());
+        return source.isDir() ? source.absoluteFilePath() : source.absolutePath();
     }
 
     void update_import_button() {
@@ -1021,90 +1126,141 @@ private:
         source_->setEnabled(!busy);
         file_->setEnabled(!busy);
         folder_->setEnabled(!busy);
-        storage_->setEnabled(!busy);
+        storage_->setEnabled(!busy && !pending_location_);
         disc_language_->setEnabled(!busy);
-        verify_->setEnabled(!busy);
-        tools_->setEnabled(!busy && present_);
-        tabs_->setEnabled(!busy);
+        verify_->setEnabled(!busy && !pending_location_);
+        tools_->setEnabled(!busy && ready_ && !pending_location_);
+        tabs_->setEnabled(!busy && !pending_location_);
         progress_->setVisible(busy);
-        cancel_->setVisible(importing);
-        cancel_->setEnabled(importing);
+        const bool can_cancel = importing || (!busy && pending_location_);
+        cancel_->setVisible(can_cancel);
+        cancel_->setEnabled(can_cancel);
+        import_->setText(!pending_location_ && present_ ? "&Reimport" : "&Import");
         update_import_button();
     }
 
     void inspect(fs::path source = {}, bool verify = false) {
         const bool importing = !source.empty();
+        const bool switching = pending_location_.has_value();
+        const auto target = switching ? pending_location_->path : destination_;
+        const auto language = disc_language_->currentData().toString().toStdString();
+        const bool migration_source = switching && !pending_location_->proposed_source.isEmpty() &&
+                                      source_->text() == pending_location_->proposed_source;
         cancelled_ = false;
         set_busy(true, importing);
         errors_->hide();
         status_->setText(importing ? "Preparing import…" : "Checking game data…");
-        const auto language = disc_language_->currentData().toString().toStdString();
-        worker_.start([this, source = std::move(source), verify, language] {
+        worker_.start([this, source = std::move(source), target, verify, language, switching, migration_source]() mutable {
+            QString saved_source;
             if (!source.empty()) {
+                bool stopped = false;
                 try {
-                    import_source(source, language);
+                    source = fs::absolute(source);
+                    if (cancelled_) {
+                        stopped = true;
+                        throw std::runtime_error("Import cancelled");
+                    }
+                    if (switching && fs::symlink_status(target).type() != fs::file_type::not_found)
+                        throw std::runtime_error("The destination already exists. Open it separately or choose a new location.");
+                    import_source(source, target, language, stopped);
                 } catch (const std::exception& exception) {
-                    QMetaObject::invokeMethod(this, [this, error = QString::fromUtf8(exception.what())] {
-                        set_busy(false);
-                        status_->setText(cancelled_ ? "Import cancelled" : "Import failed — check the source and try again.");
-                        errors_->setPlainText(error);
-                        errors_->show();
+                    QMetaObject::invokeMethod(this, [this, error = QString::fromUtf8(exception.what()), stopped] {
+                        import_failed(error, stopped);
                     });
                     return;
                 }
+                if (!migration_source) saved_source = QFile::decodeName(source.c_str());
                 QMetaObject::invokeMethod(this, [this] {
                     set_busy(true);
                     status_->setText("Checking imported game data…");
                 });
             }
-            Inspection result;
-            installation_.reset();
-            try {
-                result.present = fs::exists(destination_) && !fs::is_empty(destination_);
-                if (result.present) {
-                    installation_ = std::make_unique<Installation>(destination_);
-                    result.catalog = inspect_installation(*installation_);
-                    result.revision = QString::fromStdString(data_revision(*installation_));
-                    if (result.catalog.missing.empty()) {
-                        result.defaults = read_course_defaults(*installation_);
-                        result.unlocks = menu_unlocks(*installation_, destination_);
+            std::unique_ptr<Installation> candidate;
+            auto result = read_inspection(target, verify, candidate);
+            if (!switching || result.complete()) installation_ = std::move(candidate);
+            QMetaObject::invokeMethod(this, [this, result = std::move(result), target, imported = !source.empty(),
+                                             verify, saved_source = std::move(saved_source)] {
+                if (pending_location_) {
+                    const bool use_default = pending_location_->use_default;
+                    close_pending_location();
+                    if (!result.complete()) {
+                        auto reason = result.error;
+                        if (reason.isEmpty()) reason = "The new game folder is incomplete.";
+                        import_failed(reason, false);
+                        return;
                     }
-                    const auto roster = "data/characters/player_types.txt";
-                    if (installation_->files().contains(roster)) {
-                        std::map<std::string, std::string> skeleton_by_rig;
-                        for (const auto& player : read_settings(installation_->require(roster))) {
-                            if (player.name != "player") continue;
-                            const auto& fields = player.children;
-                            const auto key = resource_key(text(fields, "player_config_file"));
-                            const auto rig = resource_key(text(fields, "bone_config_file"));
-                            if (!installation_->files().contains(rig)) continue;
-                            auto [entry, added] = skeleton_by_rig.try_emplace(rig);
-                            if (added) {
-                                const auto settings = read_settings(installation_->require(rig));
-                                entry->second = resource_key(text(block(settings, "bone_config"), "def_skl"));
-                            }
-                            result.skeletons.emplace(key, entry->second);
-                        }
-                    }
-                    result.files.reserve(static_cast<qsizetype>(installation_->files().size()));
-                    for (const auto& entry : installation_->files())
-                        result.files.append(QString::fromStdString(entry.first));
-                    if (verify && result.catalog.missing.empty()) verify_installation(*installation_);
+                    set_location(target);
+                    remember_location(use_default);
                 }
-            } catch (const std::exception& exception) {
-                result.error = QString::fromUtf8(exception.what());
-            }
-            QMetaObject::invokeMethod(this, [this, result = std::move(result), imported = !source.empty(), verify] {
+                if (imported && result.complete()) {
+                    if (default_after_restore_failure_) remember_location(true);
+                    if (!saved_source.isEmpty()) {
+                        preferences_.setValue("importSource", saved_source);
+                        source_->setText(saved_source);
+                    }
+                }
                 show_inspection(result, imported, verify);
             });
         });
     }
 
-    void import_source(const fs::path& source, std::string_view language) {
+    static Inspection read_inspection(const fs::path& path, bool verify, std::unique_ptr<Installation>& installation) {
+        Inspection result;
+        try {
+            result.present = fs::exists(path) && !fs::is_empty(path);
+            if (!result.present) return result;
+            installation = std::make_unique<Installation>(path);
+            result.catalog = inspect_installation(*installation);
+            result.revision = QString::fromStdString(data_revision(*installation));
+            if (result.catalog.missing.empty()) {
+                if (verify) verify_installation(*installation);
+                result.defaults = read_course_defaults(*installation);
+                result.unlocks = menu_unlocks(*installation, path);
+            }
+            const auto roster = "data/characters/player_types.txt";
+            if (installation->files().contains(roster)) {
+                std::map<std::string, std::string> skeleton_by_rig;
+                for (const auto& player : read_settings(installation->require(roster))) {
+                    if (player.name != "player") continue;
+                    const auto& fields = player.children;
+                    const auto key = resource_key(text(fields, "player_config_file"));
+                    const auto rig = resource_key(text(fields, "bone_config_file"));
+                    if (!installation->files().contains(rig)) continue;
+                    auto [entry, added] = skeleton_by_rig.try_emplace(rig);
+                    if (added) {
+                        const auto settings = read_settings(installation->require(rig));
+                        entry->second = resource_key(text(block(settings, "bone_config"), "def_skl"));
+                    }
+                    result.skeletons.emplace(key, entry->second);
+                }
+            }
+            result.files.reserve(static_cast<qsizetype>(installation->files().size()));
+            for (const auto& entry : installation->files())
+                result.files.append(QString::fromStdString(entry.first));
+        } catch (const std::exception& exception) {
+            result.error = QString::fromUtf8(exception.what());
+        }
+        return result;
+    }
+
+    void import_failed(const QString& error, bool stopped) {
+        if (pending_location_) close_pending_location();
+        set_busy(false);
+        status_->setText(stopped ? "Import cancelled" : "Import failed — check the source and try again.");
+        if (!stopped) {
+            errors_->setPlainText(error);
+            errors_->show();
+        }
+    }
+
+    void import_source(const fs::path& source, const fs::path& target, std::string_view language, bool& stopped) {
         using Clock = std::chrono::steady_clock;
         Clock::time_point next_update{};
-        import_game(source, destination_, [&](std::string_view message, std::uintmax_t bytes) {
-            if (cancelled_) return false;
+        import_game(source, target, [&](std::string_view message, std::uintmax_t bytes) {
+            if (cancelled_) {
+                stopped = true;
+                return false;
+            }
             const auto now = Clock::now();
             if (now >= next_update) {
                 next_update = now + std::chrono::milliseconds(75);
@@ -1127,13 +1283,10 @@ private:
     }
 
     void show_inspection(const Inspection& result, bool imported, bool verified) {
+        ++preview_request_;
         present_ = result.present;
-        if (remember_location_ && present_ && result.error.isEmpty() && result.catalog.missing.empty()) {
-            preferences_.setValue("gameFolder", destination_path_->text());
-            remember_location_ = false;
-        }
+        ready_ = result.complete();
         set_busy(false);
-        import_->setText(present_ ? "&Reimport" : "&Import");
         const auto& catalog = result.catalog;
         files_->setStringList(result.files);
         populate_assets(characters_, catalog.characters);
@@ -1360,7 +1513,7 @@ private:
         if (clips_->count() && clips_->itemData(0).toString().endsWith(".dat")) clips_->removeItem(0);
         offer_recorded_pose();
         preview_title_->setText(terrain_caption_);
-        open_viewer_->setEnabled(recordings_->currentIndex() == 0);
+        open_viewer_->setEnabled(ready_ && recordings_->currentIndex() == 0);
         const auto file = recordings_->currentData().toString();
         if (file.isEmpty()) return;
         remove_replay_->setEnabled(local_file(file));
@@ -1424,12 +1577,12 @@ private:
         course_rider_->show();
         configure_time_trial(recordings_->currentData().toString());
         comparison_->setVisible(comparison_->count() > 1);
-        open_viewer_->setEnabled(true);
-        export_video_->setEnabled(true);
+        open_viewer_->setEnabled(ready_);
+        export_video_->setEnabled(ready_);
     }
 
     fs::path destination_;
-    bool remember_location_ = false;
+    std::optional<PendingLocation> pending_location_;
     QLineEdit* destination_path_ = new QLineEdit;
     QPushButton* storage_ = new QPushButton("&Storage");
     QComboBox* disc_language_ = new QComboBox;
@@ -1445,6 +1598,8 @@ private:
     std::atomic_uint preview_request_ = 0;
     bool busy_ = false;
     bool present_ = false;
+    bool ready_ = false;
+    bool default_after_restore_failure_ = false;
     QPushButton* tools_ = new QPushButton("&Tools");
     QComboBox* clips_ = new QComboBox;
     QComboBox* rider_boards_ = new QComboBox;
@@ -1513,13 +1668,7 @@ int show_launcher(const fs::path& destination, int argc, char** argv) {
     QApplication::setApplicationName("boarderzone-native");
     QApplication::setApplicationDisplayName("Boarder Zone");
     install_gamepad_navigation();
-    auto location = destination;
-    if (location.empty()) {
-        QSettings preferences("boarderzone-native", "viewer");
-        const auto saved = preferences.value("gameFolder").toString();
-        location = saved.isEmpty() ? default_installation() : fs::path(QFile::encodeName(saved).toStdString());
-    }
-    Launcher launcher(std::move(location));
+    Launcher launcher(destination);
     launcher.show();
     return application.exec();
 }

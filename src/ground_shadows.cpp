@@ -86,23 +86,27 @@ GroundShadows read_ground_shadows(const Installation& game, const HeightField& g
         shadows.missing_ = true;
         return shadows;
     }
-    // Unlike the original unchecked reads (G 10047cce..10047d2b), require
-    // a complete header and an exact payload for a compatible map.
-    std::uint32_t header[3];
-    if (!file.read(reinterpret_cast<char*>(header), sizeof(header)))
-        throw std::runtime_error("Truncated shadow header: " + name);
-    if constexpr (std::endian::native == std::endian::big)
-        for (auto& value : header) value = std::byteswap(value);
-    if (header[0] != 1) {
+    // G 10047cd4 checks the version before reading dimensions. Require each
+    // word needed for that decision to be complete, unlike the unchecked reads.
+    const auto read_word = [&] {
+        std::uint32_t value;
+        if (!file.read(reinterpret_cast<char*>(&value), sizeof(value)))
+            throw std::runtime_error("Truncated shadow header: " + name);
+        if constexpr (std::endian::native == std::endian::big) return std::byteswap(value);
+        return value;
+    };
+    if (read_word() != 1) {
         warnings.insert("Ignoring baked ground shadows of an unsupported version: " + name);
         return shadows;
     }
-    if (header[1] != shadows.width_ || header[2] != shadows.height_) {
+    if (read_word() != shadows.width_ || read_word() != shadows.height_) {
         warnings.insert("Ignoring baked ground shadows of the wrong dimensions: " + name);
         return shadows;
     }
+    // G 10047d25 reads only the grid bytes, ignoring any suffix. Reject a
+    // short payload instead of letting unread samples retain undefined data.
     const auto count = std::uint64_t(shadows.width_) * shadows.height_;
-    if (!count || count > max_shadow_samples || fs::file_size(entry->second) != sizeof(header) + count)
+    if (!count || count > max_shadow_samples)
         throw std::runtime_error("Invalid baked shadow map: " + name);
     shadows.depth_.resize(count);
     if (!file.read(reinterpret_cast<char*>(shadows.depth_.data()), count))

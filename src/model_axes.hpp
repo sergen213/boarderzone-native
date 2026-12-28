@@ -22,8 +22,9 @@ struct ModelPolicy {
     bool bake, fit;
     glm::vec3 offset{};
 };
+enum class ModelSource { class_part, mesh, billboard };
 bool has_texture_animation(const Settings& definition);
-ModelPolicy model_policy(const Settings& definition, bool billboard, bool second);
+ModelPolicy model_policy(const Settings& definition, ModelSource source, bool second);
 
 // A placed model has one transform for all its visual and collision meshes.
 class ModelPlacement {

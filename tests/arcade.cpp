@@ -11,6 +11,8 @@
 namespace {
 using namespace boarder;
 constexpr auto easy = "data/levels/village/tracks/easy/resource_config.txt";
+constexpr auto unrated = "data/levels/village/tracks/medium/resource_config.txt";
+constexpr auto ratings_file = "data/levels/village/tracks/easy/ai_ratings.txt";
 constexpr auto board = "data/boards/board_13/boardcnf.txt";
 
 void expect(const CareerPlayer& rider, std::string_view name, std::string_view character,
@@ -30,7 +32,8 @@ void synthetic() {
     };
     file("boarderzone-edition.txt") << "Boarder Zone\n";
     file(easy);
-    file("data/levels/village/tracks/easy/ai_ratings.txt")
+    file(unrated);
+    file(ratings_file)
         << "player_0=.875;player_1=.625;player_3=.5;player_4=.125;player_5=0;";
     for (std::string character : {"akiko", "keith", "vincent", "karl", "ulrika", "mike"})
         file("data/characters/" + character + "/plrcnf.txt");
@@ -44,11 +47,16 @@ void synthetic() {
     }
     constexpr auto order = "Saved_Data/Available_Boards.txt";
     constexpr auto player = "Saved_Data/Arcade_Player.txt";
-    file(player) << "\"Zo\xeb\"\r\n";
     file(order) << R"({"Board_8",0,"Board_5",1,"Board_4",0,"Board_3",1,"Board_2",0,"Board_1",1})";
+    const auto fresh = arcade_race(Installation(fixture.root), easy, "data/characters/karl/plrcnf.txt", board, 73);
+    expect(fresh.human, "Player", "Karl", "Board_13", 0);
+
+    file(player) << "\"Zo\xeb\"\r\n";
     const Installation game(fixture.root);
     const auto race = arcade_race(game, easy, "Data\\Characters\\Karl\\PlrCnf.txt", board, 73);
     expect(race.human, "Zoë", "Karl", "Board_13", 0);
+    const auto session = arcade_race(game, easy, "data/characters/karl/plrcnf.txt", board, 73, "Éric");
+    expect(session.human, "Éric", "Karl", "Board_13", 0);
     const auto& cpu = race.opponents;
     if (cpu.size() != 5) throw std::logic_error("Arcade did not exclude exactly the selected rider");
     expect(cpu[0], "Akiko", "Akiko", "Board_8", .875f);
@@ -66,6 +74,12 @@ void synthetic() {
     const auto european = arcade_race(Installation(fixture.root), easy, "data/characters/karl/plrcnf.txt", board, 73);
     expect(european.opponents[1], "Keith", "Keith", "Board_5", .625f);
 
+    const auto missing_ratings = arcade_race(game, unrated, "data/characters/karl/plrcnf.txt", board, 73);
+    if (missing_ratings.opponents.size() != cpu.size())
+        throw std::logic_error("A missing ratings file changed the Arcade roster");
+    for (const auto& rival : missing_ratings.opponents)
+        if (rival.rating != 1.f) throw std::logic_error("Arcade did not default an unrated course to 1.0");
+
     file(player) << R"("")";
     file(order) << R"({"Board_5",0,"Board_1",0,"Board_8",0})";
     const auto shorter = arcade_race(game, easy, "data/characters/keith/plrcnf.txt", board, 73);
@@ -73,6 +87,13 @@ void synthetic() {
     if (shorter.opponents.size() != 2) throw std::logic_error("Arcade recycled a short board list");
     expect(shorter.opponents[0], "Akiko", "Akiko", "Board_5", .875f);
     expect(shorter.opponents[1], "Vincent", "Vincent", "Board_8", 1);
+
+    file(player);
+    if (solo_rider_name(game, CourseMode::Downhill, "Keith") != "Player")
+        throw std::logic_error("An unreadable Arcade name is not a valid empty name");
+    fs::remove(fixture.root / player);
+    if (solo_rider_name(game, CourseMode::Downhill, "Keith") != "Player")
+        throw std::logic_error("A missing cached name file must not prevent a Time Attack start");
 }
 
 void classification() {
@@ -146,9 +167,10 @@ void classification() {
         throw std::logic_error("A namesake crossing lost the blank last reference or used the default sector times");
 }
 
-void installed(const Installation& game) {
+void installed(const fs::path& root) {
+    const Installation game(root);
     const auto race = arcade_race(game, easy, "data/characters/akiko/plrcnf.txt", board, 17);
-    expect(race.human, "Akiko", "Akiko", "Board_13", 0);
+    expect(race.human, "Player", "Akiko", "Board_13", 0);
     const auto& cpu = race.opponents;
     if (cpu.size() != 5) throw std::logic_error("Incomplete Village Easy field");
     expect(cpu[0], game_edition(game) == "Boarder Zone" ? "Craig" : "Keith", "Keith", "Board_2", .5f);
@@ -161,7 +183,7 @@ void installed(const Installation& game) {
     RaceField field(game, race, human);
     const auto report = field.report();
     const auto& rows = report.at("riders");
-    if (rows.size() != 6 || rows[0].at("human") != true || rows[0].at("name") != "Akiko" ||
+    if (rows.size() != 6 || rows[0].at("human") != true || rows[0].at("name") != "Player" ||
         rows[0].at("board") != "Board_13" || rows[0].at("board_config") != board || &field.rider(0) != &human)
         throw std::logic_error("Arcade human was not placed first");
     std::uint32_t seed = 17;
@@ -202,12 +224,38 @@ void installed(const Installation& game) {
     expect(hard.opponents.at(3), "Karl", "Karl", "Board_4", .75f);
     expect(hard.opponents.at(4), "Mike", "Mike", "Board_8", 1);
 }
+
+void championship_ratings(const fs::path& root) {
+    Workspace overlay(fs::temp_directory_path() / "boarder-championship-ratings");
+    const auto path = overlay.root / ratings_file;
+    fs::create_directories(path.parent_path());
+    std::ofstream(path) << "player_0=.25;player_2=.625;";
+    const Installation game(root, {overlay.root});
+
+    Championship race;
+    race.seed = 17;
+    race.career.completed[0] = 2; // Village Easy
+    race.career.human = {"Akiko", "Akiko", "Board_13"};
+    race.career.opponents = {{"Keith", "Keith", "Board_2"}, {"Vincent", "Vincent", "Board_3"}};
+    race.qualifier = Qualifier::Time;
+    race.grid.order = {0, 2, 1};
+    const auto& player = race.career.human;
+    LiveRide human(game, race.course(), career_character(player), career_board(player), "night");
+    RaceField field(game, race, human);
+    const auto report = field.report();
+    const auto& rows = report.at("riders");
+    if (rows.at(0).at("rating") != .25f || rows.at(1).at("human") != true || rows.at(2).at("rating") != 1.f)
+        throw std::logic_error("Championship did not consume the defaulted ratings in CPU order");
+}
 } // namespace
 
 int main(int argc, char** argv) try {
     synthetic();
     classification();
-    for (int i = 1; i < argc; ++i) installed(Installation(argv[i]));
+    for (int i = 1; i < argc; ++i) {
+        installed(argv[i]);
+        championship_ratings(argv[i]);
+    }
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

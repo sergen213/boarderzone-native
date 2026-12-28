@@ -21,6 +21,8 @@ public:
     const LobbyState& lobby() const { return lobby_; }
     LiveRide& rider(std::size_t lane) const;
     const RemoteRider& snapshot(std::size_t lane) const { return snapshots_.at(lane); }
+    // Advance only the view's pose/effect caches. A disconnected lane retains its last publication.
+    const RemoteRider& observe_presentation(std::size_t lane, const RecoveryView& view);
     nlohmann::json report() const;
 private:
     const LobbyState& lobby_;

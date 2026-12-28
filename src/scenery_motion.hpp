@@ -15,6 +15,8 @@ class TextureLibrary;
 struct SceneryTime {
     double ticks;
     bool replay = false; // DAT: sample directly so a seek never depends on previous paints.
+    unsigned cycles = 0; // Game cycles admitted since the preceding paint.
+    float rate = 1; // Effective signed rate when painting, not the per-cycle rate.
 };
 
 // One decoded clip and scratch stream per class. Each instance needs its
@@ -24,14 +26,14 @@ class BannerStream {
     std::vector<glm::vec3> positions_, normals_;
     std::vector<hr::render::Vertex> vertices_;
     MeshLighting light_;
-    float sampled_ = -1;
+    std::optional<float> sampled_;
     void sample(float phase, const CourseScene& scene);
 public:
     BannerStream(const Installation& game, const Settings& spec);
     ScenePart place(hr::render::IRenderer& renderer, CourseScene& scene, const glm::mat4& model,
                     hr::render::TextureHandle base, hr::render::TextureHandle reflection);
     void update(hr::render::IRenderer& renderer, const ScenePart& part, CourseScene& scene,
-                float& phase, SceneryTime time, double elapsed);
+                std::optional<float>& phase, SceneryTime time, double elapsed);
 };
 
 struct TextureStream {
@@ -42,7 +44,7 @@ struct TextureStream {
 struct SceneryMotion {
     struct Banner {
         std::size_t object, clip;
-        float phase = -1;
+        std::optional<float> phase;
     };
     struct Texture {
         std::size_t object, clip;
@@ -52,9 +54,9 @@ struct SceneryMotion {
     std::vector<TextureStream> texture_clips;
     std::vector<Banner> banners;
     std::vector<Texture> textures;
-    double previous_tick = 0;
 
     std::optional<std::size_t> load_textures(TextureLibrary& library, const Settings& spec);
+    // Advance all textures and return the unscaled paint cycles for visible banners.
     double advance(SceneryTime time, std::span<ScenePart> objects);
 };
 } // namespace boarder

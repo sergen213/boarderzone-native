@@ -69,6 +69,8 @@ struct CourseQuality {
     bool player_trail = true, player_snow_particles = true, volumetric_shadows = true;
     TextureChoice textures{TextureResolution::medium, TextureDepth::indexed};
     GameDetail preset = GameDetail::standard;
+    std::optional<bool> system_resource_mipmaps;
+    bool enable_mipmaps(std::span<const Setting> level = {}) const;
 };
 CourseQuality original_course_quality(const Installation& game, const OriginalGraphics& options = {});
 // World-space placement uses installed settings, not renderer overrides.

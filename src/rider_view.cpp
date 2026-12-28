@@ -16,7 +16,7 @@ nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
     if (resource_key(options.animation).ends_with(".dat"))
         std::cerr << "Replay preview: authored clip blends before leg, stance and course-space corrections.\n";
     const auto detail = original_course_quality(game, options.original_graphics);
-    TextureLibrary textures(game, renderer, detail.textures);
+    TextureLibrary textures(game, renderer, detail.textures, detail.enable_mipmaps(), options.quality.anisotropy > 1);
     RiderModel rider(game, renderer, textures, options.player, options.animation, options.board);
     const double duration = rider.duration();
     if (!(duration > 0)) throw std::runtime_error("No animation time range");

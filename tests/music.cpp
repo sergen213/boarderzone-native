@@ -1,5 +1,7 @@
 #include "music.hpp"
 
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -25,13 +27,17 @@ struct Fixture {
         fs::remove_all(root, error);
     }
 
-    json inspect(const std::string& bytes, const char* filename = "song.adp") const {
-        const auto path = root / filename;
+    fs::path write(const std::string& bytes, const char* filename) const {
+        auto path = root / filename;
         std::ofstream output(path, std::ios::binary);
         output.exceptions(std::ios::badbit | std::ios::failbit);
         output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         output.close();
-        return boarder::inspect_music(path);
+        return path;
+    }
+
+    json inspect(const std::string& bytes, const char* filename = "song.adp") const {
+        return boarder::inspect_music(write(bytes, filename));
     }
 
     void reject(const std::string& bytes, std::string_view reason) const {
@@ -44,6 +50,32 @@ struct Fixture {
         throw std::runtime_error("Accepted corrupt ADP: " + std::string(reason));
     }
 };
+
+void music_gain() {
+    using boarder::menu_music_gain;
+    check(menu_music_gain(0.15624, 1.f) == 0.f && menu_music_gain(0.15625, 1.f) == 1.f / 64,
+          "Menu fade crossed its first audible step at the wrong time");
+    check(menu_music_gain(0.31249, .5f) == 0.f && menu_music_gain(0.3125, .5f) == 1.f / 64,
+          "Menu gain was quantized before applying the saved volume");
+    check(menu_music_gain(1.5, 0.f) == 0.f && menu_music_gain(1.5, .75f) == 7.f / 64 &&
+          menu_music_gain(2.0, .75f) == 9.f / 64 && menu_music_gain(5.0, .75f) == 9.f / 64,
+          "Changing the master or exceeding the fade length changed the menu gain envelope");
+    check(boarder::music_stream_gain(.3f, .75f) == 14.f / 64, "Ride music used a different gain scale");
+}
+
+void mono_music(const Fixture& fixture) {
+    // Nine-byte headers. The first block shares the predictor across both nibbles;
+    // the next resets it and exercises both strict negative overflow results.
+    const auto path = fixture.write("\x17\x42\x0b\x00\x02\x03\x9c\xff\x00\x79\x4b"
+                                    "\x17\x42\x0a\x00\xbe\x03\x00\x00\x58\xff"s, "missing.adp");
+    boarder::MusicTrack track(path, 16000, boarder::AdpLayout::mono);
+    constexpr std::array expected{-89, -95, -80, -94, -32767, -32768};
+    check(std::ranges::equal(track.next(), expected) && track.next().empty(),
+          "Mono ADP lost nibble order, predictor state or block framing");
+    track.rewind();
+    check(std::ranges::equal(track.next(), expected) && track.next().empty(),
+          "A mono loop did not restart at the first block");
+}
 
 void music(const Fixture& fixture) {
     // Initial predictors -100, +100. Code 7 adds 11 and advances only
@@ -131,6 +163,8 @@ void music(const Fixture& fixture) {
 int main() {
     try {
         music(Fixture{});
+        mono_music(Fixture{});
+        music_gain();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

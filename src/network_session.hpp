@@ -27,7 +27,7 @@ public:
     bool poll_lobby(); // true once loading begins; do not poll beyond that
     void ready(bool value);
     bool can_start() const; // host, at least two players, everyone ready
-    void start(); // host only; the next poll_lobby() returns true
+    void start(); // Host only; stays in the lobby if current traffic invalidates the ready roster.
 
     void loaded(std::uint32_t checksum);
     bool racing(); // Pump the load barrier or race traffic without committing a field tick.

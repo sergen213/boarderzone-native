@@ -33,6 +33,10 @@ void normalize_conditions(std::string& conditions) {
     if (conditions[0] >= 'a' && conditions[0] <= 'z') conditions[0] -= 'a' - 'A';
 }
 
+void cap_loaded_times(std::vector<TimeRow>& times) {
+    if (times.size() > loaded_time_limit) times.resize(loaded_time_limit);
+}
+
 std::size_t insert_time(std::vector<TimeRow>& times, TimeRow row) {
     const auto place = std::ranges::upper_bound(times, row.times[2], {}, [](const TimeRow& r) { return r.times[2]; });
     const auto inserted = times.insert(place, std::move(row));
@@ -41,6 +45,20 @@ std::size_t insert_time(std::vector<TimeRow>& times, TimeRow row) {
 
 void require_file(const fs::path& path) {
     if (!fs::is_regular_file(fs::symlink_status(path))) throw std::runtime_error("Invalid record file: " + path.string());
+}
+
+fs::path saved_table(const fs::path& generation, const std::string& filename) {
+    require_directory(generation);
+    require_directory(generation / "Saved_Data");
+    const auto file = generation / "Saved_Data" / filename;
+    require_file(file);
+    return file;
+}
+
+std::vector<TrickRow> ranked_scores(const fs::path& file) {
+    auto scores = read_scores(file);
+    std::ranges::stable_sort(scores, std::greater{}, &TrickRow::total);
+    return scores;
 }
 } // namespace
 
@@ -67,10 +85,7 @@ RecordBook::RecordBook(const Installation& game, std::string_view config, const 
         if (fs::exists(fs::symlink_status(folder_))) {
             revision_ = latest_revision(folder_);
             const auto current = snapshot_directory(folder_, revision_);
-            require_directory(current);
-            require_directory(current / "Saved_Data");
-            file = current / "Saved_Data" / filename_;
-            require_file(file);
+            file = saved_table(current, filename_);
             if (timed_) {
                 const auto manifest = current / "slots.json";
                 require_file(manifest);
@@ -99,11 +114,8 @@ RecordBook::RecordBook(const Installation& game, std::string_view config, const 
             return !(row.times[0] < row.times[1] && row.times[1] < row.times[2]);
         });
         std::ranges::stable_sort(times_, {}, [](const TimeRow& row) { return row.times[2]; });
-        if (times_.size() > loaded_time_limit) times_.resize(loaded_time_limit);
-    } else {
-        scores_ = read_scores(file);
-        std::ranges::stable_sort(scores_, std::greater{}, &TrickRow::total);
-    }
+        cap_loaded_times(times_);
+    } else scores_ = ranked_scores(file);
 }
 
 bool RecordBook::has_ghost(const Installation& game, unsigned slot) const {
@@ -165,14 +177,18 @@ json RecordBook::finish_race(std::span<const RaceResult> results, std::size_t hu
     // B 41939f / 42272f -> 45ef41: all eligible exact-name matches,
     // including synthesized rows. Eligible finishers are in ascending
     // order, so later insertions cannot displace the human, even on ties.
-    const auto before = times_.size();
+    bool submitted = false;
     const auto date = local_date(true);
     for (const auto& row : results) {
         if (!row.eligible || row.name != human->name) continue;
+        // US 45d97d / EU 45d84d reload the named book before appending
+        // the batch. Only the previously saved rows are subject to the cap.
+        if (!submitted) cap_loaded_times(times_);
+        submitted = true;
         const auto place = insert_time(times_, {std::string(row.name), conditions, date, row.times});
         if (row.lane == human_lane) result["place"] = place;
     }
-    if (times_.size() != before) publish(result);
+    if (submitted) publish(result);
     return result;
 }
 
@@ -195,14 +211,22 @@ json RecordBook::finish(const LiveRide& ride, const std::string& name, std::stri
             result["eligible"] = false;
             return result;
         }
+        // US 45da6f / EU 45d93f apply the same load cap before ranking
+        // the new time, but its identity remains available for ghost consent.
+        cap_loaded_times(times_);
         result["place"] = insert_time(times_, {name, std::move(conditions), local_date(true), times});
     } else {
+        // US 43ccde / EU 43ccce reload the named book before merging. A
+        // restart in this view still holds the last result at live precision.
+        if (has_live_score_)
+            scores_ = ranked_scores(saved_table(snapshot_directory(folder_, revision_), filename_));
         TrickRow row{name, std::move(conditions), local_date(false), frame.score->components};
-        const auto place = std::ranges::upper_bound(scores_, row.total(), std::greater{}, &TrickRow::total);
-        result["place"] = place - scores_.begin() + 1;
-        scores_.insert(place, std::move(row));
+        const auto place = trick_score_place(scores_, row.total());
+        scores_.insert(scores_.begin() + (place - 1), std::move(row));
+        result["place"] = place;
     }
     publish(result, keep_ghost ? &ride : nullptr);
+    has_live_score_ = !timed_;
     return result;
 }
 

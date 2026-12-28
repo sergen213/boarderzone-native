@@ -3,8 +3,6 @@
 
 #include <QSettings>
 
-#include <algorithm>
-#include <cmath>
 #include <ctime>
 #include <iostream>
 #include <stdexcept>
@@ -39,7 +37,6 @@ RideMusic::RideMusic(const Installation& game, bool halfpipe, float gain, RideMu
     // G 10125d50 seeds on entry. Keep these draws separate from the simulation.
     RideMusicOrder order(songs_, halfpipe, static_cast<std::uint32_t>(std::time(nullptr)));
     tracks_.swap(order.tracks);
-    has_tracks_ = std::ranges::any_of(tracks_, [](const auto* song) { return !song->key.empty(); });
     if (halfpipe) {
         if (const auto* song = select_ride_song(order.pipes, counters_.halfpipe, 1, enabled_)) play(*song);
     } else {
@@ -54,17 +51,25 @@ void RideMusic::change(int direction) {
 
 void RideMusic::play(const SoundEntry& entry) {
     playback_.reset();
-    if (entry.key.empty()) return;
-    current_ = entry.key;
-    // HMG_Sound 10003a08 converts stream gain to one of 65 levels at start.
-    volume_ = static_cast<float>(std::trunc(double(master_) * entry.volume * 64)) / 64.f;
     try {
-        const auto& file = custom_ ? custom_->require(current_) : game_.require(current_);
-        playback_.emplace(file, SoundGroup::music, entry.music_rate);
+        if (entry.key.empty()) {
+            // The original missing-root path uses this local clip, not another song.
+            static const std::string missing_song = "data/snd/error_music.adp";
+            const auto& files = game_.files();
+            const auto fallback = files.find(missing_song);
+            if (fallback == files.end()) return;
+            current_ = fallback->first;
+            playback_.emplace(fallback->second, AdpLayout::mono, 16000);
+        } else {
+            current_ = entry.key;
+            const auto& file = custom_ ? custom_->require(current_) : game_.require(current_);
+            playback_.emplace(file, SoundGroup::music, entry.music_rate);
+        }
     } catch (const std::runtime_error& error) {
         std::cerr << "Cannot play " << current_ << ": " << error.what() << '\n';
         return;
     }
+    volume_ = music_stream_gain(entry.volume, master_);
     update();
 }
 

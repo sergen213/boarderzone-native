@@ -13,11 +13,17 @@ class Installation;
 // Data/Sound_Config.txt controls ride music, not the menu or sound browser.
 bool ride_music_enabled(const Installation& game);
 
+float music_stream_gain(float volume, float master);
+float menu_music_gain(double elapsed_seconds, float master);
+
+enum class AdpLayout { mono = 1, stereo = 2 };
+
 class MusicTrack {
 public:
-    explicit MusicTrack(const std::filesystem::path& path, int rate_override = 0);
+    explicit MusicTrack(const std::filesystem::path& path, int rate_override = 0,
+                        AdpLayout layout = AdpLayout::stereo);
     const int rate;
-    static constexpr int channels = 2;
+    const int channels;
 
     // A refill can cross block boundaries. Valid until the next call; empty at EOF.
     std::span<const std::int16_t> next();
@@ -33,17 +39,18 @@ private:
     };
 
     void start_block();
+    std::size_t header_size() const { return 6 + 3 * static_cast<std::size_t>(channels); }
 
-    static constexpr std::size_t header_size = 6 + 3 * channels;
-    // One standard song block's worth of PCM, independent of the encoded length.
-    static constexpr std::size_t refill_frames = 1024 - header_size;
+    static constexpr std::size_t stereo_header_size = 12;
+    // One standard stereo block's worth of bytes. A byte decodes to two samples in either layout.
+    static constexpr std::size_t refill_bytes = 1024 - stereo_header_size;
     const std::uintmax_t size_;
     std::uintmax_t remaining_;
     std::ifstream input_;
     std::size_t blocks_read_ = 0;
     std::size_t payload_remaining_ = 0;
     Channel left_, right_;
-    std::array<std::int16_t, channels * refill_frames> pcm_;
+    std::array<std::int16_t, 2 * refill_bytes> pcm_;
 };
 
 // Decode the whole ADP file without opening an audio device.

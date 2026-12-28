@@ -1,5 +1,10 @@
+#include "config.hpp"
 #include "detail_arguments.hpp"
+#include "installation.hpp"
+#include "scenery_detail.hpp"
 
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -67,11 +72,46 @@ void overrides() {
     graphics.depth = TextureDepth::true_color;
     check("custom,resolution=high,depth=24", graphics);
 }
+
+void resource_mipmaps() {
+    struct Directory {
+        fs::path root;
+        Directory() {
+            auto pattern = (fs::temp_directory_path() / "boarder-mipmaps-XXXXXX").string();
+            if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create mipmap fixture");
+            root = pattern;
+        }
+        ~Directory() { std::error_code error; fs::remove_all(root, error); }
+    } temp;
+    const auto data = temp.root / "Data";
+    const auto system = data / "General" / "System_Classes.txt";
+    fs::create_directories(system.parent_path());
+    std::ofstream(data / "Detail_Config.txt") << "enable_mipmaps = 0;\n";
+    std::ofstream(data / "Low_Config.txt") << "enable_mipmaps = 1;\n";
+    const auto quality = [&] { return original_course_quality(Installation(temp.root), parse_detail_argument("low")); };
+    const auto level = parse_settings("Level_Data.txt", "Resource_Handler { enable_mipmaps = 0; }");
+    if (!quality().enable_mipmaps() || quality().enable_mipmaps(level))
+        throw std::runtime_error("Missing system handler did not use the level setting or default on");
+
+    std::ofstream(system) << "On_Screen_Display { enable_mipmaps = 0; }\n"
+                            "resource_handler { enable_mipmaps = 0; }\n"
+                            "Resource_Handler { Enable_Mipmaps = 0; }\n"
+                            "Resource_Handler { enable_mipmaps = 0; }\n";
+    if (!quality().enable_mipmaps(level))
+        throw std::runtime_error("A later or differently named setting replaced the first system handler's default");
+
+    std::ofstream(system) << "Resource_Handler { enable_mipmaps = 1; enable_mipmaps = 0; }\n"
+                            "Resource_Handler { enable_mipmaps = 1; }\n";
+    const auto level_on = parse_settings("Level_Data.txt", "Resource_Handler { enable_mipmaps = 1; }");
+    if (quality().enable_mipmaps(level_on))
+        throw std::runtime_error("A graphics preset, later class, or level setting overrode the system switch");
+}
 } // namespace
 
 int main() try {
     presets();
     overrides();
+    resource_mipmaps();
     for (const auto* invalid : {
              "", "medium", "very_high", "Custom", "installed,depth=16", "low,player-lit=on",
              "custom,", "custom,,depth=8", "custom,depth=8,", "custom,depth", "custom,depth=",

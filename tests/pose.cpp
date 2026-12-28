@@ -1,10 +1,15 @@
 #include "pose.hpp"
 #include "board_config.hpp"
 #include "downhill.hpp"
+#include "recorded_rig.hpp"
+#include "replay_clock.hpp"
+#include "ride_objects.hpp"
 #include "rider_config.hpp"
  #include "model_axes.hpp"
  #include "ride_legs.hpp"
  #include "surrender/hx.hpp"
+#include "trail_pose.hpp"
+#include "trajectory.hpp"
 
 #include <array>
 #include <bit>
@@ -165,6 +170,91 @@ void check_board(boarder::PoseSampler& sampler) {
     }, "Missing board mesh");
 }
 
+void trail_endpoints(const boarder::Installation& game, const boarder::ReplayAnimation& turned) {
+    using namespace boarder;
+    // None of the DAT records references canting_down0; reset must still
+    // have access to that clip, not silently use the first DAT record.
+    std::vector<ReplayAnimation> frames(12);
+    frames[1] = frames[3] = turned;
+    for (auto& frame : frames) frame.pose.first.first.index = 1;
+    PoseSampler rig(game, "rider.txt", std::move(frames));
+
+    Trajectory track;
+    // A +90° yaw with off-unit rows; ghost geometry corrects even an
+    // integral record's basis instead of passing the display node's basis.
+    const glm::mat3 axes{{0, 0, -2}, {0, 1, 0}, {2, 0, 0}};
+    for (int i = 0; i < 12; ++i) {
+        track.points.push_back({2, 3, i * .25f});
+        track.orientations.push_back(axes);
+    }
+
+    const std::array handles{rig.info_point("point_lhand"), rig.info_point("point_lelbow"),
+                             rig.info_point("point_rhand"), rig.info_point("point_relbow")};
+    using Points = std::array<glm::vec3, 4>;
+    Points neutral, first, later;
+    rig.info_points(handles, neutral, rig.helper_animation(std::nullopt));
+    rig.info_points(handles, first, rig.recorded_animation(1));
+    rig.info_points(handles, later, rig.recorded_animation(5));
+    near(glm::distance(first[0], glm::vec3(.15625f, 0, -1.0625f)), 0);
+    near(glm::distance(later[0], glm::vec3(1.0625f, 0, -.15625f)), 0);
+    const auto placed = [&](const TrailPose& pose, std::size_t index, const Points& local) {
+        const auto& p = track.points[index];
+        const glm::vec3 expected_origin(p.x, p.y, p.z);
+        check(pose.body == expected_origin, "Body mark used a socket instead of the rider origin");
+        const Points world{pose.left_hand, pose.left_elbow, pose.right_hand, pose.right_elbow};
+        for (std::size_t i = 0; i < world.size(); ++i)
+            near(glm::distance(world[i], expected_origin + glm::vec3(local[i].z, local[i].y, -local[i].x)), 0);
+    };
+
+    const auto drawn = rig.sample(.03);
+    const auto drawn_vertex = drawn.positions.front();
+    TrailPoseSampler trails(rig);
+    placed(trails.recorded(track, 5), 5, later); // Direct seek after the new cache takes effect.
+    placed(trails.recorded(track, 0), 0, neutral);
+    placed(trails.recorded(track, 1), 1, first);
+    placed(trails.recorded(track, 4), 4, first); // Emit before refreshing this tick.
+    placed(trails.recorded(track, 5), 5, later);
+
+    constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
+    const auto count = track.points.size();
+    const auto cold = rig.published_board(track, RecordedRig::before(count, 0));
+    check(cold.rotation == identity && cold.position == glm::vec3(0), "First effect invented a board pose");
+
+    track.orientations[0] = glm::mat3(1);
+    track.orientations[1] = {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
+    track.points[0] = {1, 2, 3};
+    track.points[1] = {2, 3, 4};
+    const auto board = [&](RecordedRig state, glm::vec3 origin, glm::vec3 along) {
+        const auto frame = rig.published_board(track, state);
+        near(glm::distance(frame.position, origin), 0);
+        near(glm::distance(glm::vec3(frame.rotation[2], frame.rotation[5], frame.rotation[8]), along), 0);
+    };
+
+    // The regular feet held from record 0 are placed by record 1's
+    // rotation, origin, and reversed span, not by record 0's stance.
+    // Both helper midpoints and the authored offset lie in XZ. The
+    // .09375 mean leg adjustment belongs only to the display skeleton.
+    board({0, 1}, {1.9375f, 3, 2.90625f}, {-1, 0, 0});
+    // Conversely, hold reflected feet but use the unflipped record 0
+    // span. The signed DAT leg corrections must not move these points.
+    board({1, 0}, {.9375f, 2, 1.90625f}, {-1, 0, 0});
+    // Reset skin is not an alias for record zero, and the rig can sample
+    // it despite the DAT never referencing clip zero.
+    const auto neutral_board = rig.published_board(track, {std::nullopt, 1});
+    check(glm::distance(neutral_board.position, glm::vec3(1.9375f, 3, 2.90625f)) > .01f,
+          "Neutral helper frame ignored its clip phase");
+
+    near(glm::distance(drawn.positions.front(), drawn_vertex), 0);
+    const auto held = rig.published_board(track, RecordedRig::before(count, 1));
+    const auto repainted = rig.sample_replay({0, 1, .5f});
+    const auto repainted_vertex = repainted.positions.front();
+    board({0, 1}, {1.9375f, 3, 2.90625f}, {-1, 0, 0});
+    const auto again = rig.published_board(track, RecordedRig::before(count, 1));
+    check(again.rotation == held.rotation && again.position == held.position,
+          "Display sampling replaced the preceding board publication");
+    near(glm::distance(rig.sample_replay({0, 1, .5f}).positions.front(), repainted_vertex), 0);
+}
+
  void stance_switch(const Fixture& fixture) {
      fixture.save("Data/Characters/player_types.txt", R"(
          player { player_config_file = "rider.txt"; bone_config_file = "bones.txt"; mesh_config_file = "mesh.txt"; };
@@ -174,12 +264,19 @@ void check_board(boarder::PoseSampler& sampler) {
      )");
      fixture.save("bones.txt", R"(
          bone_config { def_skl = "legs.skl"; info_skin = "boots.skn"; };
-         sequence_data { seq { handle = "canting_down0"; filename = "legs.skl"; }; };
+         sequence_data {
+             seq { handle = "canting_down0"; filename = "legs.skl"; };
+             seq { handle = "canting_down0_tilt"; filename = "legs.skl"; };
+         };
          info_skin {
              skin_point { handle = "point_hips"; };
              skin_point { handle = "point_lfoot"; };
              skin_point { handle = "point_rfoot"; };
              skin_point { handle = "point_board_triangle"; };
+             skin_point { handle = "point_relbow"; };
+             skin_point { handle = "point_lhand"; };
+             skin_point { handle = "point_rhand"; };
+             skin_point { handle = "point_lelbow"; };
          };
      )");
      fixture.save("mesh.txt", R"(skin { skin_file = "boots.skn"; skin_name = "boots"; };)");
@@ -194,7 +291,7 @@ void check_board(boarder::PoseSampler& sampler) {
      legs.track("Bip01 R Foot", "Bip01 R Calf", false, 0, 0, -24, -32);
      fixture.save("legs.skl", legs.finish());
      File boots;
-     boots.name("SKIN"); boots.word(5); boots.word(2);
+     boots.name("SKIN"); boots.word(9); boots.word(2);
      boots.word(0); boots.name("Bip01 L Foot"); boots.word(1); boots.name("Bip01 R Foot");
      boots.part("boots", 4);
      boots.influence(0, 0, 0); boots.influence(1, 0, 0, 1, 1);
@@ -204,6 +301,11 @@ void check_board(boarder::PoseSampler& sampler) {
      boots.part("point_board_triangle", 1); boots.influence(0, 0, 0);
      boots.part("point_hips", 2);
      boots.influence(0, 0, -4, .25f); boots.influence(1, 0, -4, .75f);
+     boots.part("point_lelbow", 1); boots.influence(0, 0, -8);
+     boots.part("point_lhand", 2);
+     boots.influence(0, 0, -4, .25f); boots.influence(1, 0, -4, .75f);
+     boots.part("point_relbow", 1); boots.influence(0, 0, 0);
+     boots.part("point_rhand", 1); boots.influence(1, 0, -8);
      fixture.save("boots.skn", boots.finish());
  
      File replay;
@@ -218,8 +320,7 @@ void check_board(boarder::PoseSampler& sampler) {
  
      const boarder::Installation game(fixture.root);
      boarder::PoseSampler recorded(game, "rider.txt", "switch.dat");
-     const auto attachment = [&](double seconds, bool flipped, double amount) {
-         const auto pose = recorded.sample(seconds);
+     const auto attachment = [&](const boarder::RiderPose& pose, bool flipped, double amount) {
          check(pose.flip_z == flipped, "Wrong stance for corrected boots");
          // Two 40-unit links, neutral reach 64, scale 1/64. The clip
          // switches instantly; the signed changes in reach do not.
@@ -238,12 +339,19 @@ void check_board(boarder::PoseSampler& sampler) {
          near(glm::distance(glm::dvec3(pose.board[2]), along), 0);
          near(glm::distance(glm::dvec3(pose.board[3]), midpoint - .09375 * across + .0625 * along), 0);
      };
-     attachment(.0025, true, .25);
-     attachment(.0075, true, .75);
-     attachment(.01, true, 1);
-     attachment(.0125, false, .75);
-     attachment(.02, false, 0);
-     attachment(.0025, true, .25);
+     attachment(recorded.sample(.0025), true, .25);
+     attachment(recorded.sample(.0075), true, .75);
+     attachment(recorded.sample(.01), true, 1);
+     attachment(recorded.sample(.0125), false, .75);
+     attachment(recorded.sample(.02), false, 0);
+     attachment(recorded.sample(.0025), true, .25);
+
+     // The destination tree and flip can take effect before either leg
+     // receives the destination's signed adjustment.
+     attachment(recorded.sample(0), false, 0);
+     attachment(recorded.sample_replay({0, 1, 0}), true, 0);
+     attachment(recorded.sample_replay({0, 1, 1}), true, 1);
+     attachment(recorded.sample(0), false, 0);
  
      const auto report = boarder::inspect_pose(game, "rider.txt", "switch.dat", .01);
      check(report.at("corrections_applied") == true, "Corrected boots reported as uncorrected");
@@ -266,12 +374,12 @@ void check_board(boarder::PoseSampler& sampler) {
      const std::array handles{live.info_point("point_lfoot"), live.info_point("point_hips")};
      check(handles[1] == 0 && handles[0] == 1, "Wrong info skin point order");
      std::array<glm::vec3, 2> points;
-     live.shadow_points(handles, points, turn);
+     live.info_points(handles, points, turn);
      near(glm::distance(points[0], raw.left_helper), 0);
      near(glm::distance(points[1], glm::vec3(.15625f, 0, -1.0625f)), 0);
-     recorded.shadow_points(handles, points, recorded.recorded_animation(0));
+     recorded.info_points(handles, points, recorded.recorded_animation(0));
      near(glm::distance(points[1], glm::vec3(1.0625f, 0, -.15625f)), 0);
-     recorded.shadow_points(handles, points, recorded.recorded_animation(1));
+     recorded.info_points(handles, points, recorded.recorded_animation(1));
      near(glm::distance(points[1], glm::vec3(.15625f, 0, -1.0625f)), 0);
      reject([&] { live.info_point("boots"); }, "Missing info skin point");
      reject([&] { live.head_markers(turn); }, "Missing info skin point");
@@ -282,6 +390,33 @@ void check_board(boarder::PoseSampler& sampler) {
      near(board[2].z, -1 / span);
      near(board[3].x, (.125 - .09375) / span);
      near(board[3].z, -.90625 - (.1875 + .0625) / span);
+
+     // A translated quarter turn about X maps game-local (x,y,z) to
+     // (x,-z,y). The binding includes off-ankle foot markers and X/Z
+     // attachment offsets, so using raw helpers or rotating twice fails.
+     boarder::RideBody body{};
+     body.position = {3, 2, 5};
+     body.rotation = {1,0,0, 0,0,-1, 0,1,0};
+     const auto check_deck = [&](glm::dvec3 center, glm::dvec3 width, glm::dvec3 length) {
+         const auto drawn = live.display_board(body);
+         const auto axis = [&](int i) {
+             return glm::dvec3(drawn.rotation[i], drawn.rotation[i + 3], drawn.rotation[i + 6]);
+         };
+         near(glm::distance(glm::dvec3(drawn.position), center), 0);
+         near(glm::distance(axis(0), width), 0);
+         near(glm::distance(axis(1), glm::dvec3(0, 0, -1)), 0);
+         near(glm::distance(axis(2), length), 0);
+     };
+     check_deck({3 + .03125 / span, 2 + .90625 + .25 / span, 5},
+                {1 / span, -2 / span, 0}, {2 / span, 1 / span, 0});
+     auto forward = turn;
+     forward.flip_output_z = false;
+     live.set_live_pose(forward);
+     // Sampling the flipped raw pose must not replace the corrected display.
+     live.sample_feet(turn);
+     check_deck({3 - .21875 / span, 2 - .90625 - .125 / span, 5},
+                {1 / span, 2 / span, 0}, {-2 / span, 1 / span, 0});
+     trail_endpoints(game, turn);
  }
  
 void sparse_rig(const Fixture& fixture) {
@@ -492,6 +627,18 @@ void exercise(const Fixture& fixture) {
     for (double time : {.045, .05, double(.05f), .05 + 1e-13}) boundary(time, false, .125, 3);
     boundary(.02, false, 0, 1);
     for (double time : {.051, .07, 9.}) boundary(time, true, 0, 1);
+
+    // With matching stances, zero still selects the next complete tree.
+    const auto first_record_position = recorded.sample(0).positions.front();
+    const auto next_record_position = recorded.sample(.01).positions.front();
+    check(glm::distance(first_record_position, next_record_position) > .01, "Expected distinct replay trees");
+    near(glm::distance(recorded.sample_replay({0, 1, 0}).positions.front(), next_record_position), 0);
+    near(glm::distance(recorded.sample(0).positions.front(), first_record_position), 0);
+
+    const auto full_blend = recorded.sample_replay({1, 2, 1});
+    check(!full_blend.flip_z, "Unexpected stance at the end of a matching-stance blend");
+    near(full_blend.positions[0].x, 0);
+    near(full_blend.board[3].x, 1);
     const auto again = recorded.sample(.015);
     near(again.positions[0].z, .125);
     reject([&] { recorded.sample(std::numeric_limits<double>::infinity()); }, "finite");
@@ -502,12 +649,20 @@ void exercise(const Fixture& fixture) {
     only.pose.first.first = {2, 1};
     only.flip_output_z = true;
     boarder::PoseSampler single(game, "rider.txt", std::vector{only});
-    for (double time : {0., .005, 1.}) {
-        const auto frame = single.sample(time);
+    const auto only_pose = [](const boarder::RiderPose& frame) {
         check(frame.flip_z, "Lost stance of single decoded record");
         near(frame.positions[0].x, 0);
         near(frame.board[3].x, 1);
-    }
+    };
+    for (double time : {0., .005, 1.}) only_pose(single.sample(time));
+    only_pose(single.sample_replay({0, 0, 0}));
+    boarder::Trajectory singleton;
+    singleton.points.push_back({2, 3, 4});
+    singleton.orientations.emplace_back(1);
+    const auto lone_board = single.published_board(singleton, boarder::RecordedRig::after(1, 0));
+    const auto terminal_board = single.published_board(singleton, boarder::RecordedRig::before(1, 100));
+    check(lone_board.position == terminal_board.position && lone_board.rotation == terminal_board.rotation,
+          "Singleton replay lost its board at the playback bound");
     reject([&] { boarder::PoseSampler empty(game, "rider.txt", std::vector<boarder::ReplayAnimation>{}); },
            "Empty replay");
 
@@ -521,7 +676,7 @@ void exercise(const Fixture& fixture) {
     // too. Its authored +X position maps to +Z in uncorrected rider axes.
     const std::array probe{live.info_point("point_probe")};
     std::array<glm::vec3, 1> probe_position;
-    live.shadow_points(probe, probe_position, live_frame);
+    live.info_points(probe, probe_position, live_frame);
     near(glm::distance(probe_position[0], glm::vec3(0, 0, 3)), 0);
     const auto board_start = live.live_board();
     near(board_start[0].x, 1);
@@ -568,6 +723,27 @@ void exercise(const Fixture& fixture) {
     near(blended_live.positions.front().y, first_pose.y);
     near(blended_live.positions.front().z, first_pose.z);
     near(live.live_pose().positions.front().x, first_pose.x);
+
+    // Two reviews can address the same pair and held board key on the
+    // same equipped rig. The second must not inherit the first skin or feet.
+    const std::array first_review{live_frame, only};
+    const std::array next_review{live_frame, live_frame};
+    live.begin_review(first_review);
+    const auto reviewed = live.sample_replay({0, 1, 0});
+    const auto old_board = live.published_board(singleton, {1, 0});
+    check(reviewed.flip_z, "An exact replay tick must use the destination stance");
+    near(reviewed.positions.front().x, 1.25);
+    live.end_review();
+    live.set_live_pose(live_frame);
+    check(!live.live_pose().flip_z, "Returning to live retained the borrowed stance");
+    near(live.live_pose().positions.front().z, first_pose.z);
+    live.begin_review(next_review);
+    const auto replaced = live.sample_replay({0, 1, 0});
+    check(!replaced.flip_z, "A new review reused the prior pair's stance");
+    near(replaced.positions.front().x, first_pose.x);
+    check(live.published_board(singleton, {1, 0}).position != old_board.position,
+          "A new review reused the previous recording's held feet");
+    live.end_review();
 
     boarder::PoseSampler sampler(game, "rider.txt", "move.skl");
     near(sampler.duration(), 1.75);

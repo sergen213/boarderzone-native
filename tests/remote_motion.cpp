@@ -107,47 +107,181 @@ void board_attachment() {
           "Board offset did not follow the current world basis and stance");
 }
 
+void cold_presentation() {
+    RemoteRider rider;
+    rider.observe_for_presentation({{0, 0, 50}, {0, 0, 1}});
+    check(rider.visible_for_presentation() && rider.presented_board().position == glm::vec3(0),
+          "An unreceived rider must keep the constructor's board and visibility");
+}
+
+constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
+
+bool same_board(const BoardFrame& a, const BoardFrame& b) {
+    return a.rotation == b.rotation && near(a.position, b.position);
+}
+
+void primed_presentation(PoseSampler& sampler) {
+    RemoteRider rider;
+    const RecoveryView away{{0, 0, 50}, {0, 0, 1}};
+    const auto offset = glm::vec3(sampler.board_offset());
+    const auto cold_feet = sampler.sample_feet({});
+    RideBody cold{};
+    cold.position = glm::vec3(0);
+    cold.rotation = identity;
+    rider.prime_presentation(sampler);
+    rider.observe_for_presentation(away);
+    check(!rider.has_sample() && !rider.ready() && rider.visible_for_presentation() &&
+              rider.helpers_before().pose.first.first.phase == .5f &&
+              rider.presented_helpers().pose.first.first.phase == 0.f &&
+              same_board(rider.board_before(), {{}, identity}) &&
+              same_board(rider.presented_board(), board_frame(cold, cold_feet, offset, false)),
+          "A pre-packet observation must publish the initialized pose without creating a sample");
+
+    ReplayAnimation next{};
+    next.pose.first.first = {5, .6f};
+    next.flip_output_z = true;
+    rider.receive(10, {0, 0, 1}, identity, next, 0, false, sampler);
+    rider.observe(0, away);
+    const auto new_board = board_frame(rider.body(), sampler.sample_feet(next), offset, true);
+    const auto held_board = board_frame(rider.body(), cold_feet, offset, true);
+    for (int i = 0; i < 4; ++i) {
+        rider.observe_for_presentation(away);
+        check(rider.has_sample() && !rider.ready() && rider.visible_for_presentation() &&
+                  rider.accepted_animation().flip_output_z &&
+                  rider.presented_helpers().flip_output_z == (i == 3) &&
+                  same_board(rider.presented_board(), i == 3 ? new_board : held_board) &&
+                  same_board(rider.board(0), new_board),
+              "The first packet reset the cold phase or changed the independent contact observer");
+        if (i == 0)
+            check(rider.helpers_before().pose.first.first.phase == 0.f,
+                  "The first packet replaced the preceding cold skin with the neutral reset skin");
+    }
+}
+
 void observed_stance(const char* directory) {
     const Installation game(directory);
     ReplayAnimation first{};
     PoseSampler sampler(game, "data/characters/akiko/plrcnf.txt", first);
-    constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
+    primed_presentation(sampler);
     RemoteRider rider;
     const RecoveryView away{{0, 0, 50}, {0, 0, 1}};
+    rider.prime_presentation(sampler);
     rider.receive(10, {}, identity, first, 0, false, sampler);
+    rider.observe_for_presentation(away);
     rider.observe(0, away);
     rider.observe(1, away);
+    check(!rider.ready() && same_board(rider.board_before(), {{}, identity}),
+          "A remote without a pair must retain the cold board as its previous publication");
+    auto prior = rider.board(0);
 
     ReplayAnimation next{};
     next.pose.first.first = {5, .6f};
     next.flip_output_z = true;
     rider.receive(15, {0, 0, 1}, identity, next, 0, true, sampler);
     rider.receive(14, {5, 0, 0}, identity, first, 1, false, sampler);
+    rider.receive(15, {5, 0, 0}, identity, first, 1, false, sampler);
     rider.step();
-    check(rider.ready() && rider.airborne() && rider.resets() == 0 && near(rider.body().position, {0, 0, .2f}),
-          "A stale sample changed the displayed pose or recovery generation");
+    check(rider.ready() && rider.airborne() && rider.resets() == 0 && near(rider.body().position, {0, 0, .2f}) &&
+              rider.accepted_animation().flip_output_z && rider.accepted_animation().pose.first.first.index == 5 &&
+              !rider.presented_helpers().flip_output_z,
+          "A stale sample changed accepted drawing input, or accepted clips replaced the held skin");
 
     // The stance takes effect immediately, but only a visible observer
     // advances from phase one to a fresh set of local attachment points.
     const auto offset = glm::vec3(sampler.board_offset());
+    const auto next_feet = sampler.sample_feet(next);
     const auto held = board_frame(rider.body(), sampler.sample_feet(first), offset, true);
-    const auto fresh = board_frame(rider.body(), sampler.sample_feet(next), offset, true);
+    const auto fresh = board_frame(rider.body(), next_feet, offset, true);
     for (int i = 0; i < 4; ++i) {
+        rider.observe_for_presentation({});
         rider.observe(0, {});
         rider.observe(1, away);
         const auto visible = rider.board(0), hidden = rider.board(1);
+        check(same_board(rider.board_before(), prior) && !rider.helpers_before().flip_output_z,
+              "Remote effects read the just-published board or the incoming helper pose");
+        prior = visible;
         const auto& expected = i == 3 ? fresh : held;
         check(visible.rotation == expected.rotation && near(visible.position, expected.position) &&
                   hidden.rotation == held.rotation && near(hidden.position, held.position),
               "Remote board lost the latest stance or advanced the wrong observer's helper clock");
     }
+    auto unreflected = next;
+    unreflected.flip_output_z = false;
+    const auto marker = sampler.sample_feet(unreflected).left_helper;
+    check(near(sampler.sample_feet(rider.presented_helpers()).left_helper, {marker.x, marker.y, -marker.z}),
+          "The held information skin did not apply the sampled stance's output reflection");
+
+    rider.step();
+    rider.observe_for_presentation(away);
+    check(!rider.visible_for_presentation() && rider.effects_before() && !rider.effects_enabled() &&
+              same_board(rider.board_before(), prior) &&
+              rider.helpers_before().flip_output_z && rider.presented_helpers().flip_output_z &&
+              !near(rider.presented_board().position, prior.position),
+          "A hide edge must republish the board and close effects after the preceding skin is read");
+    rider.receive(18, {0, 0, 2}, identity, first, 0, false, sampler);
+    for (int i = 0; i < 12; ++i) {
+        rider.step();
+        const auto frame = board_frame(rider.body(), next_feet, offset, false);
+        rider.observe_for_presentation(away);
+        check(!rider.effects_before() && !rider.effects_enabled() && rider.presented_helpers().flip_output_z &&
+                  same_board(rider.presented_board(), frame),
+              "A hidden update spent the helper cadence or used the held rather than accepted stance");
+    }
+    for (int i = 0; i < 4; ++i) {
+        rider.observe_for_presentation({});
+        check(rider.visible_for_presentation() && rider.effects_enabled() && rider.effects_before() == (i != 0) &&
+                  rider.presented_helpers().flip_output_z == (i != 3),
+              "Re-entry did not resume the held helper phase or applied the cone edge out of order");
+    }
+
+    rider.observe_for_presentation(away);
+    prior = rider.presented_board();
     rider.receive(20, {4, 1, 2}, identity, first, 1, false, sampler);
-    rider.observe(0, away);
-    const auto warped = rider.board(0);
+    rider.observe_for_presentation({});
+    const auto warped = rider.presented_board();
     const auto expected = board_frame(rider.body(), sampler.sample_feet(first), offset, false);
-    check(!rider.ready() && !rider.airborne() && rider.resets() == 1 &&
-              warped.rotation == expected.rotation && near(warped.position, expected.position),
+    check(!rider.has_sample() && !rider.ready() && !rider.airborne() && rider.resets() == 1 &&
+              same_board(warped, expected),
           "An off-camera recovery retained the previous stance or helper phase");
+    check(!rider.visible_for_presentation() && rider.effects_before() && rider.effects_enabled() &&
+              same_board(rider.board_before(), prior) && !rider.helpers_before().flip_output_z &&
+              rider.helpers_before().pose.first.first.phase == .5f,
+          "Recovery did not reopen effects and restore neutral helpers independently of cone and board");
+
+    rider.receive(25, {4, 1, 2}, identity, next, 1, true, sampler);
+    rider.observe_for_presentation(away);
+    check(rider.has_sample() && !rider.ready() && rider.accepted_animation().flip_output_z &&
+              !rider.presented_helpers().flip_output_z && !rider.visible_for_presentation() && rider.effects_enabled(),
+          "The first fresh timestamp did not restore drawing input independently of cone and held helpers");
+    rider.receive(30, {4, 1, 2}, identity, next, 1, true, sampler);
+    rider.step();
+    rider.observe_for_presentation(away);
+    check(rider.ready() && !rider.visible_for_presentation() && rider.effects_before() && rider.effects_enabled(),
+          "A matching hidden cone closed reopened effects without an edge");
+
+    rider.observe_for_presentation({});
+    prior = rider.presented_board();
+    rider.receive(35, {0, 0, 2}, identity, next, 2, false, sampler);
+    rider.observe_for_presentation(away);
+    check(!rider.has_sample() && rider.visible_for_presentation() && rider.effects_before() && rider.effects_enabled() &&
+              same_board(rider.board_before(), prior) && rider.presented_helpers().flip_output_z,
+          "A visible recovery spent the cone latch or did not publish its reflected helpers");
+
+    // Reacquire generation 2 before the next recovery. The packet that
+    // invalidated the timestamps did not establish a new baseline.
+    rider.receive(37, {0, 0, 2}, identity, next, 2, false, sampler);
+    rider.observe_for_presentation(away);
+    prior = rider.presented_board();
+    // This batch reaches its first hidden paint without an intermediate
+    // unpaired presentation to refresh the attachment points.
+    for (unsigned tick : {40u, 45u, 50u}) rider.receive(tick, {4, 1, 2}, identity, next, 3, false, sampler);
+    rider.step();
+    rider.observe_for_presentation(away);
+    const auto reset_feet = sampler.sample_feet(sampler.helper_animation(std::nullopt));
+    check(rider.resets() == 3 && rider.ready() && !rider.visible_for_presentation() &&
+              same_board(rider.board_before(), prior) &&
+              same_board(rider.presented_board(), board_frame(rider.body(), reset_feet, offset, true)),
+          "A hidden first observation after batched recovery lost the neutral board attachment");
 }
 
 void limits() {
@@ -174,6 +308,7 @@ int main(int argc, char** argv) {
     zero_tick_and_reset();
     recovery_order();
     board_attachment();
+    cold_presentation();
     limits();
     for (int i = 1; i < argc; ++i) observed_stance(argv[i]);
 }

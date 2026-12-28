@@ -8,12 +8,21 @@
 #include <cstring>
 #include <fstream>
 #include <glm/matrix.hpp>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <nlohmann/json.hpp>
 
 namespace boarder {
 namespace {
 using nlohmann::json;
+static_assert(std::endian::native == std::endian::little);
+static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4 && sizeof(AiRoutePoint) == 16);
+
+std::string_view ai_route_bytes(std::span<const AiRoutePoint> points) {
+    if (points.empty()) return {};
+    return {reinterpret_cast<const char*>(points.data()), points.size_bytes()};
+}
 struct PoseRequest {
     std::size_t index;
     json report;
@@ -29,12 +38,11 @@ struct LoadOptions {
 };
 
 Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
-    static_assert(std::endian::native == std::endian::little);
     const auto length = std::filesystem::file_size(file);
     auto require = [&](bool condition, const char* message) {
         if (!condition) throw std::runtime_error(file.string() + ": " + message);
     };
-    require(length >= 8 && length <= 16 * 1024 * 1024, "invalid trajectory length");
+    require(length >= 8 && length <= max_ai_route_points * sizeof(AiRoutePoint), "invalid trajectory length");
     std::vector<char> bytes(length);
     std::ifstream input(file, std::ios::binary);
     require(bool(input.read(bytes.data(), length)), "truncated trajectory");
@@ -54,21 +62,24 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     // G 1012d5f3 / EU 1012d553 can append a jump before the first periodic sample.
     // Without an explicit AI context, keep 2 and 3 on the legacy replay path.
     if (options.ai_only || (version == 1 && !options.pose && !options.validate_motion && !options.animations_only)) {
-        require(length % 16 == 0, "incomplete AI path record");
-        result.points.reserve(length / 16);
+        require(length % sizeof(AiRoutePoint) == 0, "incomplete AI path record");
+        const auto count = length / sizeof(AiRoutePoint);
+        result.points.reserve(count);
         if (options.keep_tags) {
-            result.tags.reserve(length / 16);
-            result.parameters.reserve(length / 16);
+            result.tags.reserve(count);
+            result.parameters.reserve(count);
         }
-        for (std::size_t offset = 0; offset < length; offset += 16) {
-            const auto tag = word(offset);
-            require(tag >= 1 && tag <= 3, "unknown AI path tag");
-            ++result.path_tags[tag - 1];
+        for (std::size_t offset = 0; offset < length; offset += sizeof(AiRoutePoint)) {
+            AiRoutePoint point;
+            std::memcpy(&point, bytes.data() + offset, sizeof(point));
+            require(point.tag >= 1 && point.tag <= 3, "unknown AI path tag");
+            require(std::isfinite(point.x) && std::isfinite(point.z), "non-finite trajectory coordinate");
+            ++result.path_tags[point.tag - 1];
             if (options.keep_tags) {
-                result.tags.push_back(static_cast<std::uint8_t>(tag));
-                result.parameters.push_back(std::bit_cast<float>(word(offset + 12)));
+                result.tags.push_back(static_cast<std::uint8_t>(point.tag));
+                result.parameters.push_back(point.parameter);
             }
-            result.points.push_back({coordinate(offset + 4), 0, coordinate(offset + 8)});
+            result.points.push_back({point.x, 0, point.z});
         }
         return result;
     }
@@ -154,6 +165,14 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     return result;
 }
 } // namespace
+
+std::string encode_ai_route(std::span<const AiRoutePoint> points) {
+    return std::string(ai_route_bytes(points));
+}
+
+void append_ai_route_point(std::string& bytes, const AiRoutePoint& point) {
+    bytes.append(ai_route_bytes({&point, 1}));
+}
 
 Trajectory read_ai_path(const std::filesystem::path& file, bool keep_controls) {
     return load(file, {.ai_only = true, .keep_tags = keep_controls});

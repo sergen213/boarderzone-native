@@ -1,8 +1,11 @@
 #include "replay_director.hpp"
 #include "live_ride.hpp"
-#include <algorithm>
+#include "replay_clock.hpp"
+#include "review_actor.hpp"
+#include "review_clock.hpp"
 #include "ride_forces.hpp"
 #include "ride_surface.hpp"
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -35,8 +38,8 @@ ReplayDirector::ReplayDirector(const HeightField& terrain, const Settings& objec
     for (const auto& object : objects) {
         if (object.name.size() != 6 || resource_key(object.name) != "camera") continue;
         const auto& settings = object.children;
-        // G 10021691 -> 100d38c0: replace the editor Y before adding offset.
-        auto anchor = vector3(settings, "loc");
+        // G 100d3650, 10021691: default loc to zero and ground it before adding offset.
+        auto anchor = vector3(settings, "loc", glm::vec3(0));
         anchor.y = float(ride_surface_height(terrain, anchor.x, anchor.z));
         anchor += vector3(settings, "offset", glm::vec3(0));
 
@@ -76,8 +79,17 @@ void ReplayDirector::reset() {
     fade_remaining_ = 0;
 }
 
-float ReplayDirector::speed() const {
-    return selected_ == no_shot ? 1.f : current_.speed.value * .01f;
+float ReplayDirector::speed(float requested) const {
+    // G 1000b86a..1000b879 spills only after both multiplications.
+    return selected_ == no_shot ? requested : float(double(current_.speed.value) * .01f * requested);
+}
+
+void ReviewClock::change_speed(bool forward) {
+    if (const auto rate = replay_detail::changed_speed(requested_, forward)) requested_ = *rate;
+}
+
+void ReviewClock::finish_cycle(const ReplayDirector* rail) {
+    effective_ = rail ? rail->speed(requested_) : requested_;
 }
 
 float ReplayDirector::Curve::advance() {
@@ -89,6 +101,7 @@ float ReplayDirector::Curve::advance() {
 }
 
 std::size_t ReplayDirector::select(glm::vec3 position, CourseShot requested) const {
+    if (!available()) throw std::logic_error("No replay cameras in this course");
     if (requested == CourseShot::Countdown && countdown_ != no_shot) return countdown_;
     if (requested == CourseShot::Finish && finish_ != no_shot) return finish_;
 
@@ -109,51 +122,66 @@ std::size_t ReplayDirector::select(glm::vec3 position, CourseShot requested) con
 }
 
 ChasePose ReplayDirector::step(const LiveFrame& rider, CourseShot shot, float fade_seconds) {
-    if (!available()) throw std::logic_error("No replay cameras in this course");
-    const auto position = rider.display_position();
+    // G 1000b597 queries the live rider at fraction zero, unlike shot selection.
+    return step(rider.display_position(), rider.previous_display_position, shot, fade_seconds);
+}
+
+ChasePose ReplayDirector::step_review(glm::vec3 position) {
+    // The ghost's Geometry +10 ignores that fraction and samples its cursor.
+    return step(position, position, CourseShot::Spectator, 0);
+}
+
+ChasePose ReplayDirector::preview_review(glm::vec3 position) const {
+    auto preview = shots_[select(position, CourseShot::Spectator)];
+    return step_shot(preview, position, position);
+}
+
+ChasePose ReplayDirector::step(glm::vec3 position, glm::vec3 zoom_anchor, CourseShot shot, float fade_seconds) {
     const auto selected = select(position, shot);
     if (selected != selected_) {
         selected_ = selected;
         current_ = shots_[selected];
     }
+    const auto pose = step_shot(current_, position, zoom_anchor);
+    if (shot == CourseShot::Spectator) return pose;
+
+    // G 10013d5f–10013e12: every override refreshes the rider-relative
+    // pose and consumes the first fade tick, including the last rail frame.
+    begin_transition(position, pose, fade_seconds);
+    return transition(position, pose);
+}
+
+ChasePose ReplayDirector::step_shot(Shot& shot, glm::vec3 position, glm::vec3 zoom_anchor) const {
     // G 1000b540: advance first, including the first frame after a cut.
-    if (current_.travel_ticks) {
-        --current_.travel_ticks;
-        current_.position += current_.travel;
+    if (shot.travel_ticks) {
+        --shot.travel_ticks;
+        shot.position += shot.travel;
     }
-    const double zoom = double(current_.zoom.advance()) * .01f;
-    const auto camera = current_.position;
-    // G 1000b597 queries the player at fraction zero, unlike shot selection.
-    const auto previous = rider.previous_display_position;
-    auto eye = glm::vec3(glm::dvec3(previous) * double(float(zoom)) +
+    const double zoom = double(shot.zoom.advance()) * .01f;
+    const auto camera = shot.position;
+    auto eye = glm::vec3(glm::dvec3(zoom_anchor) * double(float(zoom)) +
                          glm::dvec3(camera) * double(float(1 - zoom)));
     // The two-unit exclusion sphere uses the unzoomed ray, even if zoom
     // has gone past 100 percent. Terrain clearance happens afterwards.
-    if (distance_squared(eye, previous) < 4 && camera != previous) {
+    if (distance_squared(eye, zoom_anchor) < 4 && camera != zoom_anchor) {
         // G 1000b72b–1000b779: unlike the look vector, this ray spills X²
         // to float but keeps the Y subtraction unrounded for the length.
-        const auto ray = camera - previous;
-        const double y = double(camera.y) - previous.y;
+        const auto ray = camera - zoom_anchor;
+        const double y = double(camera.y) - zoom_anchor.y;
         const float x_squared = ray.x * ray.x;
         const float squared = float(double(ray.z) * ray.z + y * y + x_squared);
         const auto direction = glm::vec3(glm::dvec3(ray) * ride_inverse_root(squared));
-        eye = previous + direction * 2.f;
+        eye = zoom_anchor + direction * 2.f;
     }
     const double highest_y = ride_surface_height(terrain_, eye.x, eye.z) - .5;
     if (highest_y < eye.y) eye.y = float(highest_y);
     // G 1000b7d1..1000b81e checks only the eye. A halfpipe lip can
     // still hide the rider. Lift the enhanced view, never the rail.
     if (enhanced_) eye.y -= sightline_rise(eye, position, terrain_);
-    const float roll = float(double(current_.roll.advance()) * (1.f / 180) * -3.1415925f);
-    current_.speed.advance();
+    const float roll = float(double(shot.roll.advance()) * (1.f / 180) * -3.1415925f);
+    shot.speed.advance();
     const auto forward = position == eye ? glm::vec3(0, 0, 1) : unit(position - eye);
-    if (shot == CourseShot::Spectator) return {eye, forward, roll};
-
-    // G 10013d5f–10013e12: every override refreshes the rider-relative
-    // pose and consumes the first fade tick, including the last rail frame.
-    const ChasePose pose{eye, forward, roll};
-    begin_transition(position, pose, fade_seconds);
-    return transition(position, pose);
+    return {eye, forward, roll};
 }
 
 void ReplayDirector::begin_transition(glm::vec3 position, ChasePose previous, float seconds) {
@@ -161,12 +189,12 @@ void ReplayDirector::begin_transition(glm::vec3 position, ChasePose previous, fl
     fade_seconds_ = fade_remaining_ = seconds;
 }
 
-ChasePose ReplayDirector::transition(glm::vec3 position, ChasePose chase) {
+ChasePose ReplayDirector::transition(glm::vec3 position, ChasePose chase, bool advance) {
     if (fade_remaining_ <= 0) return chase;
     // G 10013def–10013f85: divide before rounding the countdown to float.
     // The final step can go slightly past zero; it isn't clamped.
     const double remaining = double(fade_remaining_) - .01f;
-    fade_remaining_ = float(remaining);
+    if (advance) fade_remaining_ = float(remaining);
     const double from = float(remaining / fade_seconds_);
     const double to = float(1 - from);
     const auto blend = [from, to](glm::vec3 previous, glm::vec3 current) {
@@ -178,7 +206,7 @@ ChasePose ReplayDirector::transition(glm::vec3 position, ChasePose chase) {
 }
 
 namespace {
-Settings authored_cameras(const Installation& game, bool halfpipe, int selected) {
+Settings authored_cameras(const Installation& game, bool halfpipe) {
     const auto file = halfpipe ? "data/general/ingamecamera_halfpipe.txt" : "data/general/ingamecamera.txt";
     auto entries = read_settings(game.require(file));
     // G 100106de: select camera sections by name. A head camera can omit
@@ -186,7 +214,6 @@ Settings authored_cameras(const Installation& game, bool halfpipe, int selected)
     std::erase_if(entries, [](const Setting& entry) {
         return resource_key(entry.name) != "in_game_camera";
     });
-    if (selected < 1 || std::size_t(selected) > entries.size()) throw std::runtime_error("Course camera unavailable");
     return entries;
 }
 
@@ -200,15 +227,30 @@ std::size_t head_slot(const Settings& entries) {
 }
 } // namespace
 
-CameraSettings camera_order(Settings entries, bool include_head) {
+CameraSettings camera_order(Settings entries, bool include_head, std::optional<int> selected) {
+    if (entries.empty() || (selected && (*selected < 1 || std::size_t(*selected) > entries.size())))
+        throw std::runtime_error("Course camera unavailable");
     auto head = head_slot(entries);
     if (!include_head && head < entries.size()) {
         entries.erase(entries.begin() + head);
         head = entries.size();
     }
+    if (entries.empty() || (selected && std::size_t(*selected) > entries.size()))
+        throw std::runtime_error("First person requires a recording and --rider PLAYER BOARD");
     const auto id = [head, count = entries.size()](std::size_t slot) {
         return slot == head ? count - 1 : slot - (slot > head);
     };
+    std::size_t initial_view;
+    if (selected) {
+        initial_view = std::size_t(*selected - 1);
+    } else {
+        // G 10011699..100116cd uses the first flagged camera, or the first
+        // authored entry. Do not let stable native numbers change that order.
+        const auto preferred = std::ranges::find_if(entries, [](const Setting& entry) {
+            return number(entry.children, "camera_default", 0) != 0;
+        });
+        initial_view = id(preferred == entries.end() ? 0 : std::size_t(preferred - entries.begin()));
+    }
     // G 10014a00 walks the original list, including attached views.
     const auto safe = std::ranges::find_if(entries, [](const Setting& entry) {
         return number(entry.children, "camera_safe", 0) != 0;
@@ -223,37 +265,37 @@ CameraSettings camera_order(Settings entries, bool include_head) {
     }
     // Link the available views before moving first person to its stable ID.
     if (head < entries.size()) std::rotate(entries.begin() + head, entries.begin() + head + 1, entries.end());
-    return {std::move(entries), std::move(views)};
+    return {std::move(entries), std::move(views), initial_view};
 }
 
-CameraSettings camera_settings(const Installation& game, bool halfpipe, int selected, bool include_head) {
-    auto settings = camera_order(authored_cameras(game, halfpipe, selected), include_head);
-    if (std::size_t(selected) > settings.entries.size())
-        throw std::runtime_error("First person requires a recording and --rider PLAYER BOARD");
-    return settings;
+CameraSettings camera_settings(const Installation& game, bool halfpipe, std::optional<int> selected, bool include_head) {
+    return camera_order(authored_cameras(game, halfpipe), include_head, selected);
 }
 
 LiveCamera::LiveCamera(const Installation& game, const LiveRide& ride, const std::string& directory,
-                       int camera, float distance, bool clearance, bool full)
-    : selected(camera - 1), active(selected),
-      director(ride.terrain(), read_settings(game.require(directory + "object_data.txt")), clearance),
-      full_race(full) {
+                       std::optional<int> camera, float distance, bool clearance, bool full)
+    : LiveCamera(game, ride, directory, read_observer_settings(game), camera, distance, clearance, full) {}
+
+LiveCamera::LiveCamera(const Installation& game, const LiveRide& ride, const std::string& directory,
+                       const Settings& observer, std::optional<int> camera, float distance, bool clearance, bool full)
+    : director(ride.terrain(), read_settings(game.require(directory + "object_data.txt")), clearance),
+      fade(number(observer, "camera_fade_time", 1)), cone_depth(number(observer, "cone_depth", 200)),
+      full_race(full), terrain_(ride.terrain()), velocity_(observer) {
     // G 100105b7 and 1001191a test +174h, not the event type or stadion flag.
     auto settings = camera_settings(game, ride.uses_halfpipe(), camera, true);
+    selected = initial_view_ = settings.initial_view;
+    automatic_camera_ = !camera;
     views = std::move(settings.views);
     const auto& entries = settings.entries;
-    const auto observer = read_settings(game.require("data/general/observer_config.txt"));
-    fade = number(observer, "camera_fade_time", 1);
-    cone_depth = number(observer, "cone_depth", 200);
     cameras.reserve(entries.size());
     for (const auto& entry : entries) {
         if (find_setting(entry.children, "parent_bone")) {
-            head.emplace(entry.children, observer);
+            head.emplace(entry.children);
         } else {
-            cameras.emplace_back(entry.children, observer, distance);
+            cameras.emplace_back(entry.children, distance);
         }
     }
-    reset(ride, false);
+    reset(ride);
 }
 
 void LiveCamera::reset_view(std::size_t index) {
@@ -266,54 +308,137 @@ void LiveCamera::change_view(std::size_t index) {
     reset_view(index);
 }
 
-void LiveCamera::follow(const LiveRide& ride, bool playback) {
+void LiveCamera::follow(const LiveRide& ride) {
+    aim(ride, true);
+}
+
+void LiveCamera::refresh(const LiveRide& ride) {
+    aim(ride, false);
+}
+
+void LiveCamera::select_rider_view(glm::vec3 position, bool falling) {
+    // During a live fall, the active view determines the override.
+    const auto next = falling ? views[active].on_fall : selected;
+    if (next == active) return;
+    if (falling) {
+        // G 10011f85..100121de resets both histories without arming a fade.
+        reset_view(active);
+    } else {
+        // G 10014ad4: leaving the first authored entry cuts immediately.
+        const bool first = views[active].nearer == active;
+        director.begin_transition(position, pose, first ? 0.f : fade);
+    }
+    reset_view(next);
+    active = next;
+}
+
+ChasePose LiveCamera::chase_pose(glm::vec3 position, bool advance) {
+    auto& camera = cameras[active];
+    if (advance) return director.transition(position, camera.step(position, mean_velocity_, terrain_));
+    auto preview = camera;
+    return director.transition(position, preview.step(position, mean_velocity_, terrain_), false);
+}
+
+void LiveCamera::aim(const LiveRide& ride, bool sample_velocity) {
     const auto& frame = ride.frame();
     shot.reset();
-    // G 10011cb4–10011d10. A time qualification doesn't set the full
-    // finish flag; replaying the race must not force the live finish shot.
+    // G 10011cb4–10011d10: these overrides are live session only.
     if (director.available()) {
         if (frame.seconds_to_release > fade) shot = CourseShot::Countdown;
-        else if (frame.terminal() && full_race && !playback) shot = CourseShot::Finish;
+        else if (frame.terminal() && full_race) shot = CourseShot::Finish;
     }
     if (shot) {
         pose = director.step(frame, *shot, fade);
         return;
     }
-    // G 10011f50 -> 10084e80 reads the fall latch. During a fall the
-    // active view, not a pending F1/F2 choice, determines the override.
-    const auto next = frame.falling ? views[active].on_fall : selected;
-    if (next != active) {
-        if (frame.falling) {
-            // G 10011f85..100121de resets both histories without arming a fade.
-            reset_view(active);
-        } else {
-            // G 10014ad4: leaving the first authored entry cuts immediately.
-            const bool first = views[active].nearer == active;
-            director.begin_transition(frame.display_position(), pose, first ? 0.f : fade);
-        }
-        reset_view(next);
-        active = next;
-    }
+
+    const auto position = frame.display_position();
+    select_rider_view(position, frame.falling);
+    // G 10012210..10012238 averages published Physics velocity before either rider view.
+    if (sample_velocity) mean_velocity_ = velocity_.update(ride.published_velocity());
     if (first_person()) {
         // G 10013dc9: a full camera matrix bypasses the chase fade.
         head->update_markers([&] { return ride.head_markers(); });
-        pose = head->step(frame.display_position(), ride.camera_rotation(), ride.published_velocity(),
-                          frame.airborne, ride.terrain());
+        pose = head->step(position, ride.camera_rotation(), mean_velocity_, frame.airborne, terrain_);
     } else {
-        const auto position = frame.display_position();
-        pose = director.transition(position, cameras[active].step(position, frame.velocity, ride.terrain()));
+        pose = chase_pose(position);
     }
 }
 
-void LiveCamera::reset(const LiveRide& ride, bool spectator) {
+void LiveCamera::aim_review(const ReviewFrame& frame, PoseSampler& sampler, bool advance) {
+    if (shot == CourseShot::Spectator) {
+        pose = advance ? director.step_review(frame.origin) : director.preview_review(frame.origin);
+        return;
+    }
+
+    // G 10011f3e..10011f50 only checks the fall latch on a live Player.
+    select_rider_view(frame.origin, false);
+    if (advance) mean_velocity_ = velocity_.update(frame.velocity);
+    if (!first_person()) {
+        pose = chase_pose(frame.origin, advance);
+        return;
+    }
+
+    const auto attached = [&](FirstPersonCamera& view) {
+        view.update_markers([&] { return sampler.recorded_head_markers(frame.pair.next); });
+        return view.step(frame.origin, frame.basis, mean_velocity_, frame.airborne, terrain_);
+    };
+    if (advance) {
+        pose = attached(*head);
+    } else {
+        auto preview = *head;
+        pose = attached(preview);
+    }
+}
+
+void LiveCamera::reset_views(bool use_initial_view) {
+    if (use_initial_view) selected = initial_view_;
     active = selected;
-    change_view(selected);
+    reset_view(active);
     director.reset();
-    if (spectator) {
-        shot = CourseShot::Spectator;
-        pose = director.step(ride.frame());
-    } else follow(ride);
+}
+
+void LiveCamera::reset(const LiveRide& ride) {
+    // CPU and remote recovery must start without the previous run's velocity.
+    velocity_.reset();
+    mean_velocity_ = glm::vec3(0);
+    reset_views(automatic_camera_);
+    refresh(ride);
     // Tick zero previews the first rail step without consuming it.
     director.reset();
+}
+
+void LiveCamera::start_review(const ReviewFrame& frame, PoseSampler& sampler) {
+    velocity_.reset();
+    mean_velocity_ = glm::vec3(0);
+    // G 100115e0 reselects the default before 10094f70 chooses course shots.
+    reset_views(true);
+    shot.reset();
+    if (director.available()) shot = CourseShot::Spectator;
+    aim_review(frame, sampler, false);
+}
+
+void LiveCamera::follow_review(const ReviewFrame& frame, PoseSampler& sampler) {
+    aim_review(frame, sampler, true);
+}
+
+void LiveCamera::rewind_review(const ReviewFrame& frame, PoseSampler& sampler) {
+    // G 1009ec91 resets the views but restores the mode; the observer's
+    // shared velocity ring is not part of the view reset.
+    reset_views(true);
+    follow_review(frame, sampler);
+}
+
+void LiveCamera::refresh_review(const ReviewFrame& frame, PoseSampler& sampler) {
+    if (!shot && selected != active) aim_review(frame, sampler, false);
+}
+
+bool LiveCamera::toggle_review_view(const ReviewFrame& frame, PoseSampler& sampler) {
+    if (!director.available()) return false;
+    director.reset();
+    if (shot == CourseShot::Spectator) shot.reset();
+    else shot = CourseShot::Spectator;
+    aim_review(frame, sampler, false);
+    return true;
 }
 } // namespace boarder

@@ -146,6 +146,7 @@ void static_tree() {
     std::ofstream(data / "general/system_classes.txt") << "resource_handler { object_default_x_angle=0; }";
     std::ofstream(data / "general/object_classes.txt") << R"(
         Tree_Class { trimesh_file="data/tree.txt"; collision_sound_file="tree.au"; }
+        Rigid_Tree_Class { trimesh_file="data/tree.txt"; enable_melt=0; }
         Sign_Class { trimesh_file="data/sign.txt"; }
         Banner_Class { trimesh_file="data/banner.txt"; }
         Sign_Avalanche_Class { collision_sound_file="sign.au"; }
@@ -206,6 +207,24 @@ void static_tree() {
           bodies[1].placement == 6 && bodies[1].collision_sound.file == "barrier.au" &&
           bodies[2].placement == 10 && bodies[2].collision_sound.file == "tree.au",
           "Course masks must gate meshes and their emitters in record order without renumbering placements");
+
+    std::ofstream(data / "object_data.txt") << R"(
+        Rigid_Tree { loc={1,0,3}; offset={0,2,0}; melt_height=1; }
+        Tree { loc={1,0,3}; offset={0,2,0}; melt_height=1; }
+    )";
+    const HeightField flat{4, 4, 1, std::vector<float>(16)};
+    const RideObjects melt_scene(Installation(fixture.root), flat, "data/resource_config.txt", "day");
+    const auto trees = melt_scene.objects();
+    check(trees.size() == 2, "Both static tree parts must have collision bodies");
+    RideBody start{}, end{};
+    start.rotation = end.rotation = identity;
+    // The fixture's face points down. Sweep upward through its interior.
+    start.position = {2.125f, -1, 2.125f};
+    end.position = {2.125f, 3, 2.125f};
+    const auto rigid = sweep_ride_objects(start, {}, end, {}, {0,1,0}, trees.first(1));
+    const auto fitted = sweep_ride_objects(start, {}, end, {}, {0,1,0}, trees.last(1));
+    check(rigid && fitted && close(rigid->fraction, .75f) && close(fitted->fraction, .25f),
+          "Only the class part that permits terrain fitting can move its collision face to the ground");
 }
 
 void radial_depth() {
@@ -231,6 +250,24 @@ void crossing_parity() {
     check(absent(hits[0]), "both faces count at the shared edge");
     check(!absent(hits[1]) && !absent(hits[2]), "each tip intersects one triangle");
     check(hits[1].normal == glm::vec3(0, -4, 0), "tip face winding");
+}
+
+void recorded_scene_contact() {
+    RideBody body{};
+    body.rotation = identity;
+    const std::array<RideTriangle, 1> near_faces{plane(.375f)};
+    const std::array<RideTriangle, 1> far_faces{plane(.125f)};
+    const std::array even_faces{plane(.25f), plane(.125f)};
+    const std::array objects{RideObject{{}, 2, {}, identity, 1, near_faces},
+                             RideObject{{}, 6, {}, identity, 1, far_faces},
+                             RideObject{{}, 9, {}, identity, 1, even_faces}};
+    std::optional<float> radius;
+    const BoardProbeHeights heights{.5f, .5f, .5f};
+    const auto hits = ride_object_contacts(body, heights, objects, nullptr, &radius);
+    check(close(hits[0].depth, .125f), "the closer small object still controls collision depth");
+    check(radius == 6.f, "record the largest odd-parity object, not the closest or the largest candidate");
+    ride_object_contacts(body, heights, std::span(objects).last(1), nullptr, &radius);
+    check(!radius, "even crossings must clear the previous recording contact");
 }
 
 void endpoint_depth() {
@@ -446,20 +483,41 @@ void spatial_priority() {
     check(center().normal.y == 8, "adjacent leaf members are visited immediately in ascending octant order");
 
     std::swap(right[0], right[1]);
+    right[2].x = 1;
     auto start = body, end = body;
     start.position.y = -8192;
     end.position.y = 8192;
     std::swap(objects[0], objects[1]);
-    const auto sweep = sweep_ride_objects(start, {}, end, {}, {0, 1, 0}, objects);
+    RideObstacleCache cache;
+    const auto sweep = sweep_ride_objects(start, {}, end, {}, {0, 1, 0}, objects, &cache);
     check(sweep && sweep->collision_sound.source == 2, "a covered subtree visits even leaf siblings in reverse");
+    const auto cached_center = [&] { return ride_object_contacts(body, {.5f, .5f, .5f}, objects, &cache)[0]; };
+    check(cached_center().normal.y == -8, "a contained query must keep the cached left-hand contact ahead of its tie");
+    cache.reset();
+    check(cached_center().normal.y == -4, "a re-placed rider must recover the narrow query's right-hand contact");
 
     // More than the original cache reserve, all in the same leaf. A
     // distinct last member must not be dropped or merged by placement.
     std::vector<RideObject> many(60, objects[0]);
     const auto nearer = plane(.375f);
     many.back().triangles = {&nearer, 1};
-    check(close(ride_object_contacts(body, {.5f, .5f, .5f}, many)[0].depth, .125f),
-          "all strict sphere matches remain eligible beyond the reserved count");
+    check(close(ride_object_contacts(body, {.5f, .5f, .5f}, many, &cache)[0].depth, .125f),
+          "a new scene must refresh the cache and retain candidates beyond the original reserve");
+}
+
+void cached_candidates() {
+    const RideTriangle face{{{-.125f, 0, -.125f}, {.125f, 0, -.125f}, {0, 0, .125f}}};
+    std::array objects{RideObject{{}, .25f, {}, identity, 1, {&face, 1}}};
+    objects[0].spatial_bounds = SceneryBounds{{-.125f, -.001f, -.125f}, {.125f, .001f, .125f}};
+    RideObstacleCache cache;
+    RideBody body{};
+    body.rotation = identity;
+    body.position.y = 2.5f;
+    const auto center = [&] { return ride_object_contacts(body, {.5f, .5f, .5f}, objects, &cache)[0]; };
+    check(absent(center()), "an expanded cache box must not expand the strict contact sphere");
+    body.position.y = 1.2f;
+    check(close(center().depth, 1.7f),
+          "a later contained query must consider a cached obstacle that missed the earlier sphere");
 }
 
 void spatial_deduplication() {
@@ -504,6 +562,7 @@ int main() try {
     static_tree();
     radial_depth();
     crossing_parity();
+    recorded_scene_contact();
     endpoint_depth();
     block_activation();
     separation_projection();
@@ -514,6 +573,7 @@ int main() try {
     fence_groups();
     live_bounds();
     spatial_priority();
+    cached_candidates();
     spatial_deduplication();
     transforms_and_selection();
 } catch (const std::exception& error) {

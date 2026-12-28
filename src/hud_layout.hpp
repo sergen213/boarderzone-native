@@ -4,6 +4,10 @@
 #include <string>
 
 namespace boarder {
+struct GlyphBounds;
+
+enum class HudSpacing { proportional, clock, speed };
+
 struct HudBar {
     std::string texture;
     glm::vec2 uv1, uv2;
@@ -22,13 +26,8 @@ struct HudLayout {
     float baseline;
 
     HudLayout(const Settings& config, const Settings& font);
-    float bar_top(float anchor_y) const;
-    float clock_pitch() const { return cell.x - 24; }
-    float speed_pitch() const { return cell.x - 20; }
-    float glyph_offset(float advance, float pitch) const {
-        // SR_UIT 1000ee50–1000f0b9: center the CHS width in the DAT cell,
-        // then apply the gap before each fixed glyph, including the first.
-        return pitch ? pitch - (cell.x + advance) * .5f : 0;
-    }
+    float bar_top(float anchor_y, float text_scale = 1) const;
+    float fixed_pitch(HudSpacing spacing, float scale) const;
+    float glyph_offset(const GlyphBounds& bounds, HudSpacing spacing, float scale) const;
 };
 } // namespace boarder

@@ -3,7 +3,6 @@
 #include "menu_keys.hpp"
 #include "graphics_menu.hpp"
 #include "detail_menu.hpp"
-#include "detail_settings.hpp"
 #include "intro_movie.hpp"
 #include "keyboard_menu.hpp"
 #include "profile_menu.hpp"
@@ -11,6 +10,7 @@
 #include "club_event.hpp"
 #include "race_menu.hpp"
 #include "network_flow.hpp"
+#include "music.hpp"
 #include "music_session.hpp"
 #include <nlohmann/json.hpp>
 #include "sound.hpp"
@@ -82,6 +82,7 @@ class MenuViewer final : public QDialog {
     std::unique_ptr<ClubMenu> club_;
     NetworkRide& ride_;
     std::unique_ptr<NetworkFlow> network_;
+    QSettings detail_preferences_{"boarderzone-native", "viewer"};
     std::unique_ptr<DetailMenu> detail_;
     int return_focus_ = 0;
     QProcess child_;
@@ -96,7 +97,7 @@ class MenuViewer final : public QDialog {
     MenuPageSounds page_sounds_;
     std::optional<SoundPlayback> music_;
     Clock::time_point music_started_;
-    float music_volume_ = 0;
+    float music_master_ = 0;
     QTimer tick_;
     QString warning_;
 
@@ -176,18 +177,22 @@ class MenuViewer final : public QDialog {
         pressed_ = -1;
         set_button_lowered(false);
     }
-    void start_music() {
+    void set_music_master(float master) {
+        music_master_ = master;
+        // A volume change, including mute, must not restart an active song.
+        if (music_ || !master) return;
         const auto song = game_.files().find("data/music/menu.adp");
-        music_volume_ = music_gain() * .2f;
-        if (song == game_.files().end() || !music_volume_) return;
+        if (song == game_.files().end()) return;
         try {
             music_.emplace(song->second, SoundGroup::music);
             music_started_ = Clock::now();
             tick_.start();
         } catch (const std::runtime_error& error) {
             warning_ = QString::fromUtf8(error.what());
+            update();
         }
     }
+    void start_music() { set_music_master(music_gain()); }
     void move_to(int index) {
         auto& focus = prompt_focus_ >= 0 ? prompt_focus_ : selected_;
         if (index < 0 || focus == index) return;
@@ -305,16 +310,14 @@ class MenuViewer final : public QDialog {
         loading_ = {};
         setEnabled(true);
         const auto result = finish_club_event(this, game_, session_->discipline(), output);
-        session_->refresh();
-        const auto& next = result.next_action;
-        if (next == "ID_IN_GAME_QUALIFICATION_RACE" || next == "ID_IN_GAME_SKIP_QUALIFICATION")
-            return launch_club("race");
-        if (next == "ID_IN_GAME_NEXT_EXHIBITION") return launch_club("event");
+        auto [menu, action] = resume_club(game_, font_, sprites_, strings_, *session_, result.next_action);
+        if (menu) club_ = std::move(menu);
+        if (action == ClubMenu::Action::race || action == ClubMenu::Action::compete) {
+            selected_ = club_->initial_focus();
+            return step(action);
+        }
         returned({});
-        if (next == "ID_QUIT_CHAMPIONSHIP" || next == "ID_QUIT_OEE") return show_players();
-        club_ = club_page(*session_);
-        if (next == "ID_IN_GAME_NEXT_RACE") club_->qualification();
-        show_club();
+        step(action);
     }
     void choose_player() {
         switch (profiles_->choose(this, selected_)) {
@@ -338,8 +341,7 @@ class MenuViewer final : public QDialog {
         update();
     }
     void open_detail() {
-        const auto settings = read_original_graphics(QSettings("boarderzone-native", "viewer"));
-        detail_ = std::make_unique<DetailMenu>(game_, font_, sprites_, strings_, settings);
+        detail_ = std::make_unique<DetailMenu>(game_, font_, sprites_, strings_, detail_preferences_);
         selected_ = detail_->initial_focus();
     }
     void step(DetailMenu::Action action) {
@@ -347,12 +349,6 @@ class MenuViewer final : public QDialog {
             selected_ = detail_->initial_focus();
         if (action == DetailMenu::Action::update || action == DetailMenu::Action::refocus) return update();
         if (action == DetailMenu::Action::page) return leave(current_);
-        QSettings settings("boarderzone-native", "viewer");
-        if (read_original_graphics(settings) != detail_->settings()) {
-            save_original_graphics(settings, detail_->settings());
-            settings.sync();
-            if (settings.status() != QSettings::NoError) throw std::runtime_error("Cannot save graphics detail");
-        }
         if (action == DetailMenu::Action::back) {
             detail_.reset();
             selected_ = return_focus_;
@@ -513,13 +509,10 @@ class MenuViewer final : public QDialog {
                 open_detail();
                 return leave(current_);
             }
-            if (action == "ID_OPTIONS_SOUND") {
-                music_.reset();
-                show_sound_options(this, game_, *background_, background_->transition().still_frame(),
-                                   [this](MenuSoundAction cue) { play(cue); });
-                start_music();
-                return;
-            }
+            if (action == "ID_OPTIONS_SOUND")
+                return show_sound_options(this, game_, *background_, background_->transition().still_frame(),
+                                          [this](MenuSoundAction cue) { play(cue); },
+                                          [this](float master) { set_music_master(master); });
             throw std::runtime_error("Unsupported menu action: " + action);
         } catch (const std::exception& error) {
             warning_ = QString::fromUtf8(error.what());
@@ -544,12 +537,9 @@ class MenuViewer final : public QDialog {
             return begin_menu();
         }
         if (music_) {
-            // Both hosts pass a float to the playback handle at 434329.
-            // Fade independently of the page animation.
-            const auto seconds = std::chrono::duration<float>(Clock::now() - music_started_).count();
-            const auto gain = std::min(1.f, seconds * .5f) * music_volume_;
+            const auto seconds = std::chrono::duration<double>(Clock::now() - music_started_).count();
             try {
-                music_->update(gain, true);
+                music_->update(menu_music_gain(seconds, music_master_), true);
             } catch (const std::runtime_error& error) {
                 warning_ = QString::fromUtf8(error.what());
                 music_.reset();

@@ -54,6 +54,26 @@ std::uint32_t vertex_color(glm::vec3 rgb) {
     return 0xff000000u | channel(rgb.r) | (channel(rgb.g) << 8) | (channel(rgb.b) << 16);
 }
 
+glm::vec3 offset_emissive_normal(glm::vec3 normal, glm::vec3 offset, const glm::mat3& orientation) {
+    // G 100494e9..1004954c: add and store the model-space offset, normalize
+    // to unit length, then apply the unscaled rotation with zero translation.
+    const auto sum = normal + offset;
+    const long double x = sum.x, y = sum.y, z = sum.z;
+    const auto squared_length = x*x + z*z + y*y;
+    // An exact cancellation has no directional contribution: the original
+    // normalization produces unordered lanes which the lighting floors clear.
+    if (squared_length == 0) return {};
+    const auto inverse_length = 1.L / std::sqrt(squared_length);
+    const glm::vec3 direction(float(x * inverse_length), float(y * inverse_length), float(z * inverse_length));
+    const auto row = [&](int i) {
+        const auto px = static_cast<long double>(orientation[0][i]) * direction.x;
+        const auto py = static_cast<long double>(orientation[1][i]) * direction.y;
+        const auto pz = static_cast<long double>(orientation[2][i]) * direction.z;
+        return float(i == 0 ? px + py + pz : i == 1 ? pz + py + px : px + pz + py);
+    };
+    return {row(0), row(1), row(2)};
+}
+
 std::uint32_t blend_live_color(std::uint32_t packed, glm::vec3 ground, float mesh_weight) {
     // G 1000dd15..1000de34: unpack with a float reciprocal, round the
     // weighted sum once, then convert back to bytes with nearest rounding.

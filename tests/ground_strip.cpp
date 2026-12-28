@@ -1,4 +1,5 @@
 #include "ground_visibility.hpp"
+#include "ground_row.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -33,86 +34,163 @@ void layers() {
           "packed weight must truncate in each channel");
 }
 
-void regions() {
+void light_lattices() {
+    HeightField grid{12, 12, 4, std::vector<float>(12 * 12)};
+    std::fill_n(grid.heights.begin() + 2 * grid.columns, grid.columns, 1.e24f);
+    std::fill_n(grid.heights.begin() + 3 * grid.columns, grid.columns, 12.f);
+    std::fill_n(grid.heights.begin() + 4 * grid.columns, grid.columns, -1.e24f);
+
+    // At (16,16) the fractional strip's separate outer products cancel
+    // after swallowing the middle term. The integer strips cancel the
+    // controls before multiplying and must retain that middle height.
+    std::array<GroundSample, 49> near;
+    std::array<GroundSample, 25> middle;
+    std::array<GroundSample, 13> far;
+    sample_ground_row(grid, 0, 2, 16, near);
+    sample_ground_row(grid, 0, 4, 16, middle);
+    sample_ground_row(grid, 0, 8, 16, far);
+    check(near[8].height == 0 && middle[4].height == 8 && far[2].height == 8,
+          "ordinary strip lighting must sample its own stride, not decimate the near spline row");
+}
+
+using Scan = std::array<GroundBand, 3>;
+
+Scan scan(float width, GroundDetail detail, glm::vec3 eye,
+          const glm::mat4& view, const glm::mat4& projection) {
+    Scan bands;
+    GroundVisibility(width, detail, eye, view, projection).scan(bands);
+    return bands;
+}
+
+const GroundSpan* row_at(const GroundBand& band, int z) {
+    const auto it = std::find_if(band.rows.begin(), band.rows.end(), [z](auto row) { return row.z == z; });
+    return it == band.rows.end() ? nullptr : &*it;
+}
+
+bool span_is(const GroundBand& band, int z, int left, int right) {
+    const auto* row = row_at(band, z);
+    return row && row->left == left && row->right == right;
+}
+
+void scan_regions() {
     const auto mesh = parse_settings("level.txt", "_distance_2__=45;distance_5__=120;");
-    const auto standard = GroundDetail::read(mesh, 2);
     const glm::vec3 eye(256, 0, 256);
     glm::mat4 view(1), projection(1);
     view[1][1] = view[2][2] = -1; // +Z forward, -Y up
-    const auto chunk = [&](const GroundVisibility& ground, float x, float z, float half = 1) {
-        return ground.select(eye + glm::vec3(x, 800, z), {half, half});
-    };
-    const GroundVisibility ground(225, standard, eye, view, projection);
-    check(chunk(ground, 204, 0, 16) == 2 && !chunk(ground, 205, 0, 16),
-          "retain edge chunks outside the scan but not remote mountains");
-    check(!chunk(ground, -160, 160, 16) &&
-          chunk(GroundVisibility(450, standard, eye, view, projection), -160, 160, 16),
-          "corner rays must be normalized before projection");
+    const auto standard = GroundDetail::read(mesh, 2);
 
-    // A 45-unit split snaps down to row 40. The last strip drawn there
-    // extends to 48, and the chunk on that seam must not be drawn twice.
-    check(chunk(ground, 0, 48, 16) == 0 && chunk(ground, 0, 64, 16) == 1,
-          "a chunk crossing a split needs the finest intersecting strip");
-    check(chunk(ground, 0, 95) == 1 && chunk(ground, 0, 97) == 2, "last middle row");
-    check(chunk(GroundVisibility(225, GroundDetail::read(mesh, 1), eye, view, projection), 0, 25) == 1,
-          "low detail split");
-    check(chunk(GroundVisibility(450, GroundDetail::read(mesh, 3), eye, view, projection), 0, 113) == 2,
-          "wrong distance key alias");
-    check(chunk(GroundVisibility(225, GroundDetail::read(mesh, 4), eye, view, projection), 0, 150) == 0,
-          "unpartitioned terrain");
+    // A lower band's last row extends eight units; the upper band collects
+    // a single sample there, and first covers cells on the next row.
+    const auto normal = scan(225, standard, eye, view, projection);
+    check(normal[0].level == 0 && normal[1].level == 1 && normal[2].level == 2 &&
+          !normal[0].rows.empty() && !normal[1].rows.empty() && !normal[2].rows.empty() &&
+          normal[0].rows.back().z == 296 && normal[1].rows.front().z == 296 &&
+          normal[1].rows.front().left == normal[1].rows.front().right &&
+          normal[1].rows.back().z == 344 && normal[2].rows.front().z == 344,
+          "quality two must scan three adjacent bands in stride order");
+    auto low = scan(225, GroundDetail::read(mesh, 1), eye, view, projection);
+    check(low[0].level == 1 && low[1].level == 2 && low[2].level == 0 &&
+          !low[0].rows.empty() && !low[1].rows.empty() && !low[2].rows.empty() &&
+          low[2].rows.back().z == 272 && low[0].rows.back().z == 312,
+          "quality one submits middle, far, then near at its own splits");
+    const auto high = scan(450, GroundDetail::read(mesh, 3), eye, view, projection);
+    check(!high[1].rows.empty() && high[1].rows.back().z == 360,
+          "only the distance key with the leading underscore is defined");
+
+    const GroundVisibility unsplit(450, GroundDetail::read(mesh, 4), eye, view, projection);
+    unsplit.scan(low);
+    check(low[0].level == 0 && low[1].rows.empty() && low[2].rows.empty() &&
+          row_at(low[0], 416) && !row_at(scan(225, {}, eye, view, projection)[0], 416),
+          "quality four must replace old bands with one normalized, unsplit footprint");
 
     glm::mat4 pitched = view;
     pitched[1][1] = pitched[2][2] = -.6f;
     pitched[1][2] = .8f;
     pitched[2][1] = -.8f;
-    const GroundVisibility slope(225, standard, eye, pitched, projection);
-    check(chunk(slope, 0, 31) == 0 && chunk(slope, 0, 33) == 1,
+    const auto slope = scan(225, standard, eye, pitched, projection);
+    check(!slope[0].rows.empty() && slope[0].rows.back().z == 280,
           "split point must follow pitch before horizontal projection");
 
     glm::mat4 across = view;
     across[0][0] = across[2][2] = 0;
     across[0][2] = across[2][0] = -1;
-    const GroundVisibility lateral(225, standard, eye, across, projection);
-    check(chunk(lateral, 39, 0) == 0 && chunk(lateral, 41, 0) == 1,
-          "end of a horizontal span is not an extra row");
+    const auto lateral = scan(225, standard, eye, across, projection);
+    const auto* lateral_row = row_at(lateral[0], 256);
+    check(lateral_row && lateral_row->right == 296, "an X-aligned split bounds the span, not its row count");
 
     projection[0][0] = .5f;
     projection[1][1] = 2;
     glm::mat4 rolled = view;
     rolled[0][0] = rolled[1][1] = 0;
     rolled[0][1] = rolled[1][0] = 1;
-    check(chunk(GroundVisibility(225, standard, eye, view, projection), 32, 36) == 0 &&
-          chunk(GroundVisibility(225, standard, eye, rolled, projection), 32, 36) == 2,
-          "rolled wide corners must change scan coverage without dropping the chunk");
+    const auto wide = scan(225, standard, eye, view, projection);
+    const auto tilted = scan(225, standard, eye, rolled, projection);
+    const auto* wide_row = row_at(wide[0], 288);
+    const auto* tilted_row = row_at(tilted[0], 288);
+    check(wide_row && tilted_row && wide_row->right > 288 && tilted_row->right < 288,
+          "roll changes the projected wide corners");
+
+    constexpr float horizontal = .001f;
+    const float vertical = std::sqrt(1 - horizontal * horizontal);
+    glm::mat4 down = view;
+    down[1][1] = down[2][2] = -horizontal;
+    down[1][2] = vertical;
+    down[2][1] = -vertical;
+    const auto almost_vertical = scan(225, {}, eye, down, projection);
+    check(!almost_vertical[0].rows.empty() && almost_vertical[0].rows.front().z < 256 &&
+          almost_vertical[0].rows.back().z > 256, "near-vertical view stays centered on the projected cone");
+    down[1][1] = down[2][2] = 0;
+    down[1][2] = 1;
+    down[2][1] = -1;
+    const auto vertical_view = scan(225, standard, eye, down, projection);
+    check(std::all_of(vertical_view.begin(), vertical_view.end(), [](const auto& band) { return band.rows.empty(); }),
+          "a vertical view has no horizontal heading and must not select fallback terrain");
 }
 
 void scan_boundaries() {
-    const glm::vec3 eye(2048, 0, 256);
     glm::mat4 view(1), projection(1);
     view[1][1] = view[2][2] = -1;
-    const GroundDetail near_only{1100, 1200, 3};
 
-    // Far corners snap to (+/-8, 808) and (+/-8, 816). At (+16, 16)
-    // the outgoing edge bends by 8 over 792 or 800 units. Only the latter
-    // has |sine| below .01, pulling the right edge of row zero in to 8.
+    // A small cone fits in the near rectangle. The duplicate far rays
+    // move the right corner into the first stable minimum-Z position.
+    const auto rectangle = scan(8, {}, {8, 0, 0}, view, projection);
+    check(rectangle[0].rows.size() == 5 && span_is(rectangle[0], -16, 24, 24) &&
+          span_is(rectangle[0], -8, 0, 24) && span_is(rectangle[0], 0, 0, 24) &&
+          span_is(rectangle[0], 8, 0, 24) && span_is(rectangle[0], 16, 0, 24),
+          "signed rows must include the stable seed and final row, and clamp only X");
+    const auto thin = scan(8, {-8, 0, 2}, {8, 0, 0}, view, projection);
+    check(thin[0].rows.size() == 2 && span_is(thin[0], -16, 24, 24) &&
+          span_is(thin[0], -8, 0, 24), "a band one grid interval deep still has a final drawable row");
+    const auto left_of_origin = scan(8, {}, {-32, 0, 0}, view, projection);
+    check(left_of_origin[0].rows.size() == 5 && span_is(left_of_origin[0], 0, 0, 0) &&
+          span_is(left_of_origin[0], 16, 0, 0), "collapsed X spans must retain their row positions");
+    const auto collapsed = scan(8, {-16, 0, 2}, {8, 0, 0}, view, projection);
+    check(collapsed[0].rows.empty(), "a split flush with the footprint's edge has no near band");
+
+    const glm::vec3 eye(2048, 0, 256);
+    const GroundDetail near_only{1100, 1200, 2};
     projection[0][0] = 100;
-    const auto edge = eye + glm::vec3(12, 0, 4);
-    check(GroundVisibility(1454, near_only, eye, view, projection).select(edge, {1, 1}) == 0 &&
-          GroundVisibility(1468, near_only, eye, view, projection).select(edge, {1, 1}) == 2,
-          "shallow boundary vertex must be pruned before scanning");
+    // The far corners snap to (+/-8,808) or (+/-8,816). Only the
+    // latter makes the right near corner straight enough to prune.
+    const auto visible_corner = scan(1454, near_only, eye, view, projection);
+    const auto pruned_corner = scan(1468, near_only, eye, view, projection);
+    const auto* visible_row = row_at(visible_corner[0], 256);
+    const auto* pruned_row = row_at(pruned_corner[0], 256);
+    check(visible_row && pruned_row && visible_row->right == 2064 && pruned_row->right == 2056,
+          "shallow corners must be pruned before scanning");
 
     projection[0][0] = 1;
-    const auto row = [&](const GroundVisibility& ground, float z) {
-        return ground.select(eye + glm::vec3(0, 0, z + 4), {1, 1});
-    };
-    // The near footprint runs from (+/-16, -16) to (+/-784, 784).
-    // The 792-unit row has 397 vertices, but 800 needs 401.
-    const GroundVisibility near_scan(1726, near_only, eye, view, projection);
-    check(row(near_scan, 376) == 0 && row(near_scan, 384) == 2,
-          "near row limit must apply before clipping to a tiny chunk");
-    const GroundVisibility middle_scan(2255, {0, 1100, 3}, eye, view, projection);
-    check(row(middle_scan, 792) == 1 && row(middle_scan, 800) == 2,
-          "middle row limit must count four-unit intervals");
+    const auto wide = scan(1726, near_only, eye, view, projection);
+    check(span_is(wide[0], 632, 1648, 2440) && span_is(wide[0], 640, 1648, 2448),
+          "scan returns complete raw spans even when the vertex budget would reject them");
+
+    projection[0][0] = 5.f / 6;
+    const float width = 2 * std::sqrt(192.f * 192 + 2 * 160.f * 160) / 1.5733334f;
+    const auto exact_edge = scan(width, {}, {0, 0, 256}, view, projection);
+    // At relative Z=88 the edge from (16,-16) to (192,160) is
+    // exactly X=120. Rounding the blend weight early can give 112.
+    check(span_is(exact_edge[0], 344, 0, 120) && span_is(exact_edge[0], 416, 0, 192),
+          "round after the full interpolation, including the final row");
 }
 
 void scrolling() {
@@ -124,6 +202,6 @@ void scrolling() {
 }
 
 int main() {
-    try { layers(); regions(); scan_boundaries(); scrolling(); }
+    try { layers(); light_lattices(); scan_regions(); scan_boundaries(); scrolling(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

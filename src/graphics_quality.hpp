@@ -13,7 +13,7 @@ struct GraphicsQuality {
     std::optional<bool> light_snow = std::nullopt; // Unset uses snowflakes_lit from the installation.
     bool clear_replay_camera = false, smooth_rider = false;
     bool shadows = false, smooth_camera = false;
-    bool terrain_occlusion = false, lamp_halos = false;
+    bool terrain_occlusion = false, lamp_halos = true;
     bool ray_shadows = false, snow_bounce = false;
     bool drifting_snow = false, clouds = false, mountain_fog = false;
     int visibility_width = 0; // Zero reads the installed game's selected quality.
@@ -37,10 +37,10 @@ inline constexpr std::array graphics_presets{
                                     .visibility_width = 300}},
     GraphicsPreset{"ultra", "Ultra", {.anisotropy = 16, .samples = 4, .light_snow = true,
         .clear_replay_camera = true, .smooth_rider = true, .shadows = true,
-        .terrain_occlusion = true, .lamp_halos = true, .visibility_width = 600}},
+        .terrain_occlusion = true, .visibility_width = 600}},
     GraphicsPreset{"cinematic", "Cinematic", {.anisotropy = 16, .samples = 4, .light_snow = true,
         .clear_replay_camera = true, .smooth_rider = true, .shadows = true, .smooth_camera = true,
-        .terrain_occlusion = true, .lamp_halos = true, .snow_bounce = true, .visibility_width = 900}},
+        .terrain_occlusion = true, .snow_bounce = true, .visibility_width = 900}},
 };
 
 // Preserve the previous Enhanced selection without forcing shadows or MSAA.

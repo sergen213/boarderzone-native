@@ -1,6 +1,7 @@
 #pragma once
 #include "dust_probe.hpp"
 #include "snow_contact.hpp"
+#include "trail_projection.hpp"
 #include <array>
 #include <span>
 #include <string>
@@ -8,6 +9,8 @@
 
 namespace boarder {
 std::string board_trail_material_file(const Settings& settings);
+const Settings& trail_material_settings(const Settings& materials);
+std::string trail_material_texture(const Settings& selected_material);
 std::string board_trail_texture(const Settings& materials);
 
 struct TrailSettings {
@@ -42,6 +45,7 @@ public:
     bool due() { return (tick_++ & 1) == 0; }
     void sample(const HeightField& grid, const SnowCover& cover, glm::vec3 center, const glm::mat3& orientation,
                 glm::vec2 half_extent, BoardSlip slip);
+    void sample_contact(const HeightField& grid, const SnowCover& cover, glm::vec3 first, const glm::vec3* second);
     const TrailSettings& settings() const { return settings_; }
     unsigned strip_count() const { return completed_ + (lengths_[active_] != 0); }
     std::span<const TrailRow> strip(unsigned index) const;
@@ -54,7 +58,10 @@ private:
     unsigned active_ = 0, completed_ = 0, tick_ = 0;
     float progress_ = 0;
     Section previous_{glm::vec3(0), glm::vec3(0), glm::vec3(0)};
+    TrailProjection contact_;
 
+    void sample_strip(const HeightField& grid, const SnowCover& cover, const Section& points,
+                      const std::array<float, 3>& gaps, const glm::vec3* projected_direction);
     void write(unsigned row, const TrailRow& profile);
     void finish();
 };

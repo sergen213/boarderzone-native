@@ -1,4 +1,5 @@
 #include "installation.hpp"
+#include "board_config.hpp"
 #include "config.hpp"
 #include "media.hpp"
 #include "surrender/hx.hpp"
@@ -6,7 +7,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace boarder {
 std::string course_content_directory(std::string_view config) {
@@ -102,7 +105,7 @@ static bool studio_metadata(std::string_view path) {
     if (path == name) return true;
     if (!path.starts_with(name)) return false;
     path.remove_prefix(name.size());
-    for (std::string_view tool : {".terrain.", ".materials.", ".route.", ".sound."}) {
+    for (std::string_view tool : {".scene.", ".terrain.", ".materials.", ".route.", ".sound."}) {
         if (!path.starts_with(tool)) continue;
         path.remove_prefix(tool.size());
         return !path.empty() && path.size() <= 20 && path.find_first_not_of("0123456789") == path.npos;
@@ -188,38 +191,36 @@ constexpr auto boards = "data/boards/board_types.txt";
 } // namespace
 
 std::string game_edition(const Installation& installation) {
-    constexpr auto edition_marker = "boarderzone-edition.txt";
-    if (installation.files().contains("boarderz.exe")) return "Boarder Zone";
-    if (installation.files().contains("supreme.exe")) return "Supreme Snowboarding";
-    if (installation.files().contains(edition_marker)) {
-        std::ifstream input(installation.require(edition_marker));
-        char name[64]{};
-        if (input.getline(name, sizeof(name))) {
-            const std::string title(name);
-            if (title == "Boarder Zone" || title == "Supreme Snowboarding") return title;
-        }
+    const auto& files = installation.files();
+    const bool boarder_zone = files.contains("boarderz.exe"), supreme = files.contains("supreme.exe");
+    if (boarder_zone && supreme) return "Unknown";
+    if (boarder_zone) return "Boarder Zone";
+    if (supreme) return "Supreme Snowboarding";
+    if (const auto marker = files.find("boarderzone-edition.txt"); marker != files.end()) {
+        std::ifstream input(marker->second, std::ios::binary);
+        char name[sizeof("Supreme Snowboarding\n")];
+        input.read(name, sizeof(name));
+        if (input.bad()) return "Unknown";
+        const std::string_view value(name, input.gcount());
+        if (value == "Boarder Zone\n") return "Boarder Zone";
+        if (value == "Supreme Snowboarding\n") return "Supreme Snowboarding";
     }
     return "Unknown";
 }
 
 namespace {
-// Only read quoted references from these stock assignment files. The game also
-// has other script dialects; never execute them or interpret arbitrary strings as paths.
 template<class Visitor>
-void read_references(const fs::path& path, Visitor visit) {
-    const auto walk = [&](this const auto& self, const std::vector<Setting>& entries) -> void {
-        for (const auto& entry : entries) {
-            if (!entry.children.empty()) self(entry.children);
-            if (entry.value.size() > 2 && entry.value.front() == '"' && entry.value.back() == '"')
-                visit(entry.name, entry.value.substr(1, entry.value.size() - 2));
-        }
-    };
-    walk(read_settings(path));
+void visit_settings(const std::vector<Setting>& entries, const Visitor& visit) {
+    for (const auto& entry : entries) {
+        visit_settings(entry.children, visit);
+        visit(entry);
+    }
 }
 } // namespace
 
-Catalog inspect_installation(const Installation& installation) {
+Catalog inspect_installation(const Installation& installation, CatalogChecks checks) {
     Catalog catalog;
+    const bool check_configs = checks == CatalogChecks::ActiveConfigs;
     catalog.edition = game_edition(installation);
     const auto& files = installation.files();
     catalog.language = "Unknown";
@@ -248,24 +249,60 @@ Catalog inspect_installation(const Installation& installation) {
         if (key.starts_with("data/levels/") && key.ends_with("/resource_config.txt"))
             catalog.tracks.push_back(key);
     }
-    auto read_roster = [&](const std::string& key, std::string_view field, std::vector<std::string>& roster) {
+    const auto inspect_config = [&](std::string_view key, auto&& inspect) {
+        try {
+            inspect();
+        } catch (const std::runtime_error& error) {
+            if (!check_configs) throw;
+            catalog.invalid_configs.try_emplace(std::string(key), error.what());
+        }
+    };
+    std::map<std::string_view, const fs::path*> rider_configs;
+    const auto read_roster = [&](const std::string& key, std::string_view field, std::vector<std::string>& roster) {
         if (!exists(key)) return;
-        read_references(files.at(key), [&](const std::string& name, const std::string& value) {
-            if (name == field) roster.push_back(resource_key(value));
-            if (name.ends_with("_config_file")) exists(resource_key(value));
+        inspect_config(key, [&] {
+            visit_settings(read_settings(files.at(key)), [&](const Setting& entry) {
+                if (!entry.name.ends_with("_config_file")) return;
+                const auto value = text(entry);
+                if (value.empty() && entry.name != field) return;
+                if (value.empty()) throw std::runtime_error("Empty " + entry.name);
+                auto target = resource_key(value);
+                const auto file = files.find(target);
+                if (file == files.end()) catalog.missing.push_back(target);
+                else if (check_configs && key == players &&
+                         (entry.name == field || entry.name == "bone_config_file" || entry.name == "mesh_config_file"))
+                    rider_configs.try_emplace(file->first, &file->second);
+                if (entry.name == field) roster.push_back(std::move(target));
+            });
+            if (roster.empty()) throw std::runtime_error("No roster entries in " + key);
         });
-        if (roster.empty()) throw std::runtime_error("No roster entries in " + key);
     };
     read_roster(players, "player_config_file", catalog.characters);
     read_roster(boards, "board_config_file", catalog.boards);
+    for (const auto& [key, path] : rider_configs)
+        inspect_config(key, [&] { read_settings(*path); });
+
+    std::set<std::string_view> checked_boards, checked_triangles;
     for (const auto& board : catalog.boards) {
-        if (!files.contains(board)) continue;
-        read_references(files.at(board), [&](const std::string& field, const std::string& value) {
-            if (field != "mat_file" && field != "tri_file") return;
-            const auto target = resource_key(value);
-            if (!exists(target) || field != "tri_file") return;
-            read_references(files.at(target), [&](const std::string& property, const std::string& model) {
-                if (property == "hx_file") exists(resource_key(model));
+        if (!files.contains(board) || !checked_boards.insert(board).second) continue;
+        inspect_config(board, [&] {
+            const BoardConfig config(installation, board);
+            const auto reference = [&](const std::string& value, std::string_view field) {
+                if (!value.empty() && value != "not_defined") return resource_key(value);
+                if (check_configs) throw std::runtime_error("Missing board setting: " + std::string(field));
+                return std::string{};
+            };
+            const auto material = reference(config.material_file, "mat_file");
+            if (!material.empty()) exists(material);
+            const auto triangle = reference(config.triangle_file, "tri_file");
+            if (triangle.empty() || !exists(triangle)) return;
+            const auto file = files.find(triangle);
+            if (!checked_triangles.insert(file->first).second) return;
+            inspect_config(file->first, [&] {
+                const auto settings = read_settings(file->second);
+                const auto mesh = reference(text(settings, "hx_file", ""), "hx_file");
+                if (!mesh.empty()) exists(mesh);
+                if (check_configs) first_board_mesh(settings);
             });
         });
     }
@@ -274,8 +311,13 @@ Catalog inspect_installation(const Installation& installation) {
             const auto directory = "data/levels/" + environment + "/tracks/" + difficulty + "/";
             const auto config = directory + "resource_config.txt";
             if (!exists(config)) continue;
-            read_references(files.at(config), [&](const std::string& field, const std::string& value) {
-                if (field.ends_with("_file") || field == "material_binary_map") exists(resource_key(value));
+            inspect_config(config, [&] {
+                // Only interpret quoted paths in the stock resource indexes.
+                visit_settings(read_settings(files.at(config)), [&](const Setting& entry) {
+                    if ((entry.name.ends_with("_file") || entry.name == "material_binary_map") &&
+                        entry.value.size() > 2 && entry.value.front() == '"' && entry.value.back() == '"')
+                        exists(resource_key(text(entry)));
+                });
             });
             exists(directory + "object_data.txt");
             for (const auto light : {"night", "sunset", "day", "cloudy"}) exists(directory + light + "/level_data.txt");
@@ -288,7 +330,11 @@ Catalog inspect_installation(const Installation& installation) {
 }
 
 void verify_installation(const Installation& installation) {
-    const auto catalog = inspect_installation(installation);
+    const auto catalog = inspect_installation(installation, CatalogChecks::ActiveConfigs);
+    if (!catalog.invalid_configs.empty()) {
+        const auto& [key, error] = *catalog.invalid_configs.begin();
+        throw std::runtime_error("Invalid configuration " + key + ": " + error);
+    }
     if (!catalog.missing.empty())
         throw std::runtime_error("Missing " + std::to_string(catalog.missing.size()) + " required files, starting with " + catalog.missing.front());
     bool has_mesh = false;

@@ -16,8 +16,10 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <locale.h>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -59,11 +61,23 @@ bool has_leaf(std::string_view key, std::string_view leaf) {
 bool resource(std::string_view key) {
     constexpr std::string_view folders[] = {"data/", "saved_data/", "supreme/", "editor_data/",
         "menu_editor_data/", "images/", "testdata/", "mods/"};
-    constexpr std::string_view extensions[] = {".txt", ".hx", ".jpg", ".au", ".dat", ".skl",
+    constexpr std::string_view extensions[] = {".txt", ".hx", ".jpg", ".jpeg", ".au", ".dat", ".skl",
         ".bin", ".bin1", ".bin2", ".bin3", ".skn", ".lst", ".vue", ".wav", ".opt", ".phy", ".max",
         ".mat", ".hms", ".cnf", ".chs", ".adp", ".avi", ".sav", ".rpl", ".ini", ".cfg"};
     return std::ranges::any_of(folders, [&](auto folder) { return key.starts_with(folder); }) &&
            (has_targa_extension(key) || std::ranges::any_of(extensions, [&](auto ext) { return key.ends_with(ext); }));
+}
+
+// These game-owned subtrees can contain copies of roster and course files.
+bool user_content(std::string_view prefix) {
+    while (!prefix.empty()) {
+        const auto slash = prefix.find('/');
+        const auto component = prefix.substr(0, slash);
+        if (component == "mods" || component == "saved_data") return true;
+        if (slash == prefix.npos) break;
+        prefix.remove_prefix(slash + 1);
+    }
+    return false;
 }
 
 bool package(std::string_view key) {
@@ -190,11 +204,43 @@ public:
     }
 };
 
+bool within(const fs::path& path, const fs::path& parent);
+
+// Do not publish a snapshot of source files or live saves that changed while
+// the copied tree was being verified. Directory stamps also catch new entries.
+class FileChanges {
+    const char* reason;
+    std::map<fs::path, struct stat> observed;
+
+    static bool same_time(const timespec& a, const timespec& b) {
+        return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+    }
+
+public:
+    explicit FileChanges(const char* error) : reason(error) {}
+
+    void remember(const fs::path& path) {
+        auto [entry, inserted] = observed.try_emplace(path);
+        if (inserted && lstat(path.c_str(), &entry->second)) fail(reason);
+    }
+
+    void check() const {
+        for (const auto& [path, previous] : observed) {
+            struct stat now{};
+            if (lstat(path.c_str(), &now) || now.st_dev != previous.st_dev || now.st_ino != previous.st_ino ||
+                now.st_mode != previous.st_mode || now.st_size != previous.st_size ||
+                !same_time(now.st_mtim, previous.st_mtim) || !same_time(now.st_ctim, previous.st_ctim))
+                fail(reason);
+        }
+    }
+};
+
 class Import {
     const Progress& progress;
     const std::string_view disc_language;
     bool selected_language = false;
     fs::path scratch;
+    std::optional<FileChanges> source_changes;
     Size bytes = 0, last_report = 0;
     unsigned examined = 0, serial = 0;
     std::array<char, 128 * 1024> buffer;
@@ -258,7 +304,9 @@ class Import {
         return true;
     }
 
-    Tree directory(const fs::path& root, bool installer_siblings = false) {
+    Tree directory(const fs::path& root, bool installer_siblings = false, FileChanges* changes = nullptr) {
+        if (!changes && source_changes && !within(root, scratch)) changes = &*source_changes;
+        if (changes) changes->remember(root);
         Tree files;
         for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
             inspect();
@@ -277,6 +325,7 @@ class Import {
             if (fs::is_directory(status)) {
                 if (name.native().contains(':') || resource_key(name.filename().native()) == "crack")
                     it.disable_recursion_pending();
+                else if (changes) changes->remember(entry.path());
                 continue;
             }
             if (!fs::is_regular_file(status)) {
@@ -285,9 +334,34 @@ class Import {
                 continue;
             }
             if (name.native().contains(':')) continue;
+            const auto count = files.size();
             add(files, {relative_name(name.native()), entry.path(), entry.file_size()});
+            if (changes && files.size() != count) changes->remember(entry.path());
         }
         return files;
+    }
+
+    fs::path prefix_child(const fs::path& root, std::string_view name) {
+        fs::path found;
+        for (const auto& entry : fs::directory_iterator(root)) {
+            inspect();
+            const auto leaf = entry.path().filename();
+            if (!std::ranges::equal(leaf.native(), name, [](char actual, char expected) {
+                return (actual >= 'A' && actual <= 'Z' ? actual + ('a' - 'A') : actual) == expected;
+            }) || !fs::is_directory(entry.symlink_status())) continue;
+            if (!found.empty()) fail("Conflicting case-insensitive prefix directories: " + std::string(name));
+            found = entry.path();
+        }
+        return found;
+    }
+
+    Tree installed_directory(const fs::path& source) {
+        const auto drive = prefix_child(source, "drive_c");
+        const auto pfx = prefix_child(source, "pfx");
+        const auto proton_drive = pfx.empty() ? fs::path{} : prefix_child(pfx, "drive_c");
+        if (!drive.empty() && proton_drive.empty()) return directory(drive);
+        if (!proton_drive.empty() && drive.empty()) return directory(proton_drive);
+        return directory(source);
     }
 
     Tree archive_files(const File& file) {
@@ -411,6 +485,7 @@ class Import {
     }
 
     Tree cue_disc(const File& sheet, const Tree& media, const fs::path& selected_bin = {}) {
+        if (source_changes && !within(sheet.source, scratch)) source_changes->remember(sheet.source);
         report("Reading disc track layout");
         if (sheet.size > cue_sheet_limit) fail("CUE sheet is too large");
         std::string text(sheet.size, '\0');
@@ -422,6 +497,7 @@ class Import {
         const auto& bin = found->second;
         if (!selected_bin.empty() && bin.source != selected_bin)
             fail("Selected BIN is not the CUE data track; choose the CUE sheet");
+        if (source_changes && !within(bin.source, scratch)) source_changes->remember(bin.source);
         const auto range = track.range(bin.size);
         if (track.frame_size == 2048)
             return disc({bin.name, bin.source, range.logical_size, bin.offset + range.offset});
@@ -483,6 +559,13 @@ class Import {
             return true;
         });
         return directory(extracted);
+    }
+
+    static bool is_housemarque_setup(const File& setup) {
+        std::array<char, 4> signature;
+        if (setup.size < signature.size()) return false;
+        Input(setup).read(setup.size - signature.size(), signature.data(), signature.size());
+        return std::string_view(signature.data(), signature.size()) == "MFS3";
     }
 
     Tree housemarque(const File& setup, const Tree& media, const std::string& prefix) {
@@ -598,7 +681,7 @@ class Import {
         Tree combined;
         unsigned count = 0;
         for (const auto& [name, file] : packages) {
-            if (!package(name)) continue;
+            if (!package(name) || user_content(name)) continue;
             if (++count > 16 || file.name.parent_path() != parent ||
                 (!name.ends_with(".iso") && !name.ends_with(".cue")))
                 fail("Multiple game packages found; select one disc or package");
@@ -620,53 +703,99 @@ class Import {
     }
 
     // Return one coherent game tree, never a blend of unrelated installations.
-    Tree select(Tree files, std::string& edition, unsigned depth = 0) {
+    Tree select(Tree files, std::string& edition, unsigned depth = 0, bool exact_folder = false) {
         if (depth > 3) fail("Too many nested packages; select the inner game package");
         constexpr std::string_view markers[] = {"data/boards/board_types.txt", "data/characters/player_types.txt",
             "data/levels/village/tracks/easy/resource_config.txt"};
-        std::set<std::string> roots;
-        for (const auto& [key, file] : files)
-            for (auto marker : markers)
-                if (has_leaf(key, marker)) roots.insert(key.substr(0, key.size() - marker.size()));
+        std::map<std::string_view, std::string_view> roots;
+        for (const auto& [key, file] : files) {
+            for (auto marker : markers) {
+                if (!has_leaf(key, marker)) continue;
+                const auto prefix = std::string_view(key).substr(0, key.size() - marker.size());
+                if ((exact_folder && !prefix.empty()) || user_content(prefix)) continue;
+                const auto spelling = std::string_view(file.name.native()).substr(0, prefix.size());
+                const auto [root, inserted] = roots.emplace(prefix, spelling);
+                if (!inserted && root->second != spelling)
+                    fail("Conflicting case-insensitive game folders: " + std::string(prefix));
+            }
+        }
+        if (roots.size() > 1) {
+            const auto display = [](std::string_view prefix) {
+                return prefix.empty() ? std::string(".") : std::string(prefix.substr(0, prefix.size() - 1));
+            };
+            fail("Multiple game installations found (" + display(roots.begin()->second) + ", " +
+                 display(std::next(roots.begin())->second) + "); select one game folder");
+        }
         if (!roots.empty()) {
-            const auto& prefix = *roots.begin();
-            // A mod may override a full roster or course under Mods/<name>/.
-            const auto mods = prefix + "mods/";
-            for (const auto& root : roots)
-                if (root != prefix && !root.starts_with(mods))
-                    fail("Multiple game installations found; select one game folder");
-            if (files.contains(prefix + "boarderz.exe")) edition = "Boarder Zone";
-            else if (files.contains(prefix + "supreme.exe")) edition = "Supreme Snowboarding";
-            else if (auto marker = files.find(prefix + edition_file); marker != files.end()) {
-                auto value = small_text(marker->second);
-                if (value == "Boarder Zone\n" || value == "Supreme Snowboarding\n") edition = value.substr(0, value.size() - 1);
+            const auto [prefix, spelling] = *roots.begin();
+            bool boarder_zone = false, supreme = false;
+            const File* edition_marker = nullptr;
+            // Validate all wrapper spellings before moving their backing paths.
+            for (const auto& [key, file] : files) {
+                if (!key.starts_with(prefix)) continue;
+                const auto relative = std::string_view(key).substr(prefix.size());
+                if (relative == "boarderz.exe") boarder_zone = true;
+                else if (relative == "supreme.exe") supreme = true;
+                else if (relative == edition_file) edition_marker = &file;
+                else if (!resource(relative)) continue;
+                if (!file.name.native().starts_with(spelling))
+                    fail("Conflicting case-insensitive game folders: " + std::string(prefix));
+            }
+            if (boarder_zone && supreme) edition = "Unknown";
+            else if (boarder_zone) edition = "Boarder Zone";
+            else if (supreme) edition = "Supreme Snowboarding";
+            else if (edition_marker) {
+                const auto value = small_text(*edition_marker);
+                if (value == "Boarder Zone\n") edition = "Boarder Zone";
+                else if (value == "Supreme Snowboarding\n") edition = "Supreme Snowboarding";
             }
             Tree selected;
             for (auto& [key, file] : files) {
-                if (!key.starts_with(prefix) || !resource(std::string_view(key).substr(prefix.size()))) continue;
+                if (!key.starts_with(prefix)) continue;
+                const auto relative = std::string_view(key).substr(prefix.size());
+                if (!resource(relative)) continue;
                 file.name = file.name.native().substr(prefix.size());
-                selected.emplace(key.substr(prefix.size()), std::move(file));
+                selected.emplace(relative, std::move(file));
             }
             return selected;
         }
-        for (auto leaf : {"data1.cab"sv, "setup.exe"sv, ""sv}) {
-            auto candidate = files.end();
-            for (auto it = files.begin(); it != files.end(); ++it) {
-                if (leaf.empty() ? !package(it->first) : !has_leaf(it->first, leaf)) continue;
-                if (candidate != files.end()) {
-                    if (leaf.empty()) return select(disc_set(files, it->second.name.parent_path()), edition, depth + 1);
-                    fail("Multiple game packages found; select one disc or package");
-                }
-                candidate = it;
+        if (exact_folder) fail("No game data beside the selected executable; choose the complete game folder");
+        constexpr auto ambiguous = "Multiple game packages found; select one disc or package";
+        auto setup = files.end(), cab = files.end(), media = files.end();
+        bool multiple_media = false;
+        for (auto it = files.begin(); it != files.end(); ++it) {
+            const auto& key = it->first;
+            if (has_leaf(key, "data1.cab") && !user_content(key)) {
+                if (cab != files.end()) fail(ambiguous);
+                cab = it;
+            } else if (has_leaf(key, "setup.exe") && !user_content(key)) {
+                if (setup != files.end()) fail(ambiguous);
+                setup = it;
+            } else if (package(key) && !user_content(key)) {
+                if (media == files.end()) media = it;
+                else multiple_media = true;
             }
-            if (candidate == files.end()) continue;
-            auto& [key, file] = *candidate;
-            auto prefix = key.substr(0, key.size() - leaf.size());
-            if (leaf == "data1.cab") return select(cabinet(file, files, prefix), edition, depth + 1);
-            if (leaf == "setup.exe") {
-                edition = "Supreme Snowboarding";
-                return select(housemarque(file, files, prefix), edition, depth + 1);
-            }
+        }
+
+        if (cab != files.end()) {
+            if (media != files.end()) fail(ambiguous);
+            const auto prefix = cab->first.substr(0, cab->first.size() - "data1.cab"sv.size());
+            // Only a sibling non-MFS3 Setup can belong to this cabinet set.
+            if (setup != files.end() &&
+                (std::string_view(setup->first).substr(0, setup->first.size() - "setup.exe"sv.size()) != prefix ||
+                 is_housemarque_setup(setup->second)))
+                fail(ambiguous);
+            return select(cabinet(cab->second, files, prefix), edition, depth + 1);
+        }
+        if (setup != files.end()) {
+            if (media != files.end()) fail(ambiguous);
+            edition = "Supreme Snowboarding";
+            return select(housemarque(setup->second, files, setup->first.substr(0, setup->first.size() - "setup.exe"sv.size())),
+                          edition, depth + 1);
+        }
+        if (media != files.end()) {
+            const auto& [key, file] = *media;
+            if (multiple_media) return select(disc_set(files, file.name.parent_path()), edition, depth + 1);
             if (key.ends_with(".cue")) return select(cue_disc(file, files), edition, depth + 1);
             if (key.ends_with(".iso")) return select(disc(file), edition, depth + 1);
             if (file.offset) fail("Unsupported nested disc package");
@@ -684,57 +813,84 @@ public:
         fs::create_directory(scratch);
         Tree files;
         edition = "Unknown";
-        if (fs::is_directory(source)) files = directory(source);
+        bool exact_folder = false;
+        if (fs::is_directory(source)) files = installed_directory(source);
         else {
             auto key = resource_key(source.filename().native());
             File file{source.filename(), source, fs::file_size(source)};
-            if (key == "boarderz.exe" || key == "supreme.exe") files = directory(source.parent_path());
+            if (key == "boarderz.exe" || key == "supreme.exe") {
+                exact_folder = true;
+                files = directory(source.parent_path());
+            }
             else if (key == "setup.exe" || key == "data1.cab") {
                 files = directory(source.parent_path(), true);
-                if (key == "setup.exe" && !files.contains("data1.cab")) {
-                    std::array<char, 4> footer{};
-                    if (file.size >= footer.size()) Input(file).read(file.size - footer.size(), footer.data(), footer.size());
-                    if (std::string_view(footer.data(), footer.size()) == "MFS3") {
-                        edition = "Supreme Snowboarding";
-                        files = housemarque(file, files, "");
-                    } else files = offline_setup(source);
-                } else files = cabinet(files.at("data1.cab"), files, "");
+                if (key == "setup.exe" && is_housemarque_setup(file)) {
+                    edition = "Supreme Snowboarding";
+                    files = housemarque(file, files, "");
+                } else if (key == "setup.exe" && !files.contains("data1.cab")) files = offline_setup(source);
+                else files = cabinet(files.at("data1.cab"), files, "");
             } else if (key.ends_with(".exe")) files = offline_setup(source);
             else if (key.ends_with(".cue") || key.ends_with(".bin")) files = track_files(source, key.ends_with(".bin"));
             else if (key.ends_with(".iso")) files = disc(file);
             else files = archive_files(file);
         }
-        auto selected = select(std::move(files), edition);
+        auto selected = select(std::move(files), edition, 0, exact_folder);
         if (!disc_language.empty() && !selected_language)
-            fail("Disc language requires the original multilingual disc; choose Automatic for an installed game");
+            fail("Disc language requires the original multilingual disc; choose Automatic for this source");
         return selected;
     }
 
-    bool stage(const fs::path& source, const fs::path& game, const fs::path& prior) {
+    bool stage(const fs::path& source, const fs::path& game, const fs::path& prior, const auto& check_prior) {
+        source_changes.emplace("Source changed during import");
+        source_changes->remember(source);
         std::string edition;
         auto selected = scan(source, edition);
+        for (const auto& [key, file] : selected)
+            if (!within(file.source, scratch)) source_changes->remember(file.source);
+
+        FileChanges prior_changes("Installation changed during import");
+        const auto check_changes = [&] {
+            source_changes->check();
+            prior_changes.check();
+            check_prior();
+        };
         if (!prior.empty()) {
             report("Preserving saved games");
-            auto installed = directory(prior);
+            check_prior();
+            auto installed = directory(prior, false, &prior_changes);
             for (const auto& [key, file] : installed) {
                 if (!disc_language.empty() && key == "saved_data/language.txt") continue;
                 if ((key.starts_with("saved_data/") || key.starts_with("mods/")) && resource(key))
                     selected.insert_or_assign(key, file);
             }
             if (unchanged(selected, installed, edition)) {
+                check_prior();
                 verify_installation(Installation(prior));
                 report("Already installed");
+                check_changes();
                 return false;
             }
         }
         fs::create_directory(game);
-        std::map<std::string, fs::path> folders;
+        std::map<std::string_view, fs::path> folders;
+        const auto folder = [&](this const auto& resolve, std::string_view key,
+                                std::string_view spelling) -> const fs::path& {
+            auto [it, inserted] = folders.try_emplace(key);
+            if (inserted) {
+                const auto slash = key.rfind('/');
+                if (slash == key.npos) it->second = spelling;
+                else it->second = resolve(key.substr(0, slash), spelling.substr(0, slash)) /
+                                  spelling.substr(slash + 1);
+                fs::create_directory(game / it->second);
+            }
+            return it->second;
+        };
         for (const auto& [key, file] : selected) {
             inspect();
-            auto parent = file.name.parent_path();
-            auto [it, inserted] = folders.try_emplace(resource_key(parent.native()), parent);
-            if (inserted) fs::create_directories(game / parent);
-            copy(file, game / it->second / file.name.filename());
+            const auto slash = key.rfind('/');
+            const auto spelling = std::string_view(file.name.native());
+            const auto& parent = folder(std::string_view(key).substr(0, slash), spelling.substr(0, slash));
+            copy(file, game / parent / file.name.filename());
         }
         for (const auto& [name, text] : {std::pair{edition_file, edition + "\n"}, std::pair{ownership_file, std::string(ownership)}}) {
             std::ofstream output(game / name, std::ios::noreplace);
@@ -746,6 +902,7 @@ public:
         report("Verifying game data");
         verify_installation(Installation(game));
         report("Ready to install");
+        check_changes();
         return true;
     }
 };
@@ -763,15 +920,19 @@ fs::path absolute_path(const fs::path& path) {
 }
 
 bool within(const fs::path& path, const fs::path& parent) {
-    auto relative = path.lexically_relative(parent);
-    return !relative.empty() && *relative.begin() != "..";
+    return std::mismatch(parent.begin(), parent.end(), path.begin(), path.end()).first == parent.end();
+}
+
+bool has_ownership(const fs::path& destination) {
+    const auto marker = destination / ownership_file;
+    return fs::is_regular_file(fs::symlink_status(marker)) &&
+        small_text({ownership_file, marker, fs::file_size(marker)}) == ownership;
 }
 
 bool managed(const fs::path& destination) {
-    if (!fs::exists(fs::symlink_status(destination))) return false;
-    auto marker = destination / ownership_file;
-    if (!fs::is_directory(fs::symlink_status(destination)) || !fs::is_regular_file(fs::symlink_status(marker)) ||
-        small_text({ownership_file, marker, fs::file_size(marker)}) != ownership)
+    const auto status = fs::symlink_status(destination);
+    if (!fs::exists(status)) return false;
+    if (!fs::is_directory(status) || !has_ownership(destination))
         fail("Destination already exists and is not managed by Boarder Zone Native; choose a new folder");
     return true;
 }
@@ -805,21 +966,27 @@ nlohmann::json inspect_archive(const fs::path& source, std::string_view disc_lan
 void import_game(const fs::path& source, const fs::path& destination, const Progress& progress,
                  std::string_view disc_language) {
     const auto input = absolute_path(source), target = absolute_path(destination);
-    if (!fs::is_directory(input) && !fs::is_regular_file(input)) fail("Select a regular file or game folder");
-    if (within(input, target) || within(target, input)) fail("Keep the installation separate from the source");
+    const bool input_directory = fs::is_directory(input);
+    if (!input_directory && !fs::is_regular_file(input)) fail("Select a regular file or game folder");
+    const auto leaf = input_directory ? std::string{} : resource_key(input.filename().native());
+    const bool installed_program = leaf == "boarderz.exe" || leaf == "supreme.exe";
+    const auto original = installed_program ? input.parent_path() : input;
+    if (within(original, target) || within(target, original)) fail("Keep the installation separate from the source");
     const bool replace = managed(target);
     struct stat previous{};
     if (replace && lstat(target.c_str(), &previous)) fail("Cannot inspect existing installation");
+    const auto check_prior = [&] {
+        if (!replace) return;
+        struct stat current{};
+        if (lstat(target.c_str(), &current) || !S_ISDIR(current.st_mode) || previous.st_dev != current.st_dev ||
+            previous.st_ino != current.st_ino || !has_ownership(target))
+            fail("Installation changed during import");
+    };
     fs::create_directories(target.parent_path());
     Workspace workspace(target);
-    auto game = workspace.root / "game";
-    if (!Import(progress, workspace.root / "media", disc_language).stage(input, game, replace ? target : fs::path{})) return;
-    if (replace) {
-        struct stat current{};
-        if (lstat(target.c_str(), &current) || previous.st_dev != current.st_dev ||
-            previous.st_ino != current.st_ino || !managed(target))
-            fail("Installation changed during import");
-    }
+    const auto game = workspace.root / "game";
+    if (!Import(progress, workspace.root / "media", disc_language)
+            .stage(input, game, replace ? target : fs::path{}, check_prior)) return;
     if (renameat2(AT_FDCWD, game.c_str(), AT_FDCWD, target.c_str(), replace ? RENAME_EXCHANGE : RENAME_NOREPLACE))
         throw fs::filesystem_error("Cannot atomically publish installation", target, std::error_code(errno, std::generic_category()));
     if (replace) workspace.root.clear(); // The old installation is now <destination>.previous.XXXXXX/game.

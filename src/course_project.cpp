@@ -1,7 +1,9 @@
 #include "course_project.hpp"
 #include "asset_recovery.hpp"
+#include "new_downhill.hpp"
 #include "recovery_codec.hpp"
 #include "overlay_file.hpp"
+#include "route_edit.hpp"
 #include <array>
 #include "world_config.hpp"
 
@@ -371,6 +373,65 @@ void save_overlay_file(const CourseProject& course, std::string_view key,
     publish_level_edit(course, key, original, replacement, OverlayEdit::fixed_binary);
 }
 
+std::string next_ai_route(const CourseProject& course, const Installation& game) {
+    if (course_mode(course.course()) != CourseMode::Downhill)
+        throw std::runtime_error("Select a downhill course to record an AI route");
+
+    const auto& files = game.files();
+    auto key = course_content_directory(course.course()) + "ai_paths";
+    if (files.contains(key)) throw std::runtime_error("Not an AI route directory: " + key);
+    key += "/ai_path_";
+    const auto stem = key.size();
+    // US 10126375 / EU 101262d5: an open, not a DAT decode, creates a slot.
+    // Stop at the original gap, but only a vacant name can receive a new file.
+    for (std::size_t slot = 0;; ++slot) {
+        key.resize(stem);
+        key += std::to_string(slot);
+        key += ".dat";
+        const auto found = files.find(key);
+        if (found == files.end()) {
+            key += '/';
+            const auto next = files.lower_bound(key);
+            if (next != files.end() && next->first.starts_with(key))
+                throw std::runtime_error("AI route destination is a directory: " + key);
+            key.pop_back();
+            return key;
+        }
+        const auto& path = found->second;
+        const auto parent = directory(path.parent_path());
+        const Descriptor file(openat(parent.fd, path.filename().c_str(),
+                                     O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        struct stat info{};
+        if (file.fd < 0 || fstat(file.fd, &info)) io_error(path);
+        if (!S_ISREG(info.st_mode)) throw std::runtime_error("Not a regular AI route: " + path.string());
+    }
+}
+
+void append_ai_route(const CourseProject& course, std::string_view expected_key,
+                     std::span<const AiRoutePoint> points) {
+    if (course.dirty()) throw std::runtime_error("Save pending course edits before recording an AI route");
+    const auto& project = course.project();
+    auto lock = directory(project, Access::create);
+    if (flock(lock.fd, LOCK_EX | LOCK_NB)) io_error(project);
+    directory(course.root());
+    const auto game = course.current_installation();
+    course.validate(game);
+    const auto key = next_ai_route(course, game);
+    if (key != expected_key)
+        throw std::runtime_error("AI route slots changed during the ride. No route was saved.");
+    if (points.size() < 3 || points.size() > max_ai_route_points)
+        throw std::runtime_error("Invalid AI recording length");
+    for (const auto& point : points) {
+        constexpr auto limit = RouteEdit::coordinate_limit;
+        if (point.tag < 1 || point.tag > 3 || !std::isfinite(point.parameter) ||
+            !(std::abs(point.x) <= limit && std::abs(point.z) <= limit))
+            throw std::runtime_error("AI recording contains an invalid control or position");
+    }
+    Publication file(project, fs::path{}, key, {}, encode_ai_route(points));
+    file.publish();
+    file.finish();
+}
+
 void save_material_overlay(const CourseProject& course, std::string_view key,
                            std::string_view original, std::string_view replacement) {
     publish_level_edit(course, key, original, replacement, OverlayEdit::material_map);
@@ -408,7 +469,7 @@ CourseProject::CourseProject(const fs::path& root, std::string_view course, cons
     if (!course_.starts_with("data/levels/") || !course_.ends_with("/resource_config.txt"))
         throw std::runtime_error("Select a course config from --list-tracks");
     directory(root_);
-    has_overlay_ = populated(project_);
+    refresh_overlay();
     const Installation game(root_, has_overlay_ ? std::vector{project_} : std::vector<fs::path>{});
     config_source_ = game.require(course_);
     config_checksum_ = checksum(read_source(config_source_));
@@ -527,9 +588,8 @@ void CourseProject::clone(std::size_t object, std::string location) {
             object, 0, std::move(location)});
 }
 
-void CourseProject::create_track(std::string id) {
-    if (dirty() || has_recovery()) throw std::runtime_error("Save or recover pending edits before creating a track");
-    if (course_mode(course_) != CourseMode::Downhill) throw std::runtime_error("Select a downhill template");
+void CourseProject::publish_track(std::string id, auto stage_course) {
+    if (dirty()) throw std::runtime_error("Save pending edits before creating a track");
     id = lower(std::move(id));
     if (id.empty() || id.size() > 32 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != id.npos ||
         id == "practice" || id == "special")
@@ -537,73 +597,118 @@ void CourseProject::create_track(std::string id) {
 
     auto lock = directory(project_, Access::create);
     if (flock(lock.fd, LOCK_EX | LOCK_NB)) io_error(project_);
-    validate();
-    const Installation game(root_, has_overlay_ ? std::vector{project_} : std::vector<fs::path>{});
-    const auto level = "data/levels/" + id + "/";
-    const auto first = game.files().lower_bound(level);
-    if (first != game.files().end() && first->first.starts_with(level))
+    if (!read_recovery(lock.fd).bytes.empty())
+        throw std::runtime_error("Recover or discard pending edits before creating a track");
+    directory(root_);
+    const auto game = current_installation();
+    const auto level = "data/levels/" + id;
+    const auto prefix = level + "/";
+    const auto first = game.files().lower_bound(prefix);
+    if (game.files().contains(level) || (first != game.files().end() && first->first.starts_with(prefix)))
         throw std::runtime_error("Level already exists: " + id);
-    const auto destination = level + "tracks/easy/";
+    const auto destination = prefix + "tracks/easy/";
     const auto config = destination + "resource_config.txt";
-    const auto source = course_content_directory(course_);
 
-    // Stage all files before making the track discoverable. Never overwrite a
-    // template, even if it is itself an overlay. Publish the config last.
     std::deque<Publication> pending;
     auto stage = [&](const std::string& key, std::string_view contents) {
+        if (pending.size() >= 256) throw std::runtime_error("Too many files for a Studio track");
         pending.emplace_back(project_, fs::path{}, key, std::string_view{}, contents);
     };
-    auto copy = [&](const std::string& key, const std::string& leaf) {
-        stage(destination + leaf, read_source(game.require(key)));
-    };
-    auto settings = read_source(config_source_);
-    const auto fields = parse_settings(course_, settings);
-    // Only the maps the brushes can change need their own private resources.
-    for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
-        const auto key = lower(it->name);
-        if (key != "material_binary_map" && key != "height_map_delta_file") continue;
-        if (find_setting(fields, key) != &*it) throw std::runtime_error("Duplicate map setting: " + key);
-        const auto file = text(fields, key);
-        if (file.empty()) continue;
-        const auto resource = resource_key(file);
-        if (!resource.starts_with("data/levels/") || !resource.ends_with(".bin"))
-            throw std::runtime_error("Expected a binary map under Data/Levels: " + file);
-        const std::string leaf = key == "material_binary_map" ? "material_map.bin" : "height_delta.bin";
-        copy(file, leaf);
-        settings.replace(it->begin, it->value.size(), "\"" + destination + leaf + "\"");
-    }
-    for (const auto& doc : documents_) {
-        const auto key = destination + doc.key.substr(source.size());
-        if (doc.weather.empty()) {
-            stage(key, doc.contents);
-            continue;
-        }
-        auto weather = doc.contents;
-        for (auto entry = doc.records.rbegin(); entry != doc.records.rend(); ++entry) {
-            if (const auto* ground = find_setting(entry->children, "ground_resource_file"))
-                weather.replace(ground->begin, ground->value.size(), "\"" + config + "\"");
-        }
-        stage(key, weather);
-    }
-    copy(source + "map.tga", "map.tga");
-    if (game.files().contains(source + "ai_ratings.txt")) copy(source + "ai_ratings.txt", "ai_ratings.txt");
-    const auto paths = source + "ai_paths/";
-    for (auto it = game.files().lower_bound(paths); it != game.files().end() && it->first.starts_with(paths); ++it) {
-        const auto leaf = it->first.substr(paths.size());
-        if (leaf.contains('/') || (leaf != "summary.lst" && !leaf.ends_with(".dat"))) continue;
-        if (pending.size() >= 256) throw std::runtime_error("Too many files for a Studio track");
-        copy(it->first, "ai_paths/" + leaf);
-    }
-    stage(config, settings);
+    const auto settings = stage_course(game, destination, config, stage);
+    // Publish the discoverable config last, and withdraw it first on rollback.
+    Publication manifest(project_, fs::path{}, config, {}, settings);
     for (auto& file : pending) file.publish();
+    manifest.publish();
     CourseProject created(root_, config, project_);
     for (auto& file : pending) file.finish();
+    manifest.finish();
     *this = std::move(created);
+}
+
+void CourseProject::create_track(std::string id) {
+    if (course_mode(course_) != CourseMode::Downhill) throw std::runtime_error("Select a downhill template");
+    publish_track(std::move(id), [&](const Installation& game, const std::string& destination,
+                                     const std::string& config, auto stage) {
+        validate(game);
+        const auto source = course_content_directory(course_);
+        auto copy = [&](const std::string& key, const std::string& leaf) {
+            stage(destination + leaf, read_source(game.require(key)));
+        };
+        auto settings = read_source(config_source_);
+        const auto fields = parse_settings(course_, settings);
+        // Only the maps the brushes can change need their own private resources.
+        for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+            const auto key = lower(it->name);
+            if (key != "material_binary_map" && key != "height_map_delta_file") continue;
+            if (find_setting(fields, key) != &*it) throw std::runtime_error("Duplicate map setting: " + key);
+            const auto file = text(fields, key);
+            if (file.empty()) continue;
+            const auto resource = resource_key(file);
+            if (!resource.starts_with("data/levels/") || !resource.ends_with(".bin"))
+                throw std::runtime_error("Expected a binary map under Data/Levels: " + file);
+            const std::string leaf = key == "material_binary_map" ? "material_map.bin" : "height_delta.bin";
+            copy(file, leaf);
+            settings.replace(it->begin, it->value.size(), "\"" + destination + leaf + "\"");
+        }
+        for (const auto& doc : documents_) {
+            const auto key = destination + doc.key.substr(source.size());
+            if (doc.weather.empty()) {
+                stage(key, doc.contents);
+                continue;
+            }
+            auto weather = doc.contents;
+            for (auto entry = doc.records.rbegin(); entry != doc.records.rend(); ++entry) {
+                const auto* ground = find_setting(entry->children, "ground_resource_file");
+                if (!ground) continue;
+                const auto resource = text(entry->children, "ground_resource_file");
+                if (!resource.empty() && resource_key(resource) == course_)
+                    weather.replace(ground->begin, ground->value.size(), "\"" + config + "\"");
+            }
+            stage(key, weather);
+        }
+        const auto map = source + "map.tga";
+        copy(map, "map.tga");
+        // RideMap first probes the bare image, then uses the normal texture
+        // lookup. Keep each quality choice that resolves to a different image.
+        constexpr std::array resolutions{TextureResolution::very_low, TextureResolution::low,
+                                          TextureResolution::medium, TextureResolution::high};
+        constexpr std::array depths{TextureDepth::indexed, TextureDepth::high_color,
+                                    TextureDepth::true_color, TextureDepth::compressed};
+        std::array<std::string_view, resolutions.size() * depths.size()> copied{};
+        auto end = copied.begin();
+        for (const auto resolution : resolutions) for (const auto depth : depths) {
+            const auto& [key, file] = texture_file(game, map, {resolution, depth});
+            if (key == map || std::find(copied.begin(), end, key) != end) continue;
+            stage(destination + key.substr(source.size()), read_source(file));
+            *end++ = key;
+        }
+        if (game.files().contains(source + "ai_ratings.txt")) copy(source + "ai_ratings.txt", "ai_ratings.txt");
+        const auto paths = source + "ai_paths/";
+        for (auto it = game.files().lower_bound(paths); it != game.files().end() && it->first.starts_with(paths); ++it) {
+            const auto leaf = it->first.substr(paths.size());
+            if (leaf.contains('/') || (leaf != "summary.lst" && !leaf.ends_with(".dat"))) continue;
+            copy(it->first, "ai_paths/" + leaf);
+        }
+        return settings;
+    });
+}
+
+void CourseProject::create_downhill(std::string id, const DownhillDesign& design) {
+    publish_track(std::move(id), [&](const Installation&, const std::string& destination, const std::string&, auto stage) {
+        auto files = make_downhill(design, destination);
+        const auto manifest = files.end() - 1;
+        for (auto it = files.begin(); it != manifest; ++it)
+            stage(destination + it->leaf, it->contents);
+        return std::move(manifest->contents);
+    });
 }
 
 void CourseProject::validate() const {
     directory(root_);
-    const auto current = current_installation();
+    validate(current_installation());
+}
+
+void CourseProject::validate(const Installation& current) const {
     if (current.require(course_) != config_source_ || checksum(read_source(config_source_)) != config_checksum_)
         throw std::runtime_error("Course configuration changed on disk. Reload before saving.");
     const auto base = course_content_directory(course_);
@@ -622,6 +727,10 @@ Installation CourseProject::current_installation() const {
     return populated(project_) ? Installation(root_, {project_}) : Installation(root_);
 }
 
+void CourseProject::refresh_overlay() {
+    has_overlay_ = populated(project_);
+}
+
 void CourseProject::save() {
     if (!dirty()) {
         validate();
@@ -631,8 +740,9 @@ void CourseProject::save() {
     auto lock = directory(project_, Access::create);
     if (flock(lock.fd, LOCK_EX | LOCK_NB)) io_error(project_);
     validate();
-    if (owns_recovery_ && read_source(lock.fd, recovery_name, true) != recovery_)
-        throw std::runtime_error("Studio recovery changed in another session");
+    const auto previous = read_recovery(lock.fd);
+    if (owns_recovery_ ? previous != recovery_ : !previous.bytes.empty())
+        throw std::runtime_error("Studio recovery changed or belongs to another session. Reopen the course.");
     std::deque<Publication> pending;
     for (const auto& doc : documents_) if (doc.dirty())
         pending.emplace_back(project_, doc.source, doc.key, doc.saved, doc.contents);
@@ -720,13 +830,30 @@ std::string CourseProject::recovery_header() const {
     return bytes;
 }
 
+std::string CourseProject::recovery_slot() const {
+    return std::string(recovery_name) + ".scene." + std::to_string(checksum(course_));
+}
+
+CourseProject::Recovery CourseProject::read_recovery(int parent) const {
+    if (parent < 0) return {};
+    auto name = recovery_slot();
+    auto bytes = read_source(parent, name, true);
+    if (!bytes.empty()) return {std::move(name), std::move(bytes)};
+
+    // Keep reading and updating an old draft in place, but only for the
+    // exact course, installation and project in its header.
+    bytes = read_source(parent, recovery_name, true);
+    if (bytes.starts_with(recovery_header())) return {recovery_name, std::move(bytes)};
+    return {};
+}
+
 bool CourseProject::has_recovery() const {
     auto parent = directory(project_, Access::optional);
-    auto bytes = parent.fd < 0 ? std::string{} : read_source(parent.fd, recovery_name, true);
-    if (owns_recovery_ && bytes != recovery_)
+    auto previous = read_recovery(parent.fd);
+    if (owns_recovery_ && previous != recovery_)
         throw std::runtime_error("Studio recovery changed in another session");
-    recovery_ = std::move(bytes);
-    return !recovery_.empty();
+    recovery_ = std::move(previous);
+    return !recovery_.bytes.empty();
 }
 
 void CourseProject::autosave() {
@@ -739,8 +866,8 @@ void CourseProject::autosave() {
     auto lock = directory(project_, Access::create);
     if (flock(lock.fd, LOCK_EX | LOCK_NB)) io_error(project_);
     validate();
-    const auto previous = read_source(lock.fd, recovery_name, true);
-    if (owns_recovery_ ? previous != recovery_ : !previous.empty())
+    auto previous = read_recovery(lock.fd);
+    if (owns_recovery_ ? previous != recovery_ : !previous.bytes.empty())
         throw std::runtime_error("Existing Studio recovery: restore or discard it before autosaving");
 
     auto bytes = recovery_header();
@@ -760,12 +887,13 @@ void CourseProject::autosave() {
     put_number(bytes, checksum(bytes));
     if (bytes.size() > max_recovery)
         throw std::runtime_error("Recovery history too large. Save the project before continuing.");
-    if (bytes == previous) return;
-    Publication file(project_, owns_recovery_ ? project_ / recovery_name : fs::path{},
-                     recovery_name, previous, bytes);
+    if (bytes == previous.bytes) return;
+    auto name = owns_recovery_ ? std::move(previous.name) : recovery_slot();
+    Publication file(project_, owns_recovery_ ? project_ / name : fs::path{},
+                     name, previous.bytes, bytes);
     file.publish();
     file.finish();
-    recovery_ = std::move(bytes);
+    recovery_ = {std::move(name), std::move(bytes)};
     owns_recovery_ = true;
     if (fsync(lock.fd)) io_error(project_);
 }
@@ -774,10 +902,10 @@ void CourseProject::restore_recovery() {
     if (dirty()) throw std::runtime_error("Discard current edits before recovering another session");
     auto lock = directory(project_);
     if (flock(lock.fd, LOCK_EX | LOCK_NB)) io_error(project_);
-    auto bytes = read_source(lock.fd, recovery_name, true);
-    if (bytes.empty() || (!recovery_.empty() && bytes != recovery_))
+    auto previous = read_recovery(lock.fd);
+    if (previous.bytes.empty() || (!recovery_.bytes.empty() && previous != recovery_))
         throw std::runtime_error("Studio recovery is missing or changed in another session");
-    auto payload = recovery_payload(bytes, recovery_header());
+    auto payload = recovery_payload(previous.bytes, recovery_header());
     validate();
     CourseProject restored(root_, course_, project_);
     if (take_number(payload) != checksum(restored.config_source_.native()) ||
@@ -806,7 +934,7 @@ void CourseProject::restore_recovery() {
     while (restored.cursor_ > cursor) restored.undo();
     check_recovery(restored.dirty());
     restored.validate();
-    restored.recovery_ = std::move(bytes);
+    restored.recovery_ = std::move(previous);
     restored.owns_recovery_ = true;
     *this = std::move(restored);
 }
@@ -831,9 +959,9 @@ static void remove_recovery(int parent, const fs::path& project, const char* nam
 }
 
 void CourseProject::clear_recovery(int parent) {
-    remove_recovery(parent, project_, recovery_name, recovery_);
+    remove_recovery(parent, project_, recovery_.name.c_str(), recovery_.bytes);
     owns_recovery_ = false;
-    recovery_.clear();
+    recovery_ = {};
     if (fsync(parent)) io_error(project_);
 }
 
@@ -913,10 +1041,10 @@ void AssetRecovery::discard() {
 }
 
 void CourseProject::discard_recovery() {
-    if (!owns_recovery_ && (dirty() || recovery_.empty())) return;
+    if (!owns_recovery_ && (dirty() || recovery_.bytes.empty())) return;
     auto lock = directory(project_);
     if (flock(lock.fd, LOCK_EX | LOCK_NB)) io_error(project_);
-    (void)recovery_payload(recovery_, recovery_header());
+    (void)recovery_payload(recovery_.bytes, recovery_header());
     clear_recovery(lock.fd);
 }
 

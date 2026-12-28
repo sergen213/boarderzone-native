@@ -112,12 +112,12 @@ FrnkFont::FrnkFont(const Installation& game, const Settings& defaults)
         throw std::runtime_error("Invalid FRNK font cell");
 
     const auto& file = game.require("data/fonts/frnk/frnk.chs");
-    const float left = -number(defaults, "default_base_x", 0);
-    const float default_advance = cell_width - left;
-    const float top = number(defaults, "default_base_y", 0) - cell_height;
-    const float default_outer_height = cell_height - top;
-    outer_bottoms_.fill(cell_height);
-    if (!(default_advance >= 0 && default_advance <= 128))
+    // SR_UIT 1000c2c0: the inner texture rectangle is always [0, cell].
+    const GlyphBounds default_outer{-number(defaults, "default_base_x", 0),
+                                    number(defaults, "default_base_y", 0) - cell_height,
+                                    cell_width, cell_height};
+    const float default_width = default_outer.width(), default_height = default_outer.height();
+    if (!(default_width >= 0 && default_width <= 128))
         throw std::runtime_error("Invalid FRNK default advance");
 
     // SR_UIT 1000cd56..1000cde2 walks forward only. Gaps, including the
@@ -127,22 +127,26 @@ FrnkFont::FrnkFont(const Installation& game, const Settings& defaults)
         const auto code = character_code(file, segment.name);
         if (code < next) break;
         if (!segment.value.empty()) throw std::runtime_error("Expected a FRNK character block");
-        std::fill(advances_.begin() + next, advances_.begin() + code, default_advance);
+        std::fill(outer_bounds_.begin() + next, outer_bounds_.begin() + code, default_outer);
 
-        // Explicit entries use integer endpoints, even when one component
-        // inherits a default. The CHS base is measured back from the origin.
+        // SR_UIT 1000d230 converts the outer maxima first. An explicit base
+        // Y is measured from that converted bottom, not from the DAT cell.
         const float width = number(segment.children, "width", -1);
-        const float base = number(segment.children, "base_x", -1);
         const float height = number(segment.children, "height", -1);
-        outer_bottoms_[code] = std::trunc(height > -1 ? height : default_outer_height);
-        const float right = std::trunc(width > -1 ? width : default_advance);
-        const float advance = right - std::trunc(base > -1 ? -base : left);
+        const float base_x = number(segment.children, "base_x", -1);
+        const float base_y = number(segment.children, "base_y", -1);
+        const float right = std::trunc(width > -1 ? width : default_width);
+        const float bottom = std::trunc(height > -1 ? height : default_height);
+        const GlyphBounds bounds{std::trunc(base_x > -1 ? -base_x : default_outer.left),
+                                 std::trunc(base_y > -1 ? base_y - bottom : default_outer.top),
+                                 right, bottom};
+        const float advance = bounds.width();
         if (!(advance >= 0 && advance <= 128))
             throw std::runtime_error("Invalid FRNK advance: " + segment.name);
-        advances_[code] = advance;
+        outer_bounds_[code] = bounds;
         next = code + 1;
     }
-    std::fill(advances_.begin() + next, advances_.end(), default_advance);
+    std::fill(outer_bounds_.begin() + next, outer_bounds_.end(), default_outer);
 }
 
 std::string FrnkFont::texture(const Installation& game, unsigned char code) const {

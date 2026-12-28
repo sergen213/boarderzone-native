@@ -5,13 +5,14 @@
 #include <array>
 
 namespace boarder {
+class DazzleProbes;
+
 // The nine probes belong to the sun, not to the individual lens images.
 class SunFlareOptics {
 public:
     static constexpr unsigned max_layers = 7;
     struct Projection {
-        std::array<glm::vec3, 9> samples;
-        unsigned on_screen = 0;
+        std::size_t first_probe = 0;
         float depth = 0, half_extent = 0;
         double radius_squared = 0;
         glm::vec3 axis;
@@ -21,9 +22,9 @@ public:
 
     void read(const std::vector<Setting>& light);
     unsigned count() const { return count_; }
-    Projection project(const render::SceneParams& camera, int width, int height, float visibility_width) const;
-    void reset();
-    float exposure(unsigned visible_samples);
+    Projection project(const render::SceneParams& camera, int width, int height, float visibility_width,
+                       DazzleProbes& probes) const;
+    float exposure(const Projection& sun, const DazzleProbes& probes);
     render::DrawItem sprite(const Projection& sun, unsigned index, float exposure) const;
 
 private:
@@ -43,10 +44,11 @@ class SunFlare {
 public:
     void load(const CourseSource& source, CourseScene& scene);
     bool active() const { return optics_.count() != 0; }
-    void reset() { optics_.reset(); }
+    SunFlareOptics::Projection project(const CourseScene& scene, int width, int height, float visibility_width,
+                                       DazzleProbes& probes) const;
     // Draw once per view, including when the sun is offscreen: the filter is frame based.
-    unsigned draw(render::IRenderer& renderer, const CourseScene& scene, const LightOcclusion& occlusion,
-                  int width, int height, float visibility_width);
+    unsigned draw(render::IRenderer& renderer, const CourseScene& scene, const SunFlareOptics::Projection& sun,
+                  const DazzleProbes& probes);
 
 private:
     SunFlareOptics optics_;

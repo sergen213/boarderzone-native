@@ -33,10 +33,9 @@ MeshMaterials::MeshMaterials(const surrender::Database& database, const surrende
     }
     if (entries.empty()) throw std::runtime_error("Missing materials: " + mesh.name);
     const auto count = static_cast<std::uint32_t>(entries.size());
-    for (const auto id : mesh.material_ids) {
+    // The limit bounds configured slots, not raw IDs sharing a slot.
+    for (const auto id : mesh.material_ids)
         material_by_id.try_emplace(id, count);
-        if (material_by_id.size() > limit) throw std::runtime_error("Too many HX material IDs: " + mesh.name);
-    }
     // 100046ca counts ID transitions. A mixed mesh needs multiple configured
     // entries for per-face assignment; the model-wide path requires a uniform ID.
     const bool model_default = count == 1 && material_by_id.size() > 1;
@@ -55,5 +54,20 @@ std::string environment_texture(const Settings& material) {
     auto path = material_string(material, "envmap_texture");
     if (path == "not_defined") path.clear();
     return path;
+}
+
+std::string mesh_texture_format(const Settings& material, bool reflection) {
+    auto format = material_string(material, reflection ? "envmap_tex_format" : "tex_format");
+    // HMG Get_Texture falls back to 8888 for unknown explicit names,
+    // including an empty string. Only not_defined selects automatic depth.
+    if (format.empty()) format = "8888";
+    return format;
+}
+
+bool mesh_mipmaps(const Settings& material) {
+    bool enabled = true;
+    for (const auto& field : material)
+        if (field.name == "material_mipmap") enabled = number(field) != 0;
+    return enabled;
 }
 } // namespace boarder

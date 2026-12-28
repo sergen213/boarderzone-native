@@ -2,6 +2,7 @@
 #include "detail_arguments.hpp"
 #include "gamepad_navigation.hpp"
 #include "course_view.hpp"
+#include "course_project.hpp"
 #include "record_book.hpp"
 #include "championship.hpp"
 #include "championship_menu.hpp"
@@ -36,6 +37,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <ctime>
 
@@ -52,7 +54,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
   --import SOURCE                  Import to a new or managed game folder
   --disc-language NAME             Select English, Finnish, French or German during disc import
   --validate-installation          Check catalog references and required files
-  --verify-assets                  Also decode course grids and HX meshes
+  --verify-assets                  Also parse roster configs and decode course grids and HX meshes
   --inventory                      Report file sizes and SHA-256 digests as JSON
   --inspect-archive SOURCE         List importable game paths and sizes without installing
   --list-tracks | --list-characters | --list-boards
@@ -126,6 +128,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--compare-local FILE]         Start a time trial with local v5 ghosts instead (repeatable, up to five)
     [--goofy]                      Start with the opposite foot forward
     [--record-replay NEW.dat]      Save a completed run as a v5 recording
+    [--record-ai-path PROJECT]     Ride solo downhill on a Studio project and save a new AI route there
     [--smooth-camera]              Frame the rider and clear sampled terrain crests without roll
     [--original-tracks | --tracks | --no-tracks] Short trail, persistent tracks or none
     [--powder | --no-powder]       Override contact spray and landing powder
@@ -176,13 +179,52 @@ Number numeric(std::string_view value, Number minimum, Number maximum) {
     return output;
 }
 
+fs::path portable_storage_root() {
+    const auto bin = fs::read_symlink("/proc/self/exe").parent_path();
+    const auto usr = bin.parent_path();
+    const auto appdir = usr.parent_path();
+    if (bin.filename() != "bin" || usr.filename() != "usr" ||
+        !fs::is_regular_file(appdir / "AppRun") ||
+        !fs::is_regular_file(appdir / "io.github.sergen213.BoarderZoneNative.desktop"))
+        return bin / "BoarderZoneData";
+
+    // Both AppImage launch modes set APPDIR to this payload. Other programs
+    // can leave their APPIMAGE variables in the environment of a child.
+    std::error_code error;
+    if (const auto* runtime_dir = std::getenv("APPDIR");
+        runtime_dir && *runtime_dir && fs::equivalent(runtime_dir, appdir, error)) {
+        const auto* image = std::getenv("APPIMAGE");
+        if (image && *image == '/' && fs::is_regular_file(image, error)) {
+            char header[11];
+            if (std::ifstream(image, std::ios::binary).read(header, sizeof(header))) {
+                const std::string_view signature(header, sizeof(header));
+                if (signature.starts_with("\x7f" "ELF") && signature.substr(8) == "AI\x02")
+                    return fs::path(image).parent_path() / "BoarderZoneData";
+            }
+        }
+        throw std::runtime_error("Cannot locate the running AppImage for portable storage");
+    }
+
+    const auto root = appdir / "BoarderZoneData";
+    const auto previous = bin / "BoarderZoneData";
+    if (fs::exists(fs::symlink_status(previous)))
+        throw std::runtime_error("Portable storage found at " + previous.string() +
+                                 "; move it to " + root.string() +
+                                 " or set it aside before using --portable. No files were moved.");
+    return root;
+}
+
 void use_portable_storage() {
-    const auto* app_image = std::getenv("APPIMAGE");
-    const auto program = app_image && *app_image == '/' ? fs::path(app_image) : fs::read_symlink("/proc/self/exe");
-    const auto root = program.parent_path() / "BoarderZoneData";
-    if (setenv("XDG_DATA_HOME", (root / "data").c_str(), 1) ||
-        setenv("XDG_CONFIG_HOME", (root / "config").c_str(), 1) ||
-        setenv("XDG_CACHE_HOME", (root / "cache").c_str(), 1))
+    const auto root = portable_storage_root();
+    const auto data = root / "data", config = root / "config", cache = root / "cache";
+    for (const auto* path : {&root, &data, &config, &cache}) {
+        const auto status = fs::symlink_status(*path);
+        if (fs::exists(status) && !fs::is_directory(status))
+            throw std::runtime_error("Portable storage requires a directory, not a file or link: " + path->string());
+    }
+    if (setenv("XDG_DATA_HOME", data.c_str(), 1) ||
+        setenv("XDG_CONFIG_HOME", config.c_str(), 1) ||
+        setenv("XDG_CACHE_HOME", cache.c_str(), 1))
         throw std::runtime_error("Cannot select portable storage");
 }
 
@@ -207,6 +249,18 @@ void play_network_race(const Installation& game, const NetworkOptions& options, 
 }
 
 void check_renderer(nlohmann::json& report, const fs::path& root, const std::string& renderer) {
+    auto& performance = report["performance"];
+    performance = {{"status", "BLOCKED"}, {"requested_renderer", renderer}};
+    const auto blocked = [&] {
+        report["renderer"] = report["gpu"] = "BLOCKED";
+        if (report.at("status") != "FAIL") report["status"] = "BLOCKED";
+    };
+    if (report.at("resources").at("status") != "PASS") {
+        performance["reason"] = "Needs a successful installation and resource scan";
+        blocked();
+        return;
+    }
+
     ViewOptions probe;
     probe.renderer = renderer;
     probe.course = "data/levels/village/tracks/easy/resource_config.txt";
@@ -215,20 +269,41 @@ void check_renderer(nlohmann::json& report, const fs::path& root, const std::str
     probe.width = 512;
     probe.height = 288;
     probe.benchmark_frames = 4;
-    report["renderer"] = renderer;
     try {
-        auto result = view_course(Installation(root), probe);
-        if (result.at("frames") != probe.benchmark_frames || result.at("visible_terrain") == 0 ||
-            result.at("riders_submitted") != 1 || result.at("triangles") == 0)
+        const Installation game(root.empty() ? default_installation() : root);
+        for (const auto* key : {&probe.course, &probe.player, &probe.board}) {
+            if (game.files().contains(*key)) continue;
+            performance["missing"] = *key;
+            blocked();
+            return;
+        }
+        constexpr const char* recordings[] = {"data/levels/village/tracks/easy/replays/replay_0.dat",
+                                              "data/levels/village/tracks/easy/replays/guide.dat"};
+        for (const auto* recording : recordings) {
+            if (!game.files().contains(recording)) continue;
+            probe.recording = recording;
+            break;
+        }
+        if (probe.recording.empty()) {
+            performance["missing"] = nlohmann::json::array({recordings[0], recordings[1]});
+            blocked();
+            return;
+        }
+
+        auto result = view_course(game, probe);
+        if (result.at("renderer") != renderer)
+            throw std::runtime_error("Did not use the requested renderer: " + renderer);
+        if (result.at("route") != probe.recording || result.at("frames") != probe.benchmark_frames ||
+            result.at("visible_terrain") == 0 || result.at("riders_submitted") != 1 || result.at("triangles") == 0)
             throw std::runtime_error("Incomplete Village replay frame submissions");
+        report["renderer"] = result.at("renderer");
         report["gpu"] = result.at("device");
-        report["original_replay_playback"] = "PARTIAL";
         result["status"] = "PARTIAL";
-        report["performance"] = std::move(result);
+        result["requested_renderer"] = renderer;
+        performance = std::move(result);
     } catch (const std::runtime_error& error) {
         report["failed_tests"].push_back({{"test", "render_replay"}, {"error", error.what()}});
-        report["performance"] = {{"status", "FAIL"}};
-        report["status"] = "FAIL";
+        report["renderer"] = performance["status"] = report["status"] = "FAIL";
     }
 }
 
@@ -245,10 +320,11 @@ int run(int argc, char** argv) {
     double surface_x = 0, surface_z = 0, ride_speed = 0;
     unsigned held_ticks = 0;
     bool headless = false, view_option = false, course_option = false, safe_mode = false, rider_time = false;
+    bool portable = false;
     ViewOptions view;
     std::size_t pose_index = 0;
     std::vector<fs::path> overlays;
-    fs::path project, profile;
+    fs::path project, profile, ai_path_project;
     for (int index = 1; index < argc; ++index) {
         const std::string option(argv[index]);
         auto argument = [&]() -> std::string {
@@ -261,7 +337,7 @@ int run(int argc, char** argv) {
         }
         if (option == "--game-dir") destination = argument();
         else if (option == "--disc-language") disc_language = argument();
-        else if (option == "--portable") use_portable_storage();
+        else if (option == "--portable") portable = true;
         else if (option == "--career-seed") career_seed = numeric(argument(), 0u, UINT32_MAX);
         else if (option == "--headless") headless = true;
         else if (option == "--test-audio") probes.audio = true;
@@ -290,6 +366,7 @@ int run(int argc, char** argv) {
         else if (option == "--ride-script") view.ride_script = argument();
         else if (option == "--record-ride") view.record_ride = argument();
         else if (option == "--record-replay") view.record_replay = argument();
+        else if (option == "--record-ai-path") ai_path_project = argument();
         else if (option == "--arcade") {
             if (!view.arcade_seed) view.arcade_seed = 1;
         }
@@ -508,9 +585,18 @@ int run(int argc, char** argv) {
                     throw std::runtime_error("Choose comparisons other than the primary recording");
         }
     }
+    if (!ai_path_project.empty()) {
+        if (command != "--play-course" || view.arcade_seed)
+            throw std::runtime_error("--record-ai-path requires a solo downhill --play-course ride");
+        if (!overlays.empty() || !profile.empty() || safe_mode)
+            throw std::runtime_error("--record-ai-path uses the Studio project as its only overlay");
+        if (!view.record_book.empty())
+            throw std::runtime_error("--record-book requires an unmodified course, without --record-ai-path");
+    }
     const bool self_check = command == "--self-test" || command == "--self-test-json";
     if ((probes.audio || probes.loopback) && !self_check)
         throw std::runtime_error("--test-audio and --test-loopback require --self-test or --self-test-json");
+    if (portable) use_portable_storage();
     if (!self_check)
         set_audio_output(QSettings("boarderzone-native", "viewer").value(audio_output_key).toString().toStdString());
     if (command == "--play-course" && (!view.comparisons.empty() || !view.local_comparisons.empty()))
@@ -688,7 +774,14 @@ int run(int argc, char** argv) {
         // QImageReader resolves the packaged JPEG plugin relative to qt.conf
         // only after Qt knows the executable directory. SDL owns the window.
         QCoreApplication application(argc, argv);
-        const Installation game(destination, overlays);
+        std::optional<CourseProject> route_project;
+        if (!ai_path_project.empty()) {
+            if (!fs::is_directory(fs::symlink_status(ai_path_project)))
+                throw std::runtime_error("Choose an existing Studio project folder for --record-ai-path");
+            route_project.emplace(destination, parameter, ai_path_project);
+            view.ai_route_project = &*route_project;
+        }
+        const Installation game = route_project ? route_project->current_installation() : Installation(destination, overlays);
         if (command == "--view-rider") print_json(view_rider(game, view));
         else if (network_race) {
             network.rider.player = resource_key(view.player);
@@ -779,7 +872,7 @@ int run(int argc, char** argv) {
         if (headless) throw std::runtime_error("Select a headless command; see --help");
         return show_launcher(destination, argc, argv);
     }
-    if (destination.empty()) destination = default_installation();
+    if (destination.empty() && !self_check) destination = default_installation();
     if (command == "--network-menu") {
         if (headless) throw std::runtime_error("Use --host-race or --join-race for headless multiplayer");
         return show_network_menu(destination, argc, argv, join_tab);
@@ -862,22 +955,50 @@ int run(int argc, char** argv) {
     }
     if (self_check) {
         auto report = self_test(destination, probes);
-        if (!renderer.empty() && report.at("failed_tests").empty()) check_renderer(report, destination, renderer);
-        for (const auto& [name, value] : report.items())
-            if (value == "NOT TESTED" || (name != "status" && value == "BLOCKED")) report["skipped_tests"].push_back(name);
+        if (!renderer.empty()) check_renderer(report, destination, renderer);
+        auto skipped = nlohmann::json::array();
+        const auto collect = [&](this const auto& self, const nlohmann::json& fields, const std::string& prefix) -> void {
+            for (const auto& [name, value] : fields.items()) {
+                if (name == "status" || (prefix.empty() && name == "language")) continue;
+                if (value.is_object()) {
+                    auto path = prefix + name;
+                    const auto status = value.find("status");
+                    if (status != value.end() && (*status == "NOT TESTED" || *status == "BLOCKED"))
+                        skipped.push_back(path);
+                    self(value, path + '.');
+                } else if (value == "NOT TESTED" || value == "BLOCKED") {
+                    skipped.push_back(prefix + name);
+                }
+            }
+        };
+        collect(report, {});
+        report["skipped_tests"] = std::move(skipped);
+
+        const auto& status = report.at("status");
         if (command == "--self-test-json") print_json(report);
         else {
-            std::cout << report.at("status").get<std::string>() << ": " << report.at("edition").get<std::string>() << '\n';
-            if (report.contains("resource_checks")) print_json(report.at("resource_checks"));
-            if (report.contains("native_checks")) print_json(report.at("native_checks"));
-            if (report.at("performance").is_object()) print_json(report.at("performance"));
-            for (const auto* key : {"failed_tests", "missing_resources", "missing_disc_media", "unresolved_shadows", "skipped_tests"})
-                if (report.contains(key) && !report.at(key).empty()) {
+            std::cout << status.get<std::string>() << ": " << report.at("edition").get<std::string>() << '\n';
+            if (report.at("installation").contains("reason"))
+                std::cout << report.at("installation").at("reason").get<std::string>() << '\n';
+            for (const auto* key : {"resource_checks", "native_checks", "performance", "missing_resources",
+                                    "missing_disc_media", "unresolved_shadows", "skipped_tests"}) {
+                const auto entry = report.find(key);
+                if (entry != report.end() && (entry->is_object() || entry->is_array()) && !entry->empty()) {
                     std::cout << key << ": ";
-                    print_json(report.at(key));
+                    print_json(*entry);
                 }
+            }
+            const auto& native = report.at("native_checks");
+            for (const auto& failure : report.at("failed_tests")) {
+                if (failure.is_object() && failure.contains("test")) {
+                    const auto probe = native.find(failure.at("test").get_ref<const std::string&>());
+                    if (probe != native.end() && probe->contains("error")) continue; // Already shown above.
+                }
+                std::cout << "failed: ";
+                print_json(failure);
+            }
         }
-        return report.at("failed_tests").empty() && report.at("status") != "BLOCKED" ? 0 : 1;
+        return status == "PASS" || status == "PARTIAL" ? 0 : 1;
     }
     if (command != "--inventory" && command != "--terrain" && command != "--verify-assets" &&
         command != "--validate-installation" && command != "--list-tracks" && command != "--list-boards" &&
@@ -887,7 +1008,7 @@ int run(int argc, char** argv) {
     else if (command == "--terrain") print_json(inspect_terrain(game, parameter));
     else if (command == "--verify-assets") {
         verify_installation(game);
-        std::cout << "Catalog, track grids and HX files verified.\n";
+        std::cout << "Catalog, roster configurations, track grids and HX files verified.\n";
     } else {
         const auto catalog = inspect_installation(game);
         if (command == "--validate-installation")

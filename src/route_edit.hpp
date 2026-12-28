@@ -5,10 +5,15 @@
 
 namespace boarder {
 std::vector<std::string> course_routes(const CourseProject& course, const Installation& game);
+// Pin the original manager's next slot before riding. Publication rechecks it
+// against the current project and never replaces an existing route.
+std::string next_ai_route(const CourseProject& course, const Installation& game);
+void append_ai_route(const CourseProject& course, std::string_view expected_key,
+                     std::span<const AiRoutePoint> points);
 
 class RouteEdit {
 public:
-    RouteEdit(const CourseProject& course, const Installation& game, std::string_view key);
+    RouteEdit(const CourseProject& course, std::string_view key);
     const std::string& key() const { return key_; }
     const Trajectory& path() const { return path_; }
     bool dirty() const { return changed_ != 0; }

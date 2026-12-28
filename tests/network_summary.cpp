@@ -12,9 +12,9 @@ int main() {
                               {"ID_MULTIPLAYER_NETWORK_RACE_TOTAL_RESULTS", "Total Results"}};
     const std::string local = "André-123456789012ÿ";
     const std::string latin = "Andr\xe9-123456789012\xff";
-    const auto finish = [](unsigned lane, const std::string& name, unsigned place, unsigned points, double seconds) {
-        return json{{"lane", lane}, {"name", name}, {"place", place}, {"points", points}, {"seconds", seconds},
-                    {"status", "finished"}, {"disconnected", false}};
+    const auto finish = [](unsigned lane, const std::string& name, unsigned place, unsigned points, float elapsed) {
+        return json{{"lane", lane}, {"name", name}, {"place", place}, {"points", points},
+                    {"elapsed", elapsed}, {"seconds", elapsed}, {"status", "finished"}, {"disconnected", false}};
     };
     const auto dnf = [](unsigned lane, const std::string& name, bool disconnected) {
         return json{{"lane", lane}, {"name", name}, {"place", nullptr}, {"points", 0}, {"status", "dnf"},
@@ -22,8 +22,11 @@ int main() {
     };
     auto first = json::array({finish(0, "Zed", 1, 10, 91.5), finish(1, local, 2, 6, 91.5),
                               dnf(2, "Kay", false), dnf(3, "Lee", false)});
-    auto last = json::array({finish(1, local, 1, 10, 93.25), finish(0, "Zed", 2, 6, 112.38),
+    auto last = json::array({finish(1, local, 1, 10, 4.029997348785f), finish(0, "Zed", 2, 6, 112.38f),
                              dnf(2, "Kay", true), dnf(3, "Lee", false)});
+    // After 403 timed updates the raw clock displays ,02. Passing the
+    // separately normalized score through the formatter would display ,01.
+    last[0]["seconds"] = 4.02f;
     last[1]["disconnected"] = true; // The finish was recorded before the disconnect.
     json report{{"aborted", false}, {"rounds", json::array({{{"confirmed", true}, {"field", {{"riders", first}}}},
                                                            {{"confirmed", true}, {"field", {{"riders", last}}}}})},
@@ -34,15 +37,33 @@ int main() {
     const NetworkStandings total(strings, report, 1);
     if (total.human_row != 2 || total.rows != Rows{{"Name", "Time", "Points", "total"},
                                                     {"Zed", "01:52,37 (DC)", "6", "16"},
-                                                    {latin, "01:33,25", "10", "16"},
+                                                    {latin, "00:04,02", "10", "16"},
                                                     {"Kay", "Disconnected", "0", "0"}, {"Lee", "DNF", "0", "0"}})
         throw std::logic_error("Total standings lost a tied lane, finish, disconnect or full local name");
     const NetworkStandings opening(strings, report, 1, 0), closing(strings, report, 1, 1);
     if (opening.human_row != 2 || closing.human_row != 1 || opening.subtitle == closing.subtitle ||
         opening.rows[2] != Rows::value_type{"2", latin, "01:31,50", "6"} ||
-        closing.rows[1] != Rows::value_type{"1", latin, "01:33,25", "10"} ||
+        closing.rows[1] != Rows::value_type{"1", latin, "00:04,02", "10"} ||
         closing.rows[3] != Rows::value_type{"-", "Kay", "Disconnected", "0"})
         throw std::logic_error("Round review lost independent race order or local rider");
+
+    auto reversed_leaders = report;
+    reversed_leaders["rounds"][0]["field"]["riders"][1]["name"] = "zed";
+    auto winner = finish(2, "Kay", 1, 10, 59.999996f);
+    winner["disconnected"] = true;
+    reversed_leaders["rounds"][1]["field"]["riders"] =
+        json::array({winner, finish(0, "Zed", 2, 6, 60.), dnf(1, "zed", true), dnf(3, "Lee", false)});
+    reversed_leaders["standings"] = json::array({{{"lane", 0}, {"name", "Zed"}, {"points", 16}},
+                                                {{"lane", 2}, {"name", "Kay"}, {"points", 10}},
+                                                {{"lane", 1}, {"name", "zed"}, {"points", 6}},
+                                                {{"lane", 3}, {"name", "Lee"}, {"points", 0}}});
+    const NetworkStandings winners_total(strings, reversed_leaders, 0), winners_round(strings, reversed_leaders, 0, 1);
+    if (winners_total.human_row != 1 || winners_round.human_row != 2 ||
+        winners_total.rows[1] != Rows::value_type{"Zed", "01:00,00", "6", "16"} ||
+        winners_total.rows[2] != Rows::value_type{"Kay", "00:59,99 (DC)", "10", "10"} ||
+        winners_total.rows[3] != Rows::value_type{"zed", "Disconnected", "0", "6"} ||
+        winners_round.rows[1] != Rows::value_type{"1", "Kay", "00:59,99 (DC)", "10"})
+        throw std::logic_error("Round and total results must preserve the local highlight and disconnected winner");
 
     report["aborted"] = true;
     auto& stopped = report["rounds"][1];
@@ -52,7 +73,7 @@ int main() {
     report["standings"][1]["points"] = 6;
     const NetworkStandings partial(strings, report, 1), aborted(strings, report, 1, 1);
     if (!partial.subtitle.contains("Aborted") || !aborted.subtitle.contains("Aborted") ||
-        partial.rows[2] != Rows::value_type{latin, "01:33,25", "-", "6"} || aborted.rows[1][3] != "-" ||
+        partial.rows[2] != Rows::value_type{latin, "00:04,02", "-", "6"} || aborted.rows[1][3] != "-" ||
         aborted.rows[4][2] == "DNF" || NetworkStandings(strings, report, 1, 0).rows != opening.rows)
         throw std::logic_error("Unconfirmed race changed awards or marked a still-active rider DNF");
 }

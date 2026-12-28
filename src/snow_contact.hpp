@@ -8,6 +8,8 @@ namespace boarder {
 struct SnowCover {
     const MaterialMap* map = nullptr;
     float inverse_width = 0, inverse_depth = 0;
+    double material_pitch = 0;
+    void set_world_extent(float width, float depth);
     std::array<float, 16> softness{}, trail_width;
     static constexpr float default_depth = .4f, default_solidity = .1f;
     std::array<float, 16> snow_depth, snow_solidity;
@@ -23,6 +25,7 @@ struct SnowCover {
     Spray spray_at(float x, float z) const;
     double trail_depth(float x, float z) const;
     double trail_solidity(float x, float z) const;
+    double filtered_trail_width(float x, float z) const;
 
     struct Trail { float softness, width_scale; };
     Trail trail_at(float x, float z) const;

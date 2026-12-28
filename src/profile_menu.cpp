@@ -106,23 +106,29 @@ void ProfileMenu::load_entries(const fs::path& selected) {
     // Read slot numbers only from the index. Never treat display names as paths.
     const auto saved = game_.files().find("saved_data/saved_players.txt");
     if (saved != game_.files().end()) {
-        const auto index = inspect_save_data(saved->second);
-        for (const auto& row : index.at("players")) {
-            const auto key = "saved_data/savegame_" + std::to_string(row.at("slot").get<int>()) + ".sav";
-            const auto& name = row.at("name").get_ref<const std::string&>();
-            try {
-                // The index supplies the name. Read companions (including
-                // unlocks) only on import, not once per row on every visit.
-                Championship preview;
-                const auto& file = game_.require(key);
-                preview.career = read_career(file);
-                preview.career.human.name = name;
-                add(file, preview, true);
-            } catch (const std::exception& error) {
-                // An unavailable slot still reserves its name in the index.
-                names_.push_back(name);
-                if (warning_.isEmpty()) warning_ = QString::fromUtf8(error.what());
+        try {
+            const auto index = inspect_save_data(saved->second);
+            for (const auto& row : index.at("players")) {
+                const auto key = "saved_data/savegame_" + std::to_string(row.at("slot").get<int>()) + ".sav";
+                const auto& name = row.at("name").get_ref<const std::string&>();
+                try {
+                    // The index supplies the name. Read companions (including
+                    // unlocks) only on import, not once per row on every visit.
+                    Championship preview;
+                    const auto& file = game_.require(key);
+                    preview.career = read_career(file);
+                    preview.career.human.name = name;
+                    add(file, preview, true);
+                } catch (const std::exception& error) {
+                    // An unavailable slot still reserves its name in the index.
+                    names_.push_back(name);
+                    if (warning_.isEmpty()) warning_ = QString::fromUtf8(error.what());
+                }
             }
+        } catch (const std::runtime_error& error) {
+            // B 44c9f5 / E 44c9e5: an invalid version registers no Windows rows.
+            // Native folders remain available even if the Windows index cannot be read.
+            if (warning_.isEmpty()) warning_ = QString::fromUtf8(error.what());
         }
     }
     list_->replace(active, int(entries_.size()));

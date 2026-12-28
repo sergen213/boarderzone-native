@@ -2,11 +2,13 @@
 #include "menu_art.hpp"
 #include "original_graphics.hpp"
 
+class QSettings;
+
 namespace boarder {
 class DetailMenu {
 public:
     DetailMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
-               OriginalGraphics settings);
+               QSettings& preferences);
     const OriginalGraphics& settings() const { return settings_; }
     const MenuSelectionPage& page() const { return panel().layout; }
     int initial_focus() const { return panel().focus; }
@@ -37,7 +39,9 @@ private:
         int index(std::string_view id) const;
     };
     const Panel& panel() const { return advanced_ ? custom_ : basic_; }
+    void save_settings();
     const MenuFont& font_;
+    QSettings& preferences_;
     OriginalGraphics settings_;
     Panel basic_, custom_;
     bool advanced_ = false;

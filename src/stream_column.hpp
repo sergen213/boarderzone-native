@@ -23,6 +23,6 @@ struct StreamConfig {
 
     static StreamConfig load(const Settings& settings);
     std::optional<StreamOpacity> launch(const DustSource& source, std::span<StreamPoint> points) const;
-    void move(StreamOpacity& opacity, std::span<StreamPoint> points) const;
+    void move(StreamOpacity& opacity, std::span<StreamPoint> points, float dt) const;
 };
 } // namespace boarder

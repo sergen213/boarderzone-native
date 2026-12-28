@@ -41,8 +41,8 @@ void append_text(std::string& out, std::string_view text) {
     out += '"';
 }
 
-// Use a locale-independent, round-trippable decimal even for CPU ratings
-// requiring more than the original stream's default six significant digits.
+// Windows inserts CPU ratings through its float stream overload (US 44e5df,
+// EU 44e5cf). Keep round-trip precision here rather than its default six digits.
 void append_number(std::string& out, auto value) {
     char buffer[32];
     const auto [end, error] = std::to_chars(buffer, buffer + sizeof buffer, value);

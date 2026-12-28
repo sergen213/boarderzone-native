@@ -53,7 +53,9 @@ To **race the course record**, select a numbered replay on Tracks and check **Ti
 
 **Records** shows local standings, starting with the installed table. **Local records** adds completed Arcade races, trials and trick runs at the finish, before a restart. If a Time trial qualifies for the local Top Five, choose **Yes** to save the ghost or **No** to keep just the time. Use the mouse, arrows and Enter, controller, or Y/N. Esc keeps just the time. Uncheck Local records to race the original ghosts again. The profile window records finished races and Exhibition events automatically. Results are separate for each edition, outside the installation.
 
-Arcade Race, Time Attack, Practice, Big Air and Halfpipe automatically replay after the finish and any ghost prompt. Enter starts playback immediately. In other solo events, press Enter at the finish to replay. Space hides or shows the results, C switches to a chase camera and Esc opens the finish menu. Replaying does not post a second score. Championship races, qualifications and Exhibition competitions cannot be restarted in place. A completed replay with a named output file also needs a new launch to record another attempt.
+Arcade Race, Time Attack, Practice, Big Air, Halfpipe and Championship events automatically replay after the finish and any ghost prompt. The replay shows the riders' recorded motion, including the short wait for the standings in a field race. In Time qualification the first checkpoint counts as the finish. Outside a field race, Enter starts playback immediately at the finish.
+
+During playback, use `-` and `=` to change speed through a stop and into reverse. Enter rewinds, Space hides or shows results, C switches camera and Esc opens the finish menu. Continue resumes where you left off. Replaying does not post a second score. Championship races, qualifications and Exhibition competitions cannot be restarted in place. A completed replay with a named output file also needs a new launch to record another attempt.
 
 To save your own run, check **3D settings → Save completed ride as a replay**. Choose a new `.dat` file when starting. Finish with all checkpoints and exit the race to save. Restart discards the current attempt.
 
@@ -71,7 +73,7 @@ Select a replay or guide on **Tracks**, then **View course in 3D** to watch the 
 
 Choose **Network Race** in the game menus or **Tools → Network Race** in the launcher. Two to eight players can race downhill using the same native build and edition. In the game menus, use **Connection settings** to choose an IP and port or **Search LAN** to look for advertised races. Choose a rider and board, then select **Ready**. The host chooses the course and starts the race. Esc opens the command menu and pauses the race for everyone. The race resumes when the last player closes that menu. Confirm **Quit network game** to disconnect. A host can schedule multiple rounds. Windows multiplayer is not compatible.
 
-Use a trusted network. The default bind address is local to your computer. Shared pause uses network protocol 18. Update all peers together; recordings made with earlier network protocols are incompatible. Solo recordings are unaffected by this protocol change. [LAN setup, private sessions, CLI and protocol](docs/multiplayer.md).
+Use a trusted network. The default bind address is local to your computer. Update all peers to network protocol 19 together. Scenery collisions have changed, so record new inputs for solo, Arcade, Championship and network races. Saved progress and original DAT replays still work. [LAN setup, private sessions, CLI and protocol](docs/multiplayer.md).
 
 ## Build and test
 
@@ -114,7 +116,7 @@ build/boarderzone-native --inventory > build/local-inventory.json
 
 `--inspect FILE` takes a file on disk. `--terrain` takes a game-relative path. The inventory is private: it can include user files.
  
-`--self-test-json` scans the installation, then checks the Village Easy countdown, push, jump, rider pose, recovery and restart. With the course's `Replay_0.dat` it checks the recorded clock, gate crossings, transforms and sampled poses. A separate rider follows that line using only keys, crosses both checkpoints and finishes. Missing that recording blocks those two probes, not the installation scan. A changed course or recording may prevent the test rider finishing. The check also creates and reloads a temporary Championship outside the game, without opening your profile.
+`--self-test-json` scans the installation, then checks the Village Easy countdown, push, jump, rider pose, recovery and restart. With the course's `Replay_0.dat` it checks the recorded clock, gate crossings, transforms and sampled poses. A separate rider follows that line using only keys, crosses both checkpoints and finishes. Missing that recording blocks those two probes, not the installation scan. A changed course or recording may prevent the test rider finishing. On Village Big Air, a second input sequence checks a judged landing, a fall and recovery, the finish and a repeat after restart. This probe needs the original checkpoint-free layout. The check also creates and reloads a temporary Championship outside the game, without opening your profile.
 
 Optional checks work with either `--self-test` or `--self-test-json`, separately or together:
 
@@ -122,7 +124,7 @@ Optional checks work with either `--self-test` or `--self-test-json`, separately
 - `--test-loopback` races two native peers through both splits and the finish using `guide.dat`. It opens a temporary TCP listener only on `127.0.0.1`, without discovery.
 - `--renderer=opengl` or `--renderer=vulkan` submits four hidden Village replay frames on a working display. Otherwise no display is needed.
 
-Inspect `native_checks`, `failed_tests` and `skipped_tests`. A successful run returns zero and **PARTIAL**: one course is not proof of overall game parity. Failures, blocked scans and missing prerequisites for requested audio or network checks return nonzero.
+Inspect `native_checks`, `failed_tests` and `skipped_tests`. Skipped checks include nested paths such as `native_checks.big_air`. A successful run returns zero and **PARTIAL**: two Village scenarios do not establish game-wide parity. Failures, blocked scans and blocked requested audio, loopback or rendering checks return nonzero.
 
 Use `--pose PLAYER_CONFIG SKL_OR_DAT SECONDS` for skinned vertices, `--replay-pose FILE INDEX` for the [recorded animation fields](docs/replay-animation.md), `--measure-replay CONFIG DAT` for [motion and timing measurements](docs/physics.md) and `--check-paths CONFIG` for [course-relative path checks](docs/path-validation.md). None of these commands simulates gameplay.
 

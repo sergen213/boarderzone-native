@@ -251,8 +251,10 @@ void venues(const Installation& game) {
                  .alley_oop = true, .fakie = true},
             };
             const auto score = judge_tricks(pipe, mixed);
-            if (score.components != std::array{3.55220008f, 8.98347473f, 5.23362494f, 5.68684006f})
-                throw std::runtime_error("Village mixed score differs from the original Halfpipe judge");
+            // G 10085597..100855c3 sums the stored component floats for the result.
+            if (score.components != std::array{3.55220008f, 8.98347473f, 5.23362494f, 5.68684006f} ||
+                score.total != 23.45614052f)
+                throw std::runtime_error("Village mixed score differs from the original Halfpipe result");
         }
         const TrickHit run[] = {
             {.side = 1, .half_turns = 1, .height = v.pipe_height / 2 - .5f,

@@ -68,11 +68,14 @@ struct AudioSubsystem {
 };
 [[noreturn]] void audio_error(const std::string& operation);
 
+enum class AdpLayout;
+
 // One SDL playback stream. Call update regularly until it returns false;
 // destroying the player stops immediately. No UI or device waits in update.
 class SoundPlayback {
 public:
     SoundPlayback(const fs::path& file, SoundGroup group, int music_rate = 0);
+    SoundPlayback(const fs::path& file, AdpLayout layout, int music_rate);
     ~SoundPlayback();
     bool update(float gain, bool repeat);
     // Suspend a started stream. Do not feed it again until resumed.
@@ -89,6 +92,7 @@ enum class MenuSoundAction { focus, press, type };
 struct MenuSoundSample {
     const fs::path* file = nullptr; // Borrows the Installation entry.
     float gain = 1;
+    float playback_gain(float master_gain) const;
 };
 
 class MenuPageSounds {

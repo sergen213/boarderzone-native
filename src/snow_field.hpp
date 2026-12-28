@@ -4,11 +4,15 @@
 #include "installation.hpp"
 #include "lamp_grid.hpp"
 #include <glm/glm.hpp>
+#include <array>
+#include <cstdint>
 #include <span>
 
 namespace boarder {
 struct SnowfallTexture {
     std::string name, format;
+    int width, height;
+    bool mipmaps;
     explicit SnowfallTexture(const std::vector<Setting>& settings);
 };
 
@@ -17,6 +21,8 @@ struct SnowfallTexture {
 unsigned snowfall_count(float authored, float detail, int percent);
 glm::vec3 flake_illumination(glm::vec3 light, glm::vec3 position, glm::vec3 color, float intensity, float radius);
 glm::vec3 clamp_snow_light(glm::vec3 color);
+// Pack normalized RGB into the native opaque RGBA8 vertex color.
+std::uint32_t snowflake_color(glm::vec3 color);
 
 // G 10048670/100486c0: store sky RGB before adding the selected lamps.
 // Keep the scene's lamp storage outside the particle simulation.
@@ -39,6 +45,24 @@ private:
     Contribution contribution_;
 };
 
+// G 100425e0 expands the clipped anchor along positive view X and Y.
+// The snow scene's perspective maps positive view Y toward the top.
+class SnowflakeQuad {
+public:
+    SnowflakeQuad(const glm::mat3& camera_axes, float scale)
+        : right_(camera_axes[0] * scale), up_(camera_axes[1] * scale), collapsed_(scale == 0) {}
+
+    // Native vertex order follows UVs 00, 10, 01, 11.
+    std::array<glm::vec3, 4> corners(glm::vec3 anchor) const {
+        if (collapsed_) return {anchor, anchor, anchor, anchor};
+        return {anchor, anchor + right_, anchor + up_, anchor + right_ + up_};
+    }
+
+private:
+    glm::vec3 right_, up_;
+    bool collapsed_;
+};
+
 struct SnowParticle {
     glm::vec3 position;
     float ground;
@@ -49,7 +73,8 @@ struct SnowParticle {
 class SnowField {
 public:
     SnowField(const HeightField& terrain, glm::vec3 size, float speed, unsigned count);
-    void paint(glm::vec3 eye, glm::vec3 forward, double tick);
+    // Cycles admitted since the previous Paint, scaled by the current signed playback rate.
+    void paint(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate);
     void seek(glm::vec3 eye, glm::vec3 forward, double tick, float wind);
     std::span<const SnowParticle> particles() const { return particles_; }
 
@@ -57,7 +82,7 @@ private:
     const HeightField& terrain_;
     glm::vec3 size_, center_{0};
     float speed_, accumulated_ = 1;
-    double last_tick_ = -1;
+    bool initialized_ = false;
     std::uint32_t random_state_ = 1;
     std::vector<SnowParticle> particles_;
     std::vector<glm::vec3> starts_;

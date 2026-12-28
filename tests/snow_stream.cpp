@@ -23,9 +23,15 @@ StreamConfig settings() {
 
 // No launch velocity along z: the source coordinate identifies a column
 // even after another strip reuses slots on either side of it.
-void emit(SnowStream& stream, float z, bool airborne = false) {
+void launch(SnowStream& stream, float z, bool airborne = false) {
     const DustSource source{{0,0,z},{0,0,16},{1,0,0},{0,0,1},{0,1,0},1,1,false};
-    stream.step(airborne, &source);
+    stream.begin_dispatch(airborne);
+    stream.launch(source);
+}
+
+void emit(SnowStream& stream, float z, bool airborne = false) {
+    launch(stream, z, airborne);
+    stream.present(.01f);
 }
 
 struct Visible {
@@ -73,9 +79,12 @@ void capacity() {
     SnowStream stream(settings());
     for (int i = 1; i <= 6; ++i) emit(stream, i);
     const DustSource stopped{{},{0,0,0},{1,0,0},{0,0,1},{0,1,0},1,1,false};
-    stream.step(false, &stopped);
+    stream.begin_dispatch(false);
+    stream.launch(stopped);
+    stream.present(.01f);
     expect(stream, {{6,2,true},{5,3},{4,4},{3,5}}, "Rejection must still evict two oldest columns");
-    stream.step(false, nullptr);
+    stream.begin_dispatch(false);
+    stream.present(.01f);
     emit(stream, 8);
     emit(stream, 9);
     emit(stream, 10);
@@ -163,6 +172,27 @@ void shadow_lights() {
             "Opposing lamp and sun lost the residual shadow direction");
 }
 
+void batched_presentation() {
+    SnowStream stream(settings());
+    launch(stream, 1);
+    launch(stream, 2);
+    stream.visit([](bool, unsigned, StreamOpacity opacity, std::span<const StreamPoint> points) {
+        require(points.front().position.x == 0 && opacity.bottom == 1,
+                "A dispatch aged the snow ribbon before paint");
+    });
+    stream.break_strip();
+    stream.present(.03f);
+    expect(stream, {{2,6,true},{1,7}}, "A hidden paint consumed the requested strip break");
+    stream.visit([](bool, unsigned, StreamOpacity opacity, std::span<const StreamPoint> points) {
+        require(std::abs(points.front().position.x - .09f) < 1e-6f &&
+                std::abs(opacity.bottom - .9805f) < 1e-6f,
+                "All ribbon columns, including births, must age by the same paint interval");
+    });
+    emit(stream, 3);
+    emit(stream, 4);
+    expect(stream, {{4,0,true},{3,1},{2,6,true},{1,7}}, "Paint lost the pending break");
+}
+
 void expiry() {
     auto config = settings();
     config.top_fade = 25;
@@ -171,28 +201,55 @@ void expiry() {
     emit(stream, 1);
     emit(stream, 2);
     emit(stream, 3);
-    stream.step(false, nullptr);
-    expect(stream, {{3,5,true},{2,6},{1,7,false,true}}, "A live top or the first dead endpoint was pruned");
-    stream.step(false, nullptr);
+    stream.present(.01f);
+    // Four fades of 25 at the native .01f tick leave a positive top
+    // remainder. Rounding the decrement first would end the strip early.
+    stream.visit([](bool, unsigned phase, const StreamOpacity& opacity, std::span<const StreamPoint>) {
+        if (phase == 7)
+            require(opacity.bottom == 0 && opacity.top == 0x1.8p-28f, "The last live top was rounded away");
+    });
+    expect(stream, {{3,5,true},{2,6},{1,7}}, "A live top was treated as a transparent endpoint");
+    stream.present(.01f);
+    expect(stream, {{3,5,true},{2,6},{1,7,false,true}}, "The first transparent endpoint was pruned early");
+    stream.present(.01f);
     expect(stream, {{3,5,true},{2,6,false,true}}, "Only the newest transparent endpoint should remain");
-    stream.step(false, nullptr);
+    stream.present(.01f);
     expect(stream, {}, "A fully transparent pair remained drawable");
 
     emit(stream, 4);
-    for (int i = 0; i < 3; ++i) stream.step(false, nullptr);
+    for (int i = 0; i < 3; ++i) stream.present(.01f);
     emit(stream, 5, true);
     expect(stream, {{5,3,true},{4,4,false,true}}, "A lone dead column must survive until a second endpoint");
     emit(stream, 6);
     emit(stream, 7);
-    stream.step(false, nullptr);
+    stream.present(.01f);
+    expect(stream, {{7,7,true},{6,8},{5,3,true},{4,4,false,true}}, "A live top lost its strip");
+    stream.present(.01f);
     expect(stream, {{7,7,true},{6,8}}, "Expiring a previous strip damaged the newer one");
+}
+
+void hidden_expiry() {
+    auto config = settings();
+    config.top_fade = config.bottom_fade = 25;
+    SnowStream stream(config);
+    emit(stream, 1);
+    emit(stream, 2);
+    expect(stream, {{2,6,true},{1,7}}, "The original pair must still be visible before hiding");
+    stream.break_strip();
+    for (int i = 0; i < 5; ++i) stream.present(.01f);
+    expect(stream, {}, "Existing columns must expire while the rider is hidden");
+    emit(stream, 3);
+    emit(stream, 4);
+    expect(stream, {{4,4,true},{3,5}}, "A hidden tick split the strip before it expired and reseeded its UV phase");
 }
 } // namespace
 
 int main() try {
     breaks();
     capacity();
+    batched_presentation();
     expiry();
+    hidden_expiry();
     shadow_grid();
     shadow_strip_budget();
     shadow_lights();

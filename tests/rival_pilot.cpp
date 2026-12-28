@@ -17,9 +17,7 @@ void check(bool ok, const char* reason) {
 }
 bool near(float a, float b) { return std::abs(a - b) < .0001f; }
 
-struct Record { std::uint32_t tag; float x, z, parameter; };
-static_assert(sizeof(Record) == 16);
-using Path = std::array<Record, 32>;
+using Path = std::array<AiRoutePoint, 32>;
 struct Fixture {
     fs::path root;
     Fixture() {
@@ -43,7 +41,8 @@ struct Fixture {
         auto save = [&](unsigned index, const Path& path) {
             std::ofstream out(dir / ("AI_Path_" + std::to_string(index) + ".dat"), std::ios::binary);
             out.exceptions(std::ios::failbit | std::ios::badbit);
-            out.write(reinterpret_cast<const char*>(path.data()), sizeof(Record) * path.size());
+            const auto bytes = encode_ai_route(path);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         };
         Path straight;
         for (std::size_t i = 0; i < straight.size(); ++i) straight[i] = {1, 10, 4 * float(i) - 8, 0};

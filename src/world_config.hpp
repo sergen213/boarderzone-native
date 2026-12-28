@@ -16,16 +16,26 @@ std::string text(const Settings& settings, std::string_view name, std::string_vi
 float number(const Setting& entry);
 float number(const Settings& settings, std::string_view name);
 float number(const Settings& settings, std::string_view name, float fallback);
+// Zero (including an omitted field) retains this axis of the source image.
+int authored_texture_extent(const Settings& settings, std::string_view key);
 // The ground material reader assigns exact identifiers in file order.
 std::string ground_material_file(const Settings& config_entry);
 std::string ground_material_name(const Settings& material);
 glm::vec3 ground_material_scale(const Settings& settings);
 bool halfpipe_level(const Settings& level);
 struct CourseFog {
-    glm::vec3 color;
-    float start, end;
+    glm::vec3 color{};
+    float start = 700, end = 1400;
 };
 CourseFog course_fog(const Settings& light);
+
+struct CourseLight {
+    glm::vec3 background{}, ambient{};
+    glm::vec3 sun_direction{0, 1, 0}, sun_color{1}, sun_shadow_color{1};
+    float sun_intensity = 1;
+    CourseFog fog;
+};
+CourseLight course_light(const Settings& level);
 glm::vec3 vector3(const Setting& entry);
 glm::vec3 vector3(const Settings& settings, std::string_view name);
 glm::vec3 vector3(const Settings& settings, std::string_view name, glm::vec3 fallback);

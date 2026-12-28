@@ -13,6 +13,7 @@
 #include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -31,6 +32,7 @@
 namespace {
 QString original;
 QString game_directory, picked_replay, saved_replay, stale_replay;
+QString storage_root;
 const QString village = "data/levels/village/tracks/easy/resource_config.txt";
 
 QSpinBox* field(QWidget* parent, const QString& label) {
@@ -85,6 +87,42 @@ bool check_original_preset(boarder::GraphicsEditor& launcher, QComboBox& detail)
            boarder::parse_detail_argument(live.value(live.indexOf("--game-detail") + 1).toStdString()) == custom;
 }
 
+bool check_camera_preference(boarder::GraphicsEditor& launcher, QComboBox& camera) {
+    const auto camera_argument = [](const QStringList& args) {
+        const auto index = args.indexOf("--camera");
+        return index < 0 ? QString{} : args.value(index + 1);
+    };
+    const auto selected = [&] {
+        boarder::ViewOptions view;
+        boarder::apply_live_graphics(view);
+        return view.camera;
+    };
+    const auto replay_camera = [&](bool recording) {
+        QStringList args;
+        launcher.append_course_arguments(args, false, recording);
+        return camera_argument(args);
+    };
+    if (selected() || !camera_argument(boarder::live_graphics_arguments()).isEmpty() || replay_camera(true) != "1")
+        return false;
+
+    // The existing saved label "Behind 1" is an explicit override, not Original.
+    QSettings settings("boarderzone-native", "viewer");
+    settings.setValue("camera", "Behind 1");
+    settings.sync();
+    launcher.refresh();
+    if (camera.currentText() != "Behind 1" || selected() != 1 ||
+        camera_argument(boarder::live_graphics_arguments()) != "1") return false;
+
+    camera.setCurrentText("First person");
+    launcher.save();
+    if (selected() != 4 || camera_argument(boarder::live_graphics_arguments()) != "4" ||
+        replay_camera(true) != "4" || replay_camera(false) != "1") return false;
+
+    camera.setCurrentText("Original");
+    launcher.save();
+    return !selected() && camera_argument(boarder::live_graphics_arguments()).isEmpty() && replay_camera(true) == "1";
+}
+
 bool check_graphics(QWidget* window) {
     boarder::GraphicsEditor* launcher = nullptr;
     for (auto* area : window->findChildren<QScrollArea*>())
@@ -97,15 +135,18 @@ bool check_graphics(QWidget* window) {
     auto* height = field(launcher, "Window height");
     auto* rays = checkbox(launcher, "Ray-traced shadows");
     auto* bounce = checkbox(launcher, "Snow bounce lighting");
+    auto* lamps = checkbox(launcher, "Course lights");
+    auto* halos = checkbox(launcher, "Lamp halos");
     auto* drift = checkbox(launcher, "Drifting snow (requires crosswind)");
     auto* clouds = checkbox(launcher, "Moving clouds");
     auto* fog = checkbox(launcher, "Mountain fog");
     auto* wind = field(launcher, "Crosswind (units/s)");
     auto* tracks = launcher->findChild<QComboBox*>("boardTracks");
     if (!tracks || tracks->currentText() != "Persistent") return false; // Legacy marks=true.
-    if (!drift || !clouds || !fog || !wind) return false;
-    QComboBox *preset = nullptr, *filter = nullptr, *aa = nullptr, *visibility = nullptr, *course_fog = nullptr;
+    if (!lamps || !halos || !drift || !clouds || !fog || !wind) return false;
+    QComboBox *preset = nullptr, *filter = nullptr, *aa = nullptr, *visibility = nullptr, *course_fog = nullptr, *camera = nullptr;
     for (auto* box : launcher->findChildren<QComboBox*>()) {
+        if (box->accessibleName() == "Follow camera") camera = box;
         if (box->accessibleName() == "Graphics preset") preset = box;
         if (box->accessibleName() == "Original graphics preset") detail = box;
         if (box->accessibleName() == "Board spray and landing powder") powder = box;
@@ -116,6 +157,7 @@ bool check_graphics(QWidget* window) {
         if (box->accessibleName() == "Light falling snow") light_snow = box;
     }
     if (!fov || !width || !height || !preset || !filter || !aa || !rays || !bounce) return false;
+    if (!camera || !check_camera_preference(*launcher, *camera)) return false;
     if (!powder || powder->currentText() != "On" || !detail || !check_original_preset(*launcher, *detail)) return false;
     if (!fov->text().startsWith("Original")) return false;
     if (!course_fog || course_fog->currentText() != "Original") return false;
@@ -123,9 +165,9 @@ bool check_graphics(QWidget* window) {
     flakes->setValue(150);
     course_fog->setCurrentText("On");
      if (!visibility || visibility->currentText() != "Original") return false;
-    // Old Enhanced preferences must not silently enable new effects or MSAA.
-    if (filter->currentText() != "8×" || aa->currentText() != "Off" || rays->isChecked() || bounce->isChecked())
-        return false;
+    // Old Enhanced settings without a halo preference get authored halos, not new shadows or MSAA.
+    if (filter->currentText() != "8×" || aa->currentText() != "Off" ||
+        !halos->isChecked() || rays->isChecked() || bounce->isChecked()) return false;
     width->setValue(3440);
     height->setValue(1440);
     for (const auto& choice : boarder::graphics_presets) {
@@ -253,9 +295,29 @@ bool check_graphics(QWidget* window) {
     preset->activated(preset->findText("Classic"));
     launcher->save();
     const auto classic = boarder::live_graphics_arguments();
-    if (classic.value(classic.indexOf("--visibility-width") + 1) != "original") return false;
+    if (classic.value(classic.indexOf("--visibility-width") + 1) != "original" ||
+        !classic.contains("--lamp-halos") || classic.contains("--no-lamp-halos")) return false;
     boarder::apply_live_graphics(network);
-    if (network.vertical_fov != 88 || network.tracks != boarder::BoardTracks::original) return false;
+    if (!network.quality.lamp_halos || network.vertical_fov != 88 ||
+        network.tracks != boarder::BoardTracks::original) return false;
+
+    lamps->click();
+    launcher->save();
+    boarder::apply_live_graphics(network);
+    if (network.lamps || !network.quality.lamp_halos ||
+        !boarder::live_graphics_arguments().contains("--no-lamps")) return false;
+    lamps->click();
+
+    halos->click();
+    launcher->save();
+    boarder::apply_live_graphics(network);
+    const auto without_halos = boarder::live_graphics_arguments();
+    QStringList replay_without_halos;
+    launcher->append_course_arguments(replay_without_halos, false, true);
+    if (!network.lamps || network.quality.lamp_halos ||
+        !without_halos.contains("--no-lamp-halos") || without_halos.contains("--lamp-halos") ||
+        !replay_without_halos.contains("--no-lamp-halos")) return false;
+    halos->click();
     tracks->setCurrentText("Off");
     powder->setCurrentText("Off");
     if (network.course_fog != true) return false;
@@ -384,7 +446,196 @@ bool local_ghosts(QWidget* picker, QCheckBox* trial) {
     return picked->isChecked() && saved->isChecked();
 }
 
+bool drop_source(QWidget& window, const QList<QUrl>& urls) {
+    QMimeData data;
+    data.setUrls(urls);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    const QPointF drag_position(30, 30);
+#else
+    const QPoint drag_position(30, 30);
+#endif
+    QDragEnterEvent enter(drag_position, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&window, &enter);
+    if (!enter.isAccepted()) return false;
+    QDropEvent drop(QPointF(30, 30), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&window, &drop);
+    return drop.isAccepted() && drop.dropAction() == Qt::CopyAction;
+}
+
+void drive_storage() {
+    const QDir root(storage_root);
+    const auto bad_archive = root.filePath("Bad media.zip");
+    const auto incomplete = root.filePath("Incomplète");
+    const auto disconnected = root.filePath("Disconnected/game");
+    const auto cancel_parent = root.filePath("Annuler");
+    const auto cancel_target = QDir(cancel_parent).filePath("BoarderZone/game");
+    const auto migrate_parent = root.filePath("Nouvelle destination");
+    const auto migrate_target = QDir(migrate_parent).filePath("BoarderZone/game");
+    auto* timer = new QTimer(qApp);
+    timer->setInterval(25);
+    QObject::connect(timer, &QTimer::timeout, [=, step = 0, attempts = 0]() mutable {
+        const auto fail = [step](const char* message) {
+            std::cerr << "Launcher storage step " << step << ": " << message << '\n';
+            QApplication::exit(1);
+        };
+        if (++attempts > 1600) return fail("timed out");
+        QWidget* window = nullptr;
+        for (auto* widget : QApplication::topLevelWidgets())
+            if (widget->objectName() == "launcher") window = widget;
+        if (!window) return;
+        QLineEdit *source = nullptr, *destination = nullptr;
+        for (auto* line : window->findChildren<QLineEdit*>()) {
+            if (line->accessibleName() == "Import source") source = line;
+            if (line->accessibleName() == "Game data folder") destination = line;
+        }
+        if (!source || !destination || !source->isEnabled()) return;
+        const auto button = [window](const QString& text) -> QPushButton* {
+            for (auto* found : window->findChildren<QPushButton*>())
+                if (found->text() == text) return found;
+            return nullptr;
+        };
+        auto* storage = button("&Storage");
+        const auto action = [storage](const QString& text) -> QAction* {
+            if (!storage) return nullptr;
+            for (auto* found : storage->menu()->actions())
+                if (found->text().startsWith(text)) return found;
+            return nullptr;
+        };
+        const auto choose = [&](auto open, const QString& path, bool directory = false) {
+            timer->stop();
+            bool seen = false;
+            QTimer dialog_timer;
+            dialog_timer.setSingleShot(true);
+            QObject::connect(&dialog_timer, &QTimer::timeout, window, [&] {
+                auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+                if (!dialog) {
+                    if (auto* active = QApplication::activeModalWidget()) active->close();
+                    return;
+                }
+                seen = true;
+                if (path.isEmpty()) {
+                    dialog->reject();
+                } else {
+                    if (directory) dialog->setDirectory(path);
+                    else dialog->selectFile(path);
+                    static_cast<QDialog*>(dialog)->accept();
+                    if (dialog->isVisible()) dialog->reject();
+                }
+            });
+            dialog_timer.start(0);
+            open();
+            timer->start();
+            return seen;
+        };
+        auto* load = window->findChild<QPushButton*>("import");
+        auto* cancel = button("&Cancel");
+        auto* tools = button("&Tools");
+        auto* migrate = action("Install or migrate");
+        auto* open = action("Open existing");
+        auto* use_default = action("Use default location");
+        if (!load || !cancel || !tools || !migrate || !open || !use_default)
+            return fail("storage controls not found");
+        QSettings settings("boarderzone-native", "viewer");
+        const auto saved_location = settings.value("gameFolder").toString();
+        const auto saved_source = settings.value("importSource").toString();
+        const auto is_active = [&](const QString& path) {
+            return destination->text() == path && tools->isEnabled() && !cancel->isVisible();
+        };
+        const auto plan_migration = [&](const QString& parent) {
+            return choose([&] { migrate->trigger(); }, parent, true);
+        };
+        switch (step) {
+        case 0:
+            if (destination->text() != game_directory || QFileInfo::exists(disconnected) ||
+                saved_location != disconnected || source->text() != bad_archive)
+                return fail("the missing remembered drive was reused or the saved source was lost");
+            if (!choose([&] { button("F&older…")->click(); }, incomplete, true) || source->text() != incomplete ||
+                !choose([&] { button("&File…")->click(); }, {}, false) || source->text() != incomplete ||
+                !choose([&] { button("&File…")->click(); }, bad_archive) || source->text() != bad_archive)
+                return fail("file or directory chooser selected the wrong source or lost it on cancellation");
+            if (drop_source(*window, {QUrl::fromLocalFile(original), QUrl::fromLocalFile(incomplete)}) ||
+                drop_source(*window, {QUrl("file://remote.example/game.iso")}) || source->text() != bad_archive ||
+                !drop_source(*window, {QUrl::fromLocalFile(original)}) || source->text() != original)
+                return fail("drop accepted an ambiguous or remote source, or rejected the original");
+            load->click();
+            break;
+        case 1:
+            if (!is_active(game_directory) || !saved_location.isEmpty() || saved_source != original)
+                return fail("successful import did not activate the default or remember its source");
+            if (!choose([&] { open->trigger(); }, incomplete, true))
+                return fail("could not open the storage chooser");
+            break;
+        case 2:
+            if (!is_active(game_directory) || !saved_location.isEmpty() || source->text() != original)
+                return fail("opening incomplete data displaced a verified game or source");
+            if (!plan_migration(cancel_parent)) return fail("migration chooser did not open");
+            break;
+        case 3:
+            if (destination->text() != cancel_target || source->text() != game_directory ||
+                tools->isEnabled() || !cancel->isVisible())
+                return fail("pending migration reused the old destination or exposed its tools");
+            cancel->click();
+            if (!is_active(game_directory) || source->text() != original || QFileInfo::exists(cancel_target))
+                return fail("closing a pending switch lost the active installation or source");
+            if (!plan_migration(cancel_parent)) return fail("migration chooser did not reopen");
+            break;
+        case 4:
+            if (destination->text() != cancel_target || !load->isEnabled())
+                return fail("migration did not offer the current game as source");
+            load->click();
+            cancel->click();
+            break;
+        case 5:
+            if (!is_active(game_directory) || source->text() != original || saved_source != original ||
+                QFileInfo::exists(cancel_target))
+                return fail("cancelling a running import published data or lost the active installation");
+            if (!plan_migration(cancel_parent)) return fail("could not select a destination again");
+            break;
+        case 6:
+            if (!drop_source(*window, {QUrl::fromLocalFile(bad_archive)}))
+                return fail("pending migration did not accept a replacement source");
+            load->click();
+            break;
+        case 7:
+            if (!is_active(game_directory) || source->text() != original || saved_source != original ||
+                QFileInfo::exists(cancel_target))
+                return fail("failed import committed the destination or lost the source");
+            if (!plan_migration(migrate_parent)) return fail("could not select a new destination");
+            break;
+        case 8:
+            if (destination->text() != migrate_target || source->text() != game_directory || !load->isEnabled())
+                return fail("migration did not offer the verified installation");
+            load->click();
+            break;
+        case 9:
+            if (!is_active(migrate_target) || saved_location != migrate_target || saved_source != original ||
+                source->text() != original || !QFileInfo::exists(game_directory))
+                return fail("migration did not preserve both copies and the original source");
+            use_default->trigger();
+            break;
+        case 10:
+            if (!is_active(game_directory) || !saved_location.isEmpty() || source->text() != original)
+                return fail("choosing the default did not activate and remember it");
+            if (!plan_migration(migrate_parent)) return fail("storage chooser did not open for occupied target");
+            break;
+        case 11:
+            if (!is_active(game_directory) || !saved_location.isEmpty())
+                return fail("an occupied migration target was silently reused");
+            if (!choose([&] { open->trigger(); }, migrate_target, true))
+                return fail("could not explicitly select the existing copy");
+            break;
+        case 12:
+            if (!is_active(migrate_target) || saved_location != migrate_target || source->text() != original)
+                return fail("explicitly opening the verified copy did not activate and remember it");
+            return QApplication::exit(0);
+        }
+        ++step;
+    });
+    timer->start();
+}
+
 void drive_launcher() {
+    if (!storage_root.isEmpty()) return drive_storage();
     auto* timer = new QTimer(qApp);
     timer->setInterval(25);
     QObject::connect(timer, &QTimer::timeout, [timer, step = 0, attempts = 0, checked_locks = false]() mutable {
@@ -429,18 +680,7 @@ void drive_launcher() {
                 return;
             }
             timer->start();
-            QMimeData data;
-            data.setUrls({QUrl::fromLocalFile(original)});
-#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-            const QPointF drag_position(30, 30);
-#else
-            const QPoint drag_position(30, 30);
-#endif
-            QDragEnterEvent enter(drag_position, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
-            QApplication::sendEvent(window, &enter);
-            QDropEvent drop(QPointF(30, 30), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
-            QApplication::sendEvent(window, &drop);
-            if (!drop.isAccepted() || !button->isEnabled()) {
+            if (!drop_source(*window, {QUrl::fromLocalFile(original)}) || !button->isEnabled()) {
                 QApplication::exit(1);
                 return;
             }
@@ -744,8 +984,9 @@ Q_COREAPP_STARTUP_FUNCTION(drive_launcher)
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
-    original = QString::fromLocal8Bit(argv[1]);
+    const bool storage = argc == 3 && QString::fromLocal8Bit(argv[1]) == "--storage";
+    if (!storage && argc != 2) return 1;
+    original = QFileInfo(QString::fromLocal8Bit(argv[storage ? 2 : 1])).absoluteFilePath();
     QTemporaryDir destination("launcher-test-XXXXXX");
     if (!destination.isValid()) return 1;
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, QDir(destination.path()).absolutePath());
@@ -756,11 +997,28 @@ int main(int argc, char** argv) {
     settings.setValue("replayHud", false);
     settings.setValue("weather", "Night");
     const QDir root(QDir(destination.path()).absolutePath());
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    if (storage) {
+        storage_root = root.absolutePath();
+        const auto data = root.filePath("BoarderZoneData/data");
+        if (!qputenv("XDG_DATA_HOME", QFile::encodeName(data)) || !root.mkdir("Incomplète") ||
+            !root.mkdir("Annuler") || !root.mkdir("Nouvelle destination")) return 1;
+        QFile bad_media(root.filePath("Bad media.zip"));
+        QFile incomplete(root.filePath("Incomplète/readme.txt"));
+        if (!bad_media.open(QIODevice::WriteOnly) || bad_media.write("broken") != 6 ||
+            !incomplete.open(QIODevice::WriteOnly) || incomplete.write("incomplete") != 10) return 1;
+        bad_media.close();
+        incomplete.close();
+        game_directory = QDir(data).filePath("boarderzone-native/game");
+        settings.setValue("gameFolder", root.filePath("Disconnected/game"));
+        settings.setValue("importSource", bad_media.fileName());
+        settings.sync();
+        return boarder::show_launcher({}, argc, argv);
+    }
     if (!root.mkdir("replays") || !root.mkdir("ai_paths")) return 1;
     game_directory = root.filePath("Données de jeu");
     picked_replay = root.filePath("replays/Ma descente.DAT");
     saved_replay = root.filePath("ai_paths/Ma descente.DAT");
     stale_replay = root.filePath("replays/stale.dat");
-    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     return boarder::show_launcher(game_directory.toStdString(), argc, argv);
 }

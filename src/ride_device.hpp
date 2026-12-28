@@ -1,6 +1,8 @@
 #pragma once
 #include "movement.hpp"
+#include <cstdint>
 
+union SDL_Event;
 struct SDL_Window;
 
 namespace boarder {
@@ -20,14 +22,23 @@ private:
     bool jumping_ = false, wait_for_release_ = false;
 };
 
+struct MouseCaptureRelease {
+    std::uint32_t window_id = 0;
+    std::uint64_t timestamp = 0;
+
+    bool rejects_menu_button(const SDL_Event& event) const;
+};
+
 class RideMouse {
 public:
     explicit RideMouse(SDL_Window* window) : window_(window) {}
     void capture(bool active);
+    bool stale_menu_button(const SDL_Event& event) const { return release_.rejects_menu_button(event); }
     RideActions actions();
 private:
     SDL_Window* window_;
     MouseCounters counters_;
+    MouseCaptureRelease release_;
     bool captured_ = false;
 };
 } // namespace boarder

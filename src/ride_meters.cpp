@@ -108,7 +108,10 @@ RideMeters::RideMeters(const CourseSource& source) {
         }
         auto& paint = plane.material;
         paint.baseOffset = {1, 1}; // Frame has no scroll. The strips change only U.
-        paint.baseTexture = source.textures.texture(text(material, "texture"));
+        // HMG_3DE passes the authored pixel format and chooses point
+        // mip selection: bilinear within one level, not trilinear.
+        paint.baseTexture = source.textures.texture(text(material, "texture"), text(material, "tex_format", ""));
+        paint.mipFilter = number(material, "material_mipmap", 1) != 0 ? render::MipFilter::Point : render::MipFilter::None;
         paint.blend = render::BlendMode::AlphaBlend;
         paint.cull = render::CullMode::None;
         paint.lit = paint.depthTest = paint.depthWrite = paint.anisotropic = false;
@@ -143,17 +146,19 @@ void RideMeters::draw(render::IRenderer& renderer, int width, int height, float 
     // getters (10080660, 1007fd00, 1007fd10) all return zero, so the
     // replay path skips this pass entirely.
     renderer.setScene(scene);
-    renderer.draw(frames_);
     const auto offsets = ride_meter_offsets(jump, spin, flip);
     auto fill = [&](render::DrawItem& strip, float u) {
         if (u == 0) return;
         strip.material.baseOffset.x = u;
         renderer.draw(strip);
     };
-    fill(jump_, offsets.jump);
-    fill(flip_up_, offsets.flip_up);
-    fill(flip_down_, offsets.flip_down);
+    // G 100455bf..100457fb prepends the frame, jump, flip and spin
+    // in that order. The overlay draws the active list from its head.
     fill(spin_left_, offsets.spin_left);
     fill(spin_right_, offsets.spin_right);
+    fill(flip_up_, offsets.flip_up);
+    fill(flip_down_, offsets.flip_down);
+    fill(jump_, offsets.jump);
+    renderer.draw(frames_);
 }
 } // namespace boarder

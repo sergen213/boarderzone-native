@@ -41,7 +41,7 @@ constexpr int centiseconds(float seconds) {
 // G 1009e6a0, 10045897: the R blinks from the marker-relative product.
 // Only the digits reload the seconds from a float before scaling back up.
 struct ReplayClock {
-    explicit constexpr ReplayClock(std::size_t elapsed_ticks) : seconds_(double(elapsed_ticks) * .01f) {}
+    explicit constexpr ReplayClock(double elapsed_ticks) : seconds_(elapsed_ticks * .01f) {}
     constexpr bool blink() const { return int(seconds_ * 4) % 2 != 0; }
     constexpr int displayed_centiseconds() const { return centiseconds(float(seconds_)); }
 private:

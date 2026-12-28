@@ -238,10 +238,10 @@ namespace {
 using detail::WaveTrack;
 
 using Source = std::variant<EffectTrack, MusicTrack, WaveTrack>;
-Source open_source(const fs::path& file, SoundGroup group, int rate) {
+Source open_source(const fs::path& file, SoundGroup group, int rate, AdpLayout layout = AdpLayout::stereo) {
     if (group != SoundGroup::music) return Source(std::in_place_type<EffectTrack>, file);
     if (wave_file(file)) return Source(std::in_place_type<WaveTrack>, file);
-    return Source(std::in_place_type<MusicTrack>, file, rate);
+    return Source(std::in_place_type<MusicTrack>, file, rate, layout);
 }
 SDL_AudioSpec source_format(const Source& source) {
     return std::visit([](const auto& track) {
@@ -470,8 +470,8 @@ struct SoundPlayback::State {
     Uint64 finish = 0, last_progress = 0;
     int last_pending = 0;
 
-    State(const fs::path& file, SoundGroup group, int rate)
-        : source(open_source(file, group, rate)),
+    State(const fs::path& file, SoundGroup group, int rate, AdpLayout layout = AdpLayout::stereo)
+        : source(open_source(file, group, rate, layout)),
           spec(source_format(source)),
           stream(open_output([this](SDL_AudioDeviceID id) {
                      return SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
@@ -545,8 +545,18 @@ struct SoundPlayback::State {
 
 SoundPlayback::SoundPlayback(const fs::path& file, SoundGroup group, int music_rate)
     : state_(std::make_unique<State>(file, group, music_rate)) {}
+SoundPlayback::SoundPlayback(const fs::path& file, AdpLayout layout, int music_rate)
+    : state_(std::make_unique<State>(file, SoundGroup::music, music_rate, layout)) {}
 SoundPlayback::~SoundPlayback() = default;
 bool SoundPlayback::update(float gain, bool repeat) { return state_->update(gain, repeat); }
+
+float MenuSoundSample::playback_gain(float master_gain) const {
+    // The sample handle multiplies the two floats before truncating to a
+    // 1/64 step. Don't round a quiet cue up to the first step in float.
+    constexpr double steps = 64;
+    const double scaled = static_cast<double>(master_gain) * gain * steps;
+    return static_cast<float>(std::trunc(scaled) / steps);
+}
 
 MenuPageSounds::MenuPageSounds(const Installation& game, std::span<const Setting> templates) {
     std::array<std::pair<std::string, MenuSoundSample>, 8> samples;
@@ -582,7 +592,7 @@ MenuSoundPlayer::MenuSoundPlayer(const Installation& game) {
 bool MenuSoundPlayer::Voice::play(MenuSoundSample sample, float master_gain) {
     if (!sample.file) return false;
     playback.emplace(*sample.file, SoundGroup::effects);
-    gain = sample.gain * master_gain;
+    gain = sample.playback_gain(master_gain);
     return true;
 }
 

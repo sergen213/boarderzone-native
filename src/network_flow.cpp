@@ -16,9 +16,10 @@ struct NetworkFlow::Notice {
     MenuFont& font;
     MenuSprites& sprites;
     int button;
+    const Action return_action;
     explicit Notice(NetworkFlow& flow, bool duplicate)
         : layout(menu_selection_page(flow.game_, flow.strings_, duplicate ? "ID_NETWORK_NAME_RESERVED" : "ID_NETWORK_DISCONNECTED")),
-          font(flow.font_), sprites(flow.sprites_), button(-1) {
+          font(flow.font_), sprites(flow.sprites_), button(-1), return_action(duplicate ? Action::page : Action::back) {
         font.include(layout.title);
         font.include(layout.subtitle);
         for (int i = 0; i < int(layout.controls.size()); ++i) {
@@ -113,12 +114,20 @@ void NetworkFlow::discover() {
 
 NetworkFlow::Action NetworkFlow::back() {
     status_.clear();
-    if (notice_) notice_.reset();
-    else if (results_) {
+    if (notice_) {
+        const auto action = notice_->return_action;
+        notice_.reset();
+        return action;
+    }
+    if (results_) {
         if (results_->back()) results_.reset();
-    } else if (wait_) close_lobby();
-    else return Action::back;
-    return Action::page;
+        return Action::page;
+    }
+    if (!wait_) return Action::back;
+    close_lobby();
+    // The host's ID_BACK returns to setup; the guest's ID_STOP_SEQUENCE
+    // exits the network visit, including when Escape dismisses the room.
+    return options_.host ? Action::page : Action::back;
 }
 
 NetworkFlow::Action NetworkFlow::choose(QWidget* parent, int index) {

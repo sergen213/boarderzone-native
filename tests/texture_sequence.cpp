@@ -88,6 +88,7 @@ void playback() {
     const auto slow = sequence("\"a,b,c,d,e,f,g,h,i\"", "-0.0000001");
     const float wrapped = slow.advance(0, 1);
     expect(wrapped == 9 && slow.index(wrapped) == 8, "Reverse wrap rounded past the last fire frame");
+    expect(slow.advance(wrapped, 0) == 0, "An empty paint must still correct a rounded reverse endpoint");
     expect(slow.index(slow.phase_at(0, 1)) == 8, "Reverse seek skipped the last fire frame");
     const auto backward = sequence("\"a,b,c,d,e,f,g,h,i\"", "-0.1");
     // Ten times the stored rate is just below -1. Rounding the product

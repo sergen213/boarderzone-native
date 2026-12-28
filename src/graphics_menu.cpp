@@ -22,7 +22,7 @@ const QStringList renderers{"Automatic", "Vulkan", "OpenGL"};
 const QStringList filters{"Off", "2×", "4×", "8×", "16×"};
 const QStringList sampling{"Off", "2×", "4×"};
 constexpr std::array visibility_widths{200, 225, 250, 300, 450, 600, 900, 1200};
-const QStringList cameras{"Behind 1", "Behind 2", "Behind 3", "First person"};
+const QStringList cameras{"Original", "Behind 1", "Behind 2", "Behind 3", "First person"};
 const QStringList track_choices{"Game settings", "Off", "Original", "Persistent"};
 const QStringList override_choices{"Original", "On", "Off"};
 constexpr std::array<std::optional<bool>, 3> override_values{std::nullopt, true, false};
@@ -92,7 +92,8 @@ Graphics read_graphics(const QSettings& settings) {
         settings.value("replayClearance", baseline.clear_replay_camera).toBool(),
         settings.value("smoothRider", baseline.smooth_rider).toBool(),
         settings.value("shadows", false).toBool(), settings.value("smoothCamera", false).toBool(),
-        settings.value("terrainOcclusion", false).toBool(), settings.value("lampHalos", false).toBool(),
+        settings.value("terrainOcclusion", false).toBool(),
+        settings.value("lampHalos", baseline.lamp_halos).toBool(),
         settings.value("rayShadows", false).toBool(), settings.value("snowBounce", false).toBool(),
         settings.value("driftingSnow", false).toBool(), settings.value("clouds", false).toBool(),
         settings.value("mountainFog", false).toBool(),
@@ -116,12 +117,13 @@ void append_detail(QStringList& args, const OriginalGraphics& original) {
         args << "--game-detail" << QString::fromStdString(detail_argument(original));
 }
 
-void append_course(QStringList& args, const Graphics& graphics, bool show_hud, bool board_motion) {
+void append_course(QStringList& args, const Graphics& graphics, bool live, bool show_hud, bool board_motion) {
     append_renderer(args, graphics.renderer, graphics.width, graphics.height, graphics.quality);
     append_detail(args, graphics.original);
-    // A static course preview has no rider to attach to.
-    args << "--camera" << QString::number(!board_motion && graphics.camera == 3 ? 1 : graphics.camera + 1)
-         << "--wind" << QString::number(graphics.crosswind)
+    // The viewer keeps camera 1 by default; a static preview has no rider.
+    if (graphics.camera || !live)
+        args << "--camera" << QString::number(!graphics.camera || (!board_motion && graphics.camera == 4) ? 1 : graphics.camera);
+    args << "--wind" << QString::number(graphics.crosswind)
          << "--fov" << (graphics.vertical_fov == original_lens ? "original" : QString::number(graphics.vertical_fov))
          << "--visibility-width" << (graphics.quality.visibility_width
                                        ? QString::number(graphics.quality.visibility_width) : "original");
@@ -132,7 +134,7 @@ void append_course(QStringList& args, const Graphics& graphics, bool show_hud, b
     if (graphics.quality.smooth_camera) args << "--smooth-camera";
     if (const auto lit = graphics.quality.light_snow) args << (*lit ? "--light-snow" : "--no-light-snow");
     if (graphics.quality.terrain_occlusion) args << "--terrain-occlusion";
-    if (graphics.quality.lamp_halos) args << "--lamp-halos";
+    args << (graphics.quality.lamp_halos ? "--lamp-halos" : "--no-lamp-halos");
     if (graphics.quality.ray_shadows) args << "--ray-shadows";
     if (graphics.quality.snow_bounce) args << "--snow-bounce";
     if (graphics.quality.drifting_snow) args << "--drifting-snow";
@@ -274,6 +276,7 @@ struct GraphicsEditor::Form final : QWidget {
         layout->addRow(clear_replay_camera);
         layout->addRow(smooth_rider);
         camera->addItems(cameras);
+        camera->setAccessibleName("Follow camera");
         layout->addRow("Follow camera", camera);
         crosswind = number("Crosswind (units/s)", wind, "");
         layout->addRow(drifting_snow);
@@ -439,7 +442,8 @@ void GraphicsEditor::save() {
     settings.setValue("replayClearance", quality.clear_replay_camera);
     settings.setValue("smoothRider", quality.smooth_rider);
     settings.remove("quality");
-    settings.setValue("camera", form_->camera->currentText());
+    if (form_->camera->currentIndex()) settings.setValue("camera", form_->camera->currentText());
+    else settings.remove("camera");
     if (form_->vertical_fov->value() == original_lens) settings.remove(fov.key);
     else settings.setValue(fov.key, form_->vertical_fov->value());
     if (form_->flakes->value() == original_density) settings.remove(density.key);
@@ -482,7 +486,7 @@ void GraphicsEditor::append_rider_arguments(QStringList& arguments) const {
 }
 
 void GraphicsEditor::append_course_arguments(QStringList& arguments, bool live, bool replay) const {
-    append_course(arguments, form_->saved, live || (replay && form_->replay_hud->isChecked()), live || replay);
+    append_course(arguments, form_->saved, live, live || (replay && form_->replay_hud->isChecked()), live || replay);
 }
 
 bool GraphicsEditor::record_ride() const {
@@ -514,7 +518,7 @@ void show_graphics_menu(QWidget* parent) {
 
 QStringList live_graphics_arguments() {
     QStringList args;
-    append_course(args, read_graphics(QSettings("boarderzone-native", "viewer")), true, true);
+    append_course(args, read_graphics(QSettings("boarderzone-native", "viewer")), true, true, true);
     return args;
 }
 
@@ -525,7 +529,7 @@ void apply_live_graphics(ViewOptions& view) {
     view.original_graphics = graphics.original;
     view.width = graphics.width;
     view.height = graphics.height;
-    view.camera = graphics.camera + 1;
+    view.camera = graphics.camera ? std::optional(graphics.camera) : std::nullopt;
     view.vertical_fov = graphics.vertical_fov == original_lens ? original_vertical_fov : float(graphics.vertical_fov);
     view.wind = graphics.crosswind;
     view.snow = graphics.snow;

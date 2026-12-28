@@ -9,18 +9,26 @@
 
 namespace boarder {
 void FenceCatalog::add(const Settings& definition) {
-    // G 100e3040: a placeholder does not register or override a model.
-    for (const auto key : {"material_file", "trimesh_file"}) {
-        const auto* file = find_setting(definition, key);
-        if (!file || file->value == "\"Not_Defined\"") return;
-    }
+    // G 100e3040/100e2fa0: a placeholder never reaches registration.
+    const auto* mesh = find_setting(definition, "trimesh_file");
+    const auto* material = find_setting(definition, "material_file");
+    if (!mesh || !material || mesh->value == "\"Not_Defined\"" || material->value == "\"Not_Defined\"") return;
+
     const float index = number(definition, "idx", 0);
     if (index < 0 || index > 255 || std::trunc(index) != index) throw std::runtime_error("Invalid Fence_Mesh index");
-    definitions_[int(index)] = &definition;
+    const int id = int(index);
+    const auto slot = definitions_.lower_bound(id);
+    // G 1001e360 uses the triangle filename to detect a prior registration.
+    if (slot != definitions_.end() && slot->first == id)
+        throw std::runtime_error("Duplicate Fence_Mesh index " + std::to_string(id));
+    if (mesh->value != "\"\"")
+        definitions_.emplace_hint(slot, id, Definition{&definition, material->value != "\"\""});
 }
 
 std::optional<int> FenceCatalog::resolve(int requested) {
-    if (!definitions_.contains(requested)) return first_loaded_;
+    const auto slot = definitions_.find(requested);
+    // G 1001de20 leaves the slot unloaded if either resource name is empty.
+    if (slot == definitions_.end() || !slot->second.has_material) return first_loaded_;
     if (!first_loaded_ || requested < *first_loaded_) first_loaded_ = requested;
     return requested;
 }
@@ -84,16 +92,17 @@ FenceLayout::FenceLayout(const Settings& placement, const HeightField& terrain, 
 bool FenceLayout::place(const FencePanel& panel, std::uint32_t& random) {
     // G 1001f73d: even fixed-size panels consume all three random draws.
     if (++count_ > 65536) throw std::runtime_error("Course exceeds fence panel limit");
+    auto& p = pose_;
     for (int axis = 0; axis < 3; ++axis)
-        scale_[axis] = float(dimensions_[axis] + (career_random(random) / 65536. - .5) * variation_[axis]);
-    left_ = panel.left * scale_.x;
-    right_ = panel.right * scale_.x;
-    start_ = next_;
+        p.scale_[axis] = float(dimensions_[axis] + (career_random(random) / 65536. - .5) * variation_[axis]);
+    p.left_ = panel.left * p.scale_.x;
+    p.right_ = panel.right * p.scale_.x;
+    p.start_ = next_;
     // G 1001f7ff..f828 walks the mesh and spacing separately. Negative
     // spacing deliberately overlaps panels. Do not stretch the last panel.
-    span_ = spline_->advance(start_, right_ - left_);
-    const auto gap = spline_->advance(start_ + span_, panel.spacing * scale_.x);
-    const double advance = double(span_) + gap;
+    p.span_ = spline_->advance(p.start_, p.right_ - p.left_);
+    const auto gap = spline_->advance(p.start_ + p.span_, panel.spacing * p.scale_.x);
+    const double advance = double(p.span_) + gap;
     cycle_advance_ = float(cycle_advance_ + advance);
     // G 1001d5dc: the final negative gap can walk back over the whole
     // remaining curve. Discard this panel only after a non-advancing cycle.
@@ -101,32 +110,48 @@ bool FenceLayout::place(const FencePanel& panel, std::uint32_t& random) {
         if (cycle_advance_ <= 0) return false;
         cycle_advance_ = 0;
     }
-    next_ = float(start_ + advance);
-    shared_height_.reset();
-    if (panel.rigid && span_ != 0) {
-        const auto center = spline_->sample(float(start_ + .5 * span_));
+    next_ = float(p.start_ + advance);
+    p.shared_height_.reset();
+    if (panel.rigid && p.span_ != 0) {
+        const auto center = spline_->sample(float(p.start_ + .5 * p.span_));
         // G 1001f9a6 and 1001fac6 both call 100c8e30, like the shadow
         // baker: negative terrain taps select the far edge, not the near one.
-        shared_height_ = float(ride_surface_height(terrain_, center.x, center.z));
+        p.shared_height_ = float(ride_surface_height(terrain_, center.x, center.z));
     }
     return true;
 }
 
 glm::vec3 FenceLayout::transform(glm::vec3 point) const {
-    // G 1001fb50 skips the whole transform (including offset) on a zero
+    return transform(point, pose_);
+}
+
+glm::vec3 FenceLayout::transform(glm::vec3 point, const PanelPose& pose) const {
+    // G 1001fb50 skips the whole mesh transform (including offset) on a zero
     // span. A positive spacing or another panel can still advance the fence.
-    if (span_ == 0 || right_ == left_) return point;
-    // G 1001f940: width maps to spline parameter, depth follows the normal.
-    // Rigid panels share one elevation, the others follow snow per vertex.
-    const double fraction = (double(point.x) * scale_.x - left_) / (double(right_) - left_);
-    const float parameter = float(start_ + fraction * span_);
+    if (pose.span_ == 0 || pose.right_ == pose.left_) return point;
+    return fit(point, pose, true);
+}
+
+std::optional<glm::vec3> FenceLayout::attachment_position(glm::vec3 point) const {
+    // G 1001f840 samples below each attachment, even on a rigid panel.
+    // An authored zero-width spacer has no usable local X coordinate.
+    if (pose_.right_ == pose_.left_) return {};
+    return fit(point, pose_, false);
+}
+
+glm::vec3 FenceLayout::fit(glm::vec3 point, const PanelPose& p, bool shared_height) const {
+    // G 1001f940/1001f840: width maps to spline parameter, depth follows its normal.
+    const double fraction = (double(point.x) * p.scale_.x - p.left_) / (double(p.right_) - p.left_);
+    const float parameter = float(p.start_ + fraction * p.span_);
     if (!(std::abs(parameter) < 2147483648.f)) throw std::runtime_error("Invalid fence parameter");
     const auto position = spline_->sample(parameter);
     const auto normal = spline_->normal(parameter);
-    const double across = point.z * scale_.z;
+    // G 1001f8b8 / 1001fa02 / 1001fa8f spill scaled depth before the
+    // vector multiply-add, which itself rounds only the final coordinates.
+    const double across = float(point.z * p.scale_.z);
     const float x = float(position.x + normal.x * across), z = float(position.z + normal.z * across);
-    const double ground = shared_height_ ? *shared_height_ : ride_surface_height(terrain_, x, z);
-    return glm::vec3(x, float(ground + double(point.y) * scale_.y), z) + offset_;
+    const double ground = shared_height && p.shared_height_ ? *p.shared_height_ : ride_surface_height(terrain_, x, z);
+    return glm::vec3(x, float(ground + double(point.y) * p.scale_.y), z) + offset_;
 }
 
 bool FenceGroupBounds::full() const {

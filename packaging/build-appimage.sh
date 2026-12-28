@@ -23,24 +23,32 @@ appdir=$work/$name
 # Supplying the runtime explicitly prevents appimagetool fetching one. A local
 # linuxdeploy Type 2 AppImage already has a native runtime before its SquashFS.
 deployer=$(type -P linuxdeploy) || fail 'install linuxdeploy first'
-runtime=${APPIMAGETOOL_RUNTIME_FILE:-}
-if [[ -z $runtime ]]; then
-    runtime=$work/runtime
+runtime=$work/runtime
+if [[ -n ${APPIMAGETOOL_RUNTIME_FILE:-} ]]; then
+    cp -- "$APPIMAGETOOL_RUNTIME_FILE" "$runtime"
+else
     offset=$(env -u APPIMAGE_EXTRACT_AND_RUN "$deployer" --appimage-offset) ||
         fail 'set APPIMAGETOOL_RUNTIME_FILE to a local Type 2 runtime'
     [[ $offset =~ ^[1-9][0-9]*$ ]] || fail 'invalid linuxdeploy AppImage offset'
     head -c "$offset" "$deployer" > "$runtime"
-    # Do not inherit another application's update URL, digest or signature.
-    sections=$(readelf -SW "$runtime" | sed 's/^.*] //' |
-        awk '$1 ~ /^\.(digest_md5|upd_info|sha256_sig|sig_key)$/ {print $4, $5}')
-    [[ -n $sections ]] || fail 'unrecognized runtime metadata layout'
-    while read -r start length; do
-        dd if=/dev/zero of="$runtime" bs=1 seek="$((16#$start))" count="$((16#$length))" \
-            conv=notrunc status=none
-    done <<< "$sections"
 fi
-[[ -s $runtime ]] || fail "missing local runtime: $runtime"
-runtime=$(realpath -- "$runtime")
+runtime_size=$(stat -c %s -- "$runtime")
+runtime_end=$(readelf -h "$runtime" | awk '
+    /Start of section headers:/ { start = $5 }
+    /Size of section headers:/ { size = $5 }
+    /Number of section headers:/ { count = $5 }
+    END { print start + size * count }')
+[[ $(od -An -j8 -N3 -t x1 -- "$runtime") == ' 41 49 02' &&
+   $runtime_size == "$runtime_end" ]] || fail 'supply a bare local Type 2 AppImage runtime, not a complete AppImage'
+# Do not inherit another application's update URL, digest or signature.
+chmod u+w "$runtime"
+sections=$(readelf -SW "$runtime" | sed 's/^.*] //' |
+    awk '$1 ~ /^\.(digest_md5|upd_info|sha256_sig|sig_key)$/ {print $4, $5}')
+while read -r start length; do
+    [[ -n $start ]] || break
+    dd if=/dev/zero of="$runtime" bs=1 seek="$((16#$start))" count="$((16#$length))" \
+        conv=notrunc status=none
+done <<< "$sections"
 
 # A fresh stage and an explicit manifest keep the source tree, local installs,
 # test fixtures and any future unreviewed install rules out of both artifacts.
@@ -49,8 +57,10 @@ unset DESTDIR
 cmake --install "$build" --prefix "$usr" --strip
 desktop=share/applications/$id.desktop
 icon=share/icons/hicolor/scalable/apps/$id.svg
+installed=(bin/boarderzone-native "$desktop" "$icon"
+           share/licenses/boarderzone-native/{LICENSE,THIRD_PARTY.md,volk-MIT.md})
 find "$usr" ! -type d -printf '%y %P\n' | sort | diff -u <(
-    printf 'f %s\n' bin/boarderzone-native "$desktop" "$icon" share/licenses/boarderzone-native/{LICENSE,THIRD_PARTY.md,volk-MIT.md}
+    printf 'f %s\n' "${installed[@]}" | sort
 ) - || fail 'unexpected CMake install manifest'
 desktop-file-validate "$usr/$desktop"
 [[ -x $usr/bin/boarderzone-native ]] || fail 'missing launcher'
@@ -97,21 +107,143 @@ rsvg-convert --width 256 --height 256 "$usr/$icon" > "$usr/$png"
 # the deployer's bundled strip; it may be older than the host ELF format.
 export APPIMAGE_EXTRACT_AND_RUN=1
 NO_STRIP=1 "$deployer" --appdir "$appdir" --custom-apprun "$root/packaging/AppRun" "${deps[@]}"
-[[ -x $appdir/AppRun && -f $appdir/$id.desktop ]] ||
-    fail 'linuxdeploy did not create a complete AppDir'
-ln -sfn "usr/$png" "$appdir/$id.png"
-ln -sfn "$id.png" "$appdir/.DirIcon"
+[[ -d $appdir && ! -L $appdir ]] || fail 'linuxdeploy did not create an AppDir'
+ln -sfnT -- "usr/$png" "$appdir/$id.png"
+ln -sfnT -- "$id.png" "$appdir/.DirIcon"
 
-# Report requirements of the actual payload, including dlopened Qt plugins.
-# Only version needs count; exported symbol versions are not requirements.
-versions=$(find "$usr/bin" "$usr/lib" "$usr/plugins" -type f \
-    \( -name boarderzone-native -o -name '*.so*' \) -exec readelf --version-info --wide {} + |
+check_elf() {
+    local file=$1 relative_lib soname=
+    case "$file" in
+        usr/bin/*) relative_lib="\$ORIGIN/../lib" ;;
+        usr/plugins/*) relative_lib="\$ORIGIN/../../lib" ;;
+        usr/lib/*) relative_lib="\$ORIGIN"; soname=${file##*/} ;;
+    esac
+    readelf -hdW "$file" | awk -v host="$host" -v relative_lib="$relative_lib" -v filename="$soname" '
+        $1 == "Machine:" { sub(/^ *Machine: */, ""); machine = $0 }
+        $1 == "Type:" { type = $2 }
+        $2 ~ /^\((NEEDED|SONAME|RPATH|RUNPATH)\)$/ {
+            value = $0; sub(/^.*\[/, "", value); sub(/\]$/, "", value)
+            if ($2 == "(SONAME)") soname = value
+            if ($2 == "(NEEDED)" && value ~ /\//) bad = 1
+            if ($2 ~ /PATH\)$/) {
+                count = split(value, paths, ":")
+                if (!count) bad = 1
+                for (i = 1; i <= count; i++)
+                    if (paths[i] != "$ORIGIN" && paths[i] != relative_lib) bad = 1
+            }
+        }
+        END {
+            if (filename != "" && (soname == "" ||
+                (filename != soname && index(filename, soname ".") != 1))) bad = 1
+            if (relative_lib != "$ORIGIN/../lib" && type != "DYN") bad = 1
+            exit (bad || machine != host || (type != "DYN" && type != "EXEC"))
+        }' || fail "unexpected ELF or loader search path: $file"
+}
+
+# Check deployed files, not only CMake's input to linuxdeploy. Compare a
+# content manifest after appimagetool too, without executing either package.
+payload_manifest() (
+    cd -- "$1"
+    local phase=$2 row kind path target parent magic
+    local library='^lib[[:alnum:]_.+-]+\.so(\.[0-9]+)*$'
+    local -A required=() directories=() links=(
+        [.DirIcon]="$id.png" ["$id.png"]="usr/$png"
+        ["$id.svg"]="usr/$icon" ["$id.desktop"]="usr/$desktop"
+    )
+    local -a files=()
+    for path in AppRun "${installed[@]/#/usr/}" "usr/$png" usr/bin/qt.conf "${qt_plugins[@]/#/usr/plugins/}"; do
+        required[$path]=1
+        parent=$path
+        while [[ $parent == */* ]]; do
+            parent=${parent%/*}
+            directories[$parent]=1
+        done
+    done
+    find . -mindepth 1 -printf '%y %P\0' | sort -z > "$work/payload.paths"
+    while IFS= read -r -d '' row; do
+        kind=${row:0:1}
+        path=${row:2}
+        [[ $path =~ ^[[:alnum:]_./+:-]+$ ]] || fail "unexpected AppDir path: $(printf '%q' "$path")"
+        [[ ! $path =~ ^usr/lib/libc\.so(\.|$) ]] || fail "system libc must not be bundled: $path"
+        if [[ $path == "$id.desktop" && $phase == image && $kind == f ]]; then
+            # appimagetool may replace the root symlink with an annotated copy.
+            diff -u -- "usr/$desktop" <(awk -v tag="X-AppImage-Version=$version" '$0 != tag' "$path") ||
+                fail 'AppImage changed the desktop entry'
+            target=${links[$path]}
+        elif [[ $kind == l ]]; then
+            target=$(readlink -- "$path")
+            if [[ ${links[$path]:-} ]]; then
+                [[ $target == "${links[$path]}" ]] || fail "unexpected symlink target: $path -> $target"
+            elif [[ ${path%/*} != usr/lib || ! ${path##*/} =~ $library ||
+                    ! $target =~ $library ]]; then
+                fail "unexpected symlink: $path -> $target"
+            fi
+            [[ -f $path ]] || fail "dangling AppDir symlink: $path"
+        elif [[ $kind == f ]]; then
+            [[ -s $path && ! -u $path && ! -g $path ]] || fail "invalid AppDir file: $path"
+            if [[ ${required[$path]:-} ]]; then
+                unset 'required[$path]'
+            elif [[ ${path%/*} == usr/lib && ${path##*/} =~ $library ]]; then
+                :
+            elif [[ $path =~ ^usr/share/doc/[^/]+/copyright$ ||
+                    ($path =~ ^usr/share/licenses/[^/]+/[^/]+$ && ${path%/*} != usr/share/licenses/boarderzone-native) ]]; then
+                # Preserve notices collected by linuxdeploy, not arbitrary binaries.
+                grep -Iq . -- "$path" || fail "non-text dependency notice: $path"
+            else
+                fail "unexpected AppDir file: $path"
+            fi
+            if [[ $phase == archive ]]; then
+                case "$path" in
+                    usr/bin/boarderzone-native | usr/lib/* | usr/plugins/*) check_elf "$path" ;;
+                    *)
+                        IFS= read -r -n 2 -d '' magic < "$path" || :
+                        [[ $magic != MZ ]] || fail "Windows executable in AppDir: $path"
+                        ;;
+                esac
+            fi
+            files+=("$path")
+            continue
+        elif [[ $kind == d ]] &&
+            [[ ${directories[$path]:-} || $path == usr/lib || $path == usr/share/pixmaps ||
+               $path =~ ^usr/share/icons/hicolor/[0-9]+x[0-9]+(/apps)?$ ||
+               $path =~ ^usr/share/(doc|licenses)(/[^/]+)?$ ]]; then
+            printf 'd %s\n' "$path"
+            continue
+        else
+            fail "unexpected AppDir entry: $path"
+        fi
+        unset 'links[$path]'
+        printf 'l %s -> %s\n' "$path" "$target"
+    done < "$work/payload.paths"
+    [[ ! ${required[*]:-} && ! ${links[*]:-} ]] ||
+        fail "incomplete AppDir (missing: ${!required[*]} ${!links[*]})"
+    [[ -x AppRun && -x usr/bin/boarderzone-native ]] || fail 'AppDir launcher is not executable'
+    cmp -s -- AppRun "$root/packaging/AppRun" || fail 'unexpected AppRun'
+    sha256sum -- "${files[@]}"
+)
+
+# Only ELF version needs count; exported symbol versions are not requirements.
+print_abi() {
     awk '/^Version / { needs = ($2 == "needs") }
-         needs && $2 == "Name:" && $3 ~ /^(GLIBC|GLIBCXX)_[0-9]/ { print $3 }' | sort -Vu)
-glibc=$(grep '^GLIBC_' <<< "$versions" | tail -1)
-glibcxx=$(grep '^GLIBCXX_' <<< "$versions" | tail -1)
+         needs && $2 == "Name:" && $3 ~ /^(GLIBC|GLIBCXX|CXXABI)_/ { print $3 }' | sort -Vu |
+        awk '/^GLIBC_[0-9]/ { libc = $0; next }
+             /^GLIBCXX_[0-9]/ { libcpp = $0; next }
+             /^CXXABI_[0-9]/ { cxx = $0; next }
+             { extra = extra " " $0 }
+             END {
+                 if (libc != "") printf "%s ", libc
+                 if (libcpp != "") printf "%s ", libcpp
+                 if (cxx != "") printf "%s", cxx
+                 if (extra != "") printf "%s", extra
+                 if (libc libcpp cxx extra == "") printf "none declared"
+                 print ""
+             }'
+}
 
 # Create the archive first: appimagetool may annotate the desktop entry.
+payload_manifest "$appdir" archive | sort > "$work/archive.manifest"
+payload_abi=$(find "$usr/bin" "$usr/lib" "$usr/plugins" -type f \
+    \( -name boarderzone-native -o -name '*.so*' \) -exec readelf --version-info --wide {} + | print_abi)
 tar -C "$work" --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     -cf - "$name" | zstd -q -T1 > "$work/$name.tar.zst"
 find "$appdir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
@@ -119,6 +251,12 @@ find "$appdir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
     cd "$work"
     ARCH=$arch VERSION=$version appimagetool --runtime-file "$runtime" --no-appstream \
         --mksquashfs-opt=-processors --mksquashfs-opt=2 "$appdir" "$work/$name.AppImage"
+    [[ -x $name.AppImage && $(machine "$name.AppImage") == "$host" ]] || fail 'invalid AppImage runtime'
+    unsquashfs -no-progress -no-xattrs -strict-errors -processors 2 -offset "$runtime_size" \
+        -d image "$name.AppImage"
+    payload_manifest "$work/image" image | sort > "$work/image.manifest"
+    diff -u archive.manifest image.manifest || fail 'AppImage and portable archive payloads differ'
+    runtime_abi=$(readelf --version-info --wide "$name.AppImage" | print_abi)
     cat > RELEASE-NOTES.txt <<NOTES
 Boarder Zone Native $version — Linux $arch, development preview
 
@@ -137,16 +275,17 @@ With Joystick selected, supported gamepads rumble on snow based on the
 local rider's speed and steering. This is vibration, not force steering.
 
 For multiplayer use Tools > Network Race on a trusted LAN with matching
-native builds and game editions. Protocol 18 adds shared menu pause: any
-player can pause the race by opening the menu, and it resumes when everyone
-has closed theirs. Update all peers together. Older network recordings are
-incompatible; the protocol change does not affect solo recordings. Windows
-clients cannot join.
+native builds and game editions. Any player can pause the race by opening
+the menu, and it resumes when everyone has closed theirs. Update all peers
+to protocol 19 together. Scenery collisions have changed. Record new inputs
+for all modes. Saved standings and original DAT replays are unaffected.
+Windows clients cannot join.
 
 Studio can create downhill variants in separate projects. Keep game-derived
 files private. Self-tests check a Village replay and solo finish plus a
-temporary championship save. Add --test-audio for silent gate playback or
---test-loopback for a two-rider local TCP race. These are not parity tests.
+temporary championship save. Add --test-audio to --self-test-json for silent
+gate playback, or --test-loopback for a two-rider local TCP race.
+These are not parity tests.
 Full original-game parity, live LAN play, physical controller and Steam Deck
 testing, and hardware performance remain unverified.
 Install ffmpeg on PATH for the disc opening movie and replay export.
@@ -155,10 +294,18 @@ No original game files, Wine or Windows executable are included.
 
 Mark $name.AppImage executable to launch it. For systems without FUSE,
 extract $name.tar.zst and open $name/AppRun instead.
-This build requires $glibc and $glibcxx symbols from the system runtime.
-It also needs compatible drivers, fonts and a Wayland or X11 session.
-The public system-linked preview targets x86-64-v3 CPUs on current Arch Linux
-or CachyOS. On other systems, build from source against your own libraries.
+ELF version needs (highest numeric versions and any named ABI requirements):
+  Shared payload (launcher, libraries and Qt plugins): $payload_abi
+  AppImage runtime (not used by the portable archive): $runtime_abi
+These are not distribution or CPU compatibility guarantees. Both packages
+still rely on compatible system libraries, graphics drivers, fonts, and
+a Wayland or X11 desktop session for interactive play. Rebuild in an
+appropriate older userland for an older system ABI.
+
+Project license and attribution are under usr/share/licenses/boarderzone-native.
+Bundled dependency notices may be incomplete; license and corresponding-source
+review is still required before redistribution. This is a local preview,
+not publication approval.
 NOTES
     sha256sum "$name.AppImage" "$name.tar.zst" RELEASE-NOTES.txt > SHA256SUMS
     mv -- "$name.AppImage" "$name.tar.zst" RELEASE-NOTES.txt SHA256SUMS "$dist/"

@@ -19,11 +19,19 @@ std::string board_trail_material_file(const Settings& settings) {
     return text(last_trail_setting(settings, "snow_trail_material_file"));
 }
 
-std::string board_trail_texture(const Settings& materials) {
+const Settings& trail_material_settings(const Settings& materials) {
     // HMG_3DE US 10013170 / EU 10013120 prepend exact material blocks.
-    // G 1004ea29 keeps the list head. HTL also assigns exact keys in order.
-    const auto& material = last_trail_setting(materials, "material");
-    return text(last_trail_setting(material.children, "texture"));
+    // G 1004ea29 keeps the list head.
+    return last_trail_setting(materials, "material").children;
+}
+
+std::string trail_material_texture(const Settings& selected_material) {
+    // HTL also assigns exact keys in order.
+    return text(last_trail_setting(selected_material, "texture"));
+}
+
+std::string board_trail_texture(const Settings& materials) {
+    return trail_material_texture(trail_material_settings(materials));
 }
 
 TrailSettings TrailSettings::load(const Settings& settings) {
@@ -62,6 +70,7 @@ BoardTrail::BoardTrail(TrailSettings settings)
 void BoardTrail::reset() {
     active_ = completed_ = 0;
     lengths_[0] = 0;
+    contact_.direction = glm::vec3(0);
     reposition();
 }
 
@@ -79,6 +88,7 @@ void BoardTrail::reposition() {
     tick_ = 0;
     progress_ = 0;
     previous_.fill(glm::vec3(0));
+    contact_.gaps.fill(0);
 }
 
 std::span<const TrailRow> BoardTrail::strip(unsigned index) const {
@@ -137,14 +147,26 @@ std::array<glm::vec3, 3> contact_points(glm::vec3 center, const glm::mat3& orien
 void BoardTrail::sample(const HeightField& grid, const SnowCover& cover, glm::vec3 center,
                         const glm::mat3& orientation, glm::vec2 half_extent, BoardSlip slip) {
     auto points = contact_points(center, orientation, half_extent, slip, settings_.width);
-    float gaps[3];
-    for (unsigned i = 0; i < 3; ++i) {
+    std::array<float, 3> gaps;
+    for (unsigned i = 0; i < points.size(); ++i) {
         auto& point = points[i];
         const float height = float(ride_surface_height(grid, point.x, point.z));
         gaps[i] = std::abs(height - point.y);
         point.y = height;
     }
-    center = points[1];
+    sample_strip(grid, cover, points, gaps, nullptr);
+}
+
+void BoardTrail::sample_contact(const HeightField& grid, const SnowCover& cover, glm::vec3 first,
+                                const glm::vec3* second) {
+    // G 1004f1f5 and 1004f20f join at 1004f212 with different projections.
+    project_trail(contact_, previous_, grid, cover, settings_.width, first, second);
+    sample_strip(grid, cover, contact_.points, contact_.gaps, &contact_.direction);
+}
+
+void BoardTrail::sample_strip(const HeightField& grid, const SnowCover& cover, const Section& points,
+                              const std::array<float, 3>& gaps, const glm::vec3* projected_direction) {
+    const auto& center = points[1];
     // G 1004f212: distance is from the last committed row. The teleport
     // test keeps both operands live; only the progress ratio reloads them.
     const double step = double(settings_.length) / settings_.segments;
@@ -160,9 +182,11 @@ void BoardTrail::sample(const HeightField& grid, const SnowCover& cover, glm::ve
         if (fraction >= 1) previous_ = points;
         return;
     }
-    const glm::vec3 travel(glm::dvec3(center - previous_[0]) + glm::dvec3(center - previous_[1]) +
-                           glm::dvec3(center - previous_[2]));
-    const glm::dvec3 direction(unit(travel));
+    // Hand/body shading uses the direction retained by the projector. The
+    // board path derives its direction from the previous three lanes.
+    const glm::dvec3 direction(projected_direction ? *projected_direction :
+        unit(glm::vec3(glm::dvec3(center - previous_[0]) + glm::dvec3(center - previous_[1]) +
+                       glm::dvec3(center - previous_[2]))));
     if (fraction >= 1) previous_ = points;
 
     // G 10050590: a single depth at the center but three independent

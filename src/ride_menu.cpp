@@ -160,7 +160,9 @@ RideMenu::RideMenu(const CourseSource& source, std::string_view prefix, bool all
     }
 }
 
-void RideMenu::open(bool finish, bool can_restart) {
+void RideMenu::open(RideMenuState state, bool can_restart) {
+    // B/E 422480 and 439440: finish runout still uses game mode, not replay mode.
+    const bool finish = state.replaying || state.continue_starts_replay();
     auto& buttons = finish ? finish_ : live_;
     for (auto& button : buttons) button.enabled = can_restart || button.action != "ID_IN_GAME_RESTART";
     // These pages have no preferred ID. The first enabled child in the file
@@ -170,13 +172,25 @@ void RideMenu::open(bool finish, bool can_restart) {
     focus_ = int(first - buttons.begin());
     finished_ = finish;
     saving_ghost_ = false;
+    back_released_ = true;
     pending_ = -1;
     press_ = Press::idle;
     visible_ = true;
 }
 
+bool RideMenu::open_for_shortcut(SDL_Keycode shortcut, RideMenuState state, bool can_restart) {
+    // B/E 453770/453760: either Control key opens the finish page only in replay.
+    // Backspace remains a recovery key outside playback.
+    if (shortcut != SDLK_ESCAPE &&
+        (!state.replaying || (shortcut != SDLK_BACKSPACE && shortcut != SDLK_LCTRL && shortcut != SDLK_RCTRL)))
+        return false;
+    open(state, can_restart);
+    return true;
+}
+
 void RideMenu::offer_ghost() {
     saving_ghost_ = visible_ = true;
+    back_released_ = true;
     focus_ = ghost_.yes;
     pending_ = -1;
     press_ = Press::idle;
@@ -283,12 +297,25 @@ std::string_view RideMenu::activate() {
 
 std::string_view RideMenu::input(const SDL_Event& event, int width, int height) {
     if (!visible_) return {};
-    if (event.type == SDL_EVENT_KEY_DOWN) {
+    if (event.type == SDL_EVENT_KEY_UP) {
+        if (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_BACKSPACE) back_released_ = true;
+    } else if (event.type == SDL_EVENT_KEY_DOWN) {
+        if (event.key.repeat) return {};
         const auto key = event.key.key;
-        if ((saving_ghost_ || pending_ >= 0) && (key == SDLK_ESCAPE || key == SDLK_BACKSPACE)) {
-            // US 453770 / EU 453760: both keys dispatch the first available back action.
-            // The active Yes/No dialog contains ID_NO, irrespective of its focused button.
-            focus_ = (saving_ghost_ ? ghost_ : confirmation_).no;
+        if (key == SDLK_ESCAPE || key == SDLK_BACKSPACE) {
+            // US 453770 / EU 453760: either physical key release rearms the
+            // shared shortcut. Controller commands are already discrete edges.
+            const bool physical = event.key.scancode != SDL_SCANCODE_UNKNOWN;
+            if (physical && !back_released_) return {};
+            if (saving_ghost_ || pending_ >= 0) {
+                focus_ = (saving_ghost_ ? ghost_ : confirmation_).no;
+            } else {
+                const auto& buttons = page();
+                const auto resume = std::ranges::find(buttons, std::string_view{"ID_CONTINUE"}, &Button::action);
+                if (resume == buttons.end()) return {};
+                focus_ = int(resume - buttons.begin());
+            }
+            if (physical) back_released_ = false;
             return activate();
         }
         if (saving_ghost_ && (key == SDLK_Y || key == SDLK_N)) {
@@ -296,10 +323,6 @@ std::string_view RideMenu::input(const SDL_Event& event, int width, int height) 
             return activate();
         }
         switch (key) {
-        case SDLK_ESCAPE:
-            press_ = Press::idle;
-            visible_ = false;
-            return "ID_CONTINUE";
         case SDLK_UP: navigate({0, -1}); break;
         case SDLK_DOWN: navigate({0, 1}); break;
         case SDLK_LEFT: navigate({-1, 0}); break;
@@ -324,6 +347,7 @@ std::string_view RideMenu::input(const SDL_Event& event, int width, int height) 
             press_ = index >= 0 ? Press::inside : Press::outside;
     } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
                event.button.button == SDL_BUTTON_LEFT) {
+        // UIT 100018d0 generates command edges only from pointer button zero.
         const Canvas canvas(width, height);
         const glm::vec2 point(event.button.x, event.button.y);
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
@@ -341,6 +365,7 @@ std::string_view RideMenu::input(const SDL_Event& event, int width, int height) 
         if (press_ == Press::inside) press_ = Press::outside;
     } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         press_ = Press::idle;
+        back_released_ = true;
     }
     return {};
 }

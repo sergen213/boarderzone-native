@@ -49,7 +49,7 @@ inline const SoundEntry* select_ride_song(std::span<const SoundEntry* const> lis
 class RideMusic {
 public:
     RideMusic(const Installation& game, bool halfpipe, float gain, RideMusicCounters& counters);
-    bool can_change() const { return has_tracks_; }
+    bool can_change() const { return !tracks_.empty(); }
     std::string_view song() const { return playback_ ? current_ : std::string_view{}; }
     void update(); // Continue feeding the song while the ride is paused.
     void change(int direction);
@@ -60,7 +60,7 @@ private:
     RideMusicCounters& counters_;
     std::vector<SoundEntry> songs_;
     std::vector<const SoundEntry*> tracks_;
-    bool enabled_ = true, has_tracks_ = false;
+    bool enabled_ = true;
     float master_, volume_ = 0;
     std::string_view current_;
     std::optional<SoundPlayback> playback_;

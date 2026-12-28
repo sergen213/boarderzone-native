@@ -13,6 +13,7 @@ public:
     void clear();
     std::span<const TrickHit> hits() const { return hits_; }
     std::string_view caption() const { return caption_; }
+    void clear_caption() { caption_.clear(); }
 
     // Call before the first movement operation each tick. Speech stays in
     // call order, including interruptions, until the next tick or clear().

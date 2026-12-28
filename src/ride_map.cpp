@@ -1,11 +1,12 @@
 #include "ride_map.hpp"
 #include "live_ride.hpp"
-#include "replay_transform.hpp"
+#include "remote_rider.hpp"
 #include "ride_forces.hpp"
 #include "trajectory.hpp"
 #include "world_config.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
@@ -16,26 +17,20 @@ RideMap::Rider RideMap::Rider::live(unsigned slot, const LiveRide& ride) {
     return {slot, ride.frame().position, ride.published_velocity()};
 }
 
-std::size_t RideMap::Rider::ghost_end(std::span<const TrackPoint> points) {
-    // At unit speed with the reference nearest-even mode, G 1009ebb8
-    // converts tick - .5 to 0, 0, 2, 2, ... . Only those segment starts
-    // undergo the zero-position test. The first advance after seek is tick 1.
-    std::size_t index = 0;
-    for (; index < points.size() - 1; index += 2) {
-        const auto& p = points[index];
-        if (p.x == 0 && p.y == 0 && p.z == 0) break;
-    }
-    return index == 0 ? 1 : index;
+const std::optional<RideMap::Rider>& RideMap::RemoteMarker::update(unsigned slot, const RemoteRider& rider) {
+    // G 10082f50 skips the marker update before a sample and after recovery
+    // clears the timestamp. The existing picture stays in place meanwhile.
+    // G 10083050/10083090 select the predicted pose and capped sample estimate.
+    if (rider.has_sample())
+        marker_ = Rider{slot, rider.body().position, rider.estimated_velocity()};
+    return marker_;
 }
 
-RideMap::Rider RideMap::Rider::ghost(unsigned slot, std::span<const TrackPoint> points,
-                                   std::size_t sample, std::size_t end) {
-    // G 1009ec2c..1009ecea: a secondary ghost rolls back one tick,
-    // then switches only the segment index to N-2. The map gets the
-    // segment's velocity but the interpolated position (10087fde, 100880a0).
-    const auto tick = std::min(sample, end - 1);
-    const auto index = sample < end ? sample - sample % 2 : points.size() == 1 ? 0 : points.size() - 2;
-    return {slot, interpolate_position(points, index, float(tick) - float(index)), replay_velocity(points, index)};
+RideMap::Rider RideMap::Rider::ghost(unsigned slot, const TrackPoint& body, std::span<const TrackPoint> points,
+                                    std::size_t segment) {
+    // G 10087fde / 100880a0: use segment velocity, not a difference of
+    // successive positions (which would give zero in the held state).
+    return {slot, {body.x, body.y, body.z}, replay_velocity(points, segment)};
 }
 
 RideMap::Layout RideMap::Layout::make(glm::vec2 samples, float spacing, glm::vec2 anchor,
@@ -83,10 +78,19 @@ RideMap::RideMap(const CourseSource& source) {
     if (layout_.size.x <= 0 || layout_.marker_size <= 0)
         throw std::runtime_error("Invalid Map dimensions: " + source.config);
 
-    // G 10020400 / 10020700: plrN uses the count before increment.
-    map_ = source.textures.texture(source.directory + "map.tga");
+    constexpr auto default_texture_format = "4444";
+    const auto format = text(map, "texture_format", default_texture_format);
+    const auto path = source.directory + "map.tga";
+    // G 10020082..100200ee: probe the bare path before asking for a texture,
+    // which may then resolve a quality variant. Failure only omits the picture.
+    const auto file = source.game.files().find(path);
+    if (file != source.game.files().end() && std::ifstream(file->second, std::ios::binary))
+        map_ = source.textures.texture(path, format); // G 100201fe
+
+    // G 100205d3 / 10020680: plrN always uses 4444, not the course map format.
     for (unsigned i = 0; i < markers_.size(); ++i)
-        markers_[i] = source.textures.texture("data/general/map/plr" + std::to_string(i) + ".tga");
+        markers_[i] = source.textures.texture("data/general/map/plr" + std::to_string(i) + ".tga",
+                                              default_texture_format);
 
     // Canvas sprites are axis-aligned. Share one screen-space quad so the
     // boards can rotate continuously without resampling or uploading per tick.
@@ -106,7 +110,7 @@ RideMap::RideMap(const CourseSource& source) {
 
 void RideMap::draw(render::IRenderer& renderer, int width, int height, float pixels_per_unit,
                    float clock_bottom, std::span<const Rider> riders) const {
-    if (!map_) return;
+    if (!quad_ || (!map_ && riders.empty())) return;
     const float scale = layout_.fit(width, height, pixels_per_unit, clock_bottom);
     if (scale <= 0) return;
     render::SceneParams overlay;
@@ -132,7 +136,8 @@ void RideMap::draw(render::IRenderer& renderer, int width, int height, float pix
         renderer.draw(item);
     };
     const auto size = layout_.size;
-    picture(map_, {-layout_.inset - size * .5f, {size.x, 0}, {0, size.y}});
+    if (map_) picture(map_, {-layout_.inset - size * .5f, {size.x, 0}, {0, size.y}});
+    // G 1002088b uses the layout even when the map's own picture is absent.
     // sr.dll 100591f7 prepends siblings; 10057686 visits older siblings
     // first. The forward pass at 1005e90d blends later slots on top.
     for (const auto& rider : riders)

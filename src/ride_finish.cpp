@@ -75,11 +75,13 @@ void finish_ride(RideBody& body, RideVelocity& velocity, glm::vec3& previous_pos
         move_jump(body, velocity, previous_position, tuning, jump, state.smoothed_acceleration, event);
     finalize_ride_rotation(body.rotation);
 
-    // G 1009b91b: the projected load uses normalized down, rounding the
-    // first two products. The feedback vector uses the post-impulse sample.
+    // G 1009b923/932 spill the X and Y products; Z stays in the register.
+    // The feedback vector uses the post-impulse sample.
     const auto a = velocity.acceleration;
     state.acceleration = magnitude(a);
-    const double projection = double(body.rotation[7]) * a.z + body.rotation[4] * a.y + body.rotation[1] * a.x;
+    const float x = body.rotation[1] * a.x;
+    const float y = body.rotation[4] * a.y;
+    const double projection = double(body.rotation[7]) * a.z + y + x;
     state.support_force = float(-projection * tuning.mass);
     constexpr float keep = .98f;
     state.smoothed_acceleration = glm::vec3(glm::dvec3(state.smoothed_acceleration) * double(keep) +

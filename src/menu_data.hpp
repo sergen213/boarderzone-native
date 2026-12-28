@@ -71,6 +71,7 @@ MenuStrings menu_strings(const Installation& game);
 MenuStrings menu_captions(const Installation& game);
 MenuPage menu_page(const Installation& game, const MenuStrings& strings, std::string_view id);
 MenuSelectionPage menu_selection_page(const Installation& game, const MenuStrings& strings, std::string_view id);
+// Load a named script directly, including scripts constructed outside the generic sequence registry.
 std::vector<std::string> menu_sequence(const Installation& game, std::string_view action);
 MenuTracks menu_tracks(const fs::path& file);
 struct VueSummary {

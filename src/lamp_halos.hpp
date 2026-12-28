@@ -3,19 +3,21 @@
 #include "dazzle.hpp"
 
 namespace boarder {
-class LightOcclusion;
-
 class LampHalos {
 public:
     void load(const CourseSource& source, CourseScene& scene);
-    // Submit after solids and riders. Returns the number of submitted sprites.
-    unsigned draw(render::IRenderer& renderer, const CourseScene& scene, const LightOcclusion& occlusion,
-                  const render::Rect& viewport, float visibility_width);
+    bool active() const { return quad_ != 0; }
+    // Submit after solids and riders. Resolve centres after all dazzle probes are appended.
+    unsigned draw_glows(render::IRenderer& renderer, const CourseScene& scene, DazzleProbes& probes,
+                        float visibility_width);
+    unsigned draw_centres(render::IRenderer& renderer, const CourseScene& scene, const DazzleProbes& probes);
 
 private:
     struct Centre {
         const LampHalo* halo;
-        float depth, size;
+        std::size_t probe;
+        glm::vec2 extent;
+        float depth;
     };
     DazzleSelection selection_;
     std::vector<Centre> centres_;

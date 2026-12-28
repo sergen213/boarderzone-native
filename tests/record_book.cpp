@@ -1,4 +1,5 @@
 #include "record_book.hpp"
+#include "live_ride.hpp"
 #include "race_field.hpp"
 #include "snapshot.hpp"
 #include <iostream>
@@ -134,6 +135,18 @@ void tables() {
             "A race without an eligible matching row created a revision");
     reject([&] { next.finish_race({}, 0, "day"); });
 
+    // The previous merge can save more than 100 rows, but the overflow
+    // cannot beat a new arrival when the same record book is used again.
+    require(next.times().back().times[2] == 293.f, "Expected a saved time outside the load cap");
+    std::array<RaceResult, 1> tied_overflow{{
+        {.times = {25, 60, 293}, .crossed = true, .name = "Craig"}
+    }};
+    classify_race(tied_overflow, 0, seed);
+    const auto replacement = next.finish_race(tied_overflow, 0, "day");
+    require(replacement.at("revision") == 3 && replacement.at("place") == 101 && next.times().size() == 101 &&
+            next.times()[99].times[2] == 292.f && next.times().back().times == tied_overflow.front().times,
+            "A subsequent merge did not discard the old overflow before placing the new time");
+
     const auto folder = records / "Boarder Zone-village_tracks_easy_high_times";
     fs::create_directory(records);
     Snapshot first(folder, 0);
@@ -168,11 +181,43 @@ void tables() {
     reject([&] { RecordBook invalid(game, downhill, records); });
     reject([&] { Snapshot stale(folder, 1); });
 }
+void repeated_trick_result(const Installation& game) {
+    constexpr auto course = "data/levels/village/ramp/resource_config.txt";
+    constexpr auto filename = "village_ramp_easy_high_scores.txt";
+    Workspace scratch(fs::temp_directory_path() / "repeat-trick-score");
+    Snapshot initial(scratch.root / (game_edition(game) + "-village_ramp_easy_high_scores"), 0);
+    write_new(initial.saves() / filename, "{}");
+    initial.publish();
+
+    LiveRide ride(game, course, "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "night");
+    for (int tick = 0; tick < 4000 && !ride.frame().terminal(); ++tick)
+        ride.step({.jump = tick >= 564 && tick < 639});
+    require(ride.frame().phase == RacePhase::finished && ride.frame().score,
+            "The seeded jump did not produce a finished trick run");
+
+    RecordBook book(game, course, scratch.root);
+    const auto first = book.finish(ride, "Rider", "night", false);
+    require(first.at("place") == 1 && book.scores().size() == 1 &&
+            book.scores().front().components == ride.frame().score->components,
+            "New score was not presented at live precision");
+
+    const RecordBook reloaded(game, course, scratch.root);
+    const auto saved = reloaded.scores().front().components;
+    require(saved != book.scores().front().components, "The seeded score did not exercise disk rounding");
+    const auto place = book.scores().front().total() > reloaded.scores().front().total() ? 1 : 2;
+    const auto second = book.finish(ride, "Rider", "day", false);
+    require(second.at("place") == place && book.scores().size() == 2 &&
+            book.scores()[place - 1].light == "Day" &&
+            book.scores()[place - 1].components == ride.frame().score->components &&
+            book.scores()[2 - place].light == "Night" && book.scores()[2 - place].components == saved,
+            "Next score did not reload its namesake at disk precision or lost the new result's place");
+}
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     legacy_tables();
     tables();
+    for (int i = 1; i < argc; ++i) repeated_trick_result(Installation(argv[i]));
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

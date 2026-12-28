@@ -95,6 +95,36 @@ double ride_surface_height(const HeightField& grid, float x, float z) {
     return collision_surface<CollisionQuery::height>(grid, x, z) * grid.spacing;
 }
 
+// G 100cb7d0: positive Y is down. An already penetrating point only snaps in Y.
+glm::vec3 trace_ride_surface(const HeightField& grid, glm::vec3 point, glm::vec3 direction,
+                            float stride, float budget, float tolerance) {
+    double height = ride_surface_height(grid, point.x, point.z);
+    if (height < point.y) {
+        point.y = float(height);
+        return point;
+    }
+
+    const float scale = 1.f / grid.spacing;
+    const double cell_stride = double(stride) * scale;
+    glm::vec3 step(glm::dvec3(direction) * cell_stride);
+    point *= scale;
+    // Charge the full original stride even after halving the displacement.
+    // The budget comparison sees the live sum; the next trial reloads it as a float.
+    for (double spent = 0; spent < budget; spent = double(float(spent)) + stride) {
+        point -= step;
+        height = ride_surface_cell_height(grid, point.x, point.z);
+        if (height < point.y) {
+            if (point.y - height < tolerance) break;
+            point += step;
+            step *= .5f;
+        }
+    }
+    // An undone final step still supplies the last sampled height.
+    point.y = float(height);
+    const double world = 1. / scale;
+    return glm::vec3(glm::dvec3(point) * world);
+}
+
 SurfacePoint ride_surface_point(const HeightField& grid, float x, float z) {
     return collision_surface<CollisionQuery::point>(grid, x, z);
 }

@@ -1,6 +1,7 @@
 #include "ride_replay.hpp"
 #include "live_ride.hpp"
 #include "replay_transform.hpp"
+#include "review_recording.hpp"
 #include "trajectory.hpp"
 #include <fstream>
 #include <iostream>
@@ -163,6 +164,43 @@ void recording_growth(const fs::path& folder) {
             "Growing a recording corrupted a sample or played the spare slot");
 }
 
+void review_overflow() {
+    ReviewRecording review(1, 2);
+    auto sample = pose;
+    const glm::mat3 basis(1.f);
+    review.append({8, -20, 3}, basis, sample, 0.f, false);
+    review.mark_start();
+    review.mark_finish();
+    sample.left_leg_adjustment = .0625f;
+    review.append({8, -19, 4}, basis, sample, -.25f, true);
+    require(!review.overflowed() && review.path.points.size() == 2 && review.path.points.back().y == -19 &&
+            review.path.markers == std::vector<std::uint32_t>{1, 1} &&
+            review.path.cant_angles.back() == -.25f && review.path.no_contact.back() &&
+            review.poses.back().left_leg_adjustment == .0625f,
+            "The last valid review sample or its markers were lost");
+    review.append({8, -19, 5}, basis, sample, 0.f, false);
+    review.mark(1);
+    review.mark_finish();
+    review.append({8, -19, 6}, basis, sample, 0.f, false);
+    require(review.overflowed() && review.path.points.empty() && review.path.markers.empty() &&
+            review.path.orientations.empty() && review.path.cant_angles.empty() &&
+            review.path.no_contact.empty() && review.poses.empty(), "An overlong review left a playable prefix");
+
+    ReviewRecording unstarted(0, 2);
+    unstarted.discard_overflow();
+    unstarted.mark_start();
+    require(unstarted.path.markers.empty(), "An abandoned lane recovered a start marker without samples");
+
+    review.restart(1);
+    review.append({9, -20, 6}, basis, pose, 0.f, false);
+    review.mark_start();
+    review.append({9, -20, 7}, basis, pose, 0.f, false);
+    require(!review.overflowed() && review.path.points.size() == 2 &&
+            review.path.markers == std::vector<std::uint32_t>{1, 0} &&
+            review.path.points.front().z == 6 && review.path.points.back().z == 7,
+            "A retry inherited the discarded recording");
+}
+
 void unnamed_rider(const fs::path& file) {
     RideReplay replay;
     LiveFrame frame;
@@ -266,6 +304,7 @@ int main() try {
     const Fixture fixture;
     round_trip(fixture.folder);
     recording_growth(fixture.folder);
+    review_overflow();
     unnamed_rider(fixture.folder / "unnamed.dat");
     replay_headers(fixture.folder / "header.dat");
     invalid(fixture.folder / "invalid.dat");

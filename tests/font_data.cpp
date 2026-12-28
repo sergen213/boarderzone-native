@@ -139,6 +139,32 @@ void advances() {
     const boarder::FrnkFont unordered(game, defaults);
     if (unordered.advance(5) != 8 || unordered.advance(3) != 24.5f || unordered.advance(8) != 24.5f)
         throw std::logic_error("CHS parsing jumped backwards instead of filling the remaining slots");
+
+    std::ofstream(table) << R"(
+        0000 {width=7.9; base_x=2.75; height=19.9; base_y=15.75;};
+        65 {width=8; height=-1;};
+        66 {height=11.75;};
+        67 {base_y=9.5;};
+    )";
+    const auto custom = boarder::parse_settings("frnk.dat", R"(
+        default_width=24.5; default_height=32.75; default_base_x=1.25; default_base_y=39.5;
+        default_texture="Frnk0033.TGA";
+    )");
+    const boarder::FrnkFont vertical(game, custom);
+    const auto& zero = vertical.outer_bounds(0);
+    if (zero.left != -2 || zero.right != 7 || zero.top != -3 || zero.bottom != 19 || zero.height() != 22)
+        throw std::logic_error("Explicit character zero used default bounds or converted base Y before its height");
+    const auto& missing = vertical.outer_bounds(255);
+    if (missing.left != -1.25f || missing.right != 24.5f ||
+        missing.top != 6.75f || missing.bottom != 32.75f || missing.height() != 26)
+        throw std::logic_error("Missing character did not keep all four fractional DAT endpoints");
+    const auto& inherited = vertical.outer_bounds(65);
+    if (inherited.top != 6 || inherited.bottom != 26 || inherited.height() != 20 ||
+        vertical.outer_bounds(66).top != 6 || vertical.outer_bottom(66) != 11 ||
+        vertical.outer_bounds(67).top != -16 || vertical.outer_bottom(67) != 26)
+        throw std::logic_error("Partial vertical overrides did not inherit the appropriate DAT box components");
+    if (vertical.texture(game, 0) != "data/fonts/frnk/frnk0033.tga")
+        throw std::logic_error("Authored byte zero changed the menu's default texture fallback");
 }
 } // namespace
 

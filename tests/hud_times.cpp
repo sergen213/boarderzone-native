@@ -136,6 +136,17 @@ void displayed_clock() {
         throw std::runtime_error("Holding must preserve the displayed digits, not the sampled gate time");
 }
 
+void missed_finish() {
+    char buffer[32];
+    const auto previous = HudClock::time(8.75f);
+    const auto approaching = hud_times(time_attack, 12, {9, 0, 0}, 2, false, targets, 0, &previous);
+    const auto crossing = hud_times(time_attack, 12, {}, 2, true, targets, 0, &previous);
+    if (!approaching.holding || !approaching.gap || approaching.target.value().seconds != 20 ||
+        crossing.holding || crossing.gap || crossing.current.value().text(buffer) != "00:12:00" ||
+        crossing.target.value().seconds != 10 || crossing.countdown != -2 || !crossing.overdue)
+        throw std::runtime_error("A missed finish must drop the split hold and gap, not the live clock");
+}
+
 void countdown() {
     const auto read = [](float elapsed) { return hud_times(time_attack, elapsed, {}, 2, false, targets); };
     if (read(7).countdown != 4 || read(8).countdown != 2 || read(9).countdown != 2 ||
@@ -174,6 +185,7 @@ int main() try {
     course_lengths();
     qualification_and_hold();
     displayed_clock();
+    missed_finish();
     countdown();
     modes();
 } catch (const std::exception& error) {

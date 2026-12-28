@@ -8,6 +8,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace boarder;
@@ -21,20 +22,30 @@ struct VideoSession {
     ~VideoSession() { SDL_Quit(); }
 };
 
-std::string_view press_key(RideMenu& menu, SDL_Keycode key) {
+std::string_view key_edge(RideMenu& menu, SDL_EventType type, SDL_Keycode key, bool repeat = false) {
     SDL_Event event{};
-    event.key.type = SDL_EVENT_KEY_DOWN;
+    event.key.type = type;
     event.key.key = key;
+    event.key.repeat = repeat;
+    if (key == SDLK_ESCAPE) event.key.scancode = SDL_SCANCODE_ESCAPE;
+    if (key == SDLK_BACKSPACE) event.key.scancode = SDL_SCANCODE_BACKSPACE;
     return menu.input(event, 1024, 768);
+}
+
+std::string_view press_key(RideMenu& menu, SDL_Keycode key) {
+    const auto action = key_edge(menu, SDL_EVENT_KEY_DOWN, key);
+    key_edge(menu, SDL_EVENT_KEY_UP, key);
+    return action;
 }
 
 struct Pointer {
     RideMenu& menu;
+    Uint8 button = SDL_BUTTON_LEFT;
 
     std::string_view edge(SDL_EventType type, glm::vec2 point) const {
         SDL_Event event{};
         event.button.type = type;
-        event.button.button = SDL_BUTTON_LEFT;
+        event.button.button = button;
         event.button.x = point.x;
         event.button.y = point.y;
         return menu.input(event, 1024, 768);
@@ -71,11 +82,11 @@ void pointer_pages(RideMenu& menu) {
     const Pointer pointer{menu};
     constexpr glm::vec2 live_continue(420, 240), quit(440, 480), confirm_end = glm::vec2(375, 400) + small_end;
     constexpr glm::vec2 ghost_end = glm::vec2(375, 384) + small_end;
-    menu.open(true);
+    menu.open({.terminal = true});
     require(pointer.click(glm::vec2(307.2f, 265.6f) + item_end) == "ID_CONTINUE" && !menu.visible(),
             "Finish command did not accept its exact bottom-right mesh edge");
 
-    menu.open(false);
+    menu.open();
     require(pointer.click(quit).empty() && menu.command_visible(), "Pointer Quit bypassed confirmation");
     require(pointer.click(live_continue).empty() && menu.command_visible(), "Confirmation let a click reach the command page");
     pointer.down(confirm_end);
@@ -84,7 +95,7 @@ void pointer_pages(RideMenu& menu) {
     require(pointer.click(confirm_end) == "ID_IN_GAME_QUIT_GAME" && !menu.visible(),
             "Confirmation did not accept its exact bottom-right mesh edge");
 
-    menu.open(false);
+    menu.open();
     pointer.down(live_continue);
     menu.offer_ghost();
     require(pointer.up(ghost_end).empty() && !menu.command_visible() && menu.visible(),
@@ -93,7 +104,7 @@ void pointer_pages(RideMenu& menu) {
 
     menu.offer_ghost();
     pointer.down(ghost_end);
-    menu.open(true);
+    menu.open({.terminal = true});
     require(pointer.up(quit).empty() && menu.command_visible(), "Opening the finish page retained the ghost press");
     require(pointer.click(quit) == "ID_IN_GAME_QUIT_GAME" && !menu.visible(),
             "Finish Quit did not replace ghost prompt input");
@@ -103,7 +114,7 @@ void confirmations(RideMenu& menu) {
     const auto press = [&](SDL_Keycode key) { return press_key(menu, key); };
     constexpr std::string_view quit = "ID_IN_GAME_QUIT_GAME";
     const auto open_quit = [&] {
-        menu.open(false);
+        menu.open();
         // With Restart and music disabled, Quit follows Continue in the Arcade menu.
         press(SDLK_TAB);
         require(press(SDLK_RETURN).empty() && menu.visible(), "Quit bypassed the confirmation");
@@ -129,8 +140,65 @@ void confirmations(RideMenu& menu) {
     menu.offer_ghost();
     require(press(SDLK_RETURN) == "ID_YES" && !menu.visible(), "Selecting Yes did not approve the ghost");
 
-    menu.open(false);
-    require(press(SDLK_BACKSPACE).empty() && menu.visible(), "Prompt Backspace escaped the ordinary pause menu");
+    open_quit();
+    require(key_edge(menu, SDL_EVENT_KEY_DOWN, SDLK_ESCAPE).empty() && menu.visible(),
+            "Escape did not dismiss only the confirmation");
+    require(key_edge(menu, SDL_EVENT_KEY_DOWN, SDLK_BACKSPACE).empty() && menu.visible(),
+            "A second back key press bypassed the shared release latch");
+    require(key_edge(menu, SDL_EVENT_KEY_UP, SDLK_BACKSPACE).empty() && menu.visible(),
+            "Releasing the back key continued the ride");
+    require(key_edge(menu, SDL_EVENT_KEY_DOWN, SDLK_ESCAPE, true).empty() && menu.visible(),
+            "A repeated Escape press continued the ride");
+    require(key_edge(menu, SDL_EVENT_KEY_UP, SDLK_ESCAPE).empty() && menu.visible(),
+            "Releasing Escape continued the ride");
+    require(press(SDLK_BACKSPACE) == "ID_CONTINUE" && !menu.visible(),
+            "A fresh back press did not continue the ride after release");
+
+    open_quit();
+    key_edge(menu, SDL_EVENT_KEY_DOWN, SDLK_ESCAPE);
+    SDL_Event lost{};
+    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    require(menu.input(lost, 1024, 768).empty() && menu.visible(), "Focus loss resumed the ride");
+    require(press(SDLK_BACKSPACE) == "ID_CONTINUE" && !menu.visible(),
+            "A missed key release during focus loss left Back disabled");
+
+    open_quit();
+    key_edge(menu, SDL_EVENT_KEY_DOWN, SDLK_ESCAPE);
+    press(SDLK_RETURN);
+    SDL_Event controller_back{};
+    controller_back.type = SDL_EVENT_KEY_DOWN;
+    controller_back.key.key = SDLK_ESCAPE;
+    require(menu.input(controller_back, 1024, 768).empty() && menu.visible(),
+            "Controller Back did not dismiss the prompt while the physical latch was closed");
+    require(menu.input(controller_back, 1024, 768) == "ID_CONTINUE" && !menu.visible(),
+            "A second controller Back required a nonexistent key release");
+}
+
+void arcade_music_commands(const CourseSource& source) {
+    constexpr glm::vec2 previous(402, 385), next(600, 385);
+    for (const bool has_music : {false, true}) {
+        RideMenu menu(source, "ARCADE", true, has_music, false);
+        const Pointer pointer{menu};
+        for (const bool replaying : {false, true}) {
+            const glm::vec2 resume(420, replaying ? 290 : 240);
+            for (const auto& [point, music_command] : {
+                     std::pair{previous, "ID_IN_GAME_PREV_MUSIC"}, std::pair{next, "ID_IN_GAME_NEXT_MUSIC"}}) {
+                menu.open({.replaying = replaying}, false);
+                pointer.move(resume);
+                pointer.move(point);
+                const auto choice = press_key(menu, SDLK_RETURN);
+                if (has_music) {
+                    require(choice == music_command && menu.visible(),
+                            "Hover did not select the available song command without leaving the menu");
+                    require(press_key(menu, SDLK_ESCAPE) == "ID_CONTINUE" && !menu.visible(),
+                            "Back did not choose Continue after a song command");
+                } else {
+                    require(choice == "ID_CONTINUE" && !menu.visible(),
+                            "A hidden song command took focus away from Continue");
+                }
+            }
+        }
+    }
 }
 
 void network_commands(const CourseSource& source) {
@@ -141,7 +209,7 @@ void network_commands(const CourseSource& source) {
     menu.input(lost, 1024, 768);
     require(!menu.command_visible(), "Focus loss opened a network command page");
 
-    menu.open(false);
+    menu.open();
     require(menu.command_visible(), "Live network commands did not open");
     menu.input(lost, 1024, 768);
     require(menu.command_visible(), "Focus loss closed the live network commands");
@@ -155,13 +223,13 @@ void network_commands(const CourseSource& source) {
     press(SDLK_ESCAPE);
     require(!menu.command_visible(), "Escape did not close the live command page");
 
-    menu.open(false);
+    menu.open();
     press(SDLK_TAB);
     press(SDLK_TAB);
     require(press(SDLK_RETURN) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK" && !menu.command_visible(),
             "Recovery did not close the live command page");
 
-    menu.open(true);
+    menu.open({.terminal = true});
     require(menu.command_visible(), "Finish network commands did not open");
     // Finish commands put Next Music immediately after Continue.
     press(SDLK_TAB);
@@ -169,11 +237,74 @@ void network_commands(const CourseSource& source) {
     require(press(SDLK_ESCAPE) == "ID_CONTINUE" && !menu.command_visible(), "Finish command page did not close");
 
     const Pointer pointer{menu};
-    menu.open(true);
+    menu.open({.terminal = true});
     require(pointer.click({350, 385}) == "ID_IN_GAME_PREV_MUSIC" && menu.command_visible(),
             "Overlapping stock Quit blocked the finish page's music pointer command");
     require(pointer.click({350, 285}) == "ID_QUIT_NETWORK_GAME" && !menu.command_visible(),
             "The relocated network finish Quit was not clickable");
+}
+
+void replay_pause_shortcuts(const CourseSource& source) {
+    RideMenu menu(source, "PRACTISE", true, false, false);
+    constexpr RideMenuState runout{.terminal = true, .running_out = true};
+    constexpr RideMenuState replay{.replaying = true};
+    for (const auto key : {SDLK_LCTRL, SDLK_RCTRL, SDLK_BACKSPACE}) {
+        require(!menu.open_for_shortcut(key, runout, false) && !menu.visible(),
+                "A replay shortcut interrupted live finish runout");
+        require(menu.open_for_shortcut(key, replay, false) && menu.command_visible(),
+                "A replay shortcut did not open the finish command page");
+        require(key_edge(menu, SDL_EVENT_KEY_DOWN, key, true).empty() &&
+                key_edge(menu, SDL_EVENT_KEY_UP, key).empty() && menu.command_visible(),
+                "A repeat or release of the opening key continued playback");
+        require(press_key(menu, SDLK_BACKSPACE) == "ID_CONTINUE" && !menu.visible(),
+                "A fresh Backspace did not continue playback after opening the finish page");
+    }
+}
+
+void career_commands(const CourseSource& source) {
+    constexpr RideMenuState runout{.terminal = true, .running_out = true};
+    constexpr RideMenuState replay{.replaying = true, .terminal = true};
+    require(!replay.continue_starts_replay(), "Continue rewound the replay of a frozen result");
+    struct EventPage {
+        std::string_view prefix, accept, abandon;
+        int abandon_tab;
+    };
+    for (const auto& event : {EventPage{"CHAMPIONSHIP_QUALIFICATION", "ID_IN_GAME_QUALIFICATION_RACE",
+                                      "ID_IN_GAME_SKIP_QUALIFICATION", 2},
+                             EventPage{"CHAMPIONSHIP", "ID_IN_GAME_NEXT_RACE", "ID_IN_GAME_RETIRE_RACE", 1},
+                             EventPage{"OEE", "ID_IN_GAME_NEXT_EXHIBITION", "ID_IN_GAME_RETIRE_RACE", 1}}) {
+        RideMenu menu(source, event.prefix, false, false, false);
+        const auto press = [&](SDL_Keycode key) { return press_key(menu, key); };
+
+        menu.open(runout);
+        require(press(SDLK_RETURN) == "ID_CONTINUE" && !menu.visible() && !runout.continue_starts_replay(),
+                "Closing a runout menu accepted the result or skipped the ride-out");
+
+        menu.open(runout);
+        for (int i = 0; i < event.abandon_tab; ++i) press(SDLK_TAB);
+        require(press(SDLK_RETURN).empty() && menu.visible(), "A live exit bypassed confirmation before replay");
+        require(press(SDLK_ESCAPE).empty() && menu.visible(), "Declining the live exit closed the runout menu");
+        require(press(SDLK_RETURN).empty() && menu.visible(), "Declining the live exit lost its focus");
+        require(press(SDLK_RETURN) == event.abandon && !menu.visible(), "Confirming the live exit chose the wrong action");
+
+        menu.open(replay);
+        require(press(SDLK_ESCAPE) == "ID_CONTINUE" && !menu.visible() && !replay.continue_starts_replay(),
+                "Continuing an active replay replaced that replay");
+        menu.open(replay);
+        require(press(SDLK_RETURN) == event.accept && !menu.visible(), "Replay did not enable its authored accept action");
+    }
+
+    RideMenu practice(source, "PRACTISE", true, false, false);
+    practice.open(runout);
+    press_key(practice, SDLK_TAB);
+    require(press_key(practice, SDLK_RETURN) == "ID_IN_GAME_RESTART" && !practice.visible(),
+            "Practice did not allow a new run from the live menu");
+    practice.open(replay);
+    require(press_key(practice, SDLK_RETURN) == "ID_IN_GAME_RESTART" && !practice.visible(),
+            "Practice did not allow another run from the replay menu");
+    practice.open(replay, false);
+    require(press_key(practice, SDLK_RETURN) == "ID_CONTINUE" && !practice.visible(),
+            "Disabled Practice Restart was still focused from replay");
 }
 
 void pointer_priority(const fs::path& root, const fs::path& overlay, render::IRenderer& renderer) {
@@ -220,52 +351,63 @@ Null_Render {
     constexpr auto bottom_right = overlap + item_end;
     constexpr glm::vec2 outside(20, 20);
 
-    menu.open(false);
+    menu.open();
     require(pointer.click(center) == "ID_CONTINUE", "Press ignored the active button under the pointer");
-    menu.open(false);
+    menu.open();
     pointer.move(center);
     require(pointer.click(center) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK", "Overlap did not focus the lowest depth");
-    menu.open(false);
+    menu.open();
     require(pointer.click(tie_center) == "ID_IN_GAME_RESTART", "Equal depths did not retain the first button");
-    menu.open(false, false);
+    menu.open({}, false);
     require(pointer.click(tie_center) == "ID_IN_GAME_NEXT_MUSIC", "Hidden Restart blocked the visible button");
 
     for (const auto point : {bottom_right,
                             glm::vec2(std::nextafter(bottom_right.x, 0.f), bottom_right.y),
                             glm::vec2(bottom_right.x, std::nextafter(bottom_right.y, 0.f))}) {
-        menu.open(false);
+        menu.open();
         require(pointer.click(point) == "ID_CONTINUE", "Closed mesh boundary rejected an inside click");
     }
     for (const auto point : {glm::vec2(std::nextafter(bottom_right.x, 1024.f), bottom_right.y),
                             glm::vec2(bottom_right.x, std::nextafter(bottom_right.y, 768.f))}) {
-        menu.open(false);
+        menu.open();
         require(pointer.click(point).empty() && menu.visible(), "Accepted a point beyond the mesh boundary");
         require(press_key(menu, SDLK_RETURN).empty() && menu.visible(), "Empty press left an active button");
     }
-    menu.open(false);
+    menu.open();
     pointer.down(bottom_right);
     require(pointer.up(bottom_right + glm::vec2(1.f)) == "ID_CONTINUE", "Lowered button did not move its hit box");
 
-    menu.open(false);
+    menu.open();
     pointer.down(center);
     require(pointer.up(tie_center).empty() && menu.visible(), "Release transferred the press to a different command");
     require(press_key(menu, SDLK_RETURN) == "ID_CONTINUE", "Release without motion changed focus");
 
-    menu.open(false);
+    for (const auto button : {Uint8{SDL_BUTTON_RIGHT}, Uint8{SDL_BUTTON_MIDDLE}}) {
+        const Pointer secondary{menu, button};
+        menu.open();
+        require(secondary.click(tie_center).empty() && menu.visible(), "A secondary button selected a command");
+        require(press_key(menu, SDLK_RETURN) == "ID_CONTINUE", "A secondary button changed focus");
+        menu.open();
+        pointer.down(center);
+        require(secondary.click(tie_center).empty() && menu.visible(), "A secondary release completed the primary press");
+        require(pointer.up(center) == "ID_CONTINUE" && !menu.visible(), "A secondary button disarmed the primary press");
+    }
+
+    menu.open();
     pointer.move(center);
     pointer.down(center);
     pointer.move(outside);
     pointer.move(center);
     require(pointer.up(center) == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK", "Drag out and back did not rearm the same button");
 
-    menu.open(false);
+    menu.open();
     pointer.move(center);
     pointer.down(center);
     pointer.move(tie_center);
     pointer.move(center);
     require(pointer.up(center).empty() && menu.visible(), "Focus transfer did not cancel the original press");
 
-    menu.open(false);
+    menu.open();
     pointer.move(center);
     pointer.down(center);
     pointer.window(SDL_EVENT_WINDOW_MOUSE_LEAVE);
@@ -309,7 +451,10 @@ int main(int argc, char** argv) try {
     RideMenu menu(source, "ARCADE", false, false, true);
     confirmations(menu);
     pointer_pages(menu);
+    arcade_music_commands(source);
     network_commands(source);
+    career_commands(source);
+    replay_pause_shortcuts(source);
     pointer_priority(root, fs::path(temporary.path().toStdString()) / "pointer-priority", *renderer);
     return 0;
 } catch (const std::exception& error) {

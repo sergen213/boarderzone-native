@@ -180,6 +180,9 @@ public:
             check();
         });
         connect(safe_, &QCheckBox::toggled, this, [this] { check(); });
+        connect(courses_, &QComboBox::activated, this, [this] {
+            preferred_course(safe_->isChecked()) = courses_->currentText();
+        });
         connect(preview_, &QPushButton::clicked, this, [this] { launch(); });
         viewer_.setStandardOutputFile(QProcess::nullDevice());
         connect(&viewer_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
@@ -223,6 +226,7 @@ private:
     void replace_profile(const fs::path& file, ModProfile profile) {
         file_ = file;
         profile_ = std::move(profile);
+        profile_course_.clear();
         name_->setText(QString::fromStdString(profile_.name));
         filename_->setText(file_.empty() ? "Not saved" : display_path(file_));
         rebuild(0, false);
@@ -297,9 +301,14 @@ private:
         check();
     }
 
+    QString& preferred_course(bool safe) {
+        return safe ? original_course_ : profile_course_;
+    }
+
     void check() {
         const bool safe = safe_->isChecked();
         const auto revision = ++revision_;
+        courses_->setEnabled(false);
         preview_->setEnabled(false);
         report_->setPlainText("Checking resources…");
         worker_.clear();
@@ -314,14 +323,17 @@ private:
             } catch (const std::exception& error) {
                 message = QString::fromUtf8(error.what());
             }
-            QMetaObject::invokeMethod(this, [this, revision, message, courses] {
+            QMetaObject::invokeMethod(this, [this, revision, safe, message, courses] {
                 if (revision != revision_) return;
-                const auto previous = courses_->currentText();
+                auto& preferred = preferred_course(safe);
                 courses_->clear();
                 courses_->addItems(courses);
-                courses_->setCurrentText(previous);
+                courses_->setCurrentText(preferred.isEmpty() ? preferred_course(!safe) : preferred);
+                const bool available = !courses.isEmpty();
+                if (available && preferred.isEmpty()) preferred = courses_->currentText();
                 report_->setPlainText(message);
-                preview_->setEnabled(courses_->count() > 0);
+                courses_->setEnabled(available);
+                preview_->setEnabled(available);
             });
         });
     }
@@ -348,6 +360,7 @@ private:
     QThreadPool worker_;
     QProcess viewer_;
     unsigned revision_ = 0;
+    QString original_course_, profile_course_;
     QLineEdit* name_ = new QLineEdit;
     QLabel* filename_ = new QLabel;
     QListWidget* mods_ = new QListWidget;

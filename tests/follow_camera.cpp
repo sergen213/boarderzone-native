@@ -1,6 +1,8 @@
 #include "follow_camera.hpp"
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -14,14 +16,13 @@ bool near(glm::vec3 actual, glm::vec3 expected) {
 }
 
 const HeightField flat{4, 4, 1, std::vector<float>(16, 10)};
-const Settings one_tick{{"velocity_filter", ".015", {}}};
 const Settings behind{{"offset", "{0,0,-2}", {}}, {"target_offset", "{0,0,0}", {}},
                       {"filter_coef_observer", "{1,1,1}", {}}, {"filter_coef_target", "{1,1,1}", {}},
                       {"min_height", ".5", {}}, {"direction_fade", "2.8", {}},
                       {"roll_scale", "-2", {}}, {"roll_max", ".4", {}}, {"filter_coef_roll", ".25", {}}};
 
 void check_first_person() {
-    FirstPersonCamera camera(behind, one_tick);
+    FirstPersonCamera camera(behind);
     const glm::mat3 upright(1);
     const glm::vec3 root{1, 9, 1};
     HeadMarkers markers{{0,-.6f,0}, {0,0,-.1f}, {0,0,.1f}, {0,-.3f,0}};
@@ -48,14 +49,14 @@ void check_first_person() {
 void check_sparse_camera() {
     // With only a lateral setback authored, the target stays on the rider
     // and the view immediately follows a right-angle turn.
-    ChaseCamera camera({{"offset", "{1,0,-2}", {}}}, one_tick);
+    ChaseCamera camera({{"offset", "{1,0,-2}", {}}});
     const auto start = camera.step({}, {0,0,8}, flat);
     const auto turn = camera.step({}, {8,0,0}, flat);
     check(near(start.eye, {1,0,-2}) && near(turn.eye, {-2,0,-1}) &&
           near(turn.forward, glm::normalize(glm::vec3(2,0,1))) &&
           std::abs(turn.roll - .1f / std::sqrt(5.f)) < 1e-6f, "Sparse chase camera lost its aim or bank");
 
-    FirstPersonCamera head({{"parent_bone", "fps", {}}}, one_tick);
+    FirstPersonCamera head({{"parent_bone", "fps", {}}});
     head.update_markers([] { return HeadMarkers{{0,-.5f,0}, {}, {}, {}}; });
     const auto pose = head.step({1,10,1}, glm::mat3(1), {0,0,5}, false, flat);
     check(near(pose.eye, {1,9,1}) && near(pose.forward, {0,0,1}),
@@ -68,26 +69,65 @@ void check_sparse_camera() {
 }
 
 void check_velocity() {
-    ChaseCamera camera(behind, {{"velocity_filter", ".025", {}}});
+    ChaseCamera camera(behind);
+    CameraVelocity velocity({{"velocity_filter", ".025", {}}});
+    const auto step = [&](glm::vec3 sample) { return camera.step({}, velocity.update(sample), flat); };
     // Initially [3,0] in the two-element ring. At mean speed 1.5 the
     // weights become 2.25 and -1.25, not a saturating linear fade.
-    const auto first = camera.step({}, {3,0,0}, flat);
+    const auto first = step({3,0,0});
     check(near(first.forward, glm::normalize(glm::vec3(3.375f,0,-1.25f))), "Incorrect low-speed extrapolation");
-    check(near(camera.step({}, {3,0,0}, flat).forward, {1,0,0}), "Velocity history not accumulated");
-    check(near(camera.step({}, {0,0,4}, flat).forward, glm::normalize(glm::vec3(9.375f,0,7.25f))),
-          "Incorrect history rollover");
+    check(near(step({3,0,0}).forward, {1,0,0}), "Velocity history not accumulated");
+    check(near(step({0,0,4}).forward, glm::normalize(glm::vec3(9.375f,0,7.25f))), "Incorrect history rollover");
     camera.reset();
-    check(near(camera.step({}, {0,0,0}, flat).forward, {0,0,1}), "Reset retained a moving rider's direction");
-    camera.step({}, {8,0,0}, flat);
-    camera.step({}, {0,0,0}, flat);
-    check(near(camera.step({}, {0,8,0}, flat).forward, {1,0,0}), "Vertical motion discarded last safe direction");
+    velocity.reset();
+    check(near(step({0,0,0}).forward, {0,0,1}), "Reset retained a moving rider's direction");
+    step({8,0,0});
+    step({0,0,0});
+    check(near(step({0,8,0}).forward, {1,0,0}), "Vertical motion discarded last safe direction");
+}
+
+void check_observer_settings() {
+    struct Directory {
+        fs::path root;
+        Directory() {
+            auto pattern = (fs::temp_directory_path() / "boarder-camera-XXXXXX").string();
+            if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create camera fixture");
+            root = pattern;
+        }
+        ~Directory() { std::error_code error; fs::remove_all(root, error); }
+    } fixture;
+    const auto turn = [](const Installation& game) {
+        CameraVelocity velocity(read_observer_settings(game));
+        ChaseCamera camera(behind);
+        camera.step({1,5,1}, velocity.update({0,0,30}), flat);
+        return camera.step({1,5,1}, velocity.update({30,0,0}), flat).forward;
+    };
+    check(near(turn(Installation(fixture.root)), glm::normalize(glm::vec3(1,0,1))),
+          "Missing observer configuration did not keep the default velocity history");
+
+    const auto file = fixture.root / "Data/General/Observer_Config.txt";
+    fs::create_directories(file.parent_path());
+    std::ofstream(file) << "velocity_filter = .015;";
+    const Installation game(fixture.root);
+    check(near(turn(game), {1,0,0}), "Authored velocity history did not override the defaults");
+
+    const auto reject = [&](const char* message) {
+        try { turn(game); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error(message);
+    };
+    std::ofstream(file) << "velocity_filter {";
+    reject("Malformed observer configuration fell back to defaults");
+    fs::remove(file);
+    fs::create_directory(file);
+    reject("Observer configuration I/O error fell back to defaults");
 }
 
 void check_filters() {
     auto settings = behind;
     settings[2].value = "{.25,1,.5}";
     settings[3].value = "{.5,1,.25}";
-    ChaseCamera camera(settings, one_tick);
+    ChaseCamera camera(settings);
     camera.step({}, {0,0,8}, flat);
     const auto turn = camera.step({}, {8,0,0}, flat);
     const auto first_line = glm::normalize(glm::vec3(1,0,2));
@@ -106,7 +146,7 @@ void check_filters() {
 void check_reversal() {
     auto settings = behind;
     settings[2].value = "{.5,.5,.5}";
-    ChaseCamera camera(settings, one_tick);
+    ChaseCamera camera(settings);
     const auto start = camera.step({}, {0,0,8}, flat);
     // Opposite observer directions cancel. G 100137af keeps the last
     // world-space eye, even if the rider has moved in the meantime.
@@ -129,7 +169,7 @@ void check_reversal() {
 }
 
 void check_geometry() {
-    ChaseCamera camera(behind, one_tick);
+    ChaseCamera camera(behind);
     const glm::vec3 rider(2,10,2);
     const auto pose = camera.step(rider, {0,0,8}, flat);
     const auto expected = glm::normalize(glm::vec3(0,.5f,2));
@@ -146,10 +186,26 @@ void check_geometry() {
     auto settings = behind;
     settings[0].value = "{1,-1,-2}";
     settings[1].value = "{0,-1,1}";
-    ChaseCamera sloped(settings, one_tick, 1.5f);
+    ChaseCamera sloped(settings, 1.5f);
     const auto incline = sloped.step({}, {0,3,4}, flat);
     check(near(incline.eye, {1,-2.6f,-1.8f}) && near(incline.forward, glm::normalize(glm::vec3(-1,2.4f,3.2f))),
           "Offsets did not use the sloping right/down/forward frame");
+}
+
+void check_view_matrix() {
+    ChasePose pose{{0,0,0}, glm::normalize(glm::vec3(.051f, -.326f, .944f)), -.23f};
+    const auto near_origin = camera_view_matrix(pose);
+    pose.eye = {734.6704f, -455.3112f, 238.3345f};
+    const auto translated = camera_view_matrix(pose);
+    check(glm::mat3(translated) == glm::mat3(near_origin), "Eye translation changed the camera basis");
+    check(glm::length(translated * glm::vec4(pose.eye, 1) - glm::vec4(0,0,0,1)) < .0002f,
+          "View matrix did not place the eye at the origin");
+
+    const auto banked = camera_view_matrix({{}, {0,0,1}, float(std::acos(0.))});
+    check(near(glm::vec3(banked * glm::vec4(1,0,0,0)), {0,1,0}) &&
+          near(glm::vec3(banked * glm::vec4(0,-1,0,0)), {-1,0,0}) &&
+          near(glm::vec3(banked * glm::vec4(0,0,1,0)), {0,0,-1}),
+          "Positive bank must rotate screen axes while forward remains negative view Z");
 }
 
 void check_recording() {
@@ -174,8 +230,8 @@ void check_recording() {
 
 int main() {
     try {
-        check_velocity(); check_filters(); check_reversal(); check_geometry();
-        check_recording(); check_first_person(); check_sparse_camera();
+        check_velocity(); check_observer_settings(); check_filters(); check_reversal(); check_geometry();
+        check_view_matrix(); check_recording(); check_first_person(); check_sparse_camera();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

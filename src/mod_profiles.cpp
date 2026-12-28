@@ -8,6 +8,7 @@
 #include <fstream>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 
 namespace boarder {
 namespace {
@@ -63,7 +64,14 @@ std::vector<fs::path> resolve_overlays(const ModProfile& profile) {
             throw std::runtime_error(mod.id + " needs Boarder Zone Native " + mod.min_native + " or newer. This build is " BOARDERZONE_VERSION ".");
         for (const auto& [id, minimum] : mod.dependencies) {
             const auto dependency = loaded.find(id);
-            if (dependency == loaded.end()) throw std::runtime_error("Enable " + id + " before " + mod.id + ".");
+            if (dependency == loaded.end()) {
+                const auto required = std::ranges::find(profile.mods, id, &ModEntry::id);
+                if (required == profile.mods.end())
+                    throw std::runtime_error("Add " + id + ", required by " + mod.id + ".");
+                if (!required->enabled)
+                    throw std::runtime_error("Enable " + id + ", required by " + mod.id + ".");
+                throw std::runtime_error("Move " + id + " above " + mod.id + " in the load order.");
+            }
             if (dependency->second < version(minimum))
                 throw std::runtime_error(mod.id + " needs " + id + " " + minimum + " or newer.");
         }
@@ -108,13 +116,17 @@ bool inside(const fs::path& path, const fs::path& folder) {
 fs::path save_destination(const fs::path& file, const ModProfile& profile, const fs::path& game_root) {
     if (file.extension() != ".json") throw std::runtime_error("Save the profile as a .json file.");
     const auto parent = fs::canonical(fs::absolute(file).parent_path());
-    const auto protect = [&](const fs::path& root) {
-        const auto directory = fs::weakly_canonical(root);
+    const auto protect = [&](const fs::path& root, bool enabled) {
+        std::error_code error;
+        const auto directory = fs::weakly_canonical(root, error);
+        // A disabled loop cannot name a directory. Still protect every resolvable mod root.
+        if (!enabled && error == std::errc::too_many_symbolic_link_levels) return;
+        if (error) throw fs::filesystem_error("Cannot check profile destination", root, error);
         if (inside(parent, directory))
             throw std::runtime_error("Save the profile outside the game and mod directories: " + directory.string());
     };
-    protect(game_root);
-    for (const auto& mod : profile.mods) protect(mod.directory);
+    protect(game_root, true);
+    for (const auto& mod : profile.mods) protect(mod.directory, mod.enabled);
     const auto destination = parent / file.filename();
     // Never truncate unrelated files or follow a link placed at the destination.
     if (fs::exists(fs::symlink_status(destination))) load_mod_profile(destination);
@@ -204,7 +216,14 @@ void save_mod_profile(const fs::path& file, const ModProfile& profile, const fs:
 ModReport inspect_mod_profile(const fs::path& game_root, const ModProfile& profile) {
     validate_metadata(profile);
     ModReport report;
-    report.courses = inspect_installation(Installation(game_root, resolve_overlays(profile))).tracks;
+    {
+        // The course viewer uses the mounted keys, not the player or board catalog.
+        const Installation game(game_root, resolve_overlays(profile));
+        const auto& files = game.files();
+        constexpr auto levels = "data/levels/";
+        for (auto asset = files.lower_bound(levels); asset != files.end() && asset->first.starts_with(levels); ++asset)
+            if (asset->first.ends_with("/resource_config.txt")) report.courses.push_back(asset->first);
+    }
     std::map<std::string, std::string_view> first_owner;
     for (const auto& mod : profile.mods) {
         if (!mod.enabled) continue;

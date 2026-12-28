@@ -97,24 +97,32 @@ std::optional<StreamOpacity> StreamConfig::launch(const DustSource& source, std:
     return StreamOpacity{bottom, .7f * bottom + .3f};
 }
 
-void StreamConfig::move(StreamOpacity& opacity, std::span<StreamPoint> points) const {
+void StreamConfig::move(StreamOpacity& opacity, std::span<StreamPoint> points, float dt) const {
     if (points.size() != rows + 1) throw std::invalid_argument("Wrong stream column size");
     if (!std::isfinite(opacity.bottom) || !std::isfinite(opacity.top))
         throw std::invalid_argument("Non-finite stream opacity");
-    constexpr float dt = .01f;
-    opacity.bottom = std::max(0.f, opacity.bottom - bottom_fade * dt);
-    opacity.top = std::max(0.f, opacity.top - top_fade * dt);
-    float gravity_delta = gravity * gravity_start * dt;
-    const float gravity_increment = gravity * gravity_step * dt;
+    // G 10119033 / EU 10118f93: subtract the live product before rounding
+    // the opacity. Its last positive remainder keeps the strip alive.
+    opacity.bottom = float(std::max(0.0, opacity.bottom - double(bottom_fade) * dt));
+    opacity.top = float(std::max(0.0, opacity.top - double(top_fade) * dt));
+    double gravity_delta = double(gravity) * gravity_start * dt;
+    const float gravity_increment = float(double(gravity) * gravity_step * dt);
     const float drag = resistance * dt;
-    // G 10118FE0 advances by the old velocity; only the drag uses resistance * dt.
-    const float travel = (1.f + .5f * resistance) * dt;
+    const double travel = (1.0 + .5 * resistance) * dt;
     for (auto& point : points) {
-        point.position += point.velocity * travel;
-        point.velocity -= point.velocity * drag;
-        point.velocity.y += gravity_delta;
+        auto& v = point.velocity;
+        auto& p = point.position;
+        // G 10119100 / EU 10119060: round the X and Y changes but keep Z
+        // live, both when moving with the old velocity and when applying drag.
+        p.x += float(v.x * travel);
+        p.y += float(v.y * travel);
+        p.z = float(p.z + v.z * travel);
+        v.x -= float(double(v.x) * drag);
+        v.y -= float(double(v.y) * drag);
+        v.z = float(v.z - double(v.z) * drag);
+        v.y = float(v.y + gravity_delta);
         gravity_delta += gravity_increment;
-        if (!finite(point.position) || !finite(point.velocity)) throw std::runtime_error("Non-finite stream point");
+        if (!finite(p) || !finite(v)) throw std::runtime_error("Non-finite stream point");
     }
 }
 } // namespace boarder

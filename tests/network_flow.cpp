@@ -209,46 +209,89 @@ void check_installation(const fs::path& root, const fs::path& work) {
     const auto strings = menu_strings(game);
     MenuSprites sprites;
     MenuFont font(game, {});
-    NetworkOptions direct;
-    NetworkPicker list(game, font, sprites, strings, direct);
-    std::vector<ListedRace> races;
-    for (int i = 0; i < 16; ++i)
-        races.push_back({"127.0.0.1", std::uint16_t(30000 + i), "Zoëÿ", "data/levels/village/tracks/easy/resource_config.txt", 1, 2});
-    list.discovered(std::move(races));
-    const auto pick = [&](const char* id) { return list.choose(target(list, id), direct); };
-    pick("Game_Prev");
-    require(direct.port == default_race_port, "Browsing connected to a server");
-    pick("ID_OK");
-    require(direct.port == 30015, "Last advertised game not selectable");
+     NetworkOptions direct;
+     const auto direct_address = direct.address;
+     NetworkPicker list(game, font, sprites, strings, direct);
+     std::vector<ListedRace> races;
+     for (int i = 0; i < 16; ++i)
+         races.push_back({"127.0.0.2", std::uint16_t(30000 + i), "Zoëÿ", "data/levels/village/tracks/easy/resource_config.txt", 1, 2});
+     list.discovered(std::move(races));
+     const auto pick = [&](const char* id) { return list.choose(target(list, id), direct); };
+     pick("Game_Prev");
+     require(pick("ID_BACK") == NetworkPicker::Action::back &&
+             direct.address == direct_address && direct.port == default_race_port,
+             "Back from an advertised game committed its endpoint");
+     pick("ID_OK");
+     require(direct.address == "127.0.0.2" && direct.port == 30015, "Last advertised game not selectable");
     const auto plate = list.focus_bounds(control(list, "Game_List"));
     list.choose(list.hit(plate.topLeft() + QPointF(20, 16)), direct);
     pick("ID_OK");
     require(direct.port == 30012, "Second-page click selected a game from page one");
-    list.discovered({});
-    pick("ID_OK");
-    require(direct.port == default_race_port, "Direct entry inherited a stale advertised port");
+     list.discovered({});
+     pick("ID_OK");
+     require(direct.address == direct_address && direct.port == default_race_port,
+             "Direct entry inherited a stale advertised endpoint");
 
-    NetworkFlow host(game, font, sprites, strings, true), guest(game, font, sprites, strings, false);
-    const auto choose = [](auto& flow, const char* id) { return flow.choose(nullptr, target(flow, id)); };
-    const auto setup = [&](NetworkFlow& flow, bool master, bool duplicate) {
-        require(choose(flow, "ID_OK") == Action::select, "Missing network rider page");
-        RaceMenu menu(game, root, font, sprites, strings, flow.sequence(), false);
-        const auto next = [&] { return menu.choose(target(menu, "ID_OK")); };
-        menu.choose(target(menu, "ID_NET_PLAYER_NAME"));
-        QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
-        for (int i = 0; i < 19; ++i) menu.edit(erase);
-        require(menu.choose(control(menu, "ID_OK")) == RaceMenu::Action::update, "Accepted empty network name");
-        QKeyEvent text(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, master || duplicate ? "Andréÿ" : "Mia");
-        require(menu.edit(text) == RaceMenu::KeyAction::typed, "Latin-1 name not editable");
-        require(next() == RaceMenu::Action::page && menu.back() == RaceMenu::Action::page && next() == RaceMenu::Action::page,
-                "Board Back lost the network sequence");
-        menu.choose(target(menu, "ID_STANCE_SELECTION_GOOFY"));
-        if (master) {
-            require(next() == RaceMenu::Action::page && menu.back() == RaceMenu::Action::stop, "Host track Back did not cancel");
-            menu.choose(target(menu, "ID_DAYTIME_SELECTION_CLOUDY"));
-        }
-        require(next() == RaceMenu::Action::play && flow.connect_rider(menu) == Action::page, "Lobby not reached");
-    };
+     NetworkFlow host(game, font, sprites, strings, true), guest(game, font, sprites, strings, false);
+     const auto choose = [](auto& flow, const char* id) { return flow.choose(nullptr, target(flow, id)); };
+     const auto next = [](RaceMenu& menu) { return menu.choose(target(menu, "ID_OK")); };
+     QSettings prefs("boarderzone-native", "viewer");
+     const auto* host_name = "originalMenu/network/hostName";
+     const auto* guest_name = "originalMenu/network/guestName";
+     const auto* solo_name = "originalMenu/name";
+     prefs.setValue(host_name, "HomeNickname");
+     prefs.setValue(guest_name, "Visitor");
+     prefs.setValue(solo_name, "SoloRider");
+     {
+         RaceMenu existing(game, root, font, sprites, strings, host.sequence(), false);
+         require(next(existing) == RaceMenu::Action::page && next(existing) == RaceMenu::Action::page &&
+                 next(existing) == RaceMenu::Action::play, "Saved nickname no longer advances through setup");
+         NetworkOptions selection;
+         selection.host = true;
+         existing.network_choices(selection);
+         require(selection.rider.name == "HomeNickname", "Saved nickname was truncated or replaced by the solo name");
+     }
+     {
+         RaceMenu cancelled(game, root, font, sprites, strings, host.sequence(), false);
+         cancelled.choose(target(cancelled, "ID_NET_PLAYER_NAME"));
+         QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+         QKeyEvent append(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, "x");
+         require(cancelled.edit(erase) == RaceMenu::KeyAction::typed &&
+                 cancelled.edit(append) == RaceMenu::KeyAction::update,
+                 "Long saved nickname could not be shortened or allowed more input");
+         require(cancelled.choose(target(cancelled, "ID_BACK")) == RaceMenu::Action::back &&
+                 prefs.value(host_name).toString() == "HomeNickname",
+                 "Backing out of the rider page saved a nickname edit");
+     }
+     const auto setup = [&](NetworkFlow& flow, bool master, bool duplicate) {
+         require(choose(flow, "ID_OK") == Action::select, "Missing network rider page");
+         RaceMenu menu(game, root, font, sprites, strings, flow.sequence(), false);
+         const auto* name_key = master ? host_name : guest_name;
+         const auto* other_key = master ? guest_name : host_name;
+         const auto saved = prefs.value(name_key);
+         const auto other_saved = prefs.value(other_key);
+         menu.choose(target(menu, "ID_NET_PLAYER_NAME"));
+         QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+         for (int i = 0; i < 19; ++i) menu.edit(erase);
+         require(menu.choose(control(menu, "ID_OK")) == RaceMenu::Action::update, "Accepted empty network name");
+         const QString name = master || duplicate ? "AndréÿÅke" : "MiaÄström";
+         QKeyEvent text(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, name);
+         require(menu.edit(text) == RaceMenu::KeyAction::typed, "Nine Latin-1 characters did not fit the network field");
+         QKeyEvent append(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, "é");
+         require(menu.edit(append) == RaceMenu::KeyAction::update, "Network field accepted a tenth character");
+         require(next(menu) == RaceMenu::Action::page && menu.back() == RaceMenu::Action::page &&
+                 next(menu) == RaceMenu::Action::page, "Board Back lost the network sequence");
+         menu.choose(target(menu, "ID_STANCE_SELECTION_GOOFY"));
+         if (master) {
+             require(next(menu) == RaceMenu::Action::page && menu.back() == RaceMenu::Action::stop, "Host track Back did not cancel");
+             menu.choose(target(menu, "ID_DAYTIME_SELECTION_CLOUDY"));
+         }
+         require(prefs.value(name_key) == saved, "Browsing rider setup saved a nickname early");
+         require(next(menu) == RaceMenu::Action::play && flow.connect_rider(menu) == Action::page, "Lobby not reached");
+         require(prefs.value(name_key).toString() == name && prefs.value(other_key) == other_saved &&
+                 prefs.value(solo_name).toString() == "SoloRider",
+                 "Finishing rider setup lost the entered name or changed another profile");
+     };
     endpoint(host, 0);
     endpoint(host, 0, true);
     setup(host, true, false);
@@ -273,28 +316,51 @@ void check_installation(const fs::path& root, const fs::path& work) {
     }
     require(guest.page().subtitle_id == "ID_LABEL_NETWORK_ERROR_SUB_HEADLINE" && !guest.polling(), "Missing name rejection");
     control(guest, "TEXT_ID_NETWORK_NAME_RESERVED");
-    guest.back();
+    require(choose(guest, "ID_BACK") == Action::page, "Name rejection did not return to setup for retry");
     setup(guest, false, false);
     constexpr auto start = "ID_MULTIPLAYER_NETWORK_RACE_SEND_FORCE_START_GAME";
     constexpr auto ready = "ID_NETWORK_READY";
     choose(host, ready);
     require(host.focus_bounds(control(host, start)).isEmpty(), "Host can start alone");
     until([&] { host.poll(); guest.poll(); return !guest.session().lobby().seats.empty(); });
-    require(guest.session().lobby().seats.front().rider.name == "Andréÿ", "Remote name changed");
+    require(guest.session().lobby().seats.front().rider.name == "AndréÿÅke", "Remote name changed");
     choose(guest, ready);
     require(guest.focus_bounds(control(guest, ready)).isEmpty(), "Guest enabled before ready echo");
     until([&] { host.poll(); guest.poll(); return host.session().can_start() && !guest.focus_bounds(control(guest, ready)).isEmpty(); });
     target(host, start);
     choose(guest, ready);
-    until([&] { host.poll(); guest.poll(); return host.focus_bounds(control(host, start)).isEmpty(); });
-    host.back();
+    until([&] {
+        host.poll();
+        guest.poll();
+        return host.focus_bounds(control(host, start)).isEmpty() && !guest.focus_bounds(control(guest, ready)).isEmpty();
+    });
+
+    // Let the host see Ready, but don't let the guest receive its echo before Stop.
+    choose(guest, ready);
+    until([&] { host.poll(); return host.session().can_start(); });
+    const int stale_start = target(host, start);
+    require(guest.focus_bounds(control(guest, ready)).isEmpty() &&
+            choose(guest, "ID_STOP_SEQUENCE") == Action::back && !guest.polling(),
+            "Guest Stop while Ready was pending did not return to the parent");
+    require(host.choose(nullptr, stale_start) != Action::race &&
+            host.focus_bounds(control(host, start)).isEmpty() && host.session().lobby().seats.size() == 1,
+            "Stale Start handed off after the only guest left");
+
+    setup(guest, false, false);
+    until([&] { host.poll(); guest.poll(); return !guest.session().lobby().seats.empty(); });
+    require(!guest.session().lobby().seats.at(1).ready && !guest.focus_bounds(control(guest, ready)).isEmpty(),
+            "Rejoining after pending Ready did not restore the unready control");
+    choose(guest, ready);
+    require(choose(host, "ID_BACK") == Action::page && !host.polling(), "Host Back did not close the lobby for setup");
+    target(host, "connection_settings");
     try {
         until([&] { guest.poll(); return false; });
     } catch (const std::runtime_error& error) {
         guest.disconnected(error);
     }
     control(guest, "TEXT_ID_NETWORK_DISCONNECTED");
-    require(!guest.polling() && choose(guest, "ID_BACK") == Action::page, "Broken connection retained a session");
+    require(!guest.polling() && choose(guest, "ID_BACK") == Action::back,
+            "Host loss with Ready pending did not return the guest to the parent");
     setup(host, true, false);
     endpoint(guest, host.session().port());
     setup(guest, false, false);
@@ -305,6 +371,34 @@ void check_installation(const fs::path& root, const fs::path& work) {
     require(choose(host, start) == Action::race, "Ready host could not hand off to loading");
     until([&] { return guest.poll() == Action::race; });
     check_pause_recording(game, host.session().lobby(), work);
+
+    using nlohmann::json;
+    auto riders = json::array(), standings = json::array();
+    for (const auto& seat : host.session().lobby().seats) {
+        const auto lane = riders.size();
+        standings.push_back({{"lane", lane}, {"name", seat.rider.name}, {"points", 0}});
+        riders.push_back({{"lane", lane}, {"name", seat.rider.name}, {"place", nullptr}, {"points", 0},
+                          {"status", "dnf"}, {"disconnected", false}});
+    }
+    auto rounds = json::array();
+    rounds.push_back({{"confirmed", true}, {"field", {{"riders", riders}}}});
+    riders.at(1)["disconnected"] = true;
+    rounds.push_back({{"confirmed", true}, {"field", {{"riders", std::move(riders)}}}});
+    const json report{{"rounds", std::move(rounds)}, {"standings", std::move(standings)}};
+    guest.finish(report);
+    host.finish(report);
+    constexpr auto totals = "ID_MULTIPLAYER_NETWORK_RACE_TOTAL_RESULTS";
+    constexpr auto review = "ID_MULTIPLAYER_NETWORK_RACE_RESULTS";
+    require(guest.page().subtitle_id == totals && choose(host, "ID_OK") == Action::page,
+            "Totals did not open or did not return the host to setup");
+    target(host, "connection_settings");
+    require(!guest.polling() && guest.poll() == Action::idle &&
+            choose(guest, "ID_BACK") == Action::page && guest.page().subtitle_id == review,
+            "Review required the peer to stay connected");
+    require(choose(guest, "ID_OK") == Action::page && guest.page().subtitle_id == totals &&
+            choose(guest, "ID_OK") == Action::page, "Review did not return through totals to setup");
+    target(guest, "connection_settings");
+    require(choose(guest, "ID_BACK") == Action::back, "Setup did not return to the network parent");
 }
 } // namespace
 

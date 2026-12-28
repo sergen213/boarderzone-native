@@ -22,6 +22,7 @@ namespace boarder {
 namespace {
 constexpr std::string_view environments[]{"alpine", "forest", "village"};
 constexpr std::string_view difficulties[]{"easy", "medium", "hard"};
+constexpr std::string_view daytimes[]{"day", "cloudy", "sunset", "night"};
 constexpr auto hall = "ID_HALL_OF_FAME_SEQUENCE";
 constexpr auto credits = "TEXT_ID_CREDITS";
 constexpr auto hall_group = "ID_HALL_OF_FAME_TRACK_SELECTION";
@@ -40,26 +41,56 @@ constexpr auto next = "ID_OK";
 constexpr auto previous = "ID_BACK";
 constexpr auto create_player = "ID_CREATE_PLAYER_SEQUENCE";
 constexpr auto championship_equipment = "ID_CHAMPIONSHIP_EQUIPMENT";
-constexpr auto exhibition_equipment = "ID_OEE_EQUIPMENT";
-constexpr auto profile_name = "ID_PLAYER_1_NAME";
-constexpr int quality_segments = 5;
-constexpr std::string_view daytime = "ID_DAYTIME_SELECTION_";
-constexpr std::string_view ghost_button = "ID_GHOST_PLAYER_", ghost_text = "TEXT_ID_GHOST_";
+ constexpr auto exhibition_equipment = "ID_OEE_EQUIPMENT";
+ constexpr auto profile_name = "ID_PLAYER_1_NAME";
+ constexpr int quality_segments = 5;
+ constexpr int authored_name_limit = 9;
+ constexpr std::string_view ghost_button = "ID_GHOST_PLAYER_", ghost_text = "TEXT_ID_GHOST_";
 
-unsigned index_of(std::string_view id, std::string_view prefix, unsigned count) {
-    if (!id.starts_with(prefix) || id.size() == prefix.size() ||
-        unsigned(id[prefix.size()] - '0') >= count) throw std::runtime_error("Invalid selector: " + std::string(id));
-    return id[prefix.size()] - '0';
+enum class Option { other, unknown, environment, track, hall_track, daytime, stance, ghost, guide };
+struct RaceOption {
+    Option kind;
+    unsigned index = 0;
+};
+
+RaceOption numbered_option(std::string_view id, Option kind, std::string_view prefix, char first,
+                           unsigned count, std::string_view suffix = {}) {
+    if (id.size() == prefix.size() + 1 + suffix.size() && id.starts_with(prefix) && id.ends_with(suffix)) {
+        const auto index = static_cast<unsigned>(id[prefix.size()] - first);
+        if (index < count) return {kind, index};
+    }
+    return {Option::unknown};
 }
-std::string_view environment(std::string_view id) {
-    const auto index = index_of(id, "ID_ENVIRONMENT_SELECTION_ENVIRONMENT_", 4);
-    if (!index) throw std::runtime_error("Invalid environment index");
-    return environments[index - 1];
-}
-std::string_view difficulty(std::string_view id) {
-    const auto index = index_of(id, "ID_TRACK_SELECTION_TRACK_", 4);
-    if (!index) throw std::runtime_error("Invalid track index");
-    return difficulties[index - 1];
+
+RaceOption race_option(const MenuSelectionControl& control) {
+    const std::string_view id = control.id;
+    const auto& group = control.group;
+    if (group == "ID_ENVIRONMENT_SELECTION")
+        return numbered_option(id, Option::environment, "ID_ENVIRONMENT_SELECTION_ENVIRONMENT_", '1', std::size(environments));
+    if (group == "ID_TRACK_SELECTION")
+        return numbered_option(id, Option::track, "ID_TRACK_SELECTION_TRACK_", '1', std::size(difficulties));
+    if (group == hall_group)
+        return numbered_option(id, Option::hall_track, hall_button, '0', 5);
+    if (group == "ID_DAYTIME_SELECTION") {
+        constexpr std::string_view ids[]{
+            "ID_DAYTIME_SELECTION_DAY", "ID_DAYTIME_SELECTION_CLOUDY",
+            "ID_DAYTIME_SELECTION_SUNSET", "ID_DAYTIME_SELECTION_NIGHT",
+        };
+        const auto found = std::ranges::find(ids, id);
+        return found == std::end(ids) ? RaceOption{Option::unknown} :
+                                       RaceOption{Option::daytime, static_cast<unsigned>(found - ids)};
+    }
+    if (group == "ID_STANCE_SELECTION") {
+        if (id == "ID_STANCE_SELECTION_REGULAR") return {Option::stance, 0};
+        if (id == "ID_STANCE_SELECTION_GOOFY") return {Option::stance, 1};
+        return {Option::unknown};
+    }
+    if (control.kind == "Menu_Check_Box") {
+        if (id == guide) return {Option::guide};
+        if (id.starts_with(ghost_button))
+            return numbered_option(id, Option::ghost, ghost_button, '0', 5, "_ENABLED_CHECK_BOX");
+    }
+    return {Option::other};
 }
 QPointF anchor(const MenuSelectionControl& c) { return {c.position.x, c.position.y}; }
 QRectF mesh_bounds(const MenuSprite& sprite, QPointF position) { return {position + sprite.origin, sprite.mesh_size}; }
@@ -79,7 +110,7 @@ bool editable_player_name(std::string_view label) {
     // line to nine bytes and checks the mask at 10032aec before appending.
     constexpr std::string_view allowed = "0123456789-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                          "\xe5\xe4\xf6\xc5\xc4\xd6., ";
-    return label.size() <= 9 && label.find_first_not_of(allowed) == label.npos;
+     return label.size() <= authored_name_limit && label.find_first_not_of(allowed) == label.npos;
 }
 
 std::string board_config(const std::string& id) {
@@ -110,7 +141,10 @@ std::string description(const fs::path& path) {
 }
 
 std::string ghost_label(std::string_view id, const RecordBook& book) {
-    unsigned slot = index_of(id, ghost_text, 5);
+    const auto suffix = id.substr(ghost_text.size());
+    if (suffix.empty() || static_cast<unsigned>(suffix.front() - '0') >= 5)
+        throw std::runtime_error("Invalid ghost caption: " + std::string(id));
+    unsigned slot = suffix.front() - '0';
     for (const auto& row : book.times()) {
         if (!row.has_replay) continue;
         if (slot) { --slot; continue; }
@@ -246,7 +280,7 @@ RaceMenu::RaceMenu(const Installation& game, const fs::path& root, MenuFont& fon
             return;
         }
         restore("difficulty", std::span(difficulties), choices_.difficulty);
-        restore("weather", std::array{"day", "night", "cloudy", "sunset"}, choices_.weather);
+        restore("weather", std::span(daytimes), choices_.weather);
         if (!track_available(unlocks_, choices_.difficulty)) {
             const auto available = std::ranges::find_if(difficulties, [&](auto id) { return track_available(unlocks_, id); });
             if (available != std::end(difficulties)) choices_.difficulty = *available;
@@ -259,7 +293,8 @@ RaceMenu::RaceMenu(const Installation& game, const fs::path& root, MenuFont& fon
         } else {
             choices_.ghosts = prefs.value("ghosts", choices_.ghosts).toUInt() & 31;
             choices_.guide = prefs.value("guide", choices_.guide).toBool();
-            name_ = prefs.value("name", QString::fromStdString(arcade_name(game, ""))).toString().toStdString();
+            const auto saved = prefs.value("name");
+            name_ = saved.isValid() ? saved.toString().toStdString() : arcade_name(game, "");
         }
     }
     auto rider = prefs.value("character").toString().toStdString();
@@ -338,7 +373,6 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
             const auto offset = vector3(offsets_, c.plate_mesh == "track_plate_small" ?
                 "small_track_radio_button_label_offset" : "track_radio_button_label_offset");
             item.label_offset = {offset.x, offset.y};
-            if (c.group == "ID_TRACK_SELECTION") item.enabled = track_available(unlocks_, difficulty(c.id));
         } else if (c.id == "TEXT_ID_CHARACTER_NAME")
             item.text = character_display_name(game_, playable_riders[character_]);
         else if (c.id == "TEXT_ID_CHARACTER_INFO") item.text = description(game_.require(directory(character_path) + "info_english.txt"));
@@ -393,13 +427,24 @@ void RaceMenu::select() {
         if (event_ == create_player && !step_ && c.id == next)
             item.enabled = !name_.empty() && !std::ranges::contains(reserved_names_, name_);
         if (network() && !step_ && c.id == next) item.enabled = valid_race_name(name_);
-        if (c.group == "ID_ENVIRONMENT_SELECTION") checked = choices_.environment == environment(c.id);
-        else if (c.group == "ID_TRACK_SELECTION") checked = item.enabled && choices_.difficulty == difficulty(c.id);
-        else if (c.group == hall_group) checked = choices_.hall_track == index_of(c.id, hall_button, 5);
-        else if (c.group == "ID_DAYTIME_SELECTION") checked = choices_.weather == resource_key(c.id.substr(daytime.size()));
-        else if (c.group == "ID_STANCE_SELECTION") checked = choices_.goofy == (c.id == "ID_STANCE_SELECTION_GOOFY");
-        else if (c.id == guide) checked = choices_.guide;
-        else if (c.id.starts_with(ghost_button)) checked = choices_.ghosts & (1u << index_of(c.id, ghost_button, 5));
+        const auto [option, index] = race_option(c);
+        switch (option) {
+        case Option::unknown:
+            // A layout edit cannot turn an unrecognized ID into a stock option.
+            item.enabled = checked = false;
+            break;
+        case Option::environment: checked = choices_.environment == environments[index]; break;
+        case Option::track:
+            item.enabled = track_available(unlocks_, difficulties[index]);
+            checked = item.enabled && choices_.difficulty == difficulties[index];
+            break;
+        case Option::hall_track: checked = choices_.hall_track == index; break;
+        case Option::daytime: checked = choices_.weather == daytimes[index]; break;
+        case Option::stance: checked = choices_.goofy == (index != 0); break;
+        case Option::ghost: checked = choices_.ghosts & (1u << index); break;
+        case Option::guide: checked = choices_.guide; break;
+        case Option::other: break;
+        }
     }
 }
 
@@ -440,15 +485,23 @@ RaceMenu::KeyAction RaceMenu::edit(QKeyEvent& event) {
         editing_ = false;
         return KeyAction::update;
     }
-    auto candidate = QString::fromStdString(name_);
-    if (event.key() == Qt::Key_Backspace) candidate.chop(1);
-    else candidate += event.text();
-    auto value = candidate.toStdString();
+     auto candidate = QString::fromStdString(name_);
+     if (event.key() == Qt::Key_Backspace) candidate.chop(1);
+     else {
+         candidate += event.text();
+         // The authored network field uses UIT's nine-column editor (10018053,
+         // 10018873). Each allowed Latin-1 character occupies one column, even
+         // if it takes two UTF-8 bytes. Keep longer saved nicknames usable and
+         // let the player shorten them rather than silently changing identity.
+         if (network() && candidate.size() > authored_name_limit) return KeyAction::update;
+     }
+     auto value = candidate.toStdString();
     if (value == name_) return KeyAction::update;
     const auto label = candidate.toLatin1().toStdString();
     if (event_ == create_player ? editable_player_name(label) : value.empty() || valid_race_name(value)) {
         font_.include(label);
         name_ = std::move(value);
+        name_edited_ = true;
         for (std::size_t i = 0; i < items_.size(); ++i)
             if (name_field(page().controls[i].id)) items_[i].text = label;
         if (event_ == create_player || network()) select();
@@ -503,15 +556,22 @@ RaceMenu::Action RaceMenu::choose(int index) {
             if (selected != board_) prepare(step_, selected);
         }
         return Action::update;
-    } else if (c.group == "ID_ENVIRONMENT_SELECTION") {
-        choices_.environment = environment(c.id);
+    }
+    const auto [option, ordinal] = race_option(c);
+    switch (option) {
+    case Option::environment:
+        choices_.environment = environments[ordinal];
         if (c.kind != "Track_Radio_Button") prepare(step_);
-    } else if (c.group == "ID_TRACK_SELECTION") choices_.difficulty = difficulty(c.id);
-    else if (c.group == hall_group) choices_.hall_track = index_of(c.id, hall_button, 5);
-    else if (c.group == "ID_DAYTIME_SELECTION") choices_.weather = resource_key(c.id.substr(daytime.size()));
-    else if (c.group == "ID_STANCE_SELECTION") choices_.goofy = c.id == "ID_STANCE_SELECTION_GOOFY";
-    else if (c.id == guide) choices_.guide = !choices_.guide;
-    else if (c.id.starts_with(ghost_button)) choices_.ghosts ^= 1u << index_of(c.id, ghost_button, 5);
+        break;
+    case Option::track: choices_.difficulty = difficulties[ordinal]; break;
+    case Option::hall_track: choices_.hall_track = ordinal; break;
+    case Option::daytime: choices_.weather = daytimes[ordinal]; break;
+    case Option::stance: choices_.goofy = ordinal != 0; break;
+    case Option::ghost: choices_.ghosts ^= 1u << ordinal; break;
+    case Option::guide: choices_.guide = !choices_.guide; break;
+    case Option::unknown:
+    case Option::other: break;
+    }
     select();
     return Action::update;
 }
@@ -574,10 +634,12 @@ QStringList RaceMenu::arguments() const {
     QStringList args{"--play-course", QString::fromStdString(config), "--rider", QString::fromStdString(player()),
                      QString::fromStdString(boards_[board_]), "--weather", QString::fromStdString(choices_.weather)};
     if (event_ != practice) {
-        // US 447c30 / EU 447c20: keep the editor empty, but supply a
-        // nonempty Arcade setting before the race reads it (41887e).
-        const auto name = name_.empty() ? QStringLiteral("Your Name") : QString::fromStdString(name_);
-        prefs.setValue("name", name);
+        // US 447c30 / EU 447c20 use "Your Name" for a cleared editor.
+        // An unchanged empty save bypasses that setter; 41887e uses the character.
+        const auto name = !name_.empty() ? QString::fromStdString(name_) :
+                          name_edited_ ? QStringLiteral("Your Name") :
+                                         QString::fromLatin1(playable_riders[character_].data());
+        if (name_edited_) prefs.setValue("name", name);
         args << "--name" << name;
     }
     if (!records_.empty()) args << "--record-book" << QFile::decodeName(records_.c_str());

@@ -1,4 +1,5 @@
 #include "menu_data.hpp"
+#include "grandma_literal.hpp"
 #include "world_config.hpp"
 #include <algorithm>
 #include <charconv>
@@ -19,6 +20,28 @@ std::ifstream open_menu(const fs::path& file) {
     if (!input) throw std::runtime_error("Cannot read menu: " + file.string());
     return input;
 }
+bool menu_id_character(char byte) {
+    return byte == '_' || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+           (byte >= '0' && byte <= '9');
+}
+
+bool read_sequence_id(std::istream& input, std::string& id) {
+    char byte;
+    if (!(input >> byte) || byte != '"') return false;
+    while (input.get(byte)) {
+        if (byte == '"') return id.starts_with("ID_");
+        if (byte == '\\') {
+            if (!input.get(byte)) return false;
+            byte = grandma_escaped_byte(byte, [&] { return input.peek(); }, [&] { input.get(); });
+        }
+        // A child ID names a layout resource; decoded escapes cannot add path
+        // separators, control characters, or additional script punctuation.
+        if (!menu_id_character(byte)) return false;
+        id += byte;
+    }
+    return false;
+}
+
 std::string_view trim(std::string_view line) {
     const auto begin = line.find_first_not_of(" \t\r\n");
     if (begin == line.npos) return {};
@@ -104,9 +127,6 @@ MenuStrings menu_strings(const Installation& game) {
     const auto& file = game.require(std::string(directory) + "english/menu_strings.txt");
     auto input = open_menu(file);
     constexpr auto until_end = std::numeric_limits<std::streamsize>::max();
-    const auto word_character = [](char c) {
-        return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-    };
 
     MenuStrings strings;
     while (input) {
@@ -119,7 +139,7 @@ MenuStrings menu_strings(const Installation& game) {
             if (c == '/') {
                 input.ignore(until_end, '\n');
                 in_word = false;
-            } else if (word_character(c)) {
+            } else if (menu_id_character(c)) {
                 name += c;
                 in_word = true;
             } else if (in_word) break;
@@ -495,8 +515,8 @@ std::vector<std::string> menu_sequence(const Installation& game, std::string_vie
     if (input >> token && token == '{') {
         do {
             std::string id;
-            if ((input >> std::ws).peek() != '"' || !(input >> std::quoted(id)) || !id.starts_with("ID_") ||
-                steps.size() == 128 || !(input >> token)) break;
+            // Both 433610 constructors read a Grandma literal before appending each child.
+            if (steps.size() == 128 || !read_sequence_id(input, id) || !(input >> token)) break;
             steps.push_back(std::move(id));
             if (token == '}' && (input >> std::ws).eof()) return steps;
         } while (token == ',');

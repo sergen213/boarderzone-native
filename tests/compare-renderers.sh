@@ -30,7 +30,7 @@ for backend in opengl vulkan; do
     jq -e --arg backend "$backend" '.renderer == $backend and .sample == 1800.5 and .visible_objects > 0 and
         .visible_terrain > 0 and .sky_draws > 0 and .active_lamps > 0 and .snowflakes > 0 and
         .powder_particles > 0 and .smooth_camera and .visible_trace_segments > 300 and
-        .riders_submitted == 2 and .hud.elapsed_ticks == 1393 and .hud.centiseconds == 1392 and
+        .riders_submitted == 2 and .hud.elapsed_ticks == 1393.5 and .hud.centiseconds == 1393 and
         .hud.speed_kmh > 0' "$prefix.json" >/dev/null
     # A constant framebuffer would otherwise compare perfectly.
     magick identify -format '%[fx:standard_deviation]\n' "$prefix.png" | awk '$1 > 0.02 {valid=1} END {exit !valid}'
@@ -87,6 +87,24 @@ for backend in opengl vulkan; do
         printf ' %s: movie and direct seek agree\n' "$backend"
     fi
 done
+# The submitted world-space view must agree across both seek modes and both backends.
+# Right × up points opposite forward in a right-handed camera frame.
+jq -se '
+    def vec3: type == "array" and length == 3 and all(.[]; type == "number");
+    def dot($a; $b): $a[0]*$b[0] + $a[1]*$b[1] + $a[2]*$b[2];
+    def cross($a; $b): [$a[1]*$b[2] - $a[2]*$b[1],
+                        $a[2]*$b[0] - $a[0]*$b[2],
+                        $a[0]*$b[1] - $a[1]*$b[0]];
+    length == 4 and
+    (map({sample, camera_eye, camera_forward, camera_right, camera_up}) |
+     .[0] as $pose | all(.[]; . == $pose) and
+     ($pose | .camera_forward as $forward | .camera_right as $right | .camera_up as $up |
+      ([.camera_eye, $forward, $right, $up] | all(.[]; vec3)) and
+      ([dot($forward; $forward) - 1, dot($right; $right) - 1, dot($up; $up) - 1,
+        dot($forward; $right), dot($forward; $up), dot($right; $up),
+        dot(cross($right; $up); $forward) + 1] | all(.[]; fabs < 0.00001))))' \
+    "$work/opengl.json" "$work/opengl-sequential.json" \
+    "$work/vulkan.json" "$work/vulkan-sequential.json" >/dev/null
 # A similar final image can hide a dropped draw or a different texture or clip setup.
 jq -se 'map({last_frame_draws, uploads, triangles}) | .[0] == .[1]' \
     "$work/opengl-sequential.json" "$work/vulkan-sequential.json" >/dev/null

@@ -39,19 +39,19 @@ void layouts() {
         "FILE disc.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 00 00:00:00\nINDEX 01 00:02:00\n"
         "INDEX 02 00:03:00\nTRACK 02 AUDIO\nINDEX 00 00:05:00\nINDEX 01 00:07:00\n"
         "TRACK 03 AUDIO\nINDEX 01 00:08:00\n");
-    range = mixed.range(650 * 2352);
+    range = mixed.range(601 * 2352);
     require(mixed.frame_size == 2352 && range.offset == 150 * 2352 && range.size == 225 * 2352 &&
             range.logical_size == 225 * 2048, "Included recorded pregap or audio in data");
     reject([&] { mixed.range(600 * 2352); }, "Accepted missing trailing audio");
     reject([&] { mixed.range(650 * 2352 + 1); }, "Accepted partial raw frame");
 
     auto synthetic = parse_cue_sheet(
-        "FILE disc.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n"
-        "TRACK 02 MODE2/2352\nINDEX 01 00:01:74\n"
-        "TRACK 03 AUDIO\nPREGAP 00:02:00\nINDEX 01 00:05:00\n");
-    range = synthetic.range(400 * 2352);
+        "FILE disc.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\npostgap 00:02:00\n"
+        "TRACK 02 MODE2/2352\nPREGAP 00:01:00\nINDEX 01 00:01:74\nPOSTGAP 00:02:00\n"
+        "TRACK 03 AUDIO\nPREGAP 00:02:00\nINDEX 01 00:05:00\nPOSTGAP 00:02:00");
+    range = synthetic.range(376 * 2352);
     require(range.offset == 149 * 2352 && range.size == 226 * 2352 && range.logical_size == 226 * 2048,
-            "Counted a synthetic pregap as stored frames");
+            "Counted synthetic gaps as stored frames");
 }
 
 void bad_sheets() {
@@ -82,6 +82,19 @@ void bad_sheets() {
     }) {
         auto sheet = std::string("FILE a BINARY\nTRACK 01 MODE1/2352\nINDEX ") + indices;
         reject([&] { parse_cue_sheet(sheet); }, indices);
+    }
+    for (auto body : {
+        "POSTGAP 00:02:00\nINDEX 01 00:00:00",
+        "INDEX 00 00:00:00\nPOSTGAP 00:02:00\nINDEX 01 00:02:00",
+        "INDEX 01 00:00:00\nPOSTGAP 00:00:75",
+        "INDEX 01 00:00:00\nPOSTGAP 00:02:00\nPOSTGAP 00:02:00",
+        "INDEX 01 00:00:00\nPOSTGAP 00:02:00\nINDEX 02 00:02:00",
+        "INDEX 01 00:00:00\nPREGAP 00:02:00",
+        "PREGAP 00:02:00\nPREGAP 00:02:00\nINDEX 01 00:00:00",
+        "PREGAP 00:02:00\nINDEX 00 00:00:00\nINDEX 01 00:02:00"
+    }) {
+        auto sheet = std::string("FILE a BINARY\nTRACK 01 MODE1/2352\n") + body;
+        reject([&] { parse_cue_sheet(sheet); }, body);
     }
     reject([] { parse_cue_sheet("FILE d\0.bin BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00"sv); },
            "Accepted embedded NUL");

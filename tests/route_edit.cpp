@@ -1,4 +1,5 @@
 #include "route_edit.hpp"
+#include "asset_recovery.hpp"
 
 #include <bit>
 #include <cstdlib>
@@ -54,6 +55,25 @@ std::string route(float x, float z, std::uint32_t tag = 2, std::uint32_t paramet
                   tag, std::bit_cast<std::uint32_t>(x), std::bit_cast<std::uint32_t>(z), parameter,
                   3, 0x80000000, 0x40a00000, 0x001100ff});
 }
+void encoded_route(const fs::path& output) {
+    const AiRoutePoint samples[]{
+        {2, -0.f, 2.5f, .75f}, {1, -0.f, 2.5f, -0.f},
+        {3, -3.25f, -7.f, 12.5f}, {1, 9.f, -8.f, 45.f},
+    };
+    const auto bytes = encode_ai_route(samples);
+    expect(bytes == words({2, 0x80000000, 0x40200000, 0x3f400000,
+                           1, 0x80000000, 0x40200000, 0x80000000,
+                           3, 0xc0500000, 0xc0e00000, 0x41480000,
+                           1, 0x41100000, 0xc1000000, 0x42340000}),
+           "Recorded AI path did not preserve the four little-endian words per sample");
+    write(output, bytes);
+    const auto loaded = read_ai_path(output);
+    expect(loaded.points.size() == std::size(samples) && loaded.tags == std::vector<std::uint8_t>{2, 1, 3, 1} &&
+           loaded.points[1].z == loaded.points[0].z && loaded.points[2].x == -3.25f &&
+           std::bit_cast<std::uint32_t>(loaded.points[1].x) == 0x80000000 &&
+           std::bit_cast<std::uint32_t>(loaded.parameters.at(1)) == 0x80000000,
+           "AI reader lost a repeated opening record or its control bits");
+}
 void route_order_tests(const CourseProject& course, const fs::path& root, const std::string& directory) {
     const auto routes = directory + "ai_paths/";
     const auto& overlay = course.project();
@@ -75,20 +95,19 @@ void route_order_tests(const CourseProject& course, const fs::path& root, const 
     expect(course_routes(course, indexed) == remaining, "A vanished route did not terminate the active pool");
 }
 
-void recovery_tests(const CourseProject& course, const Installation& game, const std::string& key,
-                    const std::string& other_key) {
+void recovery_tests(const CourseProject& course, const std::string& key, const std::string& other_key) {
     const auto file = course.project() / key;
     const auto saved = read(file);
-    RouteEdit edit(course, game, key);
+    RouteEdit edit(course, key);
     expect(edit.key() == key, "Recovery did not identify the open route");
     edit.move(1, -9, 8); // Carry a signaling NaN through a position-only edit.
     edit.move(2, 5, -2);
     edit.set_control(2, 1, -12.5f);
     const auto delta = edit.recovery_data();
-    RouteEdit other(course, game, other_key);
+    RouteEdit other(course, other_key);
     rejects([&] { other.restore_recovery(delta); }); // Identical contents, different route.
 
-    RouteEdit restored(course, game, key);
+    RouteEdit restored(course, key);
     rejects([&] { restored.restore_recovery(delta.substr(0, delta.size() - 1)); });
     rejects([&] { restored.restore_recovery(delta + "x"); });
     auto invalid = delta;
@@ -118,7 +137,7 @@ void recovery_tests(const CourseProject& course, const Installation& game, const
     const auto changed = saved.substr(0, 16) + route(-9, 8).substr(16, 16) +
                          words({1, 0x40a00000, 0xc0000000, 0xc1480000});
     expect(!restored.dirty() && read(file) == changed, "Redo did not save exact recovered route bytes");
-    RouteEdit reopened(course, game, key);
+    RouteEdit reopened(course, key);
     rejects([&] { reopened.restore_recovery(delta); });
     restored.undo();
     reopened.restore_recovery(restored.recovery_data());
@@ -126,8 +145,43 @@ void recovery_tests(const CourseProject& course, const Installation& game, const
     expect(read(file) == saved, "Recovery after undo used the wrong saved baseline");
 }
 
+void route_switch_tests(const CourseProject& course, const std::string& key, const std::string& other_key) {
+    const auto file = course.project() / key, other_file = course.project() / other_key;
+    const auto before = read(file);
+    RouteEdit active(course, key);
+    active.move(1, 16, -3);
+    active.save();
+    const auto saved = read(file);
+    active.undo();
+    AssetRecovery pending(course, StudioAsset::route);
+    pending.store(key, active.recovery_data());
+
+    // Another editor publishes to the overlay while this course is still open.
+    const auto external = route(28, 14, 3, 0x00000001);
+    write(other_file, external);
+    RouteEdit selected(course, other_key);
+    expect(selected.path().points.at(1).x == 28 && selected.path().tags.at(1) == 3 &&
+           std::bit_cast<std::uint32_t>(selected.path().parameters.at(1)) == 0x00000001,
+           "Switching routes ignored the externally saved overlay");
+    AssetRecovery on_disk(course, StudioAsset::route);
+    rejects([&] { selected.restore_recovery(on_disk.data()); });
+
+    RouteEdit restored(course, key);
+    restored.restore_recovery(on_disk.data());
+    expect(restored.path().points.at(1).x == active.path().points.at(1).x && read(file) == saved,
+           "Restoring an undo across Save changed the playable route");
+    expect(restored.undo() == 1 && !restored.dirty() && restored.path().points.at(1).x == 16,
+           "Undo did not return to the externally visible saved point");
+    expect(restored.redo() == 1 && restored.dirty(), "Redo lost the recovered point");
+    restored.save();
+    pending.discard();
+    expect(read(file) == before && read(other_file) == external,
+           "Saving a recovered route changed a different route or lost its original words");
+}
+
 void run() {
     Scratch scratch;
+    encoded_route(scratch.path / "recorded.dat");
     const auto root = scratch.path / "game", project = scratch.path / "project";
     const std::string config = "data/levels/forest/ramp/resource_config.txt";
     const std::string directory = "data/levels/forest/ramp/easy/";
@@ -147,9 +201,9 @@ void run() {
     write(input, original);
     const Installation game(root);
     expect(course_routes(course, game) == std::vector{key}, "Missed mixed-case Easy route");
-    rejects([&] { RouteEdit wrong(course, game, directory + "replays/route.dat"); });
-    rejects([&] { RouteEdit nested(course, game, directory + "ai_paths/nested\\route.dat"); });
-    RouteEdit edit(course, game, key);
+    rejects([&] { RouteEdit wrong(course, directory + "replays/route.dat"); });
+    rejects([&] { RouteEdit nested(course, directory + "ai_paths/nested\\route.dat"); });
+    RouteEdit edit(course, key);
     edit.move(1, 4, 0);
     edit.save();
     expect(!edit.can_undo() && !fs::exists(project), "A click or sign-only change wrote an overlay");
@@ -180,9 +234,9 @@ void run() {
     const auto other_key = directory + "ai_paths/other.dat";
     write(input.parent_path() / "other.dat", read(project / key));
     CourseProject reopened(root, config, project);
-    const Installation overlay(root, {project});
-    recovery_tests(reopened, overlay, key, other_key);
-    RouteEdit loaded(reopened, overlay, key);
+    recovery_tests(reopened, key, other_key);
+    route_switch_tests(course, key, other_key);
+    RouteEdit loaded(reopened, key);
     expect(loaded.path().points.at(1).z == 32.75f, "Reopening ignored the saved route");
     loaded.set_control(1, 3, -0.f);
     expect(loaded.path().path_tags == std::array{1u, 0u, 2u} && loaded.path().tags.at(1) == 3,
@@ -200,7 +254,7 @@ void run() {
     expect(loaded.undo() == 1 && loaded.path().path_tags == std::array{1u, 1u, 1u} &&
            std::bit_cast<std::uint32_t>(loaded.path().parameters.at(1)) == 0x7f800123,
            "Undo failed to restore the original control and payload together");
-    RouteEdit legacy(reopened, overlay, key);
+    RouteEdit legacy(reopened, key);
     legacy.restore_recovery(loaded.recovery_data());
     expect(std::bit_cast<std::uint32_t>(legacy.path().parameters.at(1)) == 0x7f800123,
            "Recovery lost the unsaved legacy payload after undo");
@@ -235,18 +289,18 @@ void run() {
     loaded.redo();
     loaded.redo();
     expect(!loaded.dirty(), "Redo back to saved controls and coordinates left stale edits");
-    RouteEdit controls(reopened, overlay, key);
+    RouteEdit controls(reopened, key);
     expect(controls.path().tags.at(1) == 1 && controls.path().parameters.at(1) == -13.25f,
            "Reopening lost saved control fields");
     for (unsigned tag : {2u, 3u}) {
         const auto before = read(project / key);
         controls.set_control(0, tag, 1.f);
-        RouteEdit restored(reopened, overlay, key);
+        RouteEdit restored(reopened, key);
         restored.restore_recovery(controls.recovery_data());
         restored.save();
         const auto expected = words({tag}) + before.substr(4, 8) + words({0x3f800000}) + before.substr(16);
         expect(read(project / key) == expected, "Recovery changed another word while editing the first tag");
-        RouteEdit saved(reopened, overlay, key);
+        RouteEdit saved(reopened, key);
         expect(saved.path().tags.at(0) == tag && saved.path().parameters.at(0) == 1.f,
                "Saved first control could not be reopened");
         restored.undo();
@@ -263,10 +317,10 @@ void run() {
     const auto replay = words({5, 1, 2, 1, 0, 4}) + std::string("R\0", 2) + std::string(218, '\0');
     write(project / key, replay);
     expect(read_trajectory_data(project / key).rider == "R", "Invalid replay fixture");
-    rejects([&] { RouteEdit disguised(reopened, overlay, key); });
+    rejects([&] { RouteEdit disguised(reopened, key); });
     expect(read(project / key) == replay && read(input) == original, "Replay or game data was modified");
     write(project / key, original.substr(0, original.size() - 1));
-    rejects([&] { RouteEdit truncated(reopened, overlay, key); });
+    rejects([&] { RouteEdit truncated(reopened, key); });
 }
 } // namespace
 

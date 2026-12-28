@@ -8,6 +8,7 @@ public:
     enum class Delivery { ignored, accepted, reset };
     Delivery receive(unsigned tick, glm::vec3 position, unsigned generation = 0);
     void step();
+    bool has_sample() const { return generation_.has_value(); }
     bool ready() const { return clock_ >= 0; }
     glm::vec3 position() const { return position_; }
     // Material sounds use the capped sample estimate; impacts use the filtered velocity.

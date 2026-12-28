@@ -72,10 +72,10 @@ std::vector<std::string> course_routes(const CourseProject& course, const Instal
     return keys;
 }
 
-RouteEdit::RouteEdit(const CourseProject& course, const Installation& game, std::string_view key)
+RouteEdit::RouteEdit(const CourseProject& course, std::string_view key)
     : course_(course), key_(resource_key(key)) {
     if (!route_key(key_, route_directory(course))) throw std::runtime_error("Not an AI route for this course: " + key_);
-    const auto& source = game.require(key_);
+    const auto source = course.current_installation().require(key_);
     path_ = read_ai_path(source);
 
     // Check all four words so a concurrent replacement cannot become the edit baseline.
@@ -219,8 +219,8 @@ void RouteEdit::save() {
     std::string replacement;
     replacement.reserve(saved_.size());
     for (std::size_t i = 0; i < path_.points.size(); ++i) {
-        const auto value = record(i);
-        replacement.append(reinterpret_cast<const char*>(&value), sizeof(value));
+        const auto& point = path_.points[i];
+        append_ai_route_point(replacement, {path_.tags[i], point.x, point.z, path_.parameters[i]});
     }
     save_overlay_file(course_, key_, saved_, replacement);
     saved_ = std::move(replacement);

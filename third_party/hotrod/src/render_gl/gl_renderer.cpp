@@ -148,6 +148,7 @@ void applyBlend(BlendMode b)
     switch (b) {
     case BlendMode::Opaque:
     case BlendMode::AlphaTest: glDisable(GL_BLEND); return;
+    case BlendMode::SumCoverage:
     case BlendMode::Sum: glBlendFunc(GL_ONE, GL_ONE); break;
     case BlendMode::AlphaCoverage:
     case BlendMode::AlphaBlend: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
@@ -440,7 +441,9 @@ TextureHandle GlRenderer::createTexture(const TextureDesc& d)
     uploadTexture(t, d.pixels, mips);
     const bool tri = d.filter == Filter::Trilinear && t.levels > 1;
     const GLenum mag = d.filter == Filter::Nearest ? GL_NEAREST : GL_LINEAR;
-    glTextureParameteri(t.id, GL_TEXTURE_MIN_FILTER, GLint(tri ? GL_LINEAR_MIPMAP_LINEAR : mag));
+    const GLenum minFilter = tri ? GL_LINEAR_MIPMAP_LINEAR :
+                             d.filter == Filter::BilinearMip && t.levels > 1 ? GL_LINEAR_MIPMAP_NEAREST : mag;
+    glTextureParameteri(t.id, GL_TEXTURE_MIN_FILTER, GLint(minFilter));
     glTextureParameteri(t.id, GL_TEXTURE_MAG_FILTER, GLint(mag));
     glTextureParameteri(t.id, GL_TEXTURE_WRAP_S, GLint(glWrap(d.wrapU)));
     glTextureParameteri(t.id, GL_TEXTURE_WRAP_T, GLint(glWrap(d.wrapV)));

@@ -58,12 +58,13 @@ struct ModelPart {
 struct Model {
     std::vector<ModelPart> parts;
     std::vector<vec3> bounds_vertices;
-    // Faces borrow the HX database. Baked space points are the tail of
-    // bounds_vertices; only live casters need to retain the visual LOD0.
+    // Baked space points are the tail of bounds_vertices. Live casters
+    // only retain LOD0, borrowing its faces unless model conversion dropped some.
     const surrender::Mesh* caster = nullptr;
     std::vector<vec3> live_vertices;
+    std::vector<surrender::Triangle> live_faces;
     SceneryBounds first_box;
-    vec3 offset{};
+    vec3 offset{}, normal_offset{};
     std::size_t detail = 0;
     std::size_t ordered_draws = 0;
     bool fit = false;
@@ -83,11 +84,21 @@ struct Panel {
     std::vector<vec3> visual, space;
     std::span<const surrender::Triangle> space_faces;
     std::size_t faces;
+    const CourseLamp* light = nullptr;
 };
 
-std::optional<CourseLamp> point_light(const Settings& light) {
+struct FencePlacement {
+    struct Piece {
+        int id;
+        const Panel* panel;
+        FenceLayout::PanelPose pose;
+    };
+    FenceLayout layout;
+    std::vector<Piece> pieces;
+};
+
+std::optional<CourseLamp> basic_light(const Settings& light) {
     // G 100475ca–10047abe initializes these fields before applying the class settings.
-    if (!number(light, "light_on", 1) || folded(text(light, "light_type", "point")) != "point") return {};
     const auto emission = lamp_emission(light);
     if (!emission) return {};
     const auto offset = vector3(light, "light_offset", {-1.5f, -4.f, 0.f});
@@ -99,8 +110,8 @@ LampHalo lamp_halo(const Settings& light) {
     // G 100472a4–100475ca; the two fade keys really are spelled "dazze".
     LampHalo halo;
     halo.glow.scale = {number(light, "dazzle_scale_x", 1), number(light, "dazzle_scale_y", 1)};
-    // G 100d69de registers neither layer if the outer sprite is disabled.
-    if (halo.glow.scale.x <= 0 || halo.glow.scale.y <= 0) return {};
+    // US 100d69de / EU 100d693e suppress both layers only on a zero axis.
+    if (!halo.glow.scale.x || !halo.glow.scale.y) return {};
     halo.glow.area = number(light, "dazzle_area_percent", .15f);
     halo.glow.power = number(light, "dazzle_pow", .95f);
     halo.centre.scale = {number(light, "dazzle_centre_scale_x", 1), number(light, "dazzle_centre_scale_y", 1)};
@@ -169,7 +180,7 @@ class Scenery {
     std::map<std::string, Prototype> prototypes_;
     std::map<std::string, surrender::Database> databases_;
     FenceCatalog fence_meshes_;
-    std::uint32_t placement_random_ = 1;
+    std::map<int, std::optional<CourseLamp>> fence_lights_;
     std::map<int, Panel> panels_;
     BannerTextures banner_textures_;
     std::size_t fence_vertices_ = 0;
@@ -186,6 +197,8 @@ class Scenery {
             const auto name = folded(entry.name);
             if (name == "fence_mesh") {
                 fence_meshes_.add(entry.children);
+            } else if (name == "fence_light") {
+                add_fence_light(entry.children);
             } else if (name == "animated_mesh_texture") {
                 banner_textures_.define(entry.children);
             } else {
@@ -197,6 +210,20 @@ class Scenery {
             }
         }
     }
+    void add_fence_light(const Settings& light) {
+        const float id = number(light, "idx", 0);
+        if (!(id >= 0 && id <= 255) || std::trunc(id) != id)
+            throw std::runtime_error("Invalid Fence_Light index");
+        // US 100e330b / EU 100e326b register a definition even if disabled.
+        const auto [slot, inserted] = fence_lights_.try_emplace(int(id));
+        if (!inserted) throw std::runtime_error("Duplicate Fence_Light index " + std::to_string(int(id)));
+        if (!number(light, "light_on", 1)) return;
+
+        // G 1001d72c always creates a Basic_Light, regardless of light_type.
+        slot->second = basic_light(light);
+        if (slot->second) slot->second->halo = lamp_halo(light);
+    }
+
     Settings read(std::string_view path) const { return read_settings(source_.game.require(path)); }
 
     const surrender::Database& database(const std::string& path) {
@@ -215,7 +242,7 @@ class Scenery {
 
     std::vector<Batch> geometry(const surrender::Database& db, const surrender::Mesh& mesh,
                                 const Settings& materials, bool two_sided, std::span<const vec3> positions,
-                                bool baked, MeshCoefficients coefficients, bool* live_caster = nullptr,
+                                bool baked, MeshCoefficients coefficients, Model* live_caster = nullptr,
                                 std::vector<BakedPatch>* patches = nullptr) {
         const auto& name = mesh.name;
         if (mesh.triangles.empty() || mesh.texture_coordinates.size() != mesh.triangles.size() ||
@@ -242,7 +269,8 @@ class Scenery {
         for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
             if (corners.indices[3 * i] == MeshCorners::discarded) continue;
             const auto slot = face_materials[i];
-            if (patches) face_materials[surviving_faces++] = slot;
+            if (patches) face_materials[surviving_faces] = slot;
+            ++surviving_faces;
             if (!first_slot) first_slot = slot;
             auto& batch = batches[slot];
             const auto& face = mesh.triangles[i];
@@ -278,7 +306,18 @@ class Scenery {
             // uses the first face for the model shader even with per-face
             // overrides. Ordinary transparency and alpha tests still cast.
             const auto& surface = batches[*first_slot].surface;
-            *live_caster = surface.base.blend != render::BlendMode::Sum && !surface.reflection.texture;
+            if (surface.base.blend != render::BlendMode::Sum && !surface.reflection.texture) {
+                live_caster->caster = &mesh;
+                // G 1004b4c4 reads converted polygons. A repeated-corner
+                // face can still cast along its surviving edge if passed in raw.
+                if (surviving_faces != mesh.triangles.size()) {
+                    auto& faces = live_caster->live_faces;
+                    faces.reserve(surviving_faces);
+                    for (std::size_t i = 0; i < mesh.triangles.size(); ++i)
+                        if (corners.indices[3 * i] != MeshCorners::discarded)
+                            faces.push_back(mesh.triangles[i]);
+                }
+            }
         }
         if (patches && batches.size() > 1) {
             std::array<PatchSurface, BakedPatch::material_limit + 1> surfaces;
@@ -299,16 +338,20 @@ class Scenery {
         for (const auto& p : mesh.positions) positions.push_back(source_.model_axes.position(mesh, p, scale));
     }
 
-    Model load_mesh(const Settings& spec, bool second, bool billboard) {
+    Model load_mesh(const Settings& spec, bool second, ModelSource source) {
+        const bool billboard = source == ModelSource::billboard;
         const auto config = read(text(spec, second ? "trimesh_file_2" : "trimesh_file"));
         const auto materials = read(text(spec, second ? "material_file_2" : "material_file"));
         const auto& db = database(text(config, "hx_file"));
         const auto scale = vector3(config, "scale", vec3(.01f));
         const bool two_sided = billboard || number(spec, second ? "two_sided_2" : "two_sided", 0) != 0;
-        const auto policy = model_policy(spec, billboard, second);
+        const auto policy = model_policy(spec, source, second);
         Model model;
         model.offset = policy.offset;
         model.fit = policy.fit;
+        // G 100d57ed (EU 100d574d) binds this only on the regular live mesh
+        // route. Baked definitions and 2D mesh instances never pass it here.
+        if (!policy.bake && !billboard) model.normal_offset = vector3(spec, "normal_offset", vec3(0));
         SceneryDetail detail;
         detail.baked = policy.bake;
         detail.billboard = billboard;
@@ -328,12 +371,10 @@ class Scenery {
                 const auto start = model.bounds_vertices.size();
                 append_positions(model.bounds_vertices, mesh, scale);
                 const auto vertices = std::span(model.bounds_vertices).subspan(start);
-                bool live_caster = false;
+                auto* live_caster = source_.shadow_bake && level == first && !policy.bake ? &model : nullptr;
                 std::vector<BakedPatch> patches;
                 auto batches = geometry(db, mesh, materials, two_sided, vertices, policy.bake,
-                                        mesh_coefficients(config, level),
-                                        source_.shadow_bake && level == first && !policy.bake ? &live_caster : nullptr,
-                                        policy.bake ? &patches : nullptr);
+                                        mesh_coefficients(config, level), live_caster, policy.bake ? &patches : nullptr);
                 if (batches.empty()) throw std::runtime_error("No drawable materials for " + name);
                 SceneryBounds bounds;
                 for (const auto vertex : vertices) bounds.include(vertex);
@@ -342,10 +383,7 @@ class Scenery {
                 model.ordered_draws = std::max(model.ordered_draws, patches.size());
                 detail.levels.push_back({model.parts.size(), pixels, scenery_radius(vertices, bounds.center()),
                                          0, std::move(patches)});
-                if (live_caster) {
-                    model.caster = &mesh;
-                    model.live_vertices.swap(model.bounds_vertices);
-                }
+                if (live_caster && live_caster->caster) model.live_vertices.swap(model.bounds_vertices);
             } catch (const std::runtime_error& error) {
                 if (level == first) throw;
                 scene_.warnings.insert(name + ": " + error.what());
@@ -389,8 +427,32 @@ class Scenery {
         indices_.clear();
     }
 
+    static bool uses_vertex_light(const Batch& batch) {
+        return batch.surface.base.lit && batch.surface.base.baseTexture;
+    }
+
+    void light_baked_level(std::span<const ModelPart> parts, const auto& world) {
+        if (std::ranges::none_of(parts, [](const auto& part) { return uses_vertex_light(part.mesh); })) return;
+
+        vec3 center{};
+        float radius = 0;
+        if (!scene_.active_lamps().empty()) {
+            // G US 1013395a / EU 101338ba shades the whole transformed level.
+            // 10048710 selects the cell and tests its lamps before visiting any vertices.
+            SceneryBounds bounds;
+            for (const auto& part : parts)
+                for (const auto& vertex : part.mesh.vertices)
+                    bounds.include(world(vertex.position));
+            center = bounds.center();
+            const auto extent = glm::dvec3(bounds.high) - glm::dvec3(center);
+            radius = std::sqrt(float(glm::dot(extent, extent)));
+        }
+        scene_.light_model(light_, MeshLighting::Path::Static, parts.front().mesh.coefficients, center, radius);
+    }
+
     void upload(Batch& batch, const glm::mat4& model, const glm::mat3& orientation, float scale,
-                bool moving, float melt, ModelPart* rigid = nullptr) {
+                bool moving, float melt, vec3 normal_offset = {}, ModelPart* rigid = nullptr,
+                bool level_lighting = false) {
         SceneryBounds bounds;
         for (const auto& v : batch.vertices) bounds.include(v.position);
         ScenePart part;
@@ -401,10 +463,12 @@ class Scenery {
         draw.material = batch.surface.base;
         part.reflection = batch.surface.reflection;
         bool reuse = rigid && rigid->previous;
-        if (draw.material.lit && draw.material.baseTexture) {
-            const auto center = moving ? vec3(model[3]) : vec3(model * vec4(part.center, 1));
-            const auto path = moving ? MeshLighting::Path::Moving : MeshLighting::Path::Static;
-            scene_.light_model(light_, path, batch.coefficients, center, part.radius);
+        if (uses_vertex_light(batch)) {
+            if (!level_lighting) {
+                const auto center = moving ? vec3(model[3]) : vec3(model * vec4(part.center, 1));
+                const auto path = moving ? MeshLighting::Path::Moving : MeshLighting::Path::Static;
+                scene_.light_model(light_, path, batch.coefficients, center, part.radius);
+            }
             const bool contact_light = moving ? melt != 0 : melt > 0;
             const bool world_position = light_.positional() || contact_light;
             const auto shade = [&](vec3 p, vec3 normal) {
@@ -424,9 +488,12 @@ class Scenery {
                                         scene_, scene_.lighting.ambient, source_.ground_shadows);
                 }));
             };
+            const bool offset_normals = normal_offset != vec3(0);
             for (auto& v : batch.vertices) {
                 const vec3 p = world_position ? vec3(model * vec4(v.position, 1)) : vec3(0);
-                const auto color = shade(p, orientation * v.normal);
+                const auto normal = offset_normals ? offset_emissive_normal(v.normal, normal_offset, orientation)
+                                                  : orientation * v.normal;
+                const auto color = shade(p, normal);
                 reuse &= v.color == color;
                 v.color = color;
             }
@@ -476,7 +543,9 @@ class Scenery {
             for (const auto* spec : group->second) {
                 try {
                     if (key.ends_with("_light")) {
-                        if (const auto lamp = point_light(*spec)) {
+                        // US 100d69d9 / EU 100d6939 attaches Basic_Light without testing light_type.
+                        if (!number(*spec, "light_on", 1)) continue;
+                        if (const auto lamp = basic_light(*spec)) {
                             auto& placed = object.lamps.emplace_back(*lamp);
                             placed.halo = lamp_halo(*spec);
                         }
@@ -488,9 +557,11 @@ class Scenery {
                         // Even a missing image must not move a later fence
                         // relative to the independently built collision mesh.
                         if (has_texture_animation(*spec)) ++object.missing_animations;
+                        const auto source = key.ends_with("_class") ? ModelSource::class_part :
+                                            key.ends_with("_2d_mesh") ? ModelSource::billboard : ModelSource::mesh;
                         for (bool second : {false, true}) {
                             if (!find_setting(*spec, second ? "trimesh_file_2" : "trimesh_file")) continue;
-                            object.models.push_back(load_mesh(*spec, second, key.ends_with("_2d_mesh")));
+                            object.models.push_back(load_mesh(*spec, second, source));
                             if (object.models.back().animation) --object.missing_animations;
                         }
                     }
@@ -510,12 +581,12 @@ class Scenery {
         vec3 position{};
         glm::mat3 orientation{1};
         float scale = 1;
-        std::size_t first_lamp = 0;
+        std::size_t first_lamp = 0, fence = 0;
     };
 
     void collect(std::vector<Placement>& placements, const std::string& name, const Settings& placement) {
         if (name == "fence") {
-            placements.push_back({nullptr, placement});
+            if (number(placement, "safety_spline", 0) == 0) placements.push_back({nullptr, placement});
             return;
         }
         auto [it, inserted] = prototypes_.try_emplace(name);
@@ -529,20 +600,10 @@ class Scenery {
         const auto orientation = placement_basis(placement);
         const float scale = number(placement, "uniform_scale", 1);
         if (scale <= 0) throw std::runtime_error("Invalid uniform scale for " + name);
-        // G 100d68d0: each enabled light has its own scaled local offset.
-        // G 1000e057 rotates it into the parent frame; range and intensity stay fixed.
-        const auto first_lamp = scene_.lamps.size();
-        for (const auto& local : object.lamps) {
-            auto& lamp = scene_.lamps.emplace_back(local);
-            lamp.light.position = p + orientation * (local.light.position * scale);
-            // G 100d6aea–100d6b45 uses a second parent-relative transform for the bulb.
-            lamp.halo.position = p + orientation * (local.halo.position * scale);
-        }
-        if (!object.models.empty() || object.banner || object.missing_animations)
-            placements.push_back({&object, placement, p, orientation, scale, first_lamp});
+        placements.push_back({&object, placement, p, orientation, scale});
     }
 
-    void place(const Placement& item) {
+    void place(const Placement& item, std::span<const float>& texture_phases) {
         auto& object = *item.object;
         const auto& placement = item.settings;
         auto p = item.position;
@@ -567,6 +628,7 @@ class Scenery {
             banner.clip = *object.banner;
             scene_.objects.push_back(std::move(part));
         }
+        if (object.models.empty()) return;
         const auto height = number(placement, "melt_height", 0);
         for (auto& mesh : object.models) {
             const auto& detail = scene_.details[mesh.detail];
@@ -593,32 +655,43 @@ class Scenery {
             const auto base_parts = detail.levels.front().end;
             // Keep the ray scene on the original high-detail shape only.
             const bool shadows = scene_.shadow_triangles && !detail.billboard;
-            for (std::size_t i = 0; i < mesh.parts.size(); ++i) {
+            auto level = detail.levels.begin();
+            for (std::size_t i = 0, level_end = 0; i < mesh.parts.size(); ++i) {
+                if (detail.baked && i == level_end) {
+                    level_end = (level++)->end;
+                    light_baked_level(std::span(mesh.parts).subspan(i, level_end - i), [&](vec3 vertex) {
+                        return fit ? transform.world(vertex) : vec3(placement * vec4(vertex, 1));
+                    });
+                }
                 auto& local = mesh.parts[i];
                 if (fit) {
                     fitted_.surface = local.mesh.surface;
                     fitted_.coefficients = local.mesh.coefficients;
                     fitted_.indices = local.mesh.indices;
                     fitted_.vertices.resize(local.mesh.vertices.size());
+                    // Fit in the placement frame for camera submission and
+                    // for live lighting that offsets the fitted local normals.
+                    const bool local_fit = detail.align_to_camera || mesh.normal_offset != vec3(0);
                     for (std::size_t j = 0; j < fitted_.vertices.size(); ++j) {
                         const auto& original = local.mesh.vertices[j];
-                        // A live aligned mesh still fits in its placement frame,
-                        // but needs the fitted local vertices for camera submission.
-                        fitted_.vertices[j].position = detail.align_to_camera ? transform.fitted(original.position)
-                                                                              : transform.world(original.position);
+                        fitted_.vertices[j].position = local_fit ? transform.fitted(original.position)
+                                                                 : transform.world(original.position);
                         fitted_.vertices[j].uv0 = original.uv0;
                     }
                     fitted_.recalculate_normals();
-                    if (detail.align_to_camera) {
-                        upload(fitted_, placement, orientation, scale, true, height);
-                        scene_.objects.back().center *= scale;
+                    if (local_fit) {
+                        upload(fitted_, placement, orientation, scale, true, height, mesh.normal_offset);
+                        auto& part = scene_.objects.back();
+                        part.center = detail.align_to_camera ? part.center * scale
+                                                             : vec3(placement * vec4(part.center, 1));
                         if (shadows && i < base_parts) cast_shadows(fitted_, &placement);
                     } else {
-                        upload(fitted_, glm::mat4(1), glm::mat3(1), 1, !detail.baked, height);
+                        upload(fitted_, glm::mat4(1), glm::mat3(1), 1, !detail.baked, height, {}, nullptr, detail.baked);
                         if (shadows && i < base_parts) cast_shadows(fitted_);
                     }
                 } else {
-                    upload(local.mesh, placement, orientation, scale, !detail.baked, 0, &local);
+                    upload(local.mesh, placement, orientation, scale, !detail.baked, 0,
+                           mesh.normal_offset, &local, detail.baked);
                     if (shadows && i < base_parts) cast_shadows(local.mesh, &placement);
                     auto& part = scene_.objects.back();
                     // Camera-oriented models keep a scaled local center until submission.
@@ -631,11 +704,11 @@ class Scenery {
             if (!object.lamps.empty()) scene_.lamp_carriers.push_back({box, item.first_lamp, object.lamps.size()});
             if (mesh.animation) {
                 // G 1004cb41 targets the first material on LOD0.
-                const auto phase = motion.texture_clips[*mesh.animation].sequence.start(placement_random_);
+                const float phase = texture_phases.front();
+                texture_phases = texture_phases.subspan(1);
                 motion.textures.push_back({first, *mesh.animation, phase, phase});
             }
         }
-        for (unsigned i = 0; i < object.missing_animations; ++i) career_random(placement_random_);
     }
 
     const Panel& panel(int id) {
@@ -652,24 +725,81 @@ class Scenery {
         append_positions(result.visual, mesh, scale);
         result.dimensions = fence_panel(spec, result.visual);
         result.faces = mesh.triangles.size();
+        if (const auto light = fence_lights_.find(id); light != fence_lights_.end() && light->second)
+            result.light = &*light->second;
         const auto space = folded(std::move(mesh_slots.space));
         if (!space.empty()) {
             const auto& collision = named_mesh(db, space);
             append_positions(result.space, collision, scale);
             result.space_faces = collision.triangles;
         }
+        // G 1001affe gives the combined level default Coeff_Info, not the panel's authored values.
         // Transparent spacers still count towards the group and its bounds.
         if (id != 99)
             result.batches = geometry(db, mesh, read(text(spec, "material_file")), number(spec, "two_sided", 0) != 0,
-                                      result.visual, true, mesh_coefficients(config, first));
+                                      result.visual, true, {});
         return panels_.emplace(id, std::move(result)).first->second;
     }
 
-    void fence(const Settings& placement, FenceCatalog& catalog, std::uint32_t& random, BakePass* bake = nullptr) {
-        if (number(placement, "safety_spline", 0) != 0) return;
-        FenceLayout layout(placement, source_.grid, object_offset_);
-        // G 1001aac8..1001ae05: the first panel using a material defines
-        // its order in this group. Reuse its storage across group boundaries.
+    void prepare_placements(std::span<Placement> placements, std::vector<FencePlacement>& fences,
+                            std::vector<float>& texture_phases) {
+        // Walk the object stream once for placement randomness. Lighting, the
+        // optional shadow bake, and drawing all consume the same panel poses.
+        std::uint32_t random = 1;
+        for (auto& item : placements) {
+            if (const auto* object = item.object) {
+                item.first_lamp = scene_.lamps.size();
+                for (const auto& local : object->lamps) {
+                    auto& lamp = scene_.lamps.emplace_back(local);
+                    // G 100d68d0 and 1000e057: scale and rotate each local
+                    // offset, independently for the point light and its bulb.
+                    lamp.light.position = item.position + item.orientation * (local.light.position * item.scale);
+                    lamp.halo.position = item.position + item.orientation * (local.halo.position * item.scale);
+                }
+                for (const auto& model : object->models)
+                    if (model.animation)
+                        texture_phases.push_back(scene_.motion.texture_clips[*model.animation].sequence.start(random));
+                for (unsigned i = 0; i < object->missing_animations; ++i) career_random(random);
+                continue;
+            }
+
+            item.fence = fences.size();
+            auto& fence = fences.emplace_back(FencePlacement{
+                FenceLayout(item.settings, source_.grid, object_offset_), {}});
+            auto& layout = fence.layout;
+            while (layout.more()) {
+                const int requested = layout.index();
+                const auto id = fence_meshes_.resolve(requested);
+                if (!id || *id != requested)
+                    scene_.warnings.insert("Missing Fence_Mesh index " + std::to_string(requested));
+                if (!id) break;
+                const auto& piece = panel(*id);
+                if (!layout.place(piece.dimensions, random)) break;
+                for (const auto& batch : piece.batches) {
+                    // Tiny widths can amplify even a small input into unbounded GPU geometry.
+                    if (batch.indices.size() > 4'000'000 - fence_vertices_)
+                        throw std::runtime_error("Course exceeds fence geometry limit");
+                    fence_vertices_ += batch.indices.size();
+                }
+                fence.pieces.push_back({*id, &piece, layout.pose()});
+                if (!piece.light) continue;
+                const auto& local = *piece.light;
+                const auto position = layout.attachment_position(local.light.position);
+                if (!position) continue;
+                auto& lamp = scene_.lamps.emplace_back(local);
+                lamp.light.position = *position;
+                // G 1001d8a3 binds the separate halo, but Fence2's visibility
+                // callback (1001de00) never registers it as a dazzle source.
+                if (local.halo.glow.scale.x && local.halo.glow.scale.y)
+                    lamp.halo.position = *layout.attachment_position(local.halo.position);
+            }
+        }
+    }
+
+    void fence(const FencePlacement& placement, BakePass* bake = nullptr) {
+        const auto& layout = placement.layout;
+        // Reuse each panel batch's storage across group boundaries and
+        // retain its first occurrence within each depth-write partition.
         std::map<std::pair<int, std::size_t>, Batch> chunks;
         std::vector<Batch*> order;
         FenceGroupBounds group;
@@ -680,47 +810,44 @@ class Scenery {
                 return;
             }
             const auto first = scene_.objects.size();
-            for (auto* chunk : order) {
-                chunk->recalculate_normals();
-                upload(*chunk, glm::mat4(1), glm::mat3(1), 1, false, 0);
-                if (scene_.shadow_triangles) cast_shadows(*chunk);
-                chunk->vertices.clear();
-                chunk->indices.clear();
+            // G 1001b1f0 partitions the finished patches stably on shader
+            // mask 0x8 (depth write), not on whether they use blending.
+            for (const bool depth_write : {true, false}) {
+                for (auto* chunk : order) {
+                    if (chunk->surface.base.depthWrite != depth_write) continue;
+                    chunk->recalculate_normals();
+                    upload(*chunk, glm::mat4(1), glm::mat3(1), 1, false, 0);
+                    if (scene_.shadow_triangles) cast_shadows(*chunk);
+                    chunk->vertices.clear();
+                    chunk->indices.clear();
+                }
             }
             order.clear();
             if (scene_.objects.size() != first)
                 scene_.instances.push_back({first, scene_.objects.size() - first, SceneryCells(group.bounds)});
             group = {};
         };
-        while (layout.more()) {
-            const auto id = catalog.resolve(layout.index());
-            if (!id || *id != layout.index())
-                scene_.warnings.insert("Missing Fence_Mesh index " + std::to_string(layout.index()));
-            if (!id) break;
-            const auto& piece = panel(*id);
-            if (!layout.place(piece.dimensions, random)) break;
+        for (const auto& placed : placement.pieces) {
+            const auto& piece = *placed.panel;
+            const auto transform = [&](vec3 p) { return layout.transform(p, placed.pose); };
             if (group.full()) flush();
             SceneryBounds visual, space;
             if (bake) bake->count_vertices(piece.visual.size());
-            for (auto p : piece.visual) visual.include(layout.transform(p));
+            for (auto p : piece.visual) visual.include(transform(p));
             if (bake) {
                 // G 1001d967 builds a polygon model per group. Space
                 // vertices first make a round trip through panel space.
                 const auto start = bake->points.size();
-                bake->add(piece.space, piece.space_faces, space, [&](vec3 p) { return layout.transform(p); });
+                bake->add(piece.space, piece.space_faces, space, transform);
                 const auto center = group.append(visual, space, piece.faces);
                 for (auto& p : std::span(bake->points).subspan(start)) p = (p - center) + center;
                 continue;
             }
-            for (auto p : piece.space) space.include(layout.transform(p));
+            for (auto p : piece.space) space.include(transform(p));
             group.append(visual, space, piece.faces);
             for (std::size_t i = 0; i < piece.batches.size(); ++i) {
                 const auto& batch = piece.batches[i];
-                // Tiny widths can amplify even a small input into unbounded GPU geometry.
-                if (batch.indices.size() > 4'000'000 - fence_vertices_)
-                    throw std::runtime_error("Course exceeds fence geometry limit");
-                fence_vertices_ += batch.indices.size();
-                auto& chunk = chunks[{*id, i}];
+                auto& chunk = chunks[{placed.id, i}];
                 if (chunk.vertices.empty()) {
                     order.push_back(&chunk);
                     chunk.surface = batch.surface;
@@ -730,7 +857,7 @@ class Scenery {
                 for (const auto index : batch.indices) chunk.indices.push_back(start + index);
                 for (const auto& vertex : batch.vertices) {
                     auto& out = chunk.vertices.emplace_back();
-                    out.position = layout.transform(vertex.position);
+                    out.position = transform(vertex.position);
                     out.uv0 = vertex.uv0;
                 }
             }
@@ -738,20 +865,16 @@ class Scenery {
         if (group.visual_faces) flush();
     }
 
-    void bake_objects(std::span<const Placement> placements) {
-        // Reproduce placement order without advancing the renderer's
-        // animation stream or changing its missing-panel fallback.
-        auto random = placement_random_;
-        auto catalog = fence_meshes_;
+    void bake_objects(std::span<const Placement> placements, std::span<const FencePlacement> fences) {
         BakePass bake;
         for (const auto& item : placements) {
             if (!item.object) {
-                fence(item.settings, catalog, random, &bake);
+                fence(fences[item.fence], &bake);
                 continue;
             }
+            if (item.object->models.empty()) continue;
             const auto height = number(item.settings, "melt_height", 0);
             for (const auto& mesh : item.object->models) {
-                if (mesh.animation) scene_.motion.texture_clips[*mesh.animation].sequence.start(random);
                 if (!mesh.caster) continue;
                 const ModelPlacement transform(source_.grid, item.orientation, item.position,
                                                mesh.offset, item.scale, mesh.fit ? height : 0);
@@ -769,11 +892,12 @@ class Scenery {
                 } else {
                     // G 1004b290: Basic_Mesh uses Get_Sr_Model(0), not
                     // the space model or a camera-facing billboard pose.
-                    bake.add(mesh.live_vertices, mesh.caster->triangles, bounds, world);
+                    const auto faces = mesh.live_faces.empty() ? std::span(mesh.caster->triangles)
+                                                               : std::span(mesh.live_faces);
+                    bake.add(mesh.live_vertices, faces, bounds, world);
                     bake.cast(*source_.shadow_bake, std::nullopt);
                 }
             }
-            for (unsigned i = 0; i < item.object->missing_animations; ++i) career_random(random);
         }
     }
 
@@ -799,6 +923,9 @@ public:
                 scene_.warnings.insert(entry.name + ": " + error.what());
             }
         }
+        std::vector<FencePlacement> fences;
+        std::vector<float> texture_phases;
+        prepare_placements(placements, fences, texture_phases);
         // Lighting needs the complete lamp registry, even for models placed
         // before the first streetlight in Object_Data.
         if (!scene_.active_lamps().empty()) {
@@ -809,10 +936,11 @@ public:
             scene_.lamp_grid = LampGrid(lights);
         }
         // Terrain contact lighting in upload() already samples this map.
-        if (source_.shadow_bake) bake_objects(placements);
+        if (source_.shadow_bake) bake_objects(placements, fences);
+        std::span<const float> phases(texture_phases);
         for (const auto& item : placements) {
-            if (item.object) place(item);
-            else fence(item.settings, fence_meshes_, placement_random_);
+            if (item.object) place(item, phases);
+            else fence(fences[item.fence]);
         }
         flush();
     }

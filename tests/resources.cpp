@@ -188,12 +188,13 @@ void database() {
         material { material_name = "other"; texture = "last.tga"; };
     )");
     surrender::Mesh mixed;
-    mixed.material_ids = {37, 41, 0xfdfdfdfd};
+    mixed.material_ids = {37, 41, 0xfdfdfdfd, 0xfefefefe};
     const MeshMaterials resolved(object, mixed, list, 3);
     expect(resolved.find(37) == &list.front().children && resolved.find(41) == &list.back().children &&
-           !resolved.find(0xfdfdfdfd), "Declared, unnamed and unknown materials require different bindings");
+           !resolved.find(0xfdfdfdfd) && !resolved.find(0xfefefefe),
+           "Extra undeclared HX IDs must share the untextured default without consuming configured slots");
     const auto single = parse_settings("single", R"(material { texture = "board.tga"; };)");
-    const MeshMaterials unassigned(object, mixed, single, 3);
+    const MeshMaterials unassigned(object, mixed, single, 1);
     expect(!unassigned.find(37) && !unassigned.find(41), "Mixed IDs took the model-wide binding");
     expect(MeshMaterials(object, pine, single, 1).find(37) == &single.front().children,
            "Single renamed board material did not bind");
@@ -253,6 +254,7 @@ void texture_variants(const fs::path& directory) {
                       "hires/24bit/Snow.tga", "medres/256/Snow.tga",
                       "lores/24bit/Rock.tga", "medres/24bit/Rock.tga", "hires/256/Rock.tga",
                       "lores/256/Tree.tga", "medres/256/Tree.tga", "medres/24bit/Tree.tga",
+                      "lores/compressed/Drift.tga", "medres/compressed/Drift.tga", "medres/24bit/Drift.tga",
                       "lores/16bit/Ice.tga", "other/hires/24bit/Ice.tga"})
         add(base / "Data" / name);
     const auto replacement = overlay / "data/LoRes/256/BOARD.TGA";
@@ -283,6 +285,10 @@ void texture_variants(const fs::path& directory) {
            "Common fallback must prefer medium color over low color and high palette");
     expect(texture_file(game, "data/rock.tga", {low, compressed}).first == "data/medres/24bit/rock.tga",
            "Without compressed files the common fallback starts at medium color");
+    expect(texture_file(game, "data/drift.tga", {very_low, compressed}).first == "data/lores/compressed/drift.tga",
+           "Very-low compressed art must try low compressed before medium compressed or medium color");
+    expect(texture_file(game, "data/drift.tga", {high, compressed}).first == "data/medres/compressed/drift.tga",
+           "High compressed art must try medium compressed before any differently encoded art");
     rejects([&] { texture_file(game, "data/ice.tga", {low, high_color}); });
     rejects([&] { texture_file(game, "data/other/../Board.tga"); });
 }

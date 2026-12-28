@@ -64,6 +64,14 @@ Inspected the [GitHub commit history](https://github.com/sergen213/hotrod-native
 
 ## Additional public discoveries
 
+The [newest public repositories](https://api.github.com/users/sergen213/repos?sort=created&per_page=10) on December 28 also included three ports created after the initial audit. All three have a GPLv3 license file. These are design comparisons, not dependencies.
+
+| Repository and pinned source | Relevant distinction |
+|---|---|
+| [airxonix-native `c392c3d4326b`](https://github.com/sergen213/airxonix-native/blob/c392c3d4326bcc2274db01d73172c06e99e119a0/CMakeLists.txt) | `AXY_BUILD_REFERENCE` is separate from tests, launcher and editor and defaults to off. Boarder Zone keeps original-code analysis outside the application build altogether. |
+| [hooligans-native `7b3a6fb9d0be`](https://github.com/sergen213/hooligans-native/blob/7b3a6fb9d0be43ecfa549d8a6e79786852c94421/tools/port_inventory.py) | Its inventory combines discovered addresses with pointer targets and comparison reports from the same build. It counts identical code with identical callees once. Our ledger instead retains each distinct image and address; a source link is not a successful comparison. |
+| [xmen-native `315e81ea6329`](https://github.com/sergen213/xmen-native/blob/315e81ea6329eca590ebbd98c79568fa6ad6b847/CMakeLists.txt) | `XMN_MODULES` selects libraries and their tests independently. The host still maps the original program; its runtime, Win32 and D3D9 layers are not candidates for the Linux game. |
+
 | Repository and pinned source | Project license | Relevance |
 |---|---|---|
 | [iron-john-hawk-native `a907edf42b42`](https://github.com/sergen213/iron-john-hawk-native/tree/a907edf42b421b3763619056750bb196440bd302) | GPL-3.0-only per AppStream | Created Dec 24. `src/runtime/loader.cpp` handles i386 PE relocations and ordinal imports. `src/runtime/thread.cpp` sets up guest thread state and has an LDT dependency. `src/win32/dinput.cpp` handles buffered keys and relative mouse. `scripts/compare-shots.py` compares RGB565 pixels and state traces. `THIRD_PARTY_NOTICES.md` documents shared ancestry with Pizza; these are not independent confirmations. |

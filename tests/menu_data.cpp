@@ -570,8 +570,15 @@ name = "Button";
         blank_control.id != button.action || !blank_control.selectable() || !blank_control.label.empty())
         throw std::logic_error("A missing localized caption hid a menu action or exposed its editor text");
 
-    std::ofstream(sequence) << R"({"ID_RAMP",})";
-    reject([&] { menu_sequence(game, button.action); });
+    std::ofstream(sequence) << R"({"I\104_\x52AMP", "ID_PLA\x59ER", "ID_\122AMP"})";
+    if (menu_sequence(game, button.action) != std::vector<std::string>{"ID_RAMP", "ID_PLAYER", "ID_RAMP"})
+        throw std::logic_error("Escaped sequence IDs lost their spelling, order, or repeated steps");
+
+    for (const auto* invalid : {R"({"ID_RAMP",})", R"({"ID_RAMP\)", R"({"ID_RAMP"} trailing)",
+                                R"({"ID_\x2fRAMP"})", R"({"ID_\134RAMP"})", R"({"ID_RAMP\000"})"}) {
+        std::ofstream(sequence) << invalid;
+        reject([&] { menu_sequence(game, button.action); });
+    }
 }
 
 void vue_records() {

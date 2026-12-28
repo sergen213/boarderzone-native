@@ -48,6 +48,7 @@ private:
     std::string key_, original_, edited_, published_;
     std::vector<std::string> shared_;
     HeightField field_{};
+    std::uint64_t base_checksum_ = 0;
     TerrainTool tool_{};
     int radius_ = 0, last_x_ = 0, last_z_ = 0;
     double strength_ = 0;

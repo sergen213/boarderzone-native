@@ -12,15 +12,15 @@ double cursor(std::size_t count, double sample) {
     if (!count || !std::isfinite(sample)) throw std::runtime_error("Invalid recorded position sample");
     return replay_display_tick(std::clamp(sample, 0.0, double(count - 1)));
 }
+} // namespace
 
-glm::mat3 interpolate_orientation(const glm::mat3& start, const glm::mat3& end, float fraction) {
+glm::mat3 interpolate_replay_basis(const glm::mat3& start, const glm::mat3& end, float fraction) {
     // G 1009f0ea..1009f129 stores both scaled matrices before adding them,
     // then runs the same row correction as live physics, not a true square root.
     auto rows = glm::transpose(start * (1.f - fraction) + end * fraction);
     orthonormalize_ride_rows(rows[0], rows[1], rows[2], 1e-10f);
     return glm::transpose(rows);
 }
-} // namespace
 
 glm::vec3 interpolate_position(std::span<const TrackPoint> points, std::size_t index, float fraction) {
     const auto& start = points[index];
@@ -51,21 +51,15 @@ float replay_cant_at(std::span<const float> angles, double sample) {
     return float(angles[index] * (1.0 - fraction) + angles[index + 1] * fraction);
 }
 
-glm::mat4 replay_transform(const Trajectory& recording, double sample, bool smooth_heading) {
-    const auto at = cursor(recording.points.size(), sample);
+glm::mat4 replay_transform(const Trajectory& recording, ReplayPair pair, bool smooth_heading) {
     if (recording.orientations.size() != recording.points.size())
         throw std::runtime_error("Rider placement requires v5 recording orientations");
-    const auto index = std::size_t(at);
-    const float fraction = float(at - index);
-    const auto& basis = recording.orientations[index];
-    // G 1008df13 and 1008e038 pass the destination record's orientation to
-    // both nodes, unlike the interpolated camera basis at 1009f070.
-    glm::mat4 world(basis);
-    if (fraction != 0) {
-        const auto& next = recording.orientations[index + 1];
-        world = glm::mat4(smooth_heading ? interpolate_orientation(basis, next, fraction) : next);
-    }
-    world[3] = glm::vec4(interpolate_position(recording.points, index, fraction), 1);
+    // G 1008df13 and 1008e038 use the second basis even at zero fraction.
+    // Smooth Rider retains its exact named basis when the pair is collapsed.
+    const auto& next = recording.orientations[pair.next];
+    glm::mat4 world(smooth_heading && pair.current != pair.next
+        ? interpolate_replay_basis(recording.orientations[pair.current], next, pair.fraction) : next);
+    world[3] = glm::vec4(interpolate_position(recording.points, pair.current, pair.fraction), 1);
     return world;
 }
 

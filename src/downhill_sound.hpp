@@ -32,19 +32,30 @@ public:
     ~DownhillSound();
     // Set the effects master independently of rider speech.
     void set_effects_gain(float gain);
-    // Hits use the current observer immediately. On dispatch, selected
-    // placements follow it and those leaving range stop without rearming.
-    // stop_rider/reset restore the flat mix.
+    // Publish the listener every tick and reposition its rider on dispatch.
+    // Hits started between dispatches use the current listener immediately.
     void update_listener(const RideListener& view, bool dispatch);
+    const glm::vec3& listener_eye() const; // Requires a published spatial listener.
+    // Call after selected riders have requested their channels. Follow
+    // playing stationary cues and stop those leaving range without rearming.
+    void finish_spatial_dispatch();
     // Slot zero belongs to the listener's rider. All slots share one device,
     // sample cache, gate set and scenery cooldowns, but never voice handles.
     void position_rider(std::size_t slot, glm::vec3 position, glm::vec3 velocity);
     void deactivate_rider(std::size_t slot);
     // Selected rider dispatches only. Returns the number of one-shots started.
     unsigned update(const RideAudioUpdate& update, std::size_t slot = 0);
+    struct MaterialPlayback {
+        unsigned effects;
+        bool line;
+    };
+    // A material reaction and its rider line share the same sample pool.
+    MaterialPlayback update_material(const RideAudioUpdate& update, const RideSoundEvent& line,
+                                     float voices_gain, std::size_t slot = 0);
     // Independent one-shots. Each placed object has its own two-second timer;
     // a new rider line replaces only the previous line.
     bool collision(const RideSoundEvent& event);
+    bool gate(std::size_t index, glm::vec3 position);
     bool rider_voice(const RideSoundEvent& event, float voices_gain = 1, std::size_t slot = 0);
     // Once per completed simulation step. Each gate object has its own
     // zero-based crossing tick and retrigger timer. Returns voices started.
@@ -56,8 +67,10 @@ public:
     // Every enabled simulation tick, using the completed eye before camera advance.
     // Only observer mode 1 selects camera_mode. Missing wind resources return silence.
     WindGains update_wind(glm::vec3 eye, float surface_height, bool camera_mode = false);
-    void pause(bool paused);
-    void reset();                 // Reset the voices and restart wind silently without changing pause state.
+    void pause(bool paused);         // Solo pause stops the sample clock too.
+    void pause_network(bool paused); // Freeze wind gains, but leave its loops running.
+    void restart_round();            // Reset race voices without restarting course wind.
+    void reset();                    // Reset the voices and restart wind silently without changing pause state.
     std::uint32_t device() const; // Borrowed SDL logical device for postmix monitoring.
     std::string_view output_warning() const;
 

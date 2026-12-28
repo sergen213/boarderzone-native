@@ -454,6 +454,11 @@ bool NetworkSession::can_start() const {
 void NetworkSession::start() {
     require(can_start(), "Wait for at least two riders and all ready signals");
     auto& data = *data_;
+    const auto ready_count = data.lobby.seats.size();
+    // Apply pending lobby changes before committing the starting roster.
+    // Do not start a smaller field than the caller requested.
+    data.host_lobby();
+    if (data.lobby.seats.size() != ready_count || !can_start()) return;
     data.beacon.reset();
     data.listener.reset();
     std::erase_if(data.peers, [](const Peer& peer) { return !peer.seat; });

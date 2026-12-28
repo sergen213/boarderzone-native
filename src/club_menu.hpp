@@ -2,9 +2,12 @@
 #include "championship.hpp"
 #include "menu_results.hpp"
 #include <array>
+#include <memory>
 #include <optional>
 
 namespace boarder {
+class ClubSession;
+
 class ClubMenu {
 public:
     ClubMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
@@ -45,4 +48,12 @@ private:
     Screen screen_ = club;
     std::optional<MenuResults> ranking_;
 };
+
+struct ClubResume {
+    std::unique_ptr<ClubMenu> menu;
+    ClubMenu::Action action;
+};
+
+ClubResume resume_club(const Installation& game, MenuFont& font, MenuSprites& sprites,
+                       const MenuStrings& strings, ClubSession& session, const QString& next_action);
 } // namespace boarder

@@ -1,5 +1,6 @@
 #include "race_field.hpp"
 #include "arcade.hpp"
+#include "review_recording.hpp"
 #include "rival_pilot.hpp"
 #include "rival_routes.hpp"
 #include "roster_items.hpp"
@@ -124,19 +125,15 @@ RaceField::RaceField(const Installation& game, const Championship& session, Live
     : session_(&session), human_(human), goal_(human.finish_point()), initial_seed_(session.seed) {
     if (!session.qualifier) throw std::runtime_error("Qualify or skip qualifying before racing");
     const auto course = session.course();
-    const auto config = read_settings(game.require(course_content_directory(course) + "ai_ratings.txt"));
-    // B 41ef06..c4 advances the difficulty array on CPU rows only.
-    std::array<float, 5> ratings{};
+    const auto ratings = course_rival_ratings(game, course);
+    // B/E 41ef06..c4 consumes difficulty in CPU grid order, not roster-slot order.
     std::size_t cpu = 0;
     riders_.reserve(session.grid.order.size());
     for (const auto id : session.grid.order) {
         const auto& person = session.player(id);
         const bool local = &person == &session.career.human;
         riders_.emplace_back(person, local ? &human : nullptr);
-        if (!local) {
-            ratings.at(cpu) = number(config, "player_" + std::to_string(cpu));
-            ++cpu;
-        }
+        if (!local) ++cpu;
     }
     line_up(game, course, std::span(ratings).first(cpu));
 }
@@ -201,9 +198,10 @@ LiveRide& RaceField::rider(std::size_t lane) const {
 
 void RaceField::restart() {
     human_.restart();
-    observer_->reset(human_, false);
+    observer_->reset(human_);
     result_count_ = 0;
-    finish_wait_.reset();
+    finish_latched_ = false;
+    projected_wait_ = 0;
     human_.simulation_seed() = initial_seed_;
     for (auto& path : paths_) path.restart();
     for (auto& cpu : opponents_) {
@@ -212,36 +210,42 @@ void RaceField::restart() {
     }
 }
 
-void RaceField::step(RideActions keys, bool recover, const RivalUpdate& observe) {
+void RaceField::step_live(RideActions keys, bool recover, const RivalUpdate& observe) {
     if (result_count_) return;
     advance(keys, recover, observe);
-    // B 425dfa increments only a previously latched clock. B 426645
-    // accepts any finisher matching the local name, including an Arcade CPU.
-    if (finish_wait_) {
-        *finish_wait_ += .01f;
-    } else {
-        if (!human_.frame().terminal() && std::ranges::none_of(opponents_, [&](const Opponent& cpu) {
-                return cpu.ride->frame().terminal() && player(cpu.lane).name == player(human_lane_).name;
-            })) return;
-        finish_wait_ = 0;
-    }
+    // B/E 426645: a missed gate or a rival with the local name can latch the
+    // host wait. The latter does not end the human ride.
+    if (!finish_latched_)
+        finish_latched_ = human_.frame().crossed_finish() || std::ranges::any_of(opponents_, [&](const Opponent& cpu) {
+            return cpu.ride->frame().crossed_finish() && player(cpu.lane).name == player(human_lane_).name;
+        });
+}
 
-    // B 42668b waits strictly more than three seconds. Accept local
-    // input until the rider crosses; only then run out the remaining ticks.
-    if (*finish_wait_ <= 3.f) {
+void RaceField::resolve_live() {
+    if (!finish_pending()) return;
+    end_round(End::scored);
+    if (!human_.frame().terminal()) human_.end_unfinished_race();
+}
+
+void RaceField::step(RideActions keys, bool recover, const RivalUpdate& observe) {
+    const bool waiting = finish_pending();
+    step_live(keys, recover, observe);
+    if (!finish_pending()) return;
+    if (waiting) projected_wait_ += .01f;
+    // Accelerated runs present the crossing without needing a paint clock.
+    if (projected_wait_ <= 3.f) {
         if (!human_.frame().terminal()) return;
         const auto unfinished = [&] {
             return std::ranges::any_of(opponents_, [](const Opponent& cpu) { return !cpu.ride->frame().terminal(); });
         };
         if (unfinished()) human_.project_runout([&] {
             do {
-                advance({}, false, observe);
-                *finish_wait_ += .01f;
-            } while (*finish_wait_ <= 3.f && unfinished());
+                advance({}, false, observe, true);
+                projected_wait_ += .01f;
+            } while (projected_wait_ <= 3.f && unfinished());
         });
     }
-    end_round(End::scored);
-    if (!human_.frame().terminal()) human_.end_unfinished_race();
+    resolve_live();
 }
 
 void RaceField::end_round(End how) {
@@ -267,15 +271,32 @@ void RaceField::end_round(End how) {
     result_count_ = size();
 }
 
-void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& observe) {
+void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& observe, bool projecting) {
     std::array<RivalFrame, 6> snapshots;
     std::array<double, 6> distances;
+    std::array<ReviewRecording*, 6> tracks;
+    std::size_t review_count = 0;
+    bool review_full = false;
     FieldHandicap handicap(reference_speed_, max_slowdown_ai_);
     for (std::size_t i = 0; i < size(); ++i) {
         if (!active(i)) continue;
-        snapshots[i] = rider(i).snapshot();
+        auto& actor = rider(i);
+        snapshots[i] = actor.snapshot();
         distances[i] = handicap.measure(snapshots[i].position, goal_);
+        if (!projecting) {
+            if (auto* capture = actor.review_sink()) {
+                tracks[review_count++] = capture;
+                review_full |= capture->full();
+            }
+        }
     }
+    // A field review is all-or-nothing. Stop all captures before dispatching
+    // a cycle that could not be retained by one of the actors.
+    if (review_full) {
+        for (auto* track : std::span(tracks).first(review_count)) track->discard_overflow();
+        review_count = 0;
+    }
+    const auto review_grid = std::span(tracks).first(review_count);
     const RecoveryView view{observer_->pose.eye, observer_->pose.forward, observer_->cone_depth};
     const bool racing = !human_.frame().terminal();
     const bool leading = racing && !opponents_.empty() && rank() == 1;
@@ -299,13 +320,13 @@ void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& obser
         }
         auto input = cpu.pilot.drive(human_.terrain(), snapshots[cpu.lane], std::span(others).first(count),
                                      view, seed, cpu.ride->frame().elapsed);
-        cpu.ride->drive(input, seed);
-        if (observe) observe(cpu.lane, *cpu.ride, snapshots[cpu.lane].position);
+        cpu.ride->drive(input, seed, review_grid, projecting);
+        if (observe) observe(cpu.lane, *cpu.ride, !input.pose_hidden);
         snapshots[cpu.lane] = cpu.ride->snapshot();
         shared_start |= cpu.ride->started();
     }
-    if (racing) human_.move(keys, recover, leading);
-    else human_.ride_out({});
+    if (racing) human_.move(keys, recover, leading, review_grid);
+    else human_.ride_out(keys);
     shared_start |= human_.started();
     for (const auto& lane : riders_)
         if (lane.ride && !lane.ride->frame().terminal()) lane.ride->end_tick(shared_start);

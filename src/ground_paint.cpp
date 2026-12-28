@@ -1,4 +1,6 @@
 #include "ground_paint.hpp"
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -6,8 +8,7 @@ namespace boarder {
 namespace {
 unsigned checked_materials(const MaterialMap& map, unsigned columns, unsigned rows, unsigned palette_size) {
     unsigned used = 0;
-    const auto include = [&](unsigned id, unsigned weight) {
-        if (!weight) return;
+    const auto include = [&](unsigned id) {
         if (id >= palette_size || id >= std::numeric_limits<unsigned>::digits)
             throw std::runtime_error("Ground material ID outside material list");
         used |= 1u << id;
@@ -17,8 +18,9 @@ unsigned checked_materials(const MaterialMap& map, unsigned columns, unsigned ro
             const auto blend = map.sample(x, z);
             if (blend.first_weight + blend.second_weight != 255)
                 throw std::runtime_error("Invalid ground blend weights");
-            include(blend.first, blend.first_weight);
-            include(blend.second, blend.second_weight);
+            // Transition triangles start with the raw first ID even at weight zero.
+            include(blend.first);
+            if (blend.second_weight) include(blend.second);
         }
     }
     return used;
@@ -45,6 +47,8 @@ GroundPaint::GroundPaint(const Installation& game, const std::string& path, cons
     : base_(base), columns_(mesh_columns), rows_(mesh_rows), sample_columns_(base.columns()),
       sample_rows_(base.rows()), base_materials_(validated_base_materials) {
     if (!columns_ || !rows_) throw std::runtime_error("Invalid ground mesh dimensions");
+    inverse_fine_columns_ = .5f / float(columns_);
+    inverse_fine_rows_ = .5f / float(rows_);
     if (!base_materials_) base_materials_ = checked_materials(base_, base_.columns(), base_.rows(), palette_size);
     used_ = base_materials_;
 
@@ -85,5 +89,16 @@ MaterialBlend GroundPaint::sample(unsigned x, unsigned z) const {
     if (columns_ >= sample_columns_ && x >= columns_ - 1)
         row &= ~15u | (column >> 4);
     return (filtered_ ? *filtered_ : base_).sample(column, row);
+}
+
+MaterialBlend GroundPaint::sample_seam(unsigned x, unsigned z) const {
+    // G 10050c60/10050ca0 narrow before rounding, then clamp the logical
+    // indices. The transition lookup bypasses the ordinary span's row fill.
+    const auto nearest = [](unsigned i, float reciprocal, unsigned samples) {
+        const float scaled = float(double(i) * reciprocal * samples);
+        return std::min(unsigned(std::nearbyint(scaled)), samples - 1);
+    };
+    return (filtered_ ? *filtered_ : base_).sample(nearest(x, inverse_fine_columns_, sample_columns_),
+                                                 nearest(z, inverse_fine_rows_, sample_rows_));
 }
 } // namespace boarder

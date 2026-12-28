@@ -22,6 +22,22 @@ void reject(auto operation) {
     throw std::logic_error("Accepted an invalid score table");
 }
 
+void trick_top_placements() {
+    // The same name and score may occur on many distinct historical nodes.
+    // The last available display place belongs to the new entry, not to
+    // the first namesake, and one additional old tie puts it off the list.
+    std::vector<TrickRow> scores(99, {"Rider", "Night", "", {4, 3, 2, 1}});
+    auto place = trick_score_place(scores, 10.f);
+    const auto last = trick_top_window(scores.size() + 1, place, 12);
+    if (place != 100 || last.first != 88 || last.end != 100 || last.selected != 11)
+        throw std::logic_error("Last Top score lost its insertion identity on a tie");
+    scores.push_back(scores.front());
+    place = trick_score_place(scores, 10.f);
+    const auto off = trick_top_window(scores.size() + 1, place, 12);
+    if (place != 101 || off.first != 0 || off.end != 12 || off.selected != off.end - off.first)
+        throw std::logic_error("Off-list score shifted or highlighted the Top window");
+}
+
 void synthetic(const fs::path& root) {
     // Village Easy, observed US Time Attack choices. The two decimals
     // either side of a centisecond must survive loading as binary32.
@@ -103,6 +119,7 @@ void synthetic(const fs::path& root) {
 int main(int argc, char** argv) try {
     Workspace fixture(fs::temp_directory_path() / "boarder-score-table");
     synthetic(fixture.root);
+    trick_top_placements();
     for (int i = 1; i < argc; ++i) {
         const Installation game(argv[i]);
         for (const auto& [key, file] : game.files()) {

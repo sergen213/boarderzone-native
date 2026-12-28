@@ -214,12 +214,10 @@ public:
 
 class RouteDialog final : public QDialog {
     const CourseProject& course_;
-    Installation& game_;
     const std::vector<std::string>& keys_;
     std::unique_ptr<RouteEdit> route_;
     EditorRecovery recovery_;
     int current_ = -1;
-    bool refresh_files_ = false;
     RouteMap* map_;
     QComboBox* routes_ = new QComboBox(this);
     QSpinBox* sample_ = new QSpinBox(this);
@@ -227,14 +225,13 @@ class RouteDialog final : public QDialog {
     QLabel *status_ = new QLabel(this), *effect_ = new QLabel(this);
     QPushButton *undo_, *redo_, *save_, *fit_, *control_ = new QPushButton(tr("Edit control…"), this);
 
-    bool discard() {
-        if (route_ && route_->dirty() && QMessageBox::question(this, tr("Unsaved route"),
+    bool confirm_discard() {
+        return !route_ || !route_->dirty() || QMessageBox::question(this, tr("Unsaved route"),
             tr("Discard this route's unsaved changes?"), QMessageBox::Discard | QMessageBox::Cancel,
-            QMessageBox::Cancel) != QMessageBox::Discard) return false;
-        return recovery_.discard();
+            QMessageBox::Cancel) == QMessageBox::Discard;
     }
     void reject() override {
-        if (discard()) QDialog::reject();
+        if (confirm_discard() && recovery_.discard()) QDialog::reject();
     }
     static QString control_effect(int tag) {
         if (tag == 1) return tr("Speed control: rivals can brake above this value or learn speeds from the next sample.");
@@ -313,13 +310,11 @@ class RouteDialog final : public QDialog {
     void open_route(int index) {
         if (index == current_) return;
         routes_->setCurrentIndex(current_);
-        if (!discard()) return;
+        if (!confirm_discard()) return;
         try {
-            if (refresh_files_) {
-                game_ = Installation(course_.root(), {course_.project()});
-                refresh_files_ = false;
-            }
-            route_ = std::make_unique<RouteEdit>(course_, game_, keys_.at(index));
+            auto next = std::make_unique<RouteEdit>(course_, keys_.at(index));
+            if (!recovery_.discard()) return;
+            route_ = std::move(next);
         } catch (const std::exception& error) {
             report(error);
             return;
@@ -340,13 +335,12 @@ class RouteDialog final : public QDialog {
     void save() {
         try {
             route_->save();
-            refresh_files_ = true;
             changed(sample_->value());
         } catch (const std::exception& error) { report(error); }
     }
 public:
-    RouteDialog(QWidget* parent, const CourseProject& course, Installation& game, const std::vector<std::string>& keys)
-        : QDialog(parent), course_(course), game_(game), keys_(keys), recovery_(parent, course, StudioAsset::route),
+    RouteDialog(QWidget* parent, const CourseProject& course, const Installation& game, const std::vector<std::string>& keys)
+        : QDialog(parent), course_(course), keys_(keys), recovery_(parent, course, StudioAsset::route),
           map_(new RouteMap(this, course, read_terrain(game, course.course()))) {
         setWindowTitle(tr("AI routes[*] · Boarder Zone Studio"));
         resize(800, 620);
@@ -418,8 +412,9 @@ public:
         if (!recovery_.open([&](std::string_view key, std::string_view data) {
             const auto found = std::ranges::find(keys_, key);
             if (found == keys_.end()) throw std::runtime_error("The recovered AI route is no longer in this course");
-            route_ = std::make_unique<RouteEdit>(course_, game_, *found);
-            route_->restore_recovery(data);
+            auto restored = std::make_unique<RouteEdit>(course_, *found);
+            restored->restore_recovery(data);
+            route_ = std::move(restored);
             show_route(int(found - keys_.begin()));
         })) return;
         if (!route_) open_route(0);
@@ -429,7 +424,7 @@ public:
 } // namespace
 
 void show_route_editor(QWidget* parent, const CourseProject& course) {
-    Installation game(course.root(), course.has_overlay() ? std::vector{course.project()} : std::vector<fs::path>{});
+    const auto game = course.current_installation();
     const auto keys = course_routes(course, game);
     if (keys.empty()) {
         QMessageBox::information(parent, QObject::tr("AI routes"), QObject::tr("This course has no AI route files in AI_Paths."));

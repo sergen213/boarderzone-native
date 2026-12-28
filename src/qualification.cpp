@@ -112,8 +112,20 @@ Qualification judge(const Installation& game, const Career& career, Discipline d
     Qualification round;
     round.order = race_grid(career, discipline);
     round.results.resize(round.order.size());
-    round.results.back() = human;
-    if (type == Qualifier::Skip || round.order.size() == 1) return round;
+    if (type == Qualifier::Skip || round.order.size() == 1) {
+        round.results.back() = human;
+        return round;
+    }
+
+    const auto rivals = std::span(round.order).first(round.order.size() - 1);
+    // The finish posts to the first matching name (G 100853d5), but the judges
+    // keep the last match and regenerate the rest (B/E 4214e8, 421d12, 439c53).
+    // With a namesake in the heat the posted result is overwritten, and the
+    // last row keeps its initial zero result.
+    if (!std::ranges::contains(rivals, career.human.name, [&](std::size_t id) -> const std::string& {
+            return career.opponents[id].name;
+        }))
+        round.results.back() = human;
 
     const bool qualifying = discipline == Discipline::Downhill;
     const auto course = qualifying ? qualifier_course(downhill_config, type) : event_course(career, discipline);
@@ -137,9 +149,9 @@ Qualification judge(const Installation& game, const Career& career, Discipline d
         game.require(course);
         round.defaulted_file = std::move(key);
     }
-    auto rivals = std::span(round.results).first(round.results.size() - 1);
-    if (type == Qualifier::Time) generate_times(rivals, settings, seed);
-    else generate_scores(rivals, settings, type, game, seed);
+    const auto marks = std::span(round.results).first(rivals.size());
+    if (type == Qualifier::Time) generate_times(marks, settings, seed);
+    else generate_scores(marks, settings, type, game, seed);
     rank(round, type);
     return round;
 }

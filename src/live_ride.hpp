@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace boarder {
 struct RivalFrame;
@@ -15,14 +16,29 @@ struct BoardFrame;
 struct TrickSpeech;
 struct RivalCommand;
 struct RideSpawn;
+struct ReviewRecording;
 class RaceField;
+class LiveAudio;
 class RemoteRider;
+class RouteRecorder;
 class MaterialMap;
 
 struct RideVibration {
     float amplitude = 0, frequency = 0;
 };
 RideVibration ground_ride_vibration(float speed, float previous_steering, unsigned draw);
+
+// Requests in gameplay callback order; only the audio observer arms capture.
+struct RideSoundCapture {
+    enum class Kind { speech, impact, gate };
+    struct Cue {
+        Kind kind;
+        std::size_t slot; // Rider sound slot for speech.
+        RideSoundEvent event; // For gates, source is the authored gate index.
+    };
+    std::vector<Cue> cues;
+    bool enabled = false;
+};
 
 // One fixed-clock update. Rendering never writes this state.
 struct LiveFrame {
@@ -47,9 +63,13 @@ struct LiveFrame {
     std::array<float, 3> probe_heights{};
     glm::vec3 display_position() const { return {position.x, display_y, position.z}; }
     bool terminal() const { return race_ended(phase); }
+    // A finish signal is independent of whether the time qualifies for a result.
+    bool crossed_finish() const {
+        return phase == RacePhase::finished || phase == RacePhase::missed_checkpoint;
+    }
     // G 10094b68..10094bf7: a finish signal counts even with a missed gate.
     bool ahead_of(float local_z) const {
-        return phase == RacePhase::finished || phase == RacePhase::missed_checkpoint || position.z > local_z;
+        return crossed_finish() || position.z > local_z;
     }
 };
 
@@ -62,6 +82,8 @@ public:
     LiveRide(const LiveRide&) = delete;
     LiveRide& operator=(const LiveRide&) = delete;
     const LiveFrame& frame() const;
+    // Presentation keeps stepping through live runout after the result tick freezes.
+    unsigned scene_tick() const;
     // Per authored gate, not per scoring stage. Alternate gates have separate audio timers.
     std::span<const int> gate_ticks() const;
     std::span<const CourseGate> gates() const;
@@ -73,13 +95,22 @@ public:
     const MaterialMap& material_map() const;
     GhostTiming measure_ghost(const Trajectory& replay) const;
     void save_replay(const fs::path& file, std::string_view rider) const;
+    // Arm before the first update. The captured poses stay valid until retry.
+    void enable_review();
+    const ReviewRecording& review() const;
+    // The recorder must outlive the ride. Restart leaves it attached.
+    void record_route(RouteRecorder& recorder);
     std::array<float, 3> scored_times() const;
+    PoseSampler& sampler();
     const PoseSampler& sampler() const;
     const BoardConfig& board_config() const;
     const BoardFrame& physics_board() const;
     // Last raw helper refresh, not the current terrain-adjusted display pose.
     const ReplayAnimation& foot_animation() const;
     HeadMarkers head_markers() const;
+    // The geometry endpoint uses the latest captured origin (or physics
+    // before any capture) and the previous physics orientation.
+    glm::vec3 geometry_position() const;
     glm::mat3 camera_rotation() const;
     RiderPose pose(std::optional<unsigned> level = 0);
     RideAudioInput audio_input() const;
@@ -96,26 +127,31 @@ public:
     float prompt_seconds() const;
     std::string_view trick_caption() const;
     void step(RideActions actions, bool return_to_track = false);
-    // Continue moving between the finish and replay, without appending
-    // samples or changing the result. Snapshot the finish before starting.
+    // Continue moving and observing tricks between finish and review, without
+    // changing the result or appending to the v5 export. Snapshot before starting.
     void ride_out(RideActions actions);
     void restart();
     nlohmann::json report() const;
 private:
     friend class RaceField;
     friend class NetworkField;
+    friend class LiveAudio;
+    // A rider without a sound slot reports only a real shared-start crossing.
+    void capture_sound(RideSoundCapture* capture, std::optional<std::size_t> slot);
     LiveRide(const Installation& game, const LiveRide& course_owner, std::string_view player,
              std::string_view board, const RideSpawn& spawn, unsigned slot, bool goofy = false);
     void line_up(const RideSpawn& spawn, unsigned slot);
     glm::vec3 finish_point() const;
-    glm::vec3 geometry_position() const;
     RivalFrame snapshot() const;
     nlohmann::json race_status() const;
     void set_reference_speed(float speed);
     std::uint32_t& simulation_seed();
-    void drive(const RivalCommand& command, std::uint32_t& seed);
+    ReviewRecording* review_sink();
+    void drive(const RivalCommand& command, std::uint32_t& seed,
+               std::span<ReviewRecording* const> review_grid, bool projecting);
     void end_unfinished_race();
-    void move(RideActions actions, bool return_to_track, bool leads_field = false);
+    void move(RideActions actions, bool return_to_track, bool leads_field = false,
+              std::span<ReviewRecording* const> review_grid = {});
     void collide_with(LiveRide& other);
     void send_snapshot(RemoteRider& remote, unsigned tick);
     void collide_with(const RemoteRider& remote, unsigned lane);

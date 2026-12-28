@@ -61,7 +61,7 @@ struct HudTimes {
 // Live HUD only. The solo clock and selected ghost comparisons are native
 // additions; none of the original record fields depend on ghost playback.
 inline HudTimes hud_times(HudTimeMode mode, float elapsed, const std::array<float, 3>& results,
-                          unsigned checkpoints, bool finished, const std::array<float, 3>& targets,
+                          unsigned checkpoints, bool crossed_finish, const std::array<float, 3>& targets,
                           unsigned field_place = 0, const HudClock* previous_clock = nullptr) {
     using enum HudTimeMode;
     HudTimes out;
@@ -94,11 +94,12 @@ inline HudTimes hud_times(HudTimeMode mode, float elapsed, const std::array<floa
     if (mode == network || mode == solo) return out;
 
     // G 1004610b..69 requires an actual split even on the final update.
-    // The host latches the local finish at 42665d before Paint at 425e3f.
+    // Both hosts latch the crossing at 42665d before Paint at 425e3f.
+    // A missed split clears the results, not elapsed (G 1007fa28..6d).
     // Mode 5 reports its first split as a finish (G 1007f9ab), so its gap
     // uses slot zero, never the preceding slot.
     if (passed) {
-        const unsigned index = finished || mode == first_checkpoint ? next : next - 1;
+        const unsigned index = crossed_finish || mode == first_checkpoint ? next : next - 1;
         out.gap = HudClock::difference(results[index], targets[index]);
     }
     if (mode == time_attack) {

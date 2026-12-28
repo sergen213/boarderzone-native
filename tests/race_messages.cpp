@@ -340,6 +340,8 @@ void malformed() {
     reject([&] { decode_message(version); });
     version[0] = 17; // No shared pause messages.
     reject([&] { decode_message(version); });
+    version[0] = 18; // Different obstacle placement and contact order.
+    reject([&] { decode_message(version); });
     for (const auto& packet : {raw(0), raw(15), raw(255), raw(3, {2}), raw(4, {0}),
                                raw(7, {0, 1, 0xd4, 0xc1, 0, 0}),
                                raw(7, {0, 0, 0, 0, 3, 0, 0, 0, 0, 0}), raw(7, {0, 0, 0, 0, 255, 0}),
