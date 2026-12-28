@@ -45,6 +45,28 @@ void check_first_person() {
     check(tilted.roll > .18f && tilted.roll < .2f && near(tilted.eye, {1.25f,8.4f,-1}), "Head bank or reset");
 }
 
+void check_sparse_camera() {
+    // With only a lateral setback authored, the target stays on the rider
+    // and the view immediately follows a right-angle turn.
+    ChaseCamera camera({{"offset", "{1,0,-2}", {}}}, one_tick);
+    const auto start = camera.step({}, {0,0,8}, flat);
+    const auto turn = camera.step({}, {8,0,0}, flat);
+    check(near(start.eye, {1,0,-2}) && near(turn.eye, {-2,0,-1}) &&
+          near(turn.forward, glm::normalize(glm::vec3(2,0,1))) &&
+          std::abs(turn.roll - .1f / std::sqrt(5.f)) < 1e-6f, "Sparse chase camera lost its aim or bank");
+
+    FirstPersonCamera head({{"parent_bone", "fps", {}}}, one_tick);
+    head.update_markers([] { return HeadMarkers{{0,-.5f,0}, {}, {}, {}}; });
+    const auto pose = head.step({1,10,1}, glm::mat3(1), {0,0,5}, false, flat);
+    check(near(pose.eye, {1,9,1}) && near(pose.forward, {0,0,1}),
+          "Head-only camera did not use the animated eye and one-unit ground clearance");
+    // A 25-unit drop already exceeds the 20-unit pitch ramp. A four-unit
+    // vertical velocity contributes one full unit, not an extrapolated 1.25.
+    const auto airborne = head.step({1,-14.5f,1}, glm::mat3(1), {0,4,5}, true, flat);
+    check(near(airborne.forward, glm::normalize(glm::vec3(0,1,1))),
+          "Airborne head camera extrapolated pitch past the height limit");
+}
+
 void check_velocity() {
     ChaseCamera camera(behind, {{"velocity_filter", ".025", {}}});
     // Initially [3,0] in the two-element ring. At mean speed 1.5 the
@@ -151,6 +173,9 @@ void check_recording() {
 } // namespace
 
 int main() {
-    try { check_velocity(); check_filters(); check_reversal(); check_geometry(); check_recording(); check_first_person(); }
+    try {
+        check_velocity(); check_filters(); check_reversal(); check_geometry();
+        check_recording(); check_first_person(); check_sparse_camera();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -25,5 +25,10 @@ struct HudLayout {
     float bar_top(float anchor_y) const;
     float clock_pitch() const { return cell.x - 24; }
     float speed_pitch() const { return cell.x - 20; }
+    float glyph_offset(float advance, float pitch) const {
+        // SR_UIT 1000ee50–1000f0b9: center the CHS width in the DAT cell,
+        // then apply the gap before each fixed glyph, including the first.
+        return pitch ? pitch - (cell.x + advance) * .5f : 0;
+    }
 };
 } // namespace boarder

@@ -133,6 +133,8 @@ void RideMap::draw(render::IRenderer& renderer, int width, int height, float pix
     };
     const auto size = layout_.size;
     picture(map_, {-layout_.inset - size * .5f, {size.x, 0}, {0, size.y}});
+    // sr.dll 100591f7 prepends siblings; 10057686 visits older siblings
+    // first. The forward pass at 1005e90d blends later slots on top.
     for (const auto& rider : riders)
         picture(markers_.at(rider.slot), layout_.marker(rider));
 }

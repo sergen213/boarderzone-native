@@ -352,7 +352,7 @@ bool choose_ghosts(QWidget* picker, QCheckBox* trial, QCheckBox* guide, int over
 }
 
 // Use private copies with the same basename, outside the installation. One
-// saved path has since been replaced by an AI route and must be removable.
+// saved path now contains a real AI route, which the v5 replay reader must reject.
 bool prepare_replays() {
     const boarder::Installation game(game_directory.toStdString());
     const auto copy = [&](const char* key, const QString& path) {
@@ -476,10 +476,22 @@ void drive_launcher() {
                 }
                 recordings->setCurrentIndex(stale);
             } else if (step == 16) {
-                bool rejected = false;
-                for (auto* label : window->findChildren<QLabel*>())
-                    if (label->isVisible() && label->text().contains("AI path")) rejected = true;
-                if (!rejected) return;
+                const auto prefix = stale_replay + ": ";
+                QString rejection;
+                for (auto* label : window->findChildren<QLabel*>()) {
+                    if (label->isVisible() && label->text().startsWith(prefix)) {
+                        rejection = label->text();
+                        break;
+                    }
+                }
+                if (rejection.isEmpty()) return;
+                if (!rejection.startsWith(prefix + "replay format is no longer supported\n") ||
+                    !rejection.contains("Remove this entry and add a valid v5 .dat replay.")) {
+                    std::cerr << "Expected the saved AI route to be rejected as a replay: "
+                              << rejection.toStdString() << '\n';
+                    QApplication::exit(1);
+                    return;
+                }
                 if (video->isEnabled() || slider->isVisible() || trial->isVisible() || !remove->isEnabled()) {
                     std::cerr << "Invalid local DAT offered as a playable replay\n";
                     QApplication::exit(1);

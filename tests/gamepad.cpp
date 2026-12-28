@@ -2,6 +2,7 @@
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -16,7 +17,7 @@ void check_sdl(bool success) {
     if (!success) throw std::runtime_error(SDL_GetError());
 }
 
-void virtual_pad() {
+SDL_VirtualJoystickDesc virtual_pad_desc() {
     SDL_VirtualJoystickDesc desc{};
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -24,6 +25,11 @@ void virtual_pad() {
     desc.product_id = 0xb02e;
     desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
     desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    return desc;
+}
+
+void virtual_pad() {
+    const auto desc = virtual_pad_desc();
     const auto id = SDL_AttachVirtualJoystick(&desc);
     check_sdl(id != 0);
     auto* joystick = SDL_OpenJoystick(id);
@@ -74,13 +80,92 @@ void virtual_pad() {
     poll(Screen::menu);
     check(!pad.actions(), "Disconnect left stale ride input");
 }
+
+struct Motor {
+    unsigned calls = 0;
+    Uint16 low = 0, high = 0;
+    static bool SDLCALL rumble(void* userdata, Uint16 low, Uint16 high) {
+        auto& motor = *static_cast<Motor*>(userdata);
+        ++motor.calls;
+        motor.low = low;
+        motor.high = high;
+        return true;
+    }
+    SDL_JoystickID attach() {
+        auto desc = virtual_pad_desc();
+        desc.userdata = this;
+        desc.Rumble = rumble;
+        const auto id = SDL_AttachVirtualJoystick(&desc);
+        check_sdl(id != 0);
+        return id;
+    }
+};
+
+void vibration() {
+    Motor first, second;
+    const auto id = first.attach();
+    Gamepad pad;
+    const auto poll = [&] {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) pad.navigation(event, Screen::ride);
+    };
+    const auto submit = [&](int count, float amplitude, float frequency) {
+        for (int request = 0; request < count; ++request) pad.submit_vibration(amplitude, frequency);
+    };
+    const auto stopped = [](const Motor& motor) { return motor.low == 0 && motor.high == 0; };
+
+    submit(11, 1.f, 25.f);
+    check(first.calls == 0, "Vibrated before the twelfth request");
+    submit(1, 0.5f, 25.f);
+    check(first.calls == 1 && first.low == 16384 && first.high == 16384,
+          "Did not submit the latest request's gain-scaled strength");
+    submit(11, 1.f, 0.f);
+    check(first.calls == 1, "A non-submitted zero frequency stopped the motors");
+    submit(1, 1.f, 0.f);
+    check(first.calls == 2 && stopped(first), "Submitted zero frequency did not stop both motors");
+
+    submit(12, 1.f, 25.f);
+    check(first.calls == 3 && !stopped(first), "Did not resume at the next submission");
+    submit(12, std::numeric_limits<float>::quiet_NaN(), 25.f);
+    check(first.calls == 4 && stopped(first), "Non-finite amplitude did not silence the motors");
+
+    submit(12, 1.f, 25.f);
+    submit(5, 1.f, 25.f);
+    pad.clear_vibration();
+    check(first.calls == 6 && stopped(first), "Clearing active vibration did not stop both motors");
+    submit(11, 1.f, 25.f);
+    check(first.calls == 6, "Clearing did not reset the submission phase");
+    submit(1, 1.f, 25.f);
+
+    const auto unselected = second.attach();
+    submit(5, 1.f, 25.f);
+    check(first.calls == 7 && second.calls == 0, "Vibration reached an unselected pad");
+    check_sdl(SDL_DetachVirtualJoystick(unselected));
+    check_sdl(SDL_DetachVirtualJoystick(id));
+    poll();
+    check(!pad.actions(), "Expected no selected pad after unplugging");
+    submit(7, 1.f, 25.f);
+    const auto replacement = second.attach();
+    poll();
+    submit(11, 2.f, 25.f);
+    check(second.calls == 0, "Reconnect inherited the old pad's partial submission");
+    submit(1, 2.f, 25.f);
+    check(second.calls == 1 && second.low == 65535 && second.high == 65535,
+          "The reconnected pad did not receive finite saturated vibration");
+    pad.clear_vibration();
+    check(second.calls == 2 && stopped(second), "Clearing did not stop the reconnected pad");
+    check_sdl(SDL_DetachVirtualJoystick(replacement));
+    poll();
+}
 } // namespace
 
 int main() try {
+    // Restrict discovery to the test descriptors' synthetic VID/PID.
     check_sdl(SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_OVERRIDE));
     check_sdl(SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0xffff/0xb02e", SDL_HINT_OVERRIDE));
     check_sdl(SDL_Init(SDL_INIT_GAMEPAD));
     virtual_pad();
+    vibration();
     SDL_Quit();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

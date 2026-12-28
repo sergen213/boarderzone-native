@@ -55,12 +55,15 @@ ChasePose frame_rider(glm::vec3 eye, glm::vec3 rider, const HeightField& ground,
     return {eye, glm::normalize(rider - eye), 0};
 }
 
+// G 100109c0 seeds each camera before reading its block. Missing filter
+// coefficients take the current sample in full, not the preceding view's history.
 ChaseCamera::ChaseCamera(const Settings& camera, const Settings& observer, float distance)
-    : offset_(vector3(camera, "offset")), target_(vector3(camera, "target_offset")),
-      observer_weight_(vector3(camera, "filter_coef_observer")), target_weight_(vector3(camera, "filter_coef_target")),
-      minimum_height_(number(camera, "min_height")), direction_fade_(number(camera, "direction_fade", .1f)),
-      safe_distance_(number(camera, "safe_distance", .1f)), roll_scale_(number(camera, "roll_scale")),
-      roll_max_(number(camera, "roll_max")), roll_weight_(number(camera, "filter_coef_roll")), velocity_(observer) {
+    : offset_(vector3(camera, "offset")), target_(vector3(camera, "target_offset", glm::vec3(0))),
+      observer_weight_(vector3(camera, "filter_coef_observer", glm::vec3(1))),
+      target_weight_(vector3(camera, "filter_coef_target", glm::vec3(1))),
+      minimum_height_(number(camera, "min_height", 1)), direction_fade_(number(camera, "direction_fade", .1f)),
+      safe_distance_(number(camera, "safe_distance", .1f)), roll_scale_(number(camera, "roll_scale", .1f)),
+      roll_max_(number(camera, "roll_max", .8f)), roll_weight_(number(camera, "filter_coef_roll", 1)), velocity_(observer) {
     // Distance is the viewer's optional Z multiplier; stock uses one.
     offset_.z *= distance;
     // G 100135d4: unlike normalization, the radius adds X² to Z² first.
@@ -167,9 +170,10 @@ ChasePose ChaseCamera::step(glm::vec3 position, glm::vec3 velocity, const Height
 }
 
 FirstPersonCamera::FirstPersonCamera(const Settings& camera, const Settings& observer)
-    : velocity_(observer), offset_(vector3(camera, "offset")),
-      observer_weight_(vector3(camera, "filter_coef_observer")), target_weight_(vector3(camera, "filter_coef_target")),
-      minimum_height_(number(camera, "min_height")) {}
+    : velocity_(observer), offset_(vector3(camera, "offset", glm::vec3(0))),
+      observer_weight_(vector3(camera, "filter_coef_observer", glm::vec3(1))),
+      target_weight_(vector3(camera, "filter_coef_target", glm::vec3(1))),
+      minimum_height_(number(camera, "min_height", 1)) {}
 
 void FirstPersonCamera::reset() {
     velocity_.reset();

@@ -1,6 +1,6 @@
 # 02 · Close the remaining race HUD gaps
 
-**Recommended first task: close the remaining in-race HUD evidence gaps before changing more graphics.** Keep these items open until the named comparison succeeds. They are not known failures unless identified as such.
+**Static findings.** Both game DLLs start race position at one and count CPU and remote riders ahead (`10094ae9–10094c14`). A solo time qualifier therefore shows `1st`, not a blank or the later championship ranking. Both hosts launch practice and qualification from `41dc94`, `437141`, `41e484`, `41e596`, `41e68c`. They select the record type at `4255f8` and again at `426e1c`. The US empty-book defaults were read directly; the European host's corresponding getter bodies were not verified. Check original display pixels only with an authorized, matched reference.
 
 ## Steps
 
@@ -17,9 +17,9 @@
 | Area | Source and behavior | Evidence / limits |
 |---|---|---|
 | HUD layout and font | `src/hud_layout.*`, `src/replay_hud.*`. Optional `Data/General/HUD_Config.txt`, independent bars and UVs, edge anchoring, FRNK DAT cell, CHS advances, numeric spacing and replay labels. | Neither supplied stock root had the optional config. A privately saved US configuration reproduced the stock image per backend. No claim of every custom font, background or pixel matching. |
-| Timers and records | `src/hud_times.hpp`, `src/hud_tricks.hpp`, `src/course_view.cpp`. Player/target/lead, record holder, three-decimal trick score, countdown and placing gated by event. | The label freeze uses the gate time, not the previous rendered frame. Replay readout, live timer and posted score can differ legitimately. Do not retime scores to match them. |
+| Timers and records | `src/hud_times.hpp`, `src/hud_tricks.hpp`, `src/course_view.cpp`. Player/target/lead, record holder, three-decimal trick score, countdown and placing gated by event. | `10046006–1004610b` holds the previous displayed clock through split + 3 s. With no prior draw the native HUD uses the gate time. Practice advances through slots 0, 1, 2; a shorter course also begins at 0. Do not retime scores to match the display. |
 | Ready/Go | `src/hud_prompts.hpp`, `src/race_timing.hpp`, `src/live_ride.*`. Independent authored windows and reciprocal-depth zoom using accumulated local countdown, not tick divided by 100. | No new simulation version for presentation changes. Text zoom can extend outside the viewport during transitions. |
-| Map and meters | `src/ride_map.*`, `src/ride_meters.*`. Creation slots and horizontal velocity, original map projection and scale limits; static ribbon meshes with UV offset. | No change to collision, recorded controls or slot order. Exact occlusion of overlapping markers and last replay state not established. |
+| Map and meters | `src/ride_map.*`, `src/ride_meters.*`. Creation slots and horizontal velocity, original map projection and scale limits; static ribbon meshes with UV offset. | Secondary ghosts retain the last segment (`1009ebe4–1009ecea`); map updates do not require a visible mesh. Later slots draw on top. Exact overlap pixels and the last replay frame still need matched captures. |
 | Tests | `tests/hud_{layout,times,tricks,prompts}.cpp`, `tests/ride_{map,meters}.cpp`; registered in `CMakeLists.txt`. | See checks below. Private visual probe was removed after use. |
 
 Prior pass: corrected terrain edge taps, gate positions, fitted objects, ground detail, lamp halos, cutout geometry occlusion and sun flares. Native versioned input compatibility is **solo 8, Arcade/Championship 18, network 13**. Older versioned inputs need rerecording. This does not invalidate original retail DATs, saves or headerless control scripts. See [physics](../docs/physics.md), [multiplayer](../docs/multiplayer.md), [ground](../docs/ground.md), [scenery](../docs/scenery.md) and [rendering](../docs/rendering.md). Older progress entries describe historical versions.

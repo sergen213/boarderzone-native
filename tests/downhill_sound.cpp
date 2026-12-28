@@ -37,7 +37,7 @@ struct Fixture {
         fs::remove_all(root, error);
     }
 
-    void wind() const {
+    void wind(bool patterned_whistle = false) const {
         fs::create_directories(root / "Data/GENERAL");
         fs::create_directories(root / "Data/snd");
         std::ofstream settings(root / "Data/GENERAL/Object_Classes.txt");
@@ -62,7 +62,8 @@ struct Fixture {
             auto little = [&](unsigned value, unsigned bytes) {
                 for (unsigned i = 0; i < bytes; ++i) out.put(static_cast<char>(value >> (8 * i)));
             };
-            constexpr unsigned frames = 120;
+            // Match the original whistle's odd, unpadded final data chunk.
+            const unsigned frames = channels == 1 ? 121 : 120;
             out << "RIFF";
             little(36 + frames * channels, 4);
             out << "WAVEfmt ";
@@ -76,7 +77,8 @@ struct Fixture {
             out << "data";
             little(frames * channels, 4);
             for (unsigned i = 0; i < frames; ++i) {
-                out.put(static_cast<char>(channels == 2 ? 192 : 64));
+                const int whistle = patterned_whistle && i < frames / 2 ? 192 : 64;
+                out.put(static_cast<char>(channels == 2 ? 192 : whistle));
                 if (channels == 2) out.put(static_cast<char>(128));
             }
         };
@@ -85,7 +87,9 @@ struct Fixture {
     }
 
     void au(const char* name, unsigned frames, unsigned left, std::optional<unsigned> right = {}) const {
-        std::ofstream out(root / name, std::ios::binary);
+        const auto file = root / name;
+        fs::create_directories(file.parent_path());
+        std::ofstream out(file, std::ios::binary);
         out.exceptions(std::ios::badbit | std::ios::failbit);
         out << ".snd";
         const unsigned channels = right ? 2 : 1;
@@ -436,6 +440,36 @@ void placement_selection() {
     expect(1, 1, "Observer shutdown retained placement membership");
 }
 
+void paused_replacement() {
+    Fixture files;
+    files.au("impact.au", 2205, 0x90, 0xff); // 100 ms on the left
+    files.au("line.au", 44100, 0xff, 0x10);
+    files.au("next.au", 1764, 0xff, 0x90); // 40 ms at double rate
+    const Installation game(files.root);
+    Monitor monitor;
+    static std::uint64_t now;
+    now = 0;
+    DownhillSound sound(game, [] { return now; });
+    monitor.attach(sound);
+    now = 2000;
+    check(sound.collision({"impact.au", 1, 1, 7}) && sound.rider_voice({"line.au"}),
+          "Simultaneous impact and speech did not start");
+    monitor.capture(sound, 15);
+    monitor.expect(8, 1, -1, "Initial rider line and impact did not overlap");
+    // The callback can overshoot the requested duration by a device buffer.
+    // Only mixed frames, not time spent paused, count against the impact.
+    const auto played = static_cast<int>(monitor.used.load() / 2);
+    now += 2000;
+    check(sound.rider_voice({"next.au", 1, 2}), "Paused replacement did not start");
+    monitor.capture(sound, 110);
+    for (int ms = 1; ms < 110; ++ms) {
+        const int frame = played + monitor.rate * ms / 1000;
+        if (ms == 40 || std::abs(frame - monitor.rate / 10) < monitor.rate / 1000) continue;
+        monitor.expect(ms, frame < monitor.rate / 10 ? 1 : 0, ms < 40 ? 1 : 0,
+                       "Speech replacement leaked the old line or changed the paused impact's playback position");
+    }
+}
+
 void unavailable_material_cues() {
     Fixture files;
     files.au("ride.au", 441, 0x90, 0xff);
@@ -576,7 +610,7 @@ void installed_field(const Installation& game) {
 
 void sample_priorities() {
     Fixture files;
-    files.wind();
+    fs::create_directories(files.root / "Data");
     std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 2;\nstream_channel_num = 8;\n";
     files.au("left.au", 44100, 0x90, 0xff);
     files.au("right.au", 44100, 0xff, 0x90);
@@ -601,16 +635,12 @@ void sample_priorities() {
     sound.update(event);
     monitor.capture(sound, 30);
     monitor.expect(15, 0.5f, 1, "Loop did not steal the earliest low-priority voice");
-    // Wind displaces the remaining impact, never the board. The second
-    // wind request can replace the first before either stream is bound.
-    sound.update_wind({}, 0);
-    check(!sound.rider_voice({"right.au"}), "Speech displaced a wind or board loop");
     event.riding.start = false;
     event.canting = {"right.au", 0.25f, 1, true};
     sound.update(event);
-    sound.update_wind({}, 4);
+    check(!sound.rider_voice({"right.au"}), "Speech displaced a board loop");
     monitor.capture(sound, 30);
-    monitor.expect(15, 0.5f, 0.25f, "Second board loop did not displace wind");
+    monitor.expect(15, 0.5f, 0.25f, "Second board loop did not displace the remaining impact");
     LiveFrame frame;
     frame.tick = 1;
     auto gate = [&] { return sound.update_race(frame, std::array{0}, {}); };
@@ -771,6 +801,53 @@ void race_playback() {
     monitor.expect(15, 1, 0, "Terminal motion stop cut off the finish or retained a rider");
 }
 
+void wind_channel_start() {
+    Fixture files;
+    files.wind(true);
+    std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num = 1;\n";
+    files.au("ride.au", 441, 0x90, 0xff);
+    const Installation game(files.root);
+    Monitor monitor;
+    DownhillSound sound(game);
+    monitor.attach(sound);
+    check(!sound.rider_voice({"ride.au"}), "Wind did not reserve its channel before the first camera update");
+    monitor.capture(sound, 20);
+    monitor.expect(15, 0, 0, "Wind started at audible gain");
+
+    sound.reset(); // Restart at the first sample while the device is paused.
+    auto raise_wind = [&] {
+        for (int i = 0; i < 100; ++i) sound.update_wind({0, 4, 0}, 24);
+    };
+    raise_wind();
+    monitor.capture(sound, 45);
+    // Both loops wanted the only channel. The later whistle won and
+    // alternates every half of its 121-frame period at the file's 11,025 Hz.
+    constexpr float amplitude = (11.f / 64) * 16384 / 15996;
+    for (const int period : {0, 11, 22, 33}) {
+        monitor.expect(period + 2, amplitude, amplitude, "Whistle sample rate or loop start");
+        monitor.expect(period + 8, -amplitude, -amplitude, "Whistle loop length or final unpadded frame");
+    }
+
+    RideAudioUpdate event{};
+    event.riding = {"ride.au", 1, 1, true};
+    sound.update(event);
+    monitor.capture(sound, 20);
+    monitor.expect(15, 1, 0, "Board loop did not displace wind");
+    sound.stop_board();
+    raise_wind();
+    monitor.capture(sound, 20);
+    monitor.expect(15, 0, 0, "Camera updates restarted a stolen wind voice");
+
+    sound.reset();
+    raise_wind();
+    monitor.capture(sound, 20);
+    monitor.expect(2, amplitude, amplitude, "Round reset did not restart wind");
+    sound.stop_motion();
+    raise_wind();
+    monitor.capture(sound, 20);
+    monitor.expect(15, 0, 0, "Camera updates restarted stopped wind");
+}
+
 void wind_playback() {
     Fixture files;
     files.wind();
@@ -833,12 +910,14 @@ int main(int argc, char** argv) {
         moving_sources();
         optional_playback();
         placement_selection();
+        paused_replacement();
         unavailable_material_cues();
         independent_riders();
         sample_priorities();
         single_sample_channel();
         category_gains();
         race_playback();
+        wind_channel_start();
         wind_playback();
         for (int i = 1; i < argc; ++i) installed_field(Installation(argv[i]));
         return 0;

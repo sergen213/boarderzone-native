@@ -189,7 +189,7 @@ CourseCameras read_cameras(const Installation& game, bool halfpipe, const ViewOp
             auto offset = vector3(fields, "offset");
             offset.z *= options.distance;
             cameras.emplace_back(FollowCamera{offset, vector3(fields, "target_offset", glm::vec3(0)),
-                                              number(fields, "min_height"), options.quality.smooth_camera});
+                                              number(fields, "min_height", 1), options.quality.smooth_camera});
         }
     }
     return {std::move(cameras), std::move(settings.views)};
@@ -1348,9 +1348,21 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         } else if (chase) chase->follow(ride, playback.has_value());
         pose_dirty = true;
     };
+    const auto local_vibration = [&](Gamepad* output) {
+        if (!output) return;
+        if (ride.frame().terminal() ||
+            (players && (players->finished() || players->disconnected(network->lobby().local_lane)))) {
+            output->clear_vibration();
+            return;
+        }
+        if (ride.frame().released) {
+            const auto signal = ride.vibration();
+            output->submit_vibration(signal.amplitude, signal.frequency);
+        }
+    };
     // Poll control traffic through racing() independently of this tick budget.
     // Preserve already submitted inputs and record only complete host frames.
-    const auto pump_network = [&](int budget, const auto& controls, LiveAudio* sound) {
+    const auto pump_network = [&](int budget, const auto& controls, LiveAudio* sound, Gamepad* output) {
         int advanced = 0;
         std::optional<RideActions> keys;
         while (started && advanced < budget && !players->finished() && !network->paused()) {
@@ -1368,6 +1380,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             if (recorder) recorder->record(tick->tick, local.keys, local.recover);
             const bool moving = !ride.frame().terminal();
             players->step(*tick);
+            local_vibration(output);
             if (moving && board_snow) board_snow->step(ride);
             if (chase) {
                 const RecoveryView observer{chase->pose.eye, chase->pose.forward, chase->cone_depth};
@@ -1402,7 +1415,8 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             network->loaded(players->checksum());
             while (!confirmed) {
                 if (!players->finished()) started = network->racing();
-                if (!pump_network(SimulationClock::dispatch_limit, [] { return RideActions{}; }, nullptr)) SDL_Delay(1);
+                if (!pump_network(SimulationClock::dispatch_limit, [] { return RideActions{}; }, nullptr, nullptr))
+                    SDL_Delay(1);
             }
         }
         while (!network && ride.frame().tick < unsigned(options.sample) && !ride.frame().terminal()) step({});
@@ -1585,9 +1599,12 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
 
     RideMouse mouse(view.display.window());
     RideKeyboard keyboard;
+    std::optional<Gamepad> gamepad;
+    if (!view.frame_limit) gamepad.emplace();
     // Playback consumes only the recorded changes. It never replaces a
     // result, advances a profile twice or writes another output file.
     const auto restart = [&](bool replay) {
+        gamepad->clear_vibration();
         mouse.capture(false);
         keyboard.reset();
         if (replay) {
@@ -1673,8 +1690,6 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             if (audio) audio->sound.pause(false);
         }
     };
-    std::optional<Gamepad> gamepad;
-    if (!view.frame_limit) gamepad.emplace();
     const auto device = view.frame_limit || !commands.empty() ? ControlDevice::keyboard : selected_control_device(game);
     const auto other_controls = [&]() -> std::optional<RideActions> {
         if (device == ControlDevice::mouse) return mouse.actions();
@@ -1702,6 +1717,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         const bool hold = network->paused();
         if (hold == shared_pause) return false;
         shared_pause = hold;
+        if (hold) gamepad->clear_vibration();
         due = 0;
         clock = {};
         if (!hold && SDL_GetKeyboardFocus() == view.display.window()) keyboard.synchronize();
@@ -1723,6 +1739,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 }
                 if (event.type == SDL_EVENT_KEYMAP_CHANGED) keyboard.resolve();
                 if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                    gamepad->clear_vibration();
                     mouse.capture(false);
                     keyboard.reset();
                 }
@@ -1756,6 +1773,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 const auto shortcut = use_bindings ? keyboard.shortcut(event.key) : event.key.key;
                 switch (shortcut) {
                 case SDLK_ESCAPE:
+                    gamepad->clear_vibration();
                     menu->open(playback || ride.frame().terminal(), can_restart());
                     if (!network) {
                         paused = true;
@@ -1775,6 +1793,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                         break;
                     }
                     paused = !paused;
+                    if (paused) gamepad->clear_vibration();
                     keyboard.synchronize();
                     if (audio) audio->sound.pause(paused);
                     reset_time = true;
@@ -1819,13 +1838,17 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 synchronize_pause();
             }
             capture_mouse();
+            auto* output = device == ControlDevice::joystick && options.ride_script.empty() &&
+                           !paused && !shared_pause && !menu->visible() && !playback &&
+                           SDL_GetKeyboardFocus() == view.display.window() ? &*gamepad : nullptr;
+            if (!output) gamepad->clear_vibration();
             const auto now = Clock::now();
             if (network) {
                 if (was_running && started && !shared_pause && !players->finished()) {
                     const auto batch = clock.advance(std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous));
                     due = std::min(due + batch.dispatches, SimulationClock::dispatch_limit);
                 }
-                due -= pump_network(due, network_controls, audio ? &*audio : nullptr);
+                due -= pump_network(due, network_controls, audio ? &*audio : nullptr, output);
                 if (synchronize_pause()) capture_mouse();
             } else if (!paused && !reset_time) {
                 auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous);
@@ -1854,6 +1877,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                         }
                         if (ride.frame().terminal()) break;
                         step(keys, audio ? &*audio : nullptr);
+                        local_vibration(output);
                         if (announcer && !playback) announcer->submit(ride.speech(), ride.frame().tick);
                         if (offer_ghost) menu->offer_ghost();
                         if (audio && ride.frame().terminal() && !automatic_replay) audio->sound.stop_motion();
@@ -1923,7 +1947,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         const bool menu_open = menu && menu->visible();
         std::array<RideMap::Rider, max_race_players> markers;
         unsigned count = 0;
-        if (hud && (!frame.terminal() || running_out())) {
+        if (hud && (playback || !frame.terminal() || running_out())) {
             // In multiplayer a disconnected slot stays vacant. Solo comparison
             // recordings, unlike the selected score rows, are numbered in creation order.
             if (players || field) {
@@ -1957,6 +1981,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (confirmed || (view.frame_limit && view.frames == view.frame_limit)) break;
         if (!network && (paused || (frame.terminal() && !running_out()))) SDL_WaitEventTimeout(nullptr, 50);
     }
+    if (gamepad) gamepad->clear_vibration();
     auto report = completed ? std::move(*completed) : finish();
     view.finish(report);
     if (!menu_action.empty()) report["menu_action"] = menu_action;

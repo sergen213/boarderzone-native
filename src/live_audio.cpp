@@ -42,11 +42,10 @@ LiveAudio::LiveAudio(const Installation& game, std::string_view config, LiveRide
             }
         }
     }
-    reset();
+    reset_actors();
 }
 
-void LiveAudio::reset() {
-    sound.reset();
+void LiveAudio::reset_actors() {
     for (auto& actor : actors_) {
         actor.material.emplace(bank_);
         actor.selected = false;
@@ -55,6 +54,11 @@ void LiveAudio::reset() {
         // Use stable lanes in native play, never process addresses.
         actor.refresh_phase = actor.lane & 3;
     }
+}
+
+void LiveAudio::reset() {
+    sound.reset();
+    reset_actors();
     // G 10109d68..db4: the shared observer cadence survives restarts.
     dispatches = effects = wind_ticks = gate_beeps = collisions = rider_lines = rival_dispatches = 0;
     last_collision = last_voice = {};

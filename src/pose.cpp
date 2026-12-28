@@ -110,7 +110,8 @@ using BoneIndices = std::map<std::string_view, std::uint32_t, media::BoneNameLes
 
 void each_track(const Sequence& hierarchy, const Sequence& animation, const BoneIndices& indices, auto bind) {
     if (&hierarchy == &animation) {
-        for (const auto& track : hierarchy.tracks) bind(track, track);
+        for (std::size_t i = 0; i < hierarchy.tracks.size(); ++i)
+            bind(i, hierarchy.tracks[i], hierarchy.tracks[i]);
         return;
     }
     if (hierarchy.tracks.size() != animation.tracks.size())
@@ -126,14 +127,14 @@ void each_track(const Sequence& hierarchy, const Sequence& animation, const Bone
     for (std::size_t i = 0; i < tracks.size(); ++i) {
         const auto& bone = hierarchy.tracks[i];
         if (!tracks[i]) throw std::runtime_error("Missing animation track: " + std::string(bone.name));
-        bind(bone, *tracks[i]);
+        bind(i, bone, *tracks[i]);
     }
 }
 
 void bind_tracks(const Sequence& hierarchy, const Sequence& animation, const BoneIndices& indices,
                  std::vector<Bone>& bones) {
     bones.reserve(hierarchy.tracks.size());
-    each_track(hierarchy, animation, indices, [&](const Track& bone, const Track& track) {
+    each_track(hierarchy, animation, indices, [&](std::size_t, const Track& bone, const Track& track) {
         const int parent = bone.root ? -1 : static_cast<int>(indices.at(bone.parent));
         bones.push_back({track, std::string(bone.parent), parent, {}, {}, {}, {}});
     });
@@ -148,14 +149,16 @@ class BlendedPoses {
         std::vector<RiderChannel> channels;
         std::vector<bone::Transform> values;
 
-        Clip(const fs::path& file, const Sequence& hierarchy, const BoneIndices& indices)
-            : source(media::media_bytes(file)), values(hierarchy.tracks.size()) {
+        Clip(const fs::path& file, const Sequence& hierarchy, const BoneIndices& indices,
+             std::span<const std::size_t> animated)
+            : source(media::media_bytes(file)), values(animated.size()) {
             const auto sequence = media::read_skl(source);
             if (sequence.keys_per_bone < 2) throw std::runtime_error("Expected multiple replay clip keys");
             duration = sequence.duration;
             channels.reserve(values.size());
-            each_track(hierarchy, sequence, indices, [&](const Track& node, const Track& track) {
-                channels.emplace_back(track, sequence.keys_per_bone, node.root);
+            each_track(hierarchy, sequence, indices, [&](std::size_t i, const Track& node, const Track& track) {
+                if (channels.size() < animated.size() && i == animated[channels.size()])
+                    channels.emplace_back(track, sequence.keys_per_bone, node.root);
             });
         }
     };
@@ -178,7 +181,7 @@ class BlendedPoses {
         const auto& file = source.game.require(entry->second.filename);
         const auto size = fs::file_size(file);
         if (size > 64 * 1024 * 1024 - source.bytes) throw std::runtime_error("Oversized replay clip set");
-        auto& clip = clips_.try_emplace(leaf.index, file, source.hierarchy, source.indices).first->second;
+        auto& clip = clips_.try_emplace(leaf.index, file, source.hierarchy, source.indices, animated_).first->second;
         source.bytes += size;
         return clip;
     }
@@ -195,10 +198,12 @@ class BlendedPoses {
         return clip.values;
     }
 
+    std::vector<std::size_t> animated_;
     std::vector<bone::Transform> work_, pair_, output_;
     void evaluate_pair(const ReplayBlend<ReplayClip>& mix, std::span<bone::Transform> out) {
         if (mix.second_weight == 0 || mix.second_weight == 1) {
-            std::ranges::copy(evaluate(mix.second_weight == 0 ? mix.first : mix.second), out.begin());
+            const auto keys = evaluate(mix.second_weight == 0 ? mix.first : mix.second);
+            for (std::size_t i = 0; i < keys.size(); ++i) out[animated_[i]] = keys[i];
             return;
         }
         auto a = evaluate(mix.first);
@@ -207,20 +212,23 @@ class BlendedPoses {
             a = work_;
         }
         const auto b = evaluate(mix.second);
-        for (std::size_t i = 0; i < a.size(); ++i) out[i] = bone::blend(a[i], b[i], mix.second_weight);
+        for (std::size_t i = 0; i < a.size(); ++i)
+            out[animated_[i]] = bone::blend(a[i], b[i], mix.second_weight);
+    }
+
+    static Transform display_key(const bone::Transform& key, bool root) {
+        // The display skin and IK use authored axes. Undo the game root
+        // rotation here; the rider draw applies it once to the whole model.
+        constexpr dquat to_skeleton(.5, -.5, .5, -.5);
+        auto orientation = glm::normalize(dquat(key.rotation));
+        if (root) orientation = to_skeleton * orientation;
+        return {orientation, dvec3(key.position)};
     }
 
     void display_keys(const ReplayAnimation& animation, std::vector<Bone>& bones, auto destination) {
         const auto values = local_keys(animation);
-        // The display skin and IK use authored axes. Undo the game root
-        // rotation here; the rider draw applies it once to the whole model.
-        constexpr dquat to_skeleton(.5, -.5, .5, -.5);
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            const auto& key = values[i];
-            auto orientation = glm::normalize(dquat(key.rotation));
-            if (bones[i].parent_index < 0) orientation = to_skeleton * orientation;
-            destination(bones[i]) = Transform{orientation, dvec3(key.position)};
-        }
+        for (const auto i : animated_)
+            destination(bones[i]) = display_key(values[i], bones[i].parent_index < 0);
     }
 
     std::array<std::size_t, 2> cached_;
@@ -234,9 +242,22 @@ class BlendedPoses {
 public:
     std::vector<ReplayAnimation> records;
     BlendedPoses(const Installation& game, std::vector<ReplayAnimation> animations,
-                 const Sequence& hierarchy, const BoneIndices& indices, const Settings& rig)
+                 const Sequence& hierarchy, const BoneIndices& indices, const Settings& rig,
+                 std::vector<std::size_t> animated, std::vector<Bone>& bones)
         : source_(ClipSource{game, hierarchy, indices, rider_sequences(rig)}),
-          work_(hierarchy.tracks.size()), pair_(work_.size()), output_(work_.size()), records(std::move(animations)) {
+          animated_(std::move(animated)), pair_(bones.size()), output_(bones.size()), records(std::move(animations)) {
+        // BNI leaves masked destinations untouched. Its stock leaves are
+        // unused; give those slots a defined local transform for inspection.
+        for (std::size_t i = 0; i < bones.size(); ++i) {
+            if (animated_[i] == i) continue;
+            const auto& track = hierarchy.tracks[i];
+            auto& key = output_[i];
+            key = bone::decode(track.key(0));
+            if (track.root) bone::rotate_root(key);
+            bones[i].local = display_key(key, track.root);
+        }
+        std::erase(animated_, bones.size());
+        work_.resize(animated_.size());
         cached_.fill(records.size());
         for (const auto& record : records) {
             const auto load = [&](const auto& blend) {
@@ -256,7 +277,7 @@ public:
         evaluate_pair(mix.second_weight == 1 ? mix.second : mix.first, output_);
         if (mix.second_weight != 0 && mix.second_weight != 1) {
             evaluate_pair(mix.second, pair_);
-            for (std::size_t i = 0; i < output_.size(); ++i)
+            for (const auto i : animated_)
                 output_[i] = bone::blend(output_[i], pair_[i], mix.second_weight);
         }
         return output_;
@@ -281,12 +302,14 @@ public:
          const auto target = frame.replay_target();
          prepare(target, bones);
          if (target == frame.first || records[frame.first].flip_output_z != records[target].flip_output_z) {
-             for (auto& bone : bones) bone.local = bone.replay_key(target);
+             for (const auto i : animated_) bones[i].local = bones[i].replay_key(target);
              return;
          }
          prepare(frame.first, bones);
-         for (auto& bone : bones)
+         for (const auto i : animated_) {
+             auto& bone = bones[i];
              bone.local = Sample::interpolate(bone.replay_key(frame.first), bone.replay_key(target), frame.fraction);
+         }
     }
 };
 
@@ -551,17 +574,56 @@ struct PoseSampler::Data {
             for (std::uint32_t i = 0; i < hierarchy.tracks.size(); ++i)
                 joints.emplace(hierarchy.tracks[i].name, i);
             leg_correction = bind_leg_correction(joints, scale);
-            if (initial && leg_correction) {
+            if (leg_correction) {
                 left_foot = joints.at("Bip01 L Foot");
                 right_foot = joints.at("Bip01 R Foot");
             }
-            blends = std::make_unique<BlendedPoses>(game, std::move(animations), hierarchy, indices, rig);
+            blends = std::make_unique<BlendedPoses>(game, std::move(animations), hierarchy, indices, rig,
+                                                   animated_bones(), bones);
             if (initial) set_live_pose(*initial);
         } else {
             // A separate hierarchy's names borrow the constructor's input bytes.
             indices.clear();
         }
         if (!blended || inspect_all) pending.reset();
+    }
+
+    std::vector<std::size_t> animated_bones() const {
+        // BNI 10004918..10004948 masks all slots that are not parents.
+        const auto masked = bones.size();
+        std::vector<std::size_t> animated(bones.size(), masked);
+        for (const auto& bone : bones)
+            if (bone.parent_index >= 0) animated[bone.parent_index] = bone.parent_index;
+
+        // Stock SKNs never reference their masked ends. Keep animating a
+        // terminal bone that a custom rig uses for skinning or gameplay.
+        const auto retain = [&](std::span<const media::Influence> influences) {
+            for (const auto& influence : influences)
+                if (influence.weight != 0) animated[influence.bone] = influence.bone;
+        };
+        for (const auto& part : levels) retain(part.influences);
+        for (const auto& helper : helpers) {
+            if (!helper.part.influences.empty()) {
+                retain(helper.part.influences);
+                continue;
+            }
+            // Discover usage without forcing deferred helper binding or its
+            // validation before any consumer requests the point.
+            const auto& skin = pending->skin;
+            const auto part = std::ranges::find(skin.parts, std::string_view(helper.name), &media::SkinPart::name);
+            if (part == skin.parts.end() || part->vertices != 1) continue;
+            for (std::uint32_t i = 0; i < part->influences; ++i) {
+                const auto influence = part->influence(i);
+                if (influence.weight == 0) continue;
+                const auto bone = indices.find(skin.bones[influence.bone]);
+                if (bone != indices.end()) animated[bone->second] = bone->second;
+            }
+        }
+        if (leg_correction) {
+            animated[left_foot] = left_foot;
+            animated[right_foot] = right_foot;
+        }
+        return animated;
     }
 
     bool live() const { return blends && blends->records.empty(); }

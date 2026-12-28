@@ -18,6 +18,8 @@ With `--portable`, the application uses the `BoarderZoneData` directory beside t
 
 Windows setup programs are never executed. If a package needs installer scripts, passwords, extra RAR archives or a different disc layout, choose an installed copy instead. The launcher identifies [known data revisions](compatibility.md) by matching the menu credits and Village Hard terrain materials. A match identifies these two files, not the version of every asset or the Windows program. Changed or unknown pairs show **Unverified**.
 
+ZIP filenames may require the CP437 character converter even in a UTF-8 session. If the importer reports `Cannot handle CP437`, install `libc-gconv-modules-extra` on Ubuntu 26.04 or Debian testing. Debian 13 supplies this converter with `libc6`. Minimal installations also need the `C.UTF-8` locale from `libc-bin`.
+
 ## Inspect without installing
 
 `--inspect-archive SOURCE` lists the edition, selected language, resource count, relative paths and sizes the importer would select. It accepts the same sources and `--disc-language` as import. It uses private temporary space for unpacking, never publishes a game or merges existing saves, and omits programs and unrelated files. This is a selection report, not validation of every resource. After import, use **Verify** or `--verify-assets` for content checks and `--inventory` for file hashes.

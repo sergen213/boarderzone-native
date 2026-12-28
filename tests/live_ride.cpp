@@ -62,6 +62,22 @@ void sweep() {
     require(!sweep_ride_objects(end, current, start, previous, {0,0,-1}, {&object,1}), "Back-facing wall blocked retreat");
 }
 
+void vibration_curve() {
+    const auto neutral = ground_ride_vibration(13.25f, 0, 18467);
+    const auto left = ground_ride_vibration(13.25f, -.4375f, 18467);
+    const auto right = ground_ride_vibration(13.25f, .4375f, 18467);
+    require(neutral.amplitude == .0808053464f && left.amplitude == .0981263667f &&
+            right.amplitude == left.amplitude && right.frequency == 7.95000029f &&
+            neutral.frequency == right.frequency && left.frequency == right.frequency,
+            "Ground feedback lost random scaling, signed steering symmetry or speed frequency");
+    const auto near_limit = ground_ride_vibration(62, .75f, 32767);
+    const auto capped = ground_ride_vibration(63, .75f, 32767);
+    require(near_limit.amplitude == .993683398f && capped.amplitude == 1 && capped.frequency == 37.8000031f,
+            "The gain must be applied before capping amplitude, without capping frequency");
+    for (const auto silent : {ground_ride_vibration(0, .75f, 32767), ground_ride_vibration(63, .75f, 0)})
+        require(silent.amplitude == 0 && silent.frequency == 0, "Silent feedback returned a motor signal");
+}
+
 void measurement_edges() {
     RideMetrics metrics;
     metrics.resume({0, 0, 0});
@@ -400,15 +416,35 @@ void village_launch(const Installation& game) {
     LiveRide ride(game, "data/levels/village/tracks/easy/resource_config.txt", "data/characters/vincent/plrcnf.txt",
                   "data/boards/board_1/boardcnf.txt", "night");
     const auto reference = read_replay_motion(game.require("data/levels/village/tracks/easy/replays/replay_0.dat"));
-    for (unsigned tick = 0; tick < 325; ++tick) {
+    bool first_ground_feedback = false;
+    for (unsigned tick = 0; tick < 405; ++tick) {
         const auto previous = ride.frame().display_position();
+        const bool was_grounded = ride.frame().released && !ride.frame().airborne;
+        const float old_speed = ride.frame().speed;
         ride.step({});
-        const auto& recorded = reference.points.at(tick);
-        require(ride.frame().display_position() == glm::vec3(recorded.x, recorded.y, recorded.z) &&
-                ride.frame().previous_display_position == previous &&
-                ride.frame().airborne == bool(reference.no_contact.at(tick)),
-                "Village countdown or release pose differs from the original timed replay");
+        if (tick < 325) {
+            const auto& recorded = reference.points.at(tick);
+            require(ride.frame().display_position() == glm::vec3(recorded.x, recorded.y, recorded.z) &&
+                    ride.frame().previous_display_position == previous &&
+                    ride.frame().airborne == bool(reference.no_contact.at(tick)),
+                    "Village countdown or release pose differs from the original timed replay");
+        }
+        const auto vibration = ride.vibration();
+        if (!was_grounded) {
+            require(vibration.amplitude == 0 && vibration.frequency == 0,
+                    "Countdown or previous airborne tick produced feedback");
+        } else if (!first_ground_feedback) {
+            const auto expected = ground_ride_vibration(old_speed, 0, 41);
+            require(expected.amplitude > 0 && vibration.amplitude == expected.amplitude &&
+                    vibration.frequency == expected.frequency,
+                    "First grounded update did not use the first draw and previous speed");
+            first_ground_feedback = true;
+        }
     }
+    require(first_ground_feedback, "Village start never exercised the grounded feedback update");
+    ride.restart();
+    require(ride.vibration().amplitude == 0 && ride.vibration().frequency == 0,
+            "Restart retained the old feedback sample");
 }
 
 void ordered_rider_settings(const char* directory) {
@@ -606,6 +642,7 @@ int main(int argc, char** argv) {
     }
     commands();
     sweep();
+    vibration_curve();
     measurement_edges();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 }

@@ -1,6 +1,6 @@
 # 04 · Validate motion, opponents and game modes
 
-1. Run [the archived comparisons](check-motion.md). For the Village Ramp stance change, start with the missed-gate observation at tick 2573, Jump held on ticks 556–630. Separate physical contact heights from rendered pose, leg correction, deck geometry and display terrain. See [known issues](../docs/known-issues.md) and [poses](../docs/poses.md).
+1. Run [the archived comparisons](check-motion.md). For the Village Ramp stance change use `drift.jsonl`, frame 2573 (zero-based poll 2572, movement 2272). Jump was held on polls 556–630. The separate `missed.jsonl` holds Jump on 566–650. See [board clearance](../docs/poses.md#board-clearance) for the measured difference between physical probes, deck geometry and near terrain. A matching original view and LOD remain necessary before changing the pose.
 
 2. **Original behavior.** Resolve remaining motion/pose discrepancies, notably the low-speed Village Ramp board contact appearance at tick 2573. Independently validate AI draw order, lane choices, recoveries, ranking, gate and finish times, trick judging, saved rows, qualification/club progression, restart and post-finish menu transitions. Check all nine downhill tracks plus supported event sites and weather; Special is a preview, not another fully playable course. Validate controller input and saved Windows interchange only with authorized appropriate evidence. See [poses](../docs/poses.md), [physics](../docs/physics.md), [formats](../docs/formats.md).
 

@@ -22,9 +22,15 @@ On mixed ground the current row selects two materials. The first pass writes dep
 
 ## Baked shadows
 
-`Light_Class.shadow_map_file` plus `.bin` supplies version 1, width, height and one depth byte per pixel. The expected dimensions are half the world extents, truncated. An existing wrong-version or wrong-size map warns and behaves like a zero-filled map, including the edge test below (G `10047d38`). For example, Village Easy night uses 448 × 1536; its day and cloudy files are only 320 × 1088.
+`Light_Class.shadow_map_file` plus `.bin` supplies version 1, width, height and one depth byte per pixel. Dimensions are about half the world extents. For custom terrain, round `1 / spacing` to a float first, divide half the control count by that value and truncate (G `100cb610`, `10047b4c`). With spacing 3, four controls give five shadow samples, not six.
+
+For terrain with fractional spacing, the half-cell offset is subtracted **before** rounding the control coordinate to a float (G `100cb6d8–100cb6fd`). Rounding the product first can select the neighboring control point.
+
+An existing wrong-version or wrong-size map warns and behaves like a zero-filled map, including the edge test below (G `10047d38`). For example, Village Easy night uses 448 × 1536; its day and cloudy files are only 320 × 1088. The native viewer rejects incomplete headers and incorrect payload lengths for compatible maps rather than treating corrupt input as missing.
 
 If the map cannot be opened, the viewer builds shadows in memory at course load. It leaves the installation and overlays unchanged. Reports distinguish this case with `generated_ground_shadows`. The original checks whether it can open an output file first (`1004b8a0`, `1004b70c`). Both editions cast from the terrain and sample triangle edges rather than filling the faces (`1004ab60`, `1004ab30`). The rays advance away from the sun for up to 250 steps, marking shadowed samples with 255 (`1004a8c0`). Generated maps are a reconstruction, not replacements for shipped maps.
+
+The polygon path casts the space model, not every visible triangle (`1004b049`). The separate live mesh path selects visual LOD 0 and rejects additive shaders (`1004b200`). The edge walk uses the difference in Z before rounding for one factor of its squared length and the stored float for the other (`1004aa4e`). [Measured differences](progress.md#presentation-checks) remain even with the same terrain and scenery files.
 
 At a vertex, the nearest integers to `(x / 2, z / 2)` locate the start of a 2 × 2 neighborhood. Its depth sum divided by 1024 gives shadow coverage, with zero meaning lit; an out-of-range neighborhood is in shadow. This attenuates only the sun term. G `10047d51` and `100482bd–10048440` use ambient times its intensity, plus the **unscaled** sun color times the positive normal dot product and visibility. Multiplying by `sun_intensity` again triples the Village night sun. `sun_shadow_color` is not a tint for all ground lighting.
 

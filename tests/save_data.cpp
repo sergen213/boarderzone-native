@@ -52,6 +52,13 @@ void profiles(const Directory& temp) {
         temp.reject("saved_players.txt", invalid);
     temp.reject("custom.sav", "005 {}");
     temp.reject("saved_players.txt", "005 {}" + std::string(1024 * 1024, ' '));
+
+    const auto escaped = temp.inspect("Saved_Players.txt", R"(005 {"\61\062","A\"{,}\\B\q\X\8\9"})");
+    if (escaped.at("players") != json::array({{{"slot", 12}, {"name", "A\"{,}\\BqX89"}}}))
+        throw std::logic_error("Lost a decoded name, escaped slot or record boundary");
+    for (auto invalid : {R"(005 {"1","A","\61","B"})", R"(005 {"\056\056\0572","A"})",
+                         R"(005 {"\0601","A"})", R"(005 {"1\x00","A"})"})
+        temp.reject("saved_players.txt", invalid);
 }
 
 void championship(const Directory& temp) {
@@ -71,6 +78,12 @@ void championship(const Directory& temp) {
         throw std::logic_error("Mixed up player progress or CPU records");
     if (!temp.inspect(name, human + "{}").at("cpu_players").empty())
         throw std::logic_error("Fabricated an opponent");
+    const auto escaped = temp.inspect(name, R"(005 {"R\"{,}","Mo\144el","\x44eck",17,3,12,1,29,2,4,0,2,1})"
+                                           R"({"O\\pp","Other","\104eck",9,1,8,2,7,3,0.25})");
+    if (escaped.at("human").at("name") != "R\"{,}" || escaped.at("human").at("character") != "Model" ||
+        escaped.at("human").at("board") != "Deck" || escaped.at("cpu_players").at(0).at("name") != "O\\pp" ||
+        escaped.at("cpu_players").at(0).at("board") != "Deck")
+        throw std::logic_error("Misread escaped championship rider or equipment");
     for (auto suffix : {"NaN}", "inf}", "1e200}", "}", "0.1,}", "0.1} extra"})
         temp.reject(name, human + "{" + cpu + suffix);
     temp.reject(name, human);
@@ -93,6 +106,25 @@ void settings(const Directory& temp) {
     temp.reject("arcade_player.txt", "\"Line\nbreak\"");
     temp.reject("control_config.txt", "Keyboard Mouse");
     temp.reject("control_config.txt", "Other");
+    for (const auto file : {"available_boards.txt", "available_levels.txt"}) {
+        if (temp.inspect(file, R"({"B\x6Fard",1})").at("entries").at(0).at("id") != "Board")
+            throw std::logic_error("Misread quoted availability ID");
+    }
+}
+
+void literal_limits(const Directory& temp) {
+    constexpr auto file = "arcade_player.txt";
+    if (temp.inspect(file, R"("Short\41")").at("name") != "Short!" ||
+        temp.inspect(file, R"("\448 \1017 \x4AB \xeB \377 \777")").at("name") != "$8 A7 JB ë ÿ ÿ" ||
+        temp.inspect(file, R"("Quote\'\?\\")").at("name") != "Quote'?\\")
+        throw std::logic_error("Consumed a numeric terminator or changed a decoded byte");
+
+    for (const auto invalid : {R"("Bad\a")", R"("Bad\b")", R"("Bad\f")", R"("Bad\n")", R"("Bad\r")",
+                               R"("Bad\t")", R"("Bad\v")", R"("Bad\0")", R"("Bad\177")", R"("Bad\400")",
+                               R"("Bad\x")", R"("Bad\xG")", R"("Bad\xF")", R"("Bad\x001")",
+                               R"("Bad\)", R"("Bad\")", R"("Bad\41)", R"("Bad\x4)", R"("Bad\x41)"})
+        temp.reject(file, invalid);
+    temp.reject(file, std::string("\"Name\0\"", 7));
 }
 } // namespace
 
@@ -102,5 +134,6 @@ int main() {
         profiles(temp);
         championship(temp);
         settings(temp);
+        literal_limits(temp);
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

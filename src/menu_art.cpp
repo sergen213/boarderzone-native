@@ -436,6 +436,8 @@ void MenuFont::draw(QPainter& painter, QPointF position, std::string_view text, 
 }
 
 void MenuFont::draw_run(QPainter& painter, QPointF position, std::string_view text, float scale, bool selected) const {
+    // The texture resolution is independent of the DAT plane. CHS widths
+    // advance the pen, not the edges of the overlapping glyph images.
     QRectF cell(position, QSizeF(metrics_.cell_width, metrics_.cell_height) * double(scale));
     for (const unsigned char code : text) {
         const auto& glyph = glyphs_.at(code);

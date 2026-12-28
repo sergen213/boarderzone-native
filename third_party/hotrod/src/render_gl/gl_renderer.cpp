@@ -304,6 +304,26 @@ bool GlRenderer::init(std::string& error)
         glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
         glDebugMessageCallback(debugCallback, nullptr);
     }
+    // Keep the same top-down raster grid (including MSAA sample positions) and
+    // post-projection depth range as Vulkan. Clip control preserves CCW winding.
+    glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+    if (opts_.msaaSamples > 1) {
+        // GL may round an unsupported count up. Like Vulkan, choose a count
+        // supported by both attachments without exceeding the user's request.
+        auto sampleCounts = [](GLenum format) {
+            GLint count = 0;
+            glGetInternalformativ(GL_RENDERBUFFER, format, GL_NUM_SAMPLE_COUNTS, 1, &count);
+            std::vector<GLint> samples(count);
+            glGetInternalformativ(GL_RENDERBUFFER, format, GL_SAMPLES, count, samples.data());
+            return samples;
+        };
+        const auto color = sampleCounts(GL_RGBA8);
+        const auto depth = sampleCounts(GL_DEPTH_COMPONENT32F);
+        while (opts_.msaaSamples > 1 &&
+               (std::find(color.begin(), color.end(), opts_.msaaSamples) == color.end() ||
+                std::find(depth.begin(), depth.end(), opts_.msaaSamples) == depth.end()))
+            opts_.msaaSamples /= 2;
+    }
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &uboAlign_);
     SDL_GL_SetSwapInterval(opts_.vsync ? 1 : 0);
 
@@ -317,6 +337,10 @@ bool GlRenderer::init(std::string& error)
     glTextureStorage2D(whiteTex_, 1, GL_RGBA8, 1, 1);
     const std::uint32_t white = 0xFFFFFFFFu;
     glTextureSubImage2D(whiteTex_, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    glTextureParameteri(whiteTex_, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(whiteTex_, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    ++profile_.textureCreates;
+    profile_.textureUploadBytes += sizeof white;
 
     glCreateBuffers(1, &frameUbo_);
     glNamedBufferData(frameUbo_, sizeof(FrameUBO), nullptr, GL_DYNAMIC_DRAW);
@@ -577,18 +601,18 @@ bool GlRenderer::ensureTargets(int w, int h)
     glCreateTextures(GL_TEXTURE_2D, 1, &colorTex_);
     glTextureStorage2D(colorTex_, 1, GL_RGBA8, w, h);
     glCreateRenderbuffers(1, &depthRb_);
-    glNamedRenderbufferStorage(depthRb_, GL_DEPTH24_STENCIL8, w, h);
+    glNamedRenderbufferStorage(depthRb_, GL_DEPTH_COMPONENT32F, w, h);
     glCreateFramebuffers(1, &fbo_);
     glNamedFramebufferTexture(fbo_, GL_COLOR_ATTACHMENT0, colorTex_, 0);
-    glNamedFramebufferRenderbuffer(fbo_, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depthRb_);
+    glNamedFramebufferRenderbuffer(fbo_, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRb_);
     if (opts_.msaaSamples > 1) {
         glCreateRenderbuffers(1, &msColorRb_);
         glNamedRenderbufferStorageMultisample(msColorRb_, opts_.msaaSamples, GL_RGBA8, w, h);
         glCreateRenderbuffers(1, &msDepthRb_);
-        glNamedRenderbufferStorageMultisample(msDepthRb_, opts_.msaaSamples, GL_DEPTH24_STENCIL8, w, h);
+        glNamedRenderbufferStorageMultisample(msDepthRb_, opts_.msaaSamples, GL_DEPTH_COMPONENT32F, w, h);
         glCreateFramebuffers(1, &msFbo_);
         glNamedFramebufferRenderbuffer(msFbo_, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msColorRb_);
-        glNamedFramebufferRenderbuffer(msFbo_, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, msDepthRb_);
+        glNamedFramebufferRenderbuffer(msFbo_, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, msDepthRb_);
     }
     const GLuint target = msFbo_ ? msFbo_ : fbo_;
     return glCheckNamedFramebufferStatus(target, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
@@ -602,8 +626,8 @@ void GlRenderer::bindMainTarget()
 
 void GlRenderer::setScissorRect(const Rect& r) const
 {
-    glViewport(r.x, height_ - r.y - r.h, r.w, r.h);
-    glScissor(r.x, height_ - r.y - r.h, r.w, r.h);
+    glViewport(r.x, r.y, r.w, r.h);
+    glScissor(r.x, r.y, r.w, r.h);
 }
 
 // ---- frame ----------------------------------------------------------------------------------------
@@ -655,7 +679,7 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
     glDepthMask(GL_TRUE);
     glClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
     glClearDepth(1.0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     viewport_ = {0, 0, w, h};
     return true;
 }
@@ -774,7 +798,7 @@ void GlRenderer::flushScene()
             if (!castsShadow(it.material))
                 continue;
             bindDraw(i);
-            bindTexture(kUnitBase, it.material.baseTexture, true);
+            bindTexture(kUnitBase, it.material.baseTexture, it.material.anisotropic);
             drawMesh(it);
         }
         stats_.shadowDrawCalls += stats_.drawCalls - beforeShadow;
@@ -818,7 +842,7 @@ void GlRenderer::flushSprites()
     bindMainTarget();
     glViewport(0, 0, width_, height_);
     glEnable(GL_SCISSOR_TEST);
-    glScissor(canvasRect_.x, height_ - canvasRect_.y - canvasRect_.h, canvasRect_.w, canvasRect_.h);
+    glScissor(canvasRect_.x, canvasRect_.y, canvasRect_.w, canvasRect_.h);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
@@ -858,7 +882,8 @@ void GlRenderer::endFrame()
     glQueryCounter(queries_[2 * queryIndex_ + 1], GL_TIMESTAMP);
     glFlush(); // swaps of hidden windows may not flush, which would starve the timer queries
     queryIndex_ = (queryIndex_ + 1) % kTimerQueries;
-    glBlitNamedFramebuffer(fbo_, 0, 0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    // Only the window framebuffer is bottom-up. Keep readback and shadow textures top-down.
+    glBlitNamedFramebuffer(fbo_, 0, 0, 0, width_, height_, 0, height_, width_, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     SDL_GL_SwapWindow(window_);
     stats_.gpuMs = lastGpuMs_;
     lastStats_ = stats_;
@@ -871,13 +896,9 @@ bool GlRenderer::readback(std::vector<std::uint8_t>& rgba, int& width, int& heig
         return false;
     width = width_;
     height = height_;
-    const std::size_t row = std::size_t(width_) * 4;
-    std::vector<std::uint8_t> tmp(row * std::size_t(height_));
+    rgba.resize(std::size_t(width_) * height_ * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTextureImage(colorTex_, 0, GL_RGBA, GL_UNSIGNED_BYTE, GLsizei(tmp.size()), tmp.data());
-    rgba.resize(tmp.size());
-    for (int y = 0; y < height_; ++y) // GL rows are bottom-up
-        std::memcpy(&rgba[std::size_t(y) * row], &tmp[std::size_t(height_ - 1 - y) * row], row);
+    glGetTextureImage(colorTex_, 0, GL_RGBA, GL_UNSIGNED_BYTE, GLsizei(rgba.size()), rgba.data());
     for (std::size_t i = 3; i < rgba.size(); i += 4)
         rgba[i] = 255;
     return true;

@@ -105,7 +105,20 @@ void exercise(const Installation& game) {
     legs.reset();
     ride.body.position.y = .075f;
     pose.triangle = {0,1,0};
-    tick(1, .03f, 0, 0, "Vertical board must add its half width to both probes");
+    tick(true, .03f, 0, 0, "Vertical board must add its half width to both probes");
+
+    // During a stance change the rider can slide nearly sideways. Only the
+    // -0.5 m/s along local Z sets the relief, not the larger downhill speed.
+    legs.reset();
+    pose.triangle = {1,0,0};
+    ride.body.rotation = {0,0,1, 0,1,0, -1,0,0};
+    ride.motion.published_velocity = {-.5f,0,2};
+    frame.flip_output_z = false;
+    tick(true, .00375f, -.00125f, .00125f, "Slow stance slide used the wrong leading foot or speed");
+    frame.flip_output_z = true;
+    ride.body.position.y += .01f;
+    tick(true, .00375f, -.00125f, .00125f, "Stance flip resampled the held lift or exchanged the legs");
+    tick(true, .01375f, .00125f, -.00125f, "First fresh sample missed the reversed relief or new height");
 }
 
 void vibration(const Installation& game) {

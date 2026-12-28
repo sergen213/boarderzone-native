@@ -85,21 +85,22 @@ struct File {
 
 std::string clip(bool hierarchy, float duration = 1.75f, const char* hand = "HAND") {
     File f;
-    f.name("BONE"); f.word(3); f.number(duration);
+    f.name("BONE"); f.word(4); f.number(duration);
     f.track(hierarchy ? "root" : "ROOT", hierarchy ? "scene" : "other", true, 0, 0, 0);
     constexpr float half_pi = std::numbers::pi_v<float> * 0.5f;
     // The animation uses different casing and sibling order; only the
     // hierarchy determines the hand's parent.
     if (hierarchy) f.track("hand", "rOoT", false, 0, 0, 0);
-    f.track("other limb", "root", false, 0, 0, 100);
+    f.track("other limb", "root", false, hierarchy ? half_pi : 0, hierarchy ? 0 : half_pi, hierarchy ? 4 : 8);
     if (!hierarchy) f.track(hand, "other limb", false, half_pi, half_pi, 2);
+    f.track("probe", "root", false, 0, 0, hierarchy ? 0 : 6);
     return f.finish();
 }
 
-File skin(unsigned parts) {
+File skin(unsigned parts, const char* extra = "unused") {
     File f;
     f.name("SKIN"); f.word(parts); f.word(3);
-    f.word(0); f.name("hAnD"); f.word(1); f.name("unused"); f.word(2); f.name("rOoT");
+    f.word(0); f.name("hAnD"); f.word(1); f.name(extra); f.word(2); f.name("rOoT");
     return f;
 }
 
@@ -348,6 +349,7 @@ void exercise(const Fixture& fixture) {
             skin_point { handle = "point_rfoot"; };
             skin_point { handle = "point_lfoot"; };
             skin_point { handle = "point_board_triangle"; };
+            skin_point { handle = "point_probe"; };
         };
     )");
     const std::string diagnostic_mesh = R"(
@@ -369,10 +371,11 @@ void exercise(const Fixture& fixture) {
     auto coarse = skin(1);
     coarse.part("coarse", 1); coarse.influence(2, -4, 0);
     fixture.save("coarse.skn", coarse.finish());
-    auto helpers = skin(3);
+    auto helpers = skin(4, "probe");
     helpers.part("point_lfoot", 1); helpers.influence(2, 1, 0);
     helpers.part("point_board_triangle", 1); helpers.influence(2, 1, -1);
     helpers.part("point_rfoot", 1); helpers.influence(2, -1, 0);
+    helpers.part("point_probe", 1); helpers.influence(1, 0, 0);
     fixture.save("helpers.skn", helpers.finish());
 
     File replay;
@@ -433,6 +436,20 @@ void exercise(const Fixture& fixture) {
     point(blended.at("bones").at(1).at("local").at("position"), .75, 0, 0);
     const auto last = boarder::inspect_pose(game, "rider.txt", "blend.dat", .07);
     point(last.at("bones").at(1).at("local").at("position"), 1, 0, 0);
+    // The unreferenced leaf belongs to root even though the clip calls it
+    // the hand's parent. Nested in-place blends and endpoint selection
+    // preserve its seeded key while the neighboring visible hand animates.
+    for (const auto* report : {&blended, &last}) {
+        const auto& local = report->at("bones").at(2).at("local");
+        point(local.at("position"), 2, 0, 0);
+        const auto& q = local.at("rotation_wxyz");
+        near(q.at(0).get<double>(), std::sqrt(.5));
+        near(q.at(1).get<double>(), std::sqrt(.5));
+        near(q.at(2).get<double>(), 0);
+        near(q.at(3).get<double>(), 0);
+    }
+    point(last.at("bones").at(2).at("global").at("position"), 0, 2, 0);
+    point(start.at("bones").at(2).at("local").at("position"), 4, 0, 0);
     check(last.at("sample") == 6, "Terminal replay sample read sentinel pose");
     boarder::PoseSampler recorded(game, "rider.txt", "blend.dat");
     near(recorded.duration(), .07);
@@ -500,6 +517,12 @@ void exercise(const Fixture& fixture) {
     live_frame.pose.first.first = {0, 0};
     live_frame.pose.second.first = {43, 0}; // absent, but inactive
     boarder::PoseSampler live(game, "rider.txt", live_frame);
+    // A terminal bone used only by a deferred info-skin helper is active,
+    // too. Its authored +X position maps to +Z in uncorrected rider axes.
+    const std::array probe{live.info_point("point_probe")};
+    std::array<glm::vec3, 1> probe_position;
+    live.shadow_points(probe, probe_position, live_frame);
+    near(glm::distance(probe_position[0], glm::vec3(0, 0, 3)), 0);
     const auto board_start = live.live_board();
     near(board_start[0].x, 1);
     near(board_start[1].y, 1);
@@ -623,10 +646,11 @@ void exercise(const Fixture& fixture) {
 
     // The SKN spells the later bone exactly, but BNI binds to the first match.
     File duplicate;
-    duplicate.name("BONE"); duplicate.word(3); duplicate.number(2);
+    duplicate.name("BONE"); duplicate.word(4); duplicate.number(2);
     duplicate.track("root", "scene", true, 0, 0, 0);
     duplicate.track("HAND", "root", false, 0, 0, 2);
     duplicate.track("hAnD", "root", false, 0, 0, 100);
+    duplicate.track("probe", "root", false, 0, 0, 0);
     fixture.save("bind.skl", duplicate.finish());
     const auto duplicates = boarder::inspect_pose(game, "rider.txt", "bind.skl", 0);
     point(duplicates.at("lods").at(1).at("positions").at(0), 1, 0, 0);

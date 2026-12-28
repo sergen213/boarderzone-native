@@ -45,7 +45,7 @@ void copy_profile() {
     session.career.human = {"Alex", "Alex", "Board_1"};
     session.career.human.standings[1] = {16, 2};
     session.career.completed = {1, 53, 2, 1};
-    session.career.opponents.push_back({"Rival", "Alex", "Board_2"});
+    session.career.opponents.push_back({R"(Rival "A"\)", "Alex", "Board_2"});
     session.unlocks.emplace();
     session.unlocks->boards = {{"Board_1", true}, {"Board_2", false}};
     session.highest_club = 2;
@@ -62,7 +62,7 @@ void copy_profile() {
         copy_championship(root, from, session.revision, to, "Noël");
     };
     reject([&] { copy_championship(root, source, 1, destination, "Stale"); });
-    reject([&] { copy_championship(root, source, session.revision, destination, "Invalid\"Name"); });
+    reject([&] { copy_championship(root, source, session.revision, destination, "Invalid\nName"); });
     require(!fs::exists(destination), "Published a stale or invalid copy");
     reject([&] { copy(source, source / "round-3"); });
     reject([&] { copy(source, root / "profile"); });
@@ -165,6 +165,9 @@ void windows_export() {
     reject([&] { publish(invalid); });
     session.career.opponents.front().name = "Rival";
     session.career.human.name = "B\\test";
+    save_championship(profile, session);
+    reject([&] { publish(invalid); });
+    session.career.human.name = "B\"test";
     save_championship(profile, session);
     reject([&] { publish(invalid); });
     session.career.human.name = "Noël";
@@ -329,6 +332,27 @@ void standings_round_trip() {
             "Older snapshots should reopen without a tie-order cache");
 }
 
+void legacy_native_literals() {
+    Workspace parent(fs::temp_directory_path() / "championship-raw-literals");
+    const auto path = parent.root / "old-player";
+    const auto snapshot = path / "round-1";
+    fs::create_directories(snapshot / "Saved_Data");
+    write_new(snapshot / "Saved_Data/Savegame_0.sav",
+              R"(005 {"Old\new\","Alex","Blue",0,1,0,1,0,1,0,0,0,0}{"A\101","Alex","Red",0,1,0,1,0,1,0})");
+    write_new(snapshot / "session.json",
+              R"({"version":3,"seed":923,"lighting":"night","highest_club":1,"has_unlocks":false,"standing_order":[[],[],[]]})");
+
+    auto session = load_championship(path);
+    require(session.career.human.name == R"(Old\new\)" && session.career.opponents.at(0).name == R"(A\101)",
+            "Interpreted a backslash in a v3 snapshot as a Windows escape");
+    session.career.human.name += "\"quoted\"";
+    save_championship(path, session);
+    require(load_championship(path).career == session.career,
+            "Lost quotes or literal backslashes when resaving the legacy snapshot");
+    require(inspect_save_data(path / "round-2/Saved_Data/Saved_Players.txt").at("players").at(0).at("name") ==
+                session.career.human.name, "Resaving the snapshot wrote an ambiguous player index");
+}
+
 void installed(const char* root) {
     const Installation game(root);
     Championship session;
@@ -388,6 +412,7 @@ int main(int argc, char** argv) try {
     repeated_name_snapshot();
     storage();
     copy_profile();
+    legacy_native_literals();
     windows_export();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 } catch (const std::exception& e) {

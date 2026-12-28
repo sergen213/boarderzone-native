@@ -96,6 +96,24 @@ void temporal_bend() {
     }
 }
 
+void reversed_stance() {
+    // Opposing residuals leave the midpoint still but pitch the attachment.
+    // A reversed output reflects the finished pose, not the authored leg IDs.
+    auto bones = rider({24, 0, -32}, {-24, 0, -32}, 0);
+    const auto before = bones;
+    std::array<ReplayAnimation, 1> records{};
+    records[0].flip_output_z = true;
+    records[0].left_leg_adjustment = 1.f / 64;
+    records[0].right_leg_adjustment = -1.f / 64;
+    boarder::bind_leg_correction(joints, 1. / 64).value().apply(bones, records, 0, 0);
+    expect(position(bones, left_foot), {20, 0, -63}, "Reversal exchanged left reach", joint_error);
+    expect(position(bones, right_foot), {-20, 0, -65}, "Reversal exchanged right reach", joint_error);
+    const auto pitch = glm::angleAxis(-std::atan2(2., 40.), dvec3(0, 1, 0));
+    const auto toe = before[left_foot].local.rotation * before[left_toe].local.position;
+    expect(position(bones, left_toe) - position(bones, left_foot), pitch * toe,
+           "Opposing leg corrections lost the board helper's pitch", joint_error);
+}
+
 void reach_limits() {
     auto bones = rider({7, -24, 0}, {-7, -24, 0});
     std::array<ReplayAnimation, 1> records{};
@@ -157,6 +175,7 @@ void unequal_segments() {
 
 int main() try {
     temporal_bend();
+    reversed_stance();
     reach_limits();
     near_extension();
     subpixel_adjustments();

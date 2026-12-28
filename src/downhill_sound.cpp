@@ -403,19 +403,20 @@ struct Wind {
           ride_whistle(fields, "whistle_"), camera_hum(fields, "camera_humm_"),
           camera_whistle(fields, "camera_whistle_") {}
 
-    WindGains update(SDL_AudioDeviceID device, SamplePool& pool, glm::vec3 eye, float surface, bool camera, float output) {
-        // G 1010fcc0 starts both loops silent. Seed from the first completed
-        // eye rather than counting the trip from the origin as camera motion.
-        if (!previous) {
-            hum.start(pool);
-            whistle.start(pool);
-            SampleChannel* starts[]{&hum.loop.channel, &whistle.loop.channel};
-            bind_samples(device, starts);
-            previous = eye;
-        }
+    void start(SDL_AudioDeviceID device, SamplePool& pool) {
+        // G US 100e0c39 / EU 100e0b99: start both loops silent during
+        // course initialization, before any observer update.
+        hum.start(pool);
+        whistle.start(pool);
+        SampleChannel* starts[]{&hum.loop.channel, &whistle.loop.channel};
+        bind_samples(device, starts);
+    }
+
+    WindGains update(glm::vec3 eye, float surface, bool camera, float output) {
         // G 101100e0: reject jumps over one world unit, but keep their new
         // position as the baseline for the very next 100 Hz displacement.
-        const auto delta = eye - *previous;
+        // The first completed eye has no displacement.
+        const auto delta = previous ? eye - *previous : glm::vec3{};
         previous = eye;
         const float squared = glm::dot(delta, delta);
         const float speed = squared > 1 ? 0.f : static_cast<float>(100 * std::sqrt(double(squared)));
@@ -427,7 +428,7 @@ struct Wind {
         return gains;
     }
 
-    void reset() {
+    void stop() {
         hum.loop.stop();
         whistle.loop.stop();
         previous.reset();
@@ -554,7 +555,9 @@ struct DownhillSound::State {
 };
 
 DownhillSound::DownhillSound(const Installation& game, Milliseconds clock, float player_attenuation_floor, std::size_t riders)
-    : state_(std::make_unique<State>(game, clock, player_attenuation_floor, riders)) {}
+    : state_(std::make_unique<State>(game, clock, player_attenuation_floor, riders)) {
+    if (state_->wind) state_->wind->start(device(), state_->channels);
+}
 DownhillSound::~DownhillSound() = default;
 void DownhillSound::set_effects_gain(float gain) { state_->effects_gain = gain; }
 std::uint32_t DownhillSound::device() const { return state_->device; }
@@ -661,7 +664,7 @@ bool DownhillSound::has_wind() const { return state_->wind.has_value(); }
 
 WindGains DownhillSound::update_wind(glm::vec3 eye, float surface_height, bool camera_mode) {
     if (!has_wind()) return {};
-    return state_->wind->update(device(), state_->channels, eye, surface_height, camera_mode, state_->effects_gain);
+    return state_->wind->update(eye, surface_height, camera_mode, state_->effects_gain);
 }
 
 void DownhillSound::pause(bool paused) {
@@ -671,15 +674,18 @@ void DownhillSound::pause(bool paused) {
 
 void DownhillSound::reset() {
     stop_rider();
-    if (state_->wind) state_->wind->reset();
     state_->gates.clear();
     state_->collisions.clear();
     state_->race_start = state_->milliseconds();
+    if (auto& wind = state_->wind) {
+        wind->stop();
+        wind->start(device(), state_->channels);
+    }
 }
 
 void DownhillSound::stop_motion() {
     stop_board();
-    if (state_->wind) state_->wind->reset();
+    if (state_->wind) state_->wind->stop();
 }
 
 void DownhillSound::stop_board() {

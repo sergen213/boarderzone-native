@@ -18,6 +18,12 @@ struct RideSpawn;
 class RaceField;
 class RemoteRider;
 class MaterialMap;
+
+struct RideVibration {
+    float amplitude = 0, frequency = 0;
+};
+RideVibration ground_ride_vibration(float speed, float previous_steering, unsigned draw);
+
 // One fixed-clock update. Rendering never writes this state.
 struct LiveFrame {
     unsigned tick = 0;
@@ -77,6 +83,8 @@ public:
     glm::mat3 camera_rotation() const;
     RiderPose pose(std::optional<unsigned> level = 0);
     RideAudioInput audio_input() const;
+    // Latest released local tick, before the movement and steering update.
+    RideVibration vibration() const;
     RideAudioInput remote_audio_input(const RemoteRider& remote, unsigned observer) const;
     // Remote actors produce material reactions, not local control speech.
     void enable_rider_voice(const Installation& game, std::string_view player, bool material_only = false);

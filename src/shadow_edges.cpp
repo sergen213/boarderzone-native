@@ -7,8 +7,11 @@ namespace boarder {
 void ShadowBake::edge(glm::vec3 first, glm::vec3 second) {
     // G 1004aa30 walks from the second endpoint back towards the first.
     // Positions and remaining distance return to float after each step.
-    const glm::vec3 delta = first - second;
-    const auto squared = float(double(delta.z) * delta.z + double(delta.y) * delta.y + double(delta.x) * delta.x);
+    // G 1004aa4e–58 keeps the Z subtraction in the register and multiplies
+    // it by its float store. X and Y reload both factors from float.
+    const double delta_z = double(first.z) - second.z;
+    const glm::vec3 delta{first.x - second.x, first.y - second.y, float(delta_z)};
+    const auto squared = float(delta_z * delta.z + double(delta.y) * delta.y + double(delta.x) * delta.x);
     if (squared == 0) return;
     // Beyond 2^24, subtracting one from a float can stop making progress.
     if (!(squared < 0x1p48f)) throw std::runtime_error("Invalid shadow caster edge length");

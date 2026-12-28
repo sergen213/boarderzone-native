@@ -1,8 +1,8 @@
 # Boarder Zone Native
 
-[Download the Linux x86-64 preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.1.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
+[Download the Linux x86-64 preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.2.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
 
-The preview archive requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Install the [runtime dependencies](docs/packaging.md#linux-preview-download), check the archive against `SHA256SUMS`, extract it and run `AppRun`. On other systems, build from source. The download does not include game data.
+The system-linked preview requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Install the [runtime dependencies](docs/packaging.md#linux-preview-download), verify the download against `SHA256SUMS`, then run the executable AppImage or extract the archive and run `AppRun`. On other systems, build from source. The download does not include game data.
 
 Native Linux development preview for user-owned **Boarder Zone** and **Supreme Snowboarding** installations. Includes experimental solo and championship races, time trials, trick events, an importer, replay viewer and editing tools. This is **not** the complete game. The original program still runs under Wine for developer comparisons only. The native program uses your data, not the Windows executables or DLLs.
 
@@ -17,9 +17,9 @@ Choose **Tools → Original game menus** to play Arcade or Practice through the 
 - The disc opening movie plays before the original menus if installed and enabled. It needs `ffmpeg` on your PATH. Press a key or click to skip. Set **Opening movie** under **Accessibility** to override the imported preference. Reducing motion skips it unless you explicitly select **Play**.
 - The original menus play the snow movie from your disc. If the supplied background says **Animation not found**, your installation has the original error movie but not the snow movie. Import the full disc for snow and trophy animations.
 - Navigate with the D-pad or left stick. Use the bottom face button (A) to accept and the right button (B) to go back. In forms the right shoulder moves focus forward and the left shoulder moves back.
-- With **Joystick** selected, steer, tuck and brake with the left stick or D-pad. Hold A to charge, release to jump. B combines edging and trick selection. X changes camera, Y returns to the track, the left shoulder pauses, and Start opens the menu. For a direct launch, set `BZ_JOYSTICK=1`.
+- With **Joystick** selected, steer, tuck and brake with the left stick or D-pad. Hold A to charge, release to jump. B combines edging and trick selection. X changes camera, Y returns to the track, the left shoulder pauses, and Start opens the menu. On supported pads, the local rider’s speed and steering control vibration on the snow. This uses the rumble motors, not force steering. For a direct launch, set `BZ_JOYSTICK=1`.
 - With **Mouse** selected, press the left button to center the controls and charge a jump. Release to jump. Move left or right to steer, forward to tuck or back to brake. The controls hold their position when you stop moving. A fresh mouse starts at the upper-left limit, not the center. Space pauses and frees the pointer. For a direct launch, set `BZ_CONTROL_DEVICE=Mouse`.
-- Esc opens the in-game menu. Use the mouse or arrows and Enter. Esc declines a confirmation or resumes the ride. Network play continues with neutral controls while the menu is open.
+- Esc opens the in-game menu. Use the mouse or arrows and Enter. Esc declines a confirmation or closes the menu. In a Network Race, the race stays paused until every player closes their menu.
 - F1 moves nearer (including first person), F2 moves farther and C cycles views. During a fall, first person temporarily switches to a chase view. Space pauses, Backspace returns to the course and R restarts. If a riding action uses C, Space, Backspace or R, the displaced shortcut takes priority on F1, F2, F3 or F5 respectively, unless that function key is also bound.
 - If the chase view crops the board, select **3D settings → Smooth follow and clear terrain crests**. This also removes camera roll.
 
@@ -36,6 +36,8 @@ From **Championship**, choose a player or use **Create Player** to pick a name, 
 The club page shows your next venue and the standings. Choose **Next Race** to qualify by Pipe, Air or Time Race, or **Skip** to set the grid without riding. Once the grid is set, **Next Race** starts the race and **Change Board** is locked until you finish. **Esc** on the club page opens **Load / Save / Quit**. Save adds a snapshot. Load returns to player selection. Neither overwrites earlier rounds.
 
 **Tools → Championship (test)** opens the profile window. Choose a name, rider and board, then **New** and a new folder outside your installation. You can also import a copy of a version 005 `Savegame_N.sav`. Choose **Resume folder** to open a native profile, **Profiles** to switch between previously opened players for this installation, or **Copy as** to continue with a different name in a new folder. A copy starts its own save history with the current progress, not earlier snapshots.
+
+Try the preview on a copy of your native profile. It reads versions 1–3 of native Championship snapshots, but older builds cannot read the new version 4 snapshots.
 
 **Export .sav** writes a [Windows 005 save](docs/formats.md#saved-players) under a new folder, without changing the open profile. The command-line equivalent is `--export-career PROFILE NEW_DIR`. The export contains only one player in slot 0. **Do not replace an existing `Saved_Data` folder with it.** Keep the native profile for qualifying results and save history.
 
@@ -69,9 +71,11 @@ Select a replay or guide on **Tracks**, then **View course in 3D** to watch the 
 
 Choose **Network Race** in the game menus or **Tools → Network Race** in the launcher. Two to eight players can race downhill using the same native build and edition. In the game menus, use **Connection settings** to choose an IP and port or **Search LAN** to look for advertised races. Choose a rider and board, then select **Ready**. The host chooses the course and starts the race. Esc opens the command menu and pauses the race for everyone. The race resumes when the last player closes that menu. Confirm **Quit network game** to disconnect. A host can schedule multiple rounds. Windows multiplayer is not compatible.
 
-Use a trusted network. The default bind address is local to your computer. [LAN setup, private sessions, CLI and protocol](docs/multiplayer.md).
+Use a trusted network. The default bind address is local to your computer. Shared pause uses network protocol 18. Update all peers together; recordings made with earlier network protocols are incompatible. Solo recordings are unaffected by this protocol change. [LAN setup, private sessions, CLI and protocol](docs/multiplayer.md).
 
 ## Build and test
+
+The Linux build is from C++ source. It does not require Windows binaries, a decompiler or the private reference workspace. Import game data separately to play. See [reconstruction coverage](docs/progress.md#whole-game-reconstruction) for what has and has not been recovered.
 
 See [dependencies and packaging](docs/packaging.md). With C++26, CMake 3.30+, Ninja and the dependencies installed:
 

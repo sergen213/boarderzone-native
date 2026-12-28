@@ -44,6 +44,14 @@ void model_space() {
     const ModelAxes aligned(parse_settings("angles.txt", "object_default_x_angle = 0;"));
     check(aligned.position(mesh, {1,32,4}, {1,2,3}) == glm::vec3(0,64,12),
           "object scale or authored basis ignored");
+
+    // 3DE US 1001afd6 / EU 1001af86. On a tilted diagonal the Z and Y
+    // terms cancel before the small X component enters the projection.
+    constexpr float diagonal = .70710678f, tilt = 0x1p-36f;
+    mesh.transform = {tilt,-diagonal,diagonal,0, 1,diagonal*tilt,-diagonal*tilt,0,
+                      0,diagonal,diagonal,0, 0,0,0,1};
+    check(aligned.position(mesh, {tilt,1,1}, {1,1,1}).x == tilt * tilt,
+          "HX projection lost the tilt before the diagonal terms cancelled");
 }
 
 void model_placement() {
@@ -58,6 +66,14 @@ void model_placement() {
           "Fit must sample the rotated strip in world coordinates");
     check(tree.fitted({0, .5f, -1}) == glm::vec3(0, 5.25f, -1),
           "Below-base offset must be restored before undoing the placement scale");
+
+    // G 1000e057 / 1000d900 in both editions. The unscaled attachment
+    // rotates to (-2,2,-1) before fitting. Its strip at (0,-2,1) blends
+    // halfway to the same far-column height, not the parent's terrain.
+    const ModelPlacement attached(grid, turn, {2, 0, 2}, {1, 2, -2}, 2, 2);
+    const auto contact = attached.world({0, -1, 0});
+    check(contact.x == 0 && close(contact.y, 4) && contact.z == 1,
+          "Live model sampled the ground before applying its child offset");
 
     const ModelPlacement clipped(grid, turn, {2, 0, 2}, {}, 2, -2);
     check(clipped.world({0, 3, -1}) == glm::vec3(0, 4, 2) &&

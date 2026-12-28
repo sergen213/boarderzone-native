@@ -65,6 +65,22 @@ void music(const Fixture& fixture) {
     check(song.at("blocks") == 2 && song.at("frames") == 1014 && song.at("sample_rate") == 44100 &&
           song.at("duration_seconds") == 1014.0 / 44100, "incorrect duration for final short block");
 
+    // A final header with just one stereo frame is playable, not padding.
+    // Looping must return to the first block rather than repeat that frame.
+    {
+        fixture.inspect(full + short_block.substr(0, 13));
+        boarder::MusicTrack loop(fixture.root / "song.adp");
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) loop.rewind();
+            const auto first = loop.next();
+            check(first.size() == 2024 && first[0] == -32767 && first[1] == -32768,
+                  "ADP loop did not start at the first stereo frame");
+            const auto tail = loop.next();
+            check(tail.size() == 2 && tail[0] == -89 && tail[1] == 99 && loop.next().empty(),
+                  "ADP loop lost or padded its last stereo frame");
+        }
+    }
+
     // A 1025-byte block straddles two refills. Code 4 must use the step
     // established by code 7 immediately before the split, not a new header.
     auto long_block = short_block;

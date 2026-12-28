@@ -40,6 +40,7 @@ inline unsigned career_random(std::uint32_t& seed) {
 Career create_career(const Installation& game, std::string name, std::string character,
                      std::string board, std::uint32_t& seed);
 Career read_career(const std::filesystem::path& file);
+Career read_legacy_native_career(const std::filesystem::path& file);
 std::string encode_career(const Career& career);
 std::string encode_player_index(const std::vector<std::pair<int, std::string>>& slots);
 

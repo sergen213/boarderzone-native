@@ -168,23 +168,36 @@ struct NetworkSession::Data {
                               unsigned(lobby.seats.size()), capacity});
         if (peers.size() < max_race_players * 2)
             if (auto stream = listener->accept()) peers.emplace_back(std::move(*stream));
+        // An earlier connection may still be assembling its Join. Process
+        // departures first, regardless of connection order, before reserving names.
         bool changed = false;
-        for (auto& peer : peers) {
+        for (auto& peer : peers) if (peer.seat) {
             try {
                 peer.link->flush();
-                const auto packet = peer.link->receive();
-                if (!packet) {
-                    if (!peer.seat && Clock::now() - peer.last_message > 10s) peer.link.reset();
-                    continue;
-                }
-                const auto message = decode_message(*packet);
-                if (peer.seat) {
+                // Guests wait for a Ready echo. Look past a final toggle for
+                // EOF, without letting a busy stream monopolize the lobby.
+                for (unsigned attempt = 0; attempt < 2; ++attempt) {
+                    const auto packet = peer.link->receive();
+                    if (!packet) break;
+                    const auto message = decode_message(*packet);
                     const auto ready = std::get_if<SetReady>(&message);
                     require(ready, "Expected ready status");
                     changed |= peer.seat->ready != ready->ready;
                     peer.seat->ready = ready->ready;
+                }
+            } catch (const std::runtime_error&) {
+                peer.reject("Expected ready status");
+                changed = true;
+            }
+        }
+        for (auto& peer : peers) if (!peer.seat) {
+            try {
+                const auto packet = peer.link->receive();
+                if (!packet) {
+                    if (Clock::now() - peer.last_message > 10s) peer.link.reset();
                     continue;
                 }
+                const auto message = decode_message(*packet);
                 const auto join = std::get_if<JoinRace>(&message);
                 require(join, "Expected rider selection");
                 if (join->edition != lobby.rules.edition) {
@@ -205,7 +218,6 @@ struct NetworkSession::Data {
                 peer.seat.emplace(join->rider, false);
                 changed = true;
             } catch (const std::runtime_error&) {
-                changed |= peer.seat.has_value();
                 peer.reject("Invalid network race request or unavailable rider");
             }
         }
@@ -483,14 +495,23 @@ bool NetworkSession::racing() {
         require(std::holds_alternative<RaceStart>(*message), "Expected synchronized countdown");
     } else {
         bool waiting = false;
-        for (auto& peer : data.peers) if (peer.link && !peer.loaded) {
+        for (auto& peer : data.peers) if (peer.link) {
             try {
-                peer.link->flush();
-                if (auto packet = peer.link->receive()) {
-                    const auto message = decode_message(*packet);
-                    const auto load = std::get_if<RaceLoaded>(&message);
-                    require(load && load->checksum == data.checksum, "Starting grid mismatch");
-                    peer.loaded = true;
+                if (!peer.loaded) {
+                    if (auto packet = peer.link->receive()) {
+                        const auto message = decode_message(*packet);
+                        // Ready may cross Load in flight. The roster is frozen;
+                        // only a matching Loaded can release this rider.
+                        if (auto load = std::get_if<RaceLoaded>(&message)) {
+                            require(load->checksum == data.checksum, "Starting grid mismatch");
+                            peer.loaded = true;
+                        } else require(std::holds_alternative<SetReady>(message), "Expected starting grid");
+                    }
+                }
+                if (peer.loaded) {
+                    // Keep observing EOF while the other riders are loading.
+                    // No input is legal until the host sends Start.
+                    require(!peer.link->receive(), "Unexpected packet before countdown");
                 } else {
                     require(Clock::now() - data.progress < 110s, "Rider load timeout");
                     waiting = true;
@@ -500,8 +521,8 @@ bool NetworkSession::racing() {
             }
         }
         if (waiting) return false;
-        require(has_opponent(), "No connected rider finished loading this race");
         data.broadcast(RaceStart{});
+        require(has_opponent(), "No connected rider finished loading this race");
         for (auto& peer : data.peers) peer.last_message = Clock::now();
     }
     data.phase = SessionPhase::racing;

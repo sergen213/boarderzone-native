@@ -211,19 +211,22 @@ void play(const Installation& game, const Catalog& catalog, unsigned count) {
         require(!a.finished() && !b.finished(), "Race ended before time limit");
         if (tick == drop) frozen = final.report();
         // A fall or safety-path return earlier in the run also resets the clock.
-        if (tick == recover)
-            resets_before_return = a.report().at("riders").at(last).at("snapshot_resets").get<unsigned>();
+        if (tick == recover) resets_before_return = a.snapshot(last).resets();
         const auto input = controls(tick);
         a.step(input);
         b.step(input);
-        require(a.checksum() == b.checksum(), "Simulations diverged across local lanes");
+        if (a.checksum() != b.checksum())
+            throw std::logic_error("Simulations diverged across local lanes after input tick " + std::to_string(tick));
         if (tick == 0) reject(a, input);
-        // Tick 1080 is between sends. The first changed generation goes
-        // out at 1085; only the next tick can invalidate the prior pair.
-        if (tick >= recover && tick <= 1086) {
-            const auto row = a.report().at("riders").at(last);
-            if (row.at("snapshot_resets") != resets_before_return + (tick == 1086))
-                throw std::logic_error("Unexpected reset at tick " + std::to_string(tick) + ": " + row.dump());
+        const auto& remote = a.snapshot(last);
+        if (tick <= 8)
+            require(remote.ready() == (tick == 8), "Contact needs both start samples delivered on ticks 1 and 8");
+        // The changed generation sent at 1085 invalidates both timestamps
+        // on delivery. It cannot count as the first fresh sample.
+        if (tick >= recover && tick <= 1100) {
+            if (remote.resets() != resets_before_return + (tick >= 1086) ||
+                remote.ready() != (tick < 1086 || tick == 1100))
+                throw std::logic_error("Unexpected recovery contact state at tick " + std::to_string(tick));
         }
         if (tick == 340)
             require(first.frame().released && final.frame().released, "Network countdown staggered the last rider");

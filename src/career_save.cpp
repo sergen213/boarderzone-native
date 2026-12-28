@@ -27,14 +27,15 @@ CareerPlayer take_player(json& row) {
     return player;
 }
 
-// Save strings are quoted and have no escape for embedded quotes.
 void append_text(std::string& out, std::string_view text) {
     if (text.empty()) throw std::runtime_error("Empty save string");
     out += '"';
     while (!text.empty()) {
         const auto c = take_latin1_byte(text);
-        if (c < 32 || c == 127 || c == '"') throw std::runtime_error("Invalid character in save string");
-        if (out.size() >= save_byte_limit) throw std::runtime_error("Save file too large");
+        if (c < 32 || c == 127) throw std::runtime_error("Invalid character in save string");
+        const bool escape = c == '"' || c == '\\';
+        if (out.size() > save_byte_limit - (escape ? 2 : 1)) throw std::runtime_error("Save file too large");
+        if (escape) out += '\\';
         out += static_cast<char>(c);
     }
     out += '"';
@@ -78,10 +79,9 @@ void append_list(std::string& out, const auto& records, auto append_record) {
     out += "}\r\n";
     if (out.size() > save_byte_limit) throw std::runtime_error("Save file too large");
 }
-} // namespace
 
-Career read_career(const std::filesystem::path& file) {
-    auto data = inspect_save_data(file);
+Career load_career(const std::filesystem::path& file, SaveLiteralMode mode) {
+    auto data = inspect_save_data(file, mode);
     if (!data.contains("human")) throw std::runtime_error("Not a championship save: " + file.string());
     auto& human = data.at("human");
     Career career;
@@ -94,6 +94,15 @@ Career read_career(const std::filesystem::path& file) {
     career.opponents.reserve(opponents.size());
     for (auto& row : opponents) career.opponents.push_back(take_player(row));
     return career;
+}
+} // namespace
+
+Career read_career(const std::filesystem::path& file) {
+    return load_career(file, SaveLiteralMode::Windows);
+}
+
+Career read_legacy_native_career(const std::filesystem::path& file) {
+    return load_career(file, SaveLiteralMode::LegacyNative);
 }
 
 std::string encode_career(const Career& career) {

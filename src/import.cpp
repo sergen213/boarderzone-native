@@ -377,8 +377,8 @@ class Import {
         if (!found || root[156] != 34) fail("No ISO root directory");
         Tree files;
         std::set<Size> visited;
-        auto visit = [&](this auto& self, const fs::path& parent, const char* record) -> void {
-            inspect();
+        auto visit = [&, importer = this](this auto& self, const fs::path& parent, const char* record) -> void {
+            importer->inspect();
             Size start = mirrored(record + 2) * sector, length = mirrored(record + 10);
             if (start > image.size || length > image.size - start || record[1] || record[26] || record[27] ||
                 (record[25] & 128) || mirrored(record + 28, 2) != 1)

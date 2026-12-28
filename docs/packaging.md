@@ -48,17 +48,37 @@ For a debugger, use `-B build-debug -DCMAKE_BUILD_TYPE=Debug`; for optimized dev
 
 ## Linux preview download
 
-The [0.1.0 preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.1.0) is a system-linked x86-64 build, not the bundled AppImage described below. On current Arch Linux or CachyOS install `qt6-base qt6-wayland qt6-svg ttf-dejavu sdl3 libarchive unshield openssl vulkan-icd-loader` and a suitable graphics driver. Download the archive and `SHA256SUMS` to the same folder:
+The [0.2.0 development preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.2.0) requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Both the AppImage and the portable archive use your system libraries; the local packaging recipe below builds a different AppImage with bundled dependencies. Install `qt6-base qt6-wayland qt6-svg ttf-dejavu sdl3 libarchive unshield openssl vulkan-icd-loader` and a suitable graphics driver.
+
+Download either package and `SHA256SUMS` to the same folder, then run `sha256sum --check --ignore-missing SHA256SUMS`. To use the AppImage, mark it executable and run it:
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
-tar --zstd -xf BoarderZone-Native-0.1.0-x86_64.tar.zst
-./BoarderZone-Native-0.1.0-x86_64/AppRun
+chmod +x BoarderZone-Native-0.2.0-x86_64.AppImage
+./BoarderZone-Native-0.2.0-x86_64.AppImage
 ```
 
-Select your own media in the importer. If your system cannot load the executable, use the matching source archive and build locally instead of replacing system libraries.
+If FUSE is unavailable or you prefer the portable archive:
+
+```sh
+tar --zstd -xf BoarderZone-Native-0.2.0-x86_64.tar.zst
+./BoarderZone-Native-0.2.0-x86_64/AppRun
+```
+
+Supply your own media in the importer. On other systems, use the matching source archive and build locally instead of replacing system libraries.
 
 ## Offline packaging on Arch Linux
+
+For a package intended for several distributions, build on the oldest compatible userland you plan to support. Running the packager on a newer machine does not lower the ABI of an existing executable. Build the game and package its dependencies in the **same** environment. Arch is one option; a Debian 13 build can also use the commands below with these additional packages:
+
+```sh
+sudo apt install qt6-svg-plugins qt6-xdgdesktopportal-platformtheme desktop-file-utils \
+  librsvg2-bin squashfs-tools tar zstd
+```
+
+Use either the combined Qt Wayland platform or the split generic and EGL plugins provided by that build's Qt. Check the `GLIBC_` and `GLIBCXX_` requirements in `RELEASE-NOTES.txt` before copying a build to another machine. They cover the launcher, bundled libraries and plugins, not the graphics drivers. Rebuild for an older baseline rather than replacing system libraries.
+
+**Running the Debian-built package:** use a desktop system with X11 or Wayland, OpenGL, fonts, ALSA and PipeWire client libraries. The package is not a self-contained operating system. For minimal Debian or Ubuntu installations, see also the [ZIP converter requirement](import.md#what-to-select). Debian 13 and Ubuntu 26.04 could not load the earlier Arch build; the [compatibility checks](progress.md#release-gate-audit) apply only to the tested binaries.
+
 
 Provision the build machine with trusted local copies of `linuxdeploy` and `appimagetool` on `PATH` (the Arch package names used here are `linuxdeploy-appimage` and `appimagetool-bin`, not official repository packages). The script does not fetch them or the runtime. By default it takes the Type 2 runtime from the local `linuxdeploy` AppImage and clears that tool's digest, signatures and update address in the staged copy only. For a standalone `linuxdeploy` binary, set `APPIMAGETOOL_RUNTIME_FILE` to an unpopulated, matching local Type 2 runtime file. Do not point it at a complete AppImage.
 

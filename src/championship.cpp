@@ -79,7 +79,7 @@ void validate(const Championship& session) {
 }
 
 json session_data(const Championship& session) {
-    json data{{"version", 3}, {"seed", session.seed}, {"lighting", session.lighting},
+    json data{{"version", 4}, {"seed", session.seed}, {"lighting", session.lighting},
               {"highest_club", session.highest_club}, {"has_unlocks", session.unlocks.has_value()},
               {"standing_order", json::array()}};
     // A live name-keyed table cannot be reconstructed from its order alone.
@@ -254,12 +254,12 @@ Championship load_championship(const fs::path& directory) {
     const auto save = root / "Saved_Data/Savegame_0.sav";
     if (!fs::is_regular_file(fs::symlink_status(metadata)) || !fs::is_regular_file(fs::symlink_status(save)) ||
         fs::file_size(metadata) > metadata_limit) throw std::runtime_error("Invalid championship files");
-    session.career = read_career(save);
     const auto data = json::parse(std::ifstream(metadata));
     const auto& version = data.at("version");
-    if (!version.is_number_unsigned() || version < 1 || version > 3)
+    if (!version.is_number_unsigned() || version < 1 || version > 4)
         throw std::runtime_error("Unsupported championship version");
-    if (version == 2 || (version == 3 && data.at("has_unlocks").get<bool>()))
+    session.career = version < 4 ? read_legacy_native_career(save) : read_career(save);
+    if (version == 2 || (version >= 3 && data.at("has_unlocks").get<bool>()))
         session.unlocks = load_unlocks(root / "Saved_Data");
     const auto load_order = [&](const json& ids, std::vector<std::size_t>& order) {
         if (!ids.is_array() || ids.size() > session.career.opponents.size() + 1)
@@ -271,7 +271,7 @@ Championship load_championship(const fs::path& directory) {
             order.push_back(id.get<std::size_t>());
         }
     };
-    if (version == 3) {
+    if (version >= 3) {
         const auto& orders = data.at("standing_order");
         auto& disciplines = session.standings.disciplines;
         if (!orders.is_array() || orders.size() != disciplines.size())
@@ -382,11 +382,16 @@ void export_championship(const Installation& game, const fs::path& game_root, co
     require_career_items(game, session.career);
     session.recover_unlocks(game);
 
-    // B 44e371 streams raw names, but B 44ec67 reads them through
-    // Grandma 100018c0, where a backslash introduces an escape sequence.
-    const auto unsafe_name = [](const CareerPlayer& player) { return player.name.contains('\\'); };
-    if (unsafe_name(session.career.human) || std::ranges::any_of(session.career.opponents, unsafe_name))
-        throw std::runtime_error("Windows saves cannot preserve backslashes in rider names.");
+    // B 44e371 streams raw strings; a later Windows save would not escape
+    // embedded delimiters, even though Get_Literal can read them.
+    const auto unsafe_text = [](const CareerPlayer& player) {
+        constexpr std::string_view delimiters = "\"\\";
+        return player.name.find_first_of(delimiters) != std::string::npos ||
+               player.character.find_first_of(delimiters) != std::string::npos ||
+               player.board.find_first_of(delimiters) != std::string::npos;
+    };
+    if (unsafe_text(session.career.human) || std::ranges::any_of(session.career.opponents, unsafe_text))
+        throw std::runtime_error("Windows export cannot preserve quotes or backslashes in rider or equipment names.");
 
     Workspace staging(to);
     const auto saves = staging.root / "Saved_Data";

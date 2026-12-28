@@ -87,8 +87,14 @@ for backend in opengl vulkan; do
         printf ' %s: movie and direct seek agree\n' "$backend"
     fi
 done
+# A similar final image can hide a dropped draw or a different texture or clip setup.
+jq -se 'map({last_frame_draws, uploads, triangles}) | .[0] == .[1]' \
+    "$work/opengl-sequential.json" "$work/vulkan-sequential.json" >/dev/null
 # Catch divergent camera, texture or lighting paths. This does not assert Windows parity.
 for suffix in '' -shadow; do
+    jq -se 'map({width, height, sample, near_clip, far_clip, requested_msaa, requested_anisotropy,
+                 dynamic_shadows, draw_calls, triangles}) | .[0] == .[1]' \
+        "$work/opengl$suffix.json" "$work/vulkan$suffix.json" >/dev/null
     status=0
     error=$(magick compare -metric RMSE "$work/opengl$suffix.png" "$work/vulkan$suffix.png" null: 2>&1) || status=$?
     printf 'OpenGL/Vulkan %s RMSE: %s\n' "${suffix:1}" "$error"

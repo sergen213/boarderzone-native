@@ -25,6 +25,8 @@ Use the spelling on disk. `--play-sound` takes one AU file, plays once through t
 
 ## Rider sounds
 
+A sideways hard landing can trigger a rider line even on the first ground contact. The voice uses its own cooldown. If the previous velocity is unknown, the game does not invent an impact volume.
+
 Interactive rides use the **Effects** volume for board sounds, impacts, wind and gate beeps. **Voices** controls the rider and announcer independently of effects and music. Pause suspends these sounds; restart clears them. Silent headless runs and single-frame captures do not require an audio device. If a device cannot be opened the ride continues with a diagnostic. Missing wind, gate, scenery and rider speech samples are reported separately.
 
 **Spatial stereo during rides** in **Tools → Sound and music** is on by default. It adds nearby opponents, distance, pan and Doppler pitch changes. The chase listener shares the rider's velocity, so the board does not change pitch just because the camera moves. A trackside camera hears the rider approach and recede. Struck objects and race beeps stay at their own locations. Wind, music and commentary do not pan with the board. Turn it off for a flat mix with only your own rider. A saved choice takes effect at the next start.

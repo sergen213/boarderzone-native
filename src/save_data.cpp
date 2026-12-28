@@ -55,6 +55,7 @@ std::optional<std::int32_t> slot_file(std::string_view key) {
 class Reader {
     const fs::path& file_;
     std::string_view remaining_;
+    SaveLiteralMode mode_;
 
     [[noreturn]] void fail(const char* reason) const {
         throw std::runtime_error(file_.string() + ": " + reason);
@@ -78,15 +79,56 @@ class Reader {
             fail("Expected save version 005");
         remaining_.remove_prefix(3);
     }
-    std::string_view literal() {
-        expect('"');
-        const auto end = remaining_.find('"');
-        if (end == remaining_.npos) fail("Unterminated save string");
-        const auto value = remaining_.substr(0, end);
-        remaining_.remove_prefix(end + 1);
-        return value;
+    char numeric_escape(int base, std::size_t max_digits) {
+        unsigned value = 0;
+        const auto digits = remaining_.substr(0, max_digits);
+        const auto next = std::from_chars(digits.data(), digits.data() + digits.size(), value, base).ptr;
+        // Grandma accepts zero hex digits and accumulates both bases in a
+        // byte. The first non-digit, including a closing quote, is not eaten.
+        remaining_.remove_prefix(next - digits.data());
+        return static_cast<char>(static_cast<unsigned char>(value));
     }
-    std::string text() { return decode_player_text(literal()); }
+    char escaped_byte() {
+        if (remaining_.empty()) fail("Unterminated save escape");
+        const char byte = remaining_.front();
+        if (byte >= '0' && byte <= '7') return numeric_escape(8, 3);
+        remaining_.remove_prefix(1);
+        switch (byte) {
+            case 'x': return numeric_escape(16, 2);
+            case 'a': return '\a';
+            case 'b': return '\b';
+            case 'f': return '\f';
+            case 'n': return '\n';
+            case 'r': return '\r';
+            case 't': return '\t';
+            case 'v': return '\v';
+            default: return byte; // Includes quotes, backslash and unrecognized escapes.
+        }
+    }
+    // Windows fields use Grandma Get_Literal; native snapshots through v3
+    // used raw backslashes. Convert while the unescaped bytes are in scope.
+    auto literal(auto convert) {
+        expect('"');
+        const std::string_view delimiters = mode_ == SaveLiteralMode::Windows ? "\"\\" : "\"";
+        auto end = remaining_.find_first_of(delimiters);
+        if (end == remaining_.npos) fail("Unterminated save string");
+        if (remaining_[end] == '"') {
+            const auto value = remaining_.substr(0, end);
+            remaining_.remove_prefix(end + 1);
+            return convert(value);
+        }
+        std::string value(remaining_.substr(0, end));
+        do {
+            remaining_.remove_prefix(end + 1);
+            value += escaped_byte();
+            end = remaining_.find_first_of(delimiters);
+            if (end == remaining_.npos) fail("Unterminated save string");
+            value.append(remaining_.substr(0, end));
+        } while (remaining_[end] != '"');
+        remaining_.remove_prefix(end + 1);
+        return convert(std::string_view(value));
+    }
+    std::string text() { return literal(decode_player_text); }
     template<class T> T number() {
         expect(',');
         space();
@@ -140,7 +182,8 @@ class Reader {
         return result;
     }
 public:
-    Reader(const fs::path& file, std::string_view source) : file_(file), remaining_(source) {}
+    Reader(const fs::path& file, std::string_view source, SaveLiteralMode mode)
+        : file_(file), remaining_(source), mode_(mode) {}
 
     json inspect(std::string_view key) {
         json report;
@@ -156,15 +199,17 @@ public:
             report = {{"format", "Saved players"}, {"version", "005"}};
             std::set<std::int32_t> slots;
             report["players"] = list([&] {
-                const auto id = slot_number(literal());
+                const auto id = literal(slot_number);
                 if (!id || !slots.insert(*id).second) fail("Invalid or duplicate save slot");
                 expect(',');
                 return json{{"slot", *id}, {"name", text()}};
             });
         } else if (key == "arcade_player.txt") {
             // B 41887e: an empty Arcade name means use the selected character.
-            const auto name = literal();
-            report = {{"format", "Arcade player"}, {"name", name.empty() ? std::string{} : decode_player_text(name)}};
+            auto name = literal([](std::string_view value) {
+                return value.empty() ? std::string{} : decode_player_text(value);
+            });
+            report = {{"format", "Arcade player"}, {"name", std::move(name)}};
         } else if (key == "control_config.txt") {
             space();
             const auto device = remaining_.substr(0, remaining_.find_first_of(" \t\r\n"));
@@ -194,7 +239,7 @@ bool is_save_data(std::string_view key) {
            key == "available_boards.txt" || key == "available_levels.txt" || slot_file(key).has_value();
 }
 
-json inspect_save_data(const fs::path& file) {
+json inspect_save_data(const fs::path& file, SaveLiteralMode mode) {
     const auto key = resource_key(file.filename().string());
     if (!is_save_data(key)) throw std::runtime_error("Unrecognized save file: " + file.string());
     const auto length = fs::file_size(file);
@@ -202,7 +247,7 @@ json inspect_save_data(const fs::path& file) {
     std::string source(length, '\0');
     std::ifstream input(file, std::ios::binary);
     if (!input.read(source.data(), length)) throw std::runtime_error("Cannot read save file: " + file.string());
-    return Reader(file, source).inspect(key);
+    return Reader(file, source, mode).inspect(key);
 }
 
 std::optional<std::string> indexed_player_name(const fs::path& index, const fs::path& slot) {

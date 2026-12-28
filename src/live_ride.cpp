@@ -58,6 +58,16 @@ struct RideTrack {
 };
 } // namespace
 
+RideVibration ground_ride_vibration(float speed, float previous_steering, unsigned draw) {
+    if (draw == 0 || speed == 0) return {};
+    // G 10096132..10096213: read the old speed and processed steering.
+    // The CRT draw is 15-bit, but the multiplier is the original 1/65535.
+    const double steering_gain = std::pow(std::abs(double(previous_steering)), 1.5) + .35f + 1.0;
+    const float magnitude = float(std::abs(draw * double(0x1.0001p-16f) * speed * .045f * steering_gain * 1.5) * .5);
+    // G 100961bf spills the magnitude before the fixed device gain.
+    return {std::min(float(magnitude * 0x1.e66668p-2), 1.f), speed * .6f};
+}
+
 // The field settles CPU finishes synchronously. Keep the moving parts
 // separate so the local finish pose can be restored without copying assets,
 // the replay, the record table or any audio handles.
@@ -67,7 +77,9 @@ struct RiderMotion {
     RideRecovery recovery;
     RideAnimator animator;
     RideLegs legs;
-    float cant_angle = 0;
+    float processed_steering = 0;
+    float cant_angle() const { return processed_steering * .5f; }
+    RideVibration vibration;
     RideLegPose feet;
     unsigned pose_phase = 1;
     ReplayAnimation foot_animation, display;
@@ -165,7 +177,7 @@ struct LiveRide::Data : RiderMotion {
         previous_heights.reset();
         animator.reset(dispatch.reversed);
         legs.reset();
-        cant_angle = 0;
+        processed_steering = 0;
         pose_phase = 1;
         display = animator.current();
         refresh_feet();
@@ -184,6 +196,7 @@ struct LiveRide::Data : RiderMotion {
         metrics = {};
         tricks = {};
         voice = collision = {};
+        vibration = {};
         if (voice_rules) voice_rules->reset(sound_seconds());
         simplified = false;
         has_captured_pose = false;
@@ -298,15 +311,20 @@ struct LiveRide::Data : RiderMotion {
         // G 10084a3d precedes the release gate. Even on countdown,
         // 10084b9e publishes the primed pose before the next pilot runs.
         has_captured_pose = true;
+        vibration = {};
         if (!timer.player_released()) return;
         // G 10084a3d swaps the two pose buffers before 10095f40 dispatches
         // controls. The high-air voice reads the recycled pose (two moves
         // back); a recovery resets physics but does not erase those poses.
         const auto last_origin = frame.display_position();
         if (return_to_track) reset(RecoveryCause::manual);
-        // G 10096123..1009618f consumes the controller feedback draw
-        // before physics, even with zero gain. Use the old contact flag.
-        if (!rider.motion.no_contact) career_random(seed);
+        // G 10096123..1009618f consumes one draw on old contact, even
+        // when the local output is silent or the controller is a pilot.
+        if (!rider.motion.no_contact) {
+            const unsigned draw = career_random(seed);
+            if (driver == Driver::human)
+                vibration = ground_ride_vibration(rider.motion.speed, processed_steering, draw);
+        }
         const auto& terrain = surface.terrain();
         update_ride_balance(balance, predictions, terrain, rider.body.position, rider.motion);
         const auto input = dispatch_ride(dispatch, controls, settings, rider, keys, animator.state(), balance.ready);
@@ -344,7 +362,7 @@ struct LiveRide::Data : RiderMotion {
             // this tick's pose reads it (G 10084b36, 100855cf, 1008aa56).
             if (timer.phase() == RacePhase::finished) keys = keys.finish_turn();
         }
-        cant_angle = result.input.cant_angle;
+        processed_steering = result.input.steering;
         const RidePoseInput animation{dispatch.state, keys.steering, result.input.squatting, dispatch.reversed,
                                       input.first_offset, input.second_offset, dispatch.direction, dispatch.trick,
                                       dispatch.falling, dispatch.previous_state};
@@ -470,6 +488,7 @@ void LiveRide::enable_rider_voice(const Installation& game, std::string_view pla
     data_->material_only = material_only;
 }
 void LiveRide::set_time_attack_target(float finish_seconds) { data_->time_target = finish_seconds; }
+RideVibration LiveRide::vibration() const { return data_->vibration; }
 RideSoundEvent LiveRide::collision_sound() const { return data_->collision; }
 RideSoundEvent LiveRide::rider_voice() const { return data_->voice; }
 RideSoundEvent LiveRide::material_voice(const RideAudioUpdate& update) {
@@ -481,7 +500,7 @@ RideAudioInput LiveRide::audio_input() const {
     const auto& axes = data_->scene.board.rotation;
     // G 100a16f4 requests Geometry +10 at t=1.
     return {data_->surface.sample(frame.position.x, frame.position.z).tile, data_->geometry_position(), published_velocity(),
-            data_->cant_angle, frame.airborne, glm::vec3(axes[2], axes[5], axes[8])};
+            data_->cant_angle(), frame.airborne, glm::vec3(axes[2], axes[5], axes[8])};
 }
 RideAudioInput LiveRide::remote_audio_input(const RemoteRider& remote, unsigned observer) const {
     // G 100a1668 dispatches through rider+2c. G 10083090 adds ec to
@@ -620,7 +639,7 @@ void LiveRide::end_tick(bool shared_start) {
     data.timer.step();
     ++data.frame.tick;
     data.publish_timer();
-    if (data.recording) data.recording->append(data.frame, data.display, data.cant_angle);
+    if (data.recording) data.recording->append(data.frame, data.display, data.cant_angle());
 }
 
 std::array<float, 3> LiveRide::scored_times() const {

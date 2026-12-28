@@ -75,18 +75,24 @@ void progress(const Directory& dir) {
     career.opponents.clear();
     if (read_career(dir.write(filename, encode_career(career))) != career)
         throw std::logic_error("An empty roster did not survive saving");
+
+    career.human.name = R"(Zoë "Q",\)";
+    career.human.character = R"(M\111)";
+    if (read_career(dir.write(filename, encode_career(career))) != career)
+        throw std::logic_error("Lost escaped text when rewriting a career");
     reject([&] { read_career(dir.write(filename, "005 {}{}")); }, "Accepted a missing human");
 }
 
 void profiles(const Directory& dir) {
     constexpr auto filename = "Saved_Players.txt";
-    const auto index = encode_player_index({{2147483647, "../É, ÿ"}, {0, "A\\B"}});
-    if (index != "005 {\r\n\t\"2147483647\",\"../\xc9, \xff\",\r\n\t\"0\",\"A\\B\"\r\n}\r\n")
+    const auto index = encode_player_index({{2147483647, "../É, ÿ"}, {0, R"(A"\B)"}});
+    if (index != "005 {\r\n\t\"2147483647\",\"../\xc9, \xff\",\r\n\t\"0\",\"A\\\"\\\\B\"\r\n}\r\n")
         throw std::logic_error("Changed slot order, name bytes or list punctuation");
     const auto file = dir.write(filename, index);
     const auto parsed = inspect_save_data(file);
-    if (parsed.at("players").at(0).at("name") != "../É, ÿ" || parsed.at("players").at(1).at("slot") != 0)
-        throw std::logic_error("Misinterpreted a player name as a path or slot");
+    if (parsed.at("players").at(0).at("name") != "../É, ÿ" || parsed.at("players").at(1).at("slot") != 0 ||
+        parsed.at("players").at(1).at("name") != R"(A"\B)")
+        throw std::logic_error("Misinterpreted a player name as syntax, a path or a slot");
     reject([&] { read_career(file); }, "An index cannot be loaded as a career");
     if (!inspect_save_data(dir.write(filename, encode_player_index({}))).at("players").empty())
         throw std::logic_error("Empty index created a player");
@@ -100,13 +106,16 @@ void profiles(const Directory& dir) {
         throw std::logic_error("Truncated a name at the byte limit");
     slots[0].second += 'x';
     reject([&] { encode_player_index(slots); }, "Exceeded the reader's file size limit");
+    slots[0].second.pop_back();
+    slots[0].second.back() = '\\';
+    reject([&] { encode_player_index(slots); }, "Ignored the size of a saved escape");
 }
 
 void invalid_states() {
     Career career;
     career.human = {"Rider", "Model", "Deck"};
     career.opponents.push_back({"Other", "M", "D"});
-    const std::string invalid[] = {"", "A\"B", "A\nB", std::string("A\0B", 3), "\x7f", "\x80", "\xc0\xa2",
+    const std::string invalid[] = {"", "A\nB", std::string("A\0B", 3), "\x7f", "\x80", "\xc0\xa2",
                                    "\xc2", "\xc3!", "\xc4\x80", "\xe2\x82\xac"};
     for (const auto& text : invalid) {
         career.opponents[0].character = text;

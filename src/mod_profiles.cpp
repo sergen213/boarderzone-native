@@ -100,12 +100,17 @@ json read_document(const fs::path& file) {
     });
 }
 
+// Compare path components, not text: "mods-local" is not inside "mods".
+bool inside(const fs::path& path, const fs::path& folder) {
+    return std::ranges::mismatch(folder, path).in1 == folder.end();
+}
+
 fs::path save_destination(const fs::path& file, const ModProfile& profile, const fs::path& game_root) {
     if (file.extension() != ".json") throw std::runtime_error("Save the profile as a .json file.");
     const auto parent = fs::canonical(fs::absolute(file).parent_path());
     const auto protect = [&](const fs::path& root) {
         const auto directory = fs::weakly_canonical(root);
-        if (std::ranges::starts_with(parent, directory))
+        if (inside(parent, directory))
             throw std::runtime_error("Save the profile outside the game and mod directories: " + directory.string());
     };
     protect(game_root);
@@ -175,7 +180,7 @@ void save_mod_profile(const fs::path& file, const ModProfile& profile, const fs:
     const auto parent = destination.parent_path();
     json entries = json::array();
     for (const auto& mod : profile.mods) {
-        const auto directory = std::ranges::starts_with(mod.directory, parent) ? mod.directory.lexically_relative(parent) : mod.directory;
+        const auto directory = inside(mod.directory, parent) ? mod.directory.lexically_relative(parent) : mod.directory;
         entries.push_back({{"id", mod.id}, {"directory", directory.string()}, {"enabled", mod.enabled},
                            {"version", mod.version}, {"min_native", mod.min_native}, {"dependencies", mod.dependencies}});
     }

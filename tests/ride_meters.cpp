@@ -41,6 +41,13 @@ void load_strips() {
     check(!first_tick.jump && first_tick.spin_left == .995f && first_tick.flip_up == .995f,
           "small axis loads are visible before jump charge; no display dead zone");
 
+    // The visibility test precedes subtraction from 1. A nonzero load
+    // can round back to the same UV as an unscrolled texture.
+    const auto tiny = ride_meter_offsets(0x1p-26f, -0x1p-26f, 0x1p-26f);
+    check(tiny.jump == 1 && tiny.spin_right == 1 && tiny.flip_down == 1 &&
+              !tiny.spin_left && !tiny.flip_up,
+          "a rounded UV must not hide the active strip or show its opposite");
+
     const auto underflow = ride_meter_offsets(0x1p-149f, -0x1p-149f, -0x1p-148f);
     check(underflow.jump == 1 && underflow.spin_left == 1 && underflow.flip_up == 1 &&
               !underflow.spin_right && !underflow.flip_down,
@@ -69,6 +76,22 @@ void folded_ribbons() {
 }
 
 void placement() {
+    const auto center = ride_meter_position({0, 0, 0}, 1, {0, 0, 0});
+    check(center.x == 512 && center.y == 384,
+          "zero displacement must center the model origin, not its bounds");
+
+    // Both stock On_Screen_Display blocks use the same clip-space origin.
+    // Equal model distances on either axis must give equal pixel lengths.
+    const glm::vec3 origin{-.7f, -.7f, 0};
+    const auto anchor = ride_meter_position({0, 0, 0}, .3f, origin);
+    const auto upper_left = ride_meter_position({-.5f, -.5f, 0}, .3f, origin);
+    const auto lower_right = ride_meter_position({.5f, .5f, 0}, .3f, origin);
+    const auto near = [](float a, float b) { return a > b - .0001f && a < b + .0001f; };
+    check(near(anchor.x, 153.6f) && near(anchor.y, 115.2f),
+          "the meter anchor belongs to the lower left of the 1024 by 768 viewport");
+    check(near(anchor.x - upper_left.x, 76.8f) && near(upper_left.y - anchor.y, 76.8f) &&
+              near(lower_right.x - anchor.x, 76.8f) && near(anchor.y - lower_right.y, 76.8f),
+          "opposite ribbon vertices must stay centered and square around the translated origin");
     const auto corner = ride_meter_position({.25f, -.375f, .5f}, .5f, {-1, -1, .25f});
     check(corner.x == 64 && corner.y == 96 && corner.z == .5f,
           "meter scale and Y inversion must precede translation; preserve depth for folds");

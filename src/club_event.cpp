@@ -78,7 +78,9 @@ public:
         font_.include(summary_);
         load_menu_sprites(sprites_, game, "forward_button");
         if (!sprites_.contains("forward_button_focus")) throw std::runtime_error("Missing forward button focus");
-        setWindowTitle(QString::fromLatin1(title_.c_str()));
+        auto window_title = title_;
+        std::erase(window_title, '\0');
+        setWindowTitle(QString::fromLatin1(window_title.c_str()));
         const auto available = screen()->availableGeometry().size();
         const auto scale = std::min({options_.size_percent / 100., available.width() / 960., available.height() / 720.});
         resize(qRound(960 * scale), qRound(720 * scale));
@@ -133,7 +135,7 @@ ClubEventResult finish_club_event(QWidget* parent, const Installation& game, Dis
                 result.message += QString("  •  Score: %1").arg(row.at("score").get<double>(), 0, 'f', 2);
                 break;
             }
-            if (!ceremony) ExhibitionResults(parent, game, menu_strings(game), discipline, report).exec();
+            if (!ceremony) ExhibitionResults(parent, game, menu_captions(game), discipline, report).exec();
         }
         if (ceremony)
             show_club_ceremony(parent, game, round, exhibition, ceremony_club(previous_club, standing));

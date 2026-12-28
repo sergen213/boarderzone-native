@@ -61,8 +61,16 @@ host=$(machine "$BASH")
 
 # Qt loads these dynamically, outside the launcher's ELF dependency graph.
 plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
+# Qt 6.8 ships separate generic and EGL platforms. Keep the explicit
+# allow-list: never copy every platform installed on the build machine.
+if [[ -f $plugins/platforms/libqwayland.so ]]; then
+    wayland=(platforms/libqwayland.so)
+else
+    wayland=(platforms/libqwayland-{generic,egl}.so)
+fi
 qt_plugins=(
-    platforms/{libqxcb,libqwayland,libqoffscreen}.so
+    platforms/{libqxcb,libqoffscreen}.so
+    "${wayland[@]}"
     xcbglintegrations/libqxcb-{egl,glx}-integration.so
     wayland-decoration-client/libbradient.so
     wayland-graphics-integration-client/libqt-plugin-wayland-egl.so
@@ -75,6 +83,7 @@ qt_plugins=(
 deps=()
 for plugin in "${qt_plugins[@]}"; do
     target=$usr/plugins/$plugin
+    [[ -f $plugins/$plugin ]] || fail "missing Qt plugin: $plugins/$plugin"
     install -Dm755 "$plugins/$plugin" "$target"
     deps+=(--deploy-deps-only "$target")
 done
@@ -93,6 +102,15 @@ NO_STRIP=1 "$deployer" --appdir "$appdir" --custom-apprun "$root/packaging/AppRu
 ln -sfn "usr/$png" "$appdir/$id.png"
 ln -sfn "$id.png" "$appdir/.DirIcon"
 
+# Report requirements of the actual payload, including dlopened Qt plugins.
+# Only version needs count; exported symbol versions are not requirements.
+versions=$(find "$usr/bin" "$usr/lib" "$usr/plugins" -type f \
+    \( -name boarderzone-native -o -name '*.so*' \) -exec readelf --version-info --wide {} + |
+    awk '/^Version / { needs = ($2 == "needs") }
+         needs && $2 == "Name:" && $3 ~ /^(GLIBC|GLIBCXX)_[0-9]/ { print $3 }' | sort -Vu)
+glibc=$(grep '^GLIBC_' <<< "$versions" | tail -1)
+glibcxx=$(grep '^GLIBCXX_' <<< "$versions" | tail -1)
+
 # Create the archive first: appimagetool may annotate the desktop entry.
 tar -C "$work" --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     -cf - "$name" | zstd -q -T1 > "$work/$name.tar.zst"
@@ -108,23 +126,39 @@ Experimental downhill, Arcade races, Practice, time trials, Big Air, Halfpipe,
 Championship and Exhibition. Use Discipline in the profile for Exhibition events.
 This is not the full game. Select a numbered replay on Tracks for a time trial.
 For a single race, check Arcade race. In Tools > Championship, use a new
-folder or import a copy of a version 005 Savegame_N.sav. Local records keep
-your scores and optional Time trial ghosts separate from the original data.
-For multiplayer use Tools > Network Race on a trusted LAN. Use matching
-native builds and game editions. Windows clients cannot join these sessions.
+folder or import a copy of a version 005 Savegame_N.sav. Try the preview on a
+copy of your native profile: versions 1–3 of native Championship snapshots
+still load, but older builds cannot open newly written version 4 snapshots.
+Local records keep your scores and optional Time trial ghosts separate from
+the original data.
+
 Start on Village Easy. Arrows ride, Ctrl jumps, Backspace recovers, Esc pauses.
+With Joystick selected, supported gamepads rumble on snow based on the
+local rider's speed and steering. This is vibration, not force steering.
+
+For multiplayer use Tools > Network Race on a trusted LAN with matching
+native builds and game editions. Protocol 18 adds shared menu pause: any
+player can pause the race by opening the menu, and it resumes when everyone
+has closed theirs. Update all peers together. Older network recordings are
+incompatible; the protocol change does not affect solo recordings. Windows
+clients cannot join.
+
 Studio can create downhill variants in separate projects. Keep game-derived
 files private. Self-tests check a Village replay and solo finish plus a
 temporary championship save. Add --test-audio for silent gate playback or
 --test-loopback for a two-rider local TCP race. These are not parity tests.
+Full original-game parity, live LAN play, physical controller and Steam Deck
+testing, and hardware performance remain unverified.
 Install ffmpeg on PATH for the disc opening movie and replay export.
 Supply your own original installation or supported media in the importer.
 No original game files, Wine or Windows executable are included.
 
 Mark $name.AppImage executable to launch it. For systems without FUSE,
 extract $name.tar.zst and open $name/AppRun instead.
-The two packages use the build host's system ABI and need compatible Linux
-system libraries, graphics drivers, fonts and a Wayland or X11 session.
+This build requires $glibc and $glibcxx symbols from the system runtime.
+It also needs compatible drivers, fonts and a Wayland or X11 session.
+The public system-linked preview targets x86-64-v3 CPUs on current Arch Linux
+or CachyOS. On other systems, build from source against your own libraries.
 NOTES
     sha256sum "$name.AppImage" "$name.tar.zst" RELEASE-NOTES.txt > SHA256SUMS
     mv -- "$name.AppImage" "$name.tar.zst" RELEASE-NOTES.txt SHA256SUMS "$dist/"

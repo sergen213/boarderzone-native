@@ -1,6 +1,6 @@
 #version 450
 // Shared by both backends: OpenGL compiles it as-is, Vulkan with glslc --target-env=vulkan1.3
-// (which predefines VULKAN). Math is in GL clip conventions; the VULKAN block adapts clip space.
+// (which predefines VULKAN). Both use zero-to-one depth. GL clip control handles the Y flip.
 // Equations/layouts: docs/RENDERING.md.
 #ifdef VULKAN
 #define BIND(s, b, g) set = s, binding = b
@@ -83,6 +83,6 @@ void main()
         gl_Position.z = gl_Position.w;
 #ifdef VULKAN
     gl_Position.y = -gl_Position.y;
-    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;
 #endif
+    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;
 }

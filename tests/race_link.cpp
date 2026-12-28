@@ -173,6 +173,15 @@ void broken_frames() {
     }
     expect_failure(*peer, "mid-frame");
     {
+        RawPeer raw;
+        raw.connect_to(host.port());
+        peer = accept_peer(host);
+        raw.write("\0\1!\0"sv);
+    }
+    if (*eventually("last complete frame", [&] { return peer->receive(); }) != "!")
+        throw std::runtime_error("Lost complete frame before truncated header");
+    expect_failure(*peer, "mid-frame");
+    {
         auto client = RaceLink::connect(loopback, host.port());
         peer = accept_peer(host);
     }
@@ -186,6 +195,35 @@ void broken_frames() {
         }
         return false;
     });
+}
+
+void truncated_after_full_frame() {
+    RaceListener host(loopback, 0, {});
+    std::optional<RaceLink> peer;
+    const std::string payload(boarder::race_message_limit, 'x');
+    const auto length = htons(static_cast<std::uint16_t>(payload.size()));
+    const std::string_view header(reinterpret_cast<const char*>(&length), sizeof(length));
+    {
+        RawPeer raw;
+        raw.connect_to(host.port());
+        peer = accept_peer(host);
+        // Offset the maximum-sized frame within the receive buffer, then
+        // leave its successor one byte short. Stale bytes cannot complete it.
+        raw.write("\0\1!"sv);
+        raw.write(header);
+        raw.write(payload);
+        raw.write(header);
+        raw.write(std::string_view(payload).substr(1));
+    }
+    if (*eventually("leading frame", [&] { return peer->receive(); }) != "!" ||
+        *eventually("maximum frame before EOF", [&] { return peer->receive(); }) != payload)
+        throw std::runtime_error("Truncation damaged the preceding maximum frame");
+    expect_failure(*peer, "mid-frame");
+
+    auto fresh = RaceLink::connect(loopback, host.port());
+    peer = accept_peer(host);
+    fresh.send("new");
+    expect_message(*peer, fresh, "new");
 }
 
 void refused_connection() {
@@ -260,6 +298,7 @@ int main() try {
     two_peers();
     fragments();
     broken_frames();
+    truncated_after_full_frame();
     refused_connection();
     private_race();
     ipv6();

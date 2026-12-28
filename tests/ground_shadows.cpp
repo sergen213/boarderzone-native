@@ -53,12 +53,33 @@ void unavailable(const Fixture& fixture, bool missing) {
     if (warnings.empty() || shadows.visibility(0, 0) != 1 || shadows.visibility(2, 5) != 1)
         throw std::runtime_error("Unavailable shadows did not warn and clear the expected grid");
     edges(shadows);
-    if (shadows.generated() || shadows.begin_bake(grid, towards_sun).has_value() != missing ||
-        shadows.generated() != missing || shadows.begin_bake(grid, towards_sun))
+    if (shadows.generated()) throw std::runtime_error("Reported a generated grid before baking");
+    auto bake = shadows.begin_bake(grid, {0, -1, 0});
+    if (bake.has_value() != missing || shadows.generated() != missing || shadows.begin_bake(grid, towards_sun))
         throw std::runtime_error("Only a missing map should produce a single shadow writer");
     if (shadows.visibility(0, 0) != 1 || shadows.visibility(2, 5) != 1)
         throw std::runtime_error("New shadow grid did not start clear");
+    if (bake) {
+        // Vertical rays from this small elevated caster hit only the last
+        // depth byte. The last complete neighbourhood should include it.
+        bake->triangle({4, -4, 6}, {3.75f, -4, 6}, {4, -4, 5.75f});
+        if (shadows.visibility(2, 4) != 1.f - 255.f / 1024 || shadows.visibility(0, 4) != 1 ||
+            shadows.visibility(2, 2) != 1)
+            throw std::runtime_error("Generated shadows did not reach the expected in-memory sample");
+    }
     edges(shadows);
+}
+
+void reciprocal_spacing(const Fixture& fixture) {
+    // 1 / 1.5 rounds upwards in the field. Dividing half the control counts
+    // by this value produces just under 3 and 6, truncated to 2 and 5.
+    const boarder::HeightField field{4, 8, 1.5f, std::vector<float>(32)};
+    fixture.write({1, 2, 5}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 255});
+    std::set<std::string> warnings;
+    auto shadows = fixture.load(warnings, field);
+    if (!warnings.empty() || shadows.visibility(0, 6) != 1.f - 255.f / 1024 ||
+        shadows.visibility(2, 6) != 0 || shadows.visibility(0, 8) != 0)
+        throw std::runtime_error("Shadow dimensions lost the rounded reciprocal of the control spacing");
 }
 
 void oversized_missing(const Fixture& fixture) {
@@ -71,6 +92,18 @@ void oversized_missing(const Fixture& fixture) {
         if (!shadows.generated()) return;
     }
     throw std::runtime_error("Allowed an oversized generated shadow map");
+}
+
+void control_rounding(const boarder::GroundShadows& shadows) {
+    const auto sample = [&shadows](unsigned columns, unsigned rows, float spacing) {
+        boarder::HeightField field{columns, rows, spacing, std::vector<float>(columns * rows, -10.f)};
+        field.heights[columns + 1] = 1;
+        return shadows.volume_visibility(field, spacing, 0, spacing);
+    };
+    // Both products round to 1 as floats. After the half-cell shift the
+    // first is just above .5, while the second rounds to exactly .5.
+    if (sample(7, 10, .875f) != 1 || sample(9, 11, .75f) != 1.f - 447.f / 1024)
+        throw std::runtime_error("Volume sampled the wrong control at a fractional grid boundary");
 }
 
 void receiver_limits(const boarder::GroundShadows& shadows) {
@@ -143,10 +176,17 @@ int main() try {
     unavailable(fixture, true);
     oversized_missing(fixture);
     if (!fs::is_empty(fixture.root)) throw std::runtime_error("Generated missing shadows in the installation");
-    fixture.write({2, 3, 4});
+    reciprocal_spacing(fixture);
+    fixture.write({2, 3, 4}, {255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255});
+    unavailable(fixture, false);
+    fixture.write({1, 2, 4}, {255, 0, 0, 0, 0, 0, 0, 255});
+    unavailable(fixture, false);
+    fixture.write({1, 3, 3}, {255, 0, 0, 0, 0, 0, 0, 0, 255});
     unavailable(fixture, false);
     fixture.write({1, 4, 3});
     unavailable(fixture, false);
+    fixture.write({2});
+    malformed(fixture);
     fixture.write({1, 3});
     malformed(fixture);
     fixture.write({1, 3, 4}, {0, 1, 2});
@@ -163,6 +203,7 @@ int main() try {
     if (shadows.begin_bake(grid, towards_sun) || shadows.generated())
         throw std::runtime_error("Replaced a valid baked shadow map");
     edges(shadows);
+    control_rounding(shadows);
     receiver_limits(shadows);
     volumes(shadows);
     if (!warnings.empty() || shadows.visibility(-1, 1) != 1.f - 447.f / 1024 ||

@@ -215,15 +215,14 @@ float ReplayHud::text_width(std::string_view text) const {
 void ReplayHud::label(const Canvas& canvas, std::string_view text, float x, float y,
                       Align align, float available, float scale, glm::vec4 tint, float fixed_advance) const {
     if (text.empty()) return;
+    // Original numeric lines keep their authored pitch, including wider DAT cells.
     const float width = fixed_advance ? fixed_advance * text.size() : text_width(text);
     if (!fixed_advance && width > 0 && double(width) * scale > available) scale = available / width;
     if (align == Align::right) x -= width * scale;
     if (align == Align::center) x -= width * scale / 2;
     for (unsigned char code : text) {
         const auto& glyph = glyphs_[code];
-        // SR_UIT 1000ee50: center the CHS advance within the DAT cell
-        // before applying the negative gap, including for punctuation.
-        const float offset = fixed_advance ? fixed_advance - (layout_.cell.x + glyph.advance) * .5f : 0;
+        const float offset = layout_.glyph_offset(glyph.advance, fixed_advance);
         canvas.sprite(glyph.texture, {x + offset * scale, y}, layout_.cell * scale, tint);
         x += (fixed_advance ? fixed_advance : glyph.advance) * scale;
     }
@@ -281,8 +280,9 @@ void ReplayHud::draw(render::IRenderer& renderer, int width, int height, float s
 void ReplayHud::clear_results() {
     last_clock_.reset();
     results_.clear();
-    // B 425613–4256cc: snapshot the record before the finish can publish
-    // a new first row. A restart refreshes it; replay keeps its own score.
+    replay_score_.clear();
+    // B 425613–4256cc: the live comparison stays on the launch record
+    // through runout. A restart reads the newly published book.
     if (mode_ == HudTimeMode::tricks || mode_ == HudTimeMode::timed_tricks) {
         const auto record = hud_score(records_->scores());
         right_name_ = hud_text(record.rider);
@@ -324,9 +324,9 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
             const auto position = std::ranges::upper_bound(scores, total, std::greater{}, &TrickRow::total);
             place = unsigned(position - scores.begin()) + 1;
         }
-        // B 426edf / 461270: the right bar reads the new first score,
-        // not the highlighted row's truncated table text.
-        score_clock_ = hud_score(place == 1 ? total : scores.front().total());
+        // B 426674–4266b2, 426edf: the host refreshes the first score
+        // when entering replay, not during the preceding finish runout.
+        if (place == 1) replay_score_ = hud_score(total);
     }
 
     // The caller has either already inserted the finish, or is inspecting
@@ -376,7 +376,7 @@ void ReplayHud::draw_replay(const Canvas& canvas, unsigned ticks, bool show_tabl
         label(canvas, "R", layout_.status.x, layout_.status.y - layout_.baseline * 1.75f,
               Align::left, 80, 1.75f, {1, 1, 0, 1});
     char buffer[64];
-    std::string_view value = score_clock_;
+    std::string_view value = replay_score_.empty() ? score_clock_ : replay_score_;
     if (mode_ != HudTimeMode::tricks && mode_ != HudTimeMode::timed_tricks) {
         const auto time = replay.displayed_centiseconds();
         const auto end = std::format_to(buffer, "{:02}:{:02}:{:02}", time / 6000, time / 100 % 60, time % 100);
@@ -488,9 +488,13 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
             const unsigned digit = times.place % 10;
             const auto end = std::format_to(digits, "{}{}", times.place, suffixes[digit < 4 ? digit : 0]);
             const std::string_view rank(digits, end);
-            const float size = std::min(layout_.place_scale, (canvas.x - 400) / text_width(rank));
+            // Centering uses advances, but the last bitmap extends past
+            // its advance. Reserve that overhang on both sides at high HUD scale.
+            const float overhang = std::max(0.f, layout_.cell.x - glyphs_[rank.back()].advance);
+            const float available = canvas.x - 400;
+            const float size = std::min(layout_.place_scale, available / (text_width(rank) + 2 * overhang));
             label(canvas, rank, canvas.x / 2 + layout_.place.x - 512, layout_.place.y - size * layout_.baseline / 2,
-                  Align::center, canvas.x - 400, size);
+                  Align::center, available, size);
         } else if (times.countdown) {
             // G 100445d9: fixed left edge, not centered on the digit count.
             const auto end = std::format_to(digits, "{}", *times.countdown);

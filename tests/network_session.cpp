@@ -2,6 +2,7 @@
 #include "snapshot.hpp"
 #include <chrono>
 #include <iostream>
+#include <system_error>
 #include <thread>
 
 namespace {
@@ -218,8 +219,79 @@ void rejected(auto work, std::string_view reason) {
     throw std::logic_error("Invalid session state accepted");
 }
 
+void mismatched_grid(const Installation& game, NetworkOptions settings) {
+    NetworkSession host(game, settings);
+    settings.host = false;
+    settings.port = host.port();
+    settings.rider.name = "Guest";
+    NetworkSession guest(game, settings);
+    host.ready(true);
+    until([&] { host.poll_lobby(); guest.poll_lobby(); return !guest.lobby().seats.empty(); });
+    guest.ready(true);
+    until([&] { host.poll_lobby(); guest.poll_lobby(); return host.can_start(); });
+    host.start();
+    until([&] { return guest.poll_lobby(); });
     guest.loaded(0);
     require(!host.racing() && !host.can_submit(), "Default checksum released an unloaded host");
+    host.loaded(123);
+    rejected([&] { until([&] { return host.racing(); }); }, "No connected rider");
+    rejected([&] { until([&] { return guest.racing(); }); }, "synchronize starting grid");
+}
+
+void replace_closing_rider(const Installation& game, NetworkOptions settings) {
+    settings.rules.capacity = 2;
+    NetworkSession host(game, settings);
+    host.ready(true);
+    settings.host = false;
+    settings.port = host.port();
+    settings.rider.name = "Returning";
+    // Accept the replacement connection first, but delay its Join until the
+    // other connection has occupied the last seat and is about to leave.
+    auto replacement = RaceLink::connect(settings.address, settings.port);
+    until([&] { host.poll_lobby(); return replacement.flush(); });
+    {
+        NetworkSession original(game, settings);
+        until([&] { host.poll_lobby(); original.poll_lobby(); return !original.lobby().seats.empty(); });
+        original.ready(true);
+        until([&] { host.poll_lobby(); original.poll_lobby(); return original.lobby().seats[1].ready; });
+        original.ready(false);
+    }
+    replacement.send(encode_message(JoinRace{settings.rules.edition, settings.rider}));
+    std::optional<std::string> reply;
+    until([&] { host.poll_lobby(); reply = replacement.receive(); return reply.has_value(); });
+    const auto message = decode_message(*reply);
+    const auto lobby = std::get_if<LobbyState>(&message);
+    require(lobby && lobby->local_lane == 1 && lobby->seats[1].rider == settings.rider &&
+            !lobby->seats[1].ready && !host.can_start(), "Closing rider blocked a fresh lobby seat");
+    replacement.send(encode_message(SetReady{true}));
+    until([&] { host.poll_lobby(); return host.can_start(); });
+}
+
+void disconnect_during_load(const Installation& game, NetworkOptions settings) {
+    NetworkSession host(game, settings);
+    host.ready(true);
+    settings.host = false;
+    settings.port = host.port();
+    {
+        settings.rider.name = "Loaded";
+        NetworkSession first(game, settings);
+        settings.rider.name = "Loading";
+        NetworkSession second(game, settings);
+        const auto pump = [&] { host.poll_lobby(); first.poll_lobby(); second.poll_lobby(); };
+        until([&] { pump(); return first.lobby().seats.size() == 3 && second.lobby().seats.size() == 3; });
+        first.ready(true);
+        second.ready(true);
+        until([&] { pump(); return host.can_start(); });
+        host.start();
+        until([&] { return first.poll_lobby() && second.poll_lobby(); });
+        host.loaded(123);
+        first.loaded(123);
+        require(!host.racing(), "Loaded rider started before the other rider");
+    }
+    rejected([&] { until([&] { return host.racing(); }); }, "No connected rider");
+    require(!host.has_opponent(), "A departed rider still counted toward the countdown");
+}
+
 void run() {
     Workspace scratch(fs::temp_directory_path() / "network-session");
     NetworkOptions settings;
@@ -266,6 +338,9 @@ void run() {
         unlisted.rider.board = board;
         rejected([&] { NetworkSession invalid(game, unlisted); }, "Board not in");
     }
+    mismatched_grid(game, settings);
+    replace_closing_rider(game, settings);
+    disconnect_during_load(game, settings);
     NetworkSession host(game, settings);
     settings.host = false;
     settings.port = host.port();
@@ -277,6 +352,19 @@ void run() {
         rejected([&] { until([&] { host.poll_lobby(); return duplicate.poll_lobby(); }); }, "name already in use");
     }
     settings.rider.name = "Guest";
+    const auto reject_join = [&](const std::string& request) {
+        auto link = RaceLink::connect(settings.address, settings.port);
+        link.send(request);
+        std::optional<std::string> response;
+        until([&] { host.poll_lobby(); response = link.receive(); return response.has_value(); });
+        require(std::holds_alternative<RaceError>(decode_message(*response)) && host.lobby().seats.size() == 1,
+                "Incompatible join occupied a seat");
+    };
+    auto previous = encode_message(JoinRace{settings.rules.edition, settings.rider});
+    --previous.front();
+    reject_join(previous);
+    reject_join(encode_message(JoinRace{"Supreme Snowboarding", settings.rider}));
+    reject_join(encode_message(SetReady{true}));
     settings.rider = {"Guest", "data/characters/keith/plrcnf.txt", "data/boards/board_2/boardcnf.txt", true};
     NetworkSession guest(game, settings);
     const auto pump = [&] { host.poll_lobby(); guest.poll_lobby(); };
@@ -294,8 +382,17 @@ void run() {
     until([&] { pump(); other->poll_lobby(); return other->lobby().seats.size() == 3; });
     require(!host.can_start() && !guest.can_start(), "Unready third player did not block start");
     other->ready(true);
+    until([&] { pump(); other->poll_lobby(); return host.can_start() && other->lobby().seats[2].ready; });
+    // Before Load the same name may rejoin, but readiness belongs to the old connection.
+    other.reset();
+    until([&] { pump(); return host.lobby().seats.size() == 2 && guest.lobby().seats.size() == 2; });
+    other = std::make_unique<NetworkSession>(game, settings);
+    until([&] { pump(); other->poll_lobby(); return other->lobby().seats.size() == 3; });
+    require(!host.can_start() && !other->lobby().seats[2].ready, "Returning rider inherited ready state");
+    other->ready(true);
     until([&] { pump(); other->poll_lobby(); return host.can_start(); });
     host.start();
+    guest.ready(false); // Sent before the guest receives Load, but too late to change the frozen roster.
     until([&] { return host.poll_lobby() && guest.poll_lobby() && other->poll_lobby(); });
     for (unsigned round = 0; round < 2; ++round) {
         host.loaded(123);
@@ -338,6 +435,14 @@ void run() {
                 frame->inputs[1] == RiderInput{{.trick = true, .jump = true}, true} && frame->inputs[2] == RiderInput{},
                 "Host and guest applied different controls");
         if (!round) {
+            // After Load the roster is frozen, including the disconnected lane.
+            try {
+                auto retry = RaceLink::connect(settings.address, settings.port);
+                until([&] { return retry.flush(); });
+                throw std::logic_error("Race accepted a new connection after Load");
+            } catch (const std::system_error& error) {
+                if (error.code() != std::errc::connection_refused) throw;
+            }
             const RiderInput invalid{{.cant = true, .mouse = MouseAxes{512, 512}}};
             rejected([&] { host.submit(invalid); }, "Invalid mouse");
             rejected([&] { guest.submit(invalid); }, "Invalid mouse");

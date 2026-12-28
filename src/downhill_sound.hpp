@@ -30,7 +30,7 @@ public:
     explicit DownhillSound(const Installation& game, Milliseconds clock = nullptr,
                            float player_attenuation_floor = 0.04f, std::size_t riders = 1);
     ~DownhillSound();
-    // Set once before playback. Rider speech has a separate master gain.
+    // Set the effects master independently of rider speech.
     void set_effects_gain(float gain);
     // Hits use the current observer immediately. On dispatch, selected
     // placements follow it and those leaving range stop without rearming.
@@ -57,7 +57,7 @@ public:
     // Only observer mode 1 selects camera_mode. Missing wind resources return silence.
     WindGains update_wind(glm::vec3 eye, float surface_height, bool camera_mode = false);
     void pause(bool paused);
-    void reset();                 // Stop all voices without changing pause state.
+    void reset();                 // Reset the voices and restart wind silently without changing pause state.
     std::uint32_t device() const; // Borrowed SDL logical device for postmix monitoring.
     std::string_view output_warning() const;
 

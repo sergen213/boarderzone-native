@@ -56,12 +56,61 @@ void prompts() {
     draw(.5f, true, true);
     check(glyphs.size() == 3 && glyphs.front() == Glyph{'A', 517, 338, 42, 42} &&
           glyphs.back() == Glyph{'X', 481, 338, 84, 84}, "Constant-depth or simultaneous prompt placement");
+
+    // G 100a559c bypasses the reciprocal for equal depths. A small creation
+    // scale must stay subpixel, not turn into a screen-filling final zoom.
+    hud.go.start_z = hud.go.end_z = .01f;
+    draw(0, false, true);
+    check(glyphs.size() == 1 && std::abs(glyphs[0].x - 500.9f) < .0001f &&
+          std::abs(glyphs[0].y - 383.77f) < .0001f && std::abs(glyphs[0].width - .42f) < .00001f,
+          "Constant-depth Go must retain the original subpixel scale and the full gap");
+}
+
+void authored_prompts() {
+    // Both editions' Player, Frnk.dat and frnk.chs. Visibility is decided by
+    // RaceTiming against the staggered clock, before local time is rounded.
+    const HudPrompts hud{{"GET READY", .1f, 1, .01f, 1}, {"GO!!!", 2, 3, .3f, .01f}, 42, 42, 0, 46};
+    const auto advance = [](unsigned char code) {
+        switch (code) {
+        case '!': return 9.f;
+        case 'E': case 'T': return 17.f;
+        case ' ': return 18.f;
+        case 'G': case 'Y': return 19.f;
+        case 'O': case 'R': return 20.f;
+        case 'A': case 'D': return 21.f;
+        default: throw std::logic_error("Unexpected prompt glyph");
+        }
+    };
+    std::vector<Glyph> glyphs;
+    const auto sprite = [&](unsigned char code, float x, float y, float width, float height) {
+        glyphs.push_back({code, x, y, width, height});
+    };
+    hud.draw(.1f, true, false, 1024, 768, advance, sprite);
+    check(glyphs.size() == 9 && glyphs[3] == Glyph{' ', -4588, -1916, 4200, 4200} &&
+          glyphs[4] == Glyph{'R', -494, -1916, 4200, 4200},
+          "Ready at its inclusive start must retain the space and the full offscreen zoom");
+
+    glyphs.clear();
+    hud.draw(2, false, true, 1024, 768, advance, sprite);
+    check(glyphs.size() == 5 && glyphs[2].code == '!' && std::abs(glyphs[2].x - 486) < .001f &&
+          std::abs(glyphs[4].x - 744) < .001f && std::abs(glyphs[2].y - 307.33333f) < .001f,
+          "Go punctuation must be centered in full cells with an unscaled gap");
+
+    glyphs.clear();
+    hud.draw(2.999997615814209f, false, true, 1280, 360, advance, sprite);
+    // The middle ! is centered by its CHS width, not by the 42-unit image.
+    const float zoom = 99.99309f * (360.f / 768);
+    check(glyphs.size() == 5 && std::abs(glyphs[2].x - (640 - 11 * (360.f / 768) - 4.5f * zoom)) < .002f &&
+          std::abs(glyphs[2].y - (180 - 23 * zoom)) < .002f &&
+          std::abs(glyphs[2].height - 42 * zoom) < .002f,
+          "The last visible Go zoom must fit the canvas without clipping the glyph geometry");
 }
 } // namespace
 
 int main() {
     try {
         prompts();
+        authored_prompts();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

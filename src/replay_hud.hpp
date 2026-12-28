@@ -59,7 +59,7 @@ private:
     std::size_t columns_ = 0, human_row_ = 0;
     glm::vec2 table_origin_{};
     std::size_t visible_rows_ = 0;
-    std::string caption_, record_, instructions_, light_, score_clock_;
+    std::string caption_, record_, instructions_, light_, score_clock_, replay_score_;
     bool tracks_tricks_ = false, tricks_ = false, first_place_ = false;
     bool missed_gate_ = false;
     std::array<std::string, 6> race_names_;

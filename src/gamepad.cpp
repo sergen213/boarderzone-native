@@ -1,6 +1,8 @@
 #include "gamepad.hpp"
+#include "simulation_clock.hpp"
 #include <SDL3/SDL_init.h>
-#include <cstdlib>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 
 namespace boarder {
@@ -12,8 +14,41 @@ Gamepad::Gamepad() : initialized_(SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
 }
 
 Gamepad::~Gamepad() {
+    clear_vibration();
     if (device_) SDL_CloseGamepad(device_);
     if (initialized_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+void Gamepad::stop_rumble() {
+    if (rumbling_) SDL_RumbleGamepad(device_, 0, 0, 0);
+    rumbling_ = false;
+}
+
+void Gamepad::clear_vibration() {
+    vibration_requests_ = 0;
+    stop_rumble();
+}
+
+void Gamepad::submit_vibration(float amplitude, float frequency) {
+    // Both hosts' 40ebf0 forward the request with old count 11 and clear it.
+    constexpr int interval = 12;
+    constexpr auto duration_ms = static_cast<Uint32>((interval * SimulationClock::tick).count());
+    if (!device_ || ++vibration_requests_ < interval) return;
+    vibration_requests_ = 0;
+
+    // DI 10004970 uses zero frequency to stop and applies amplitude as
+    // both periodic magnitude and gain. SDL cannot set the waveform,
+    // direction or period; send its effective strength to both motors.
+    Uint16 strength = 0;
+    if (std::isfinite(amplitude) && std::isfinite(frequency) && frequency > 0.f) {
+        const auto magnitude = std::min(std::abs(amplitude), 1.f);
+        strength = static_cast<Uint16>(std::lround(magnitude * magnitude * 65535.f));
+    }
+    if (!strength) {
+        stop_rumble();
+    } else if (SDL_RumbleGamepad(device_, strength, strength, duration_ms)) {
+        rumbling_ = true;
+    }
 }
 
 void Gamepad::connect() {
@@ -36,6 +71,7 @@ SDL_Keycode Gamepad::navigation(const SDL_Event& event, Screen screen) {
     if (!initialized_) return SDLK_UNKNOWN;
     if (event.type == SDL_EVENT_GAMEPAD_ADDED && !device_) connect();
     if (event.type == SDL_EVENT_GAMEPAD_REMOVED && event.gdevice.which == id_) {
+        clear_vibration();
         SDL_CloseGamepad(device_);
         device_ = nullptr;
         id_ = 0;

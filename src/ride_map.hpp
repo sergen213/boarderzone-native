@@ -37,7 +37,8 @@ public:
     };
 
     explicit RideMap(const CourseSource& source);
-    // After the world, before the HUD canvas. Omit absent riders, retaining the other slots.
+    // After the world, before the HUD canvas. Supply riders in creation order,
+    // omitting absent riders without renumbering the other slots.
     void draw(render::IRenderer& renderer, int width, int height, float pixels_per_unit,
               float clock_bottom, std::span<const Rider> riders) const;
 

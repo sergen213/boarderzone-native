@@ -162,9 +162,7 @@ void ClubMenu::draw(QPainter& painter, int focus, double seconds, bool reduce_mo
                     ? std::min<double>(c.width, ranking_left_ - start.x() - 12) : c.width;
                 font_.draw(painter, start, c.label, c.scale, width);
             } else if (!c.label.empty()) {
-                const float scale = c.mesh == "next_race_button" ? 1.5f : 1.15f;
-                const auto start = rect.topLeft() + QPointF(20, (rect.height() - 32 * scale) * .5);
-                font_.draw(painter, start, c.label, scale, rect.width() - 38);
+                font_.draw_button(painter, rect, label_offset_, c.label);
             }
         } else {
             font_.draw(painter, pos, c.label, c.scale, c.width);

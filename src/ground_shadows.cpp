@@ -61,8 +61,12 @@ float GroundShadows::volume_visibility(const HeightField& grid, float x, float y
 GroundShadows read_ground_shadows(const Installation& game, const HeightField& grid, const std::string& resource,
                                   std::set<std::string>& warnings) {
     const auto name = resource_key(resource + ".bin");
+    // Both editions store the reciprocal as a float (G 100cb610), then
+    // divide by it before truncation (10047b4c..10047b94). Multiplying by
+    // spacing instead can add a column or row on custom courses.
+    const float inverse_spacing = 1.f / grid.spacing;
     const auto dimension = [&](std::uint32_t samples) {
-        const double size = samples * (grid.spacing * 0.5);
+        const double size = samples * 0.5 / inverse_spacing;
         if (!(size >= 0 && size <= std::numeric_limits<std::uint32_t>::max()))
             throw std::runtime_error("Invalid ground shadow dimensions: " + name);
         return static_cast<std::uint32_t>(size);
@@ -82,6 +86,8 @@ GroundShadows read_ground_shadows(const Installation& game, const HeightField& g
         shadows.missing_ = true;
         return shadows;
     }
+    // Unlike the original unchecked reads (G 10047cce..10047d2b), require
+    // a complete header and an exact payload for a compatible map.
     std::uint32_t header[3];
     if (!file.read(reinterpret_cast<char*>(header), sizeof(header)))
         throw std::runtime_error("Truncated shadow header: " + name);

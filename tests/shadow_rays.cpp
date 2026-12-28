@@ -33,6 +33,22 @@ void grazing_sun() {
             throw std::runtime_error("Grazing shadows lost equality, half-cell rounding or the ray limit");
 }
 
+void grazing_border() {
+    // The only launch column is x=0. Its first step to x=-1 still
+    // rounds into column zero; every later step is outside the map.
+    const auto coverage = [](float height) {
+        const HeightField grid{2, 2, 1, {height, height, height, height}};
+        std::array<std::uint8_t, 1> depth{};
+        ShadowBake(grid, {1, 0, 0}, 1, 1, depth).terrain();
+        return depth[0];
+    };
+    // G 1004acd9 stores the launch Y as float, but 1004a99e compares
+    // against the unrounded spline. The weights at z=0 and 1 sum to
+    // just over one: the ray clears the +1 plane but is below the -1 plane.
+    if (coverage(1) != 255 || coverage(-1) != 0)
+        throw std::runtime_error("Grazing border ray lost the negative tie or rounded the terrain stop");
+}
+
 void sloping_ground() {
     const HeightField grid{6, 1, 2, {0, 0, 12, 0, 0, 0}};
     std::array<std::uint8_t, 6> depth{};
@@ -70,6 +86,7 @@ void launch_rectangle() {
 int main() try {
     border_controls();
     grazing_sun();
+    grazing_border();
     sloping_ground();
     outside_launch();
     launch_rectangle();

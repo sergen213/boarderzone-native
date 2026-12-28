@@ -25,6 +25,7 @@ class LiveAudio {
     RideAudioClock clock_;
     std::vector<Actor> actors_;
     const float voices_level_;
+    void reset_actors();
     void speak(std::size_t slot, const RideSoundEvent& line);
     void deselect(std::size_t slot);
 

@@ -75,9 +75,7 @@ float sunShadow(vec3 N, vec3 L)
     // (2 texels): it grows with the tangent of the light angle (grazing light on the road).
     vec4 c = frame.lightViewProj * vec4(vWorld + N * texelW, 1.0);
     vec3 p = c.xyz / c.w * 0.5 + 0.5;
-#ifdef VULKAN
-    p.y = 1.0 - p.y; // the shadow pass was rasterised with the Vulkan y flip
-#endif
+    p.y = 1.0 - p.y; // both backends rasterise the shadow map top-down
     if (any(lessThan(p, vec3(0.0))) || any(greaterThan(p, vec3(1.0))))
         return 1.0;
     float tanT = clamp(sqrt(1.0 - ndl * ndl) / max(ndl, 1e-3), 0.0, 6.0);

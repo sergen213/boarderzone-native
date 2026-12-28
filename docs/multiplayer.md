@@ -12,6 +12,8 @@ In the game menus choose **Start Network Game** or **Join Network Game**. **Conn
 
 Allow TCP on the host port (default 27999) and, only for discovery, UDP on that same port. **Use a trusted network.** Traffic is neither encrypted nor authenticated. IP filtering is not an identity check. Do not expose a public listener or forward router ports.
 
+A guest who reconnects in the lobby must confirm readiness again. After loading begins, new players cannot join. A rider who leaves during loading no longer counts toward the minimum of two players for the countdown.
+
 ## Command line
 
 Two terminals on the same computer, using the default installation:

@@ -1,8 +1,10 @@
 # Boarder Zone / Supreme Snowboarding — resume here
 
-Paused after the race HUD pass. The latest source is in the local repository. The previously tested packages predate that pass. **This is not a stable release.** No background job or saved shell session is needed to resume.
+The HUD and shadow changes are included in a private local package check. Start with the [offline comparison scope](../docs/progress.md#offline-comparison-scope) and [release gates](../docs/progress.md#release-gate-audit). The numbered guides remain independent recipes. **This is not a stable release.** No background job or saved shell session is needed to resume.
 
 Start with the private workspace, then open the guide for the next unresolved task. The original requirements remain in the local `goal.md`, intentionally excluded from Git. Keep game data, screenshots, reference binaries and observations private.
+
+For the whole-game rewrite, start from [the function ledger](../docs/progress.md#whole-game-reconstruction) and [private analysis commands](01-workspace.md#whole-image-inventory). Keep original addresses, native behavior and differential tests separate.
 
 ## Remaining work, in order
 

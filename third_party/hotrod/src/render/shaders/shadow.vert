@@ -54,6 +54,6 @@ void main()
     gl_Position = frame.lightViewProj * draw.model * vec4(inPos, 1.0);
 #ifdef VULKAN
     gl_Position.y = -gl_Position.y;
-    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;
 #endif
+    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;
 }

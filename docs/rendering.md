@@ -22,6 +22,8 @@ Live and recorded views use the selected weather's `Variable.halfpipe` setting. 
 
 Live rides use the course's start shot until the last part of the countdown, then blend into chase. The finish shot takes over at the course finish, not at a qualifying checkpoint. If the course lacks the requested shot, it uses a nearby spectator camera; courses without cameras keep chase. Post-race playback uses the course's spectator cameras. Classic keeps the authored view even when a ridge cuts across it. Replay clearance raises the camera when terrain blocks the view of the rider. Press C to follow the rider instead.
 
+During a ride, switching between chase views blends from the current view relative to the moving rider. Changing again during the blend starts from the view on screen. Entering or leaving first person cuts directly.
+
 Chase, shot selection and aim follow the [displayed rider](poses.md), including the leg and fall corrections. A moving rail uses the previous displayed position for zoom and for the two-unit minimum distance, but looks at the current rider.
 
 Space toggles playback. Left and Right pause and step a sample, or one second with Shift. Home and End go to the endpoints. F toggles free flight: mouse looks around, W A S D move, E and Q rise and descend, Shift accelerates. Esc closes the window. `--paused` starts still.
@@ -46,7 +48,9 @@ On **Tracks**, select a timed recording, not Terrain only or an AI path. Choose 
 
 The HUD reads the installed `Data/Fonts/Frnk/Frnk.dat` cell and baseline, `frnk.chs` character widths and the original glyph images. A saved or modded `Data/General/HUD_Config.txt` can override the two side bars, their UVs, positions of readouts, place scale and replay labels. The file is optional. `bg_enabled = 0;` hides the bars, not the text. `speed_pos = {36,365,0};` moves the speed readout down. Bar textures are relative to `Data/Objects/hud/`. Put overrides in an [overlay](mods.md), not the installation. The two side stacks stay at their respective edges on wide displays.
 
-In races, Get Ready and Go use the player's configured zoom and time windows. Practice shows a target without a record-holder label. Arcade Halfpipe and Big Air show the standing record to three decimals, not a continuously updated personal score. The corresponding qualification events also show the running clock. Network Race shows the placing without a record comparison. The recording viewer below is a separate display, not a reconstruction of all race state from a DAT.
+In races, Get Ready and Go use the player's configured zoom and time windows. At a split the current clock holds its last displayed reading for three seconds while the next target advances. Practice shows only the target: with an empty book it moves from two to four to six minutes as you cross the two checkpoints. Time qualification runs alone to the first checkpoint, so the HUD shows first place before the other qualifiers are scored. Network Race shows the placing without a record comparison.
+
+Arcade Halfpipe and Big Air show the standing record to three decimals, not a continuously updated personal score. A new best replaces it in replay, after the finish runout. The corresponding qualification events also show the running clock. On the race map, a ghost or guide keeps its last heading when its recording ends. The recording viewer below is a separate display, not a reconstruction of all race state from a DAT.
 
 `--hud` shows the recording name, clock and speed. `--hud-scale 0.5` through `2` also enables it. In the launcher, select a replay or guide and use **3D settings** to choose the HUD size. **H** hides or restores a loaded HUD. The first comparison's name and own clock appear at the right. The clock stops at the last marker in three-marker downhill recordings; other layouts show **File time**. Speed uses the distance to the next sample, so there is no reading at the final sample. These are not live scores, rank or simulated input.
 
@@ -93,7 +97,7 @@ Ultra and Cinematic also enable terrain ambient occlusion and lamp halos. Cinema
 
 On the command line put the preset first, then overrides, for example `--preset high --no-shadows --msaa 2 --width 2560 --height 1440`. `--classic` selects Classic. `--enhanced` keeps the earlier combination of 8× filtering, lit flakes, replay camera clearance and interpolated recorded turns, without enabling MSAA. Filtering and sample counts are requests, not measured hardware capabilities.
 
-- `--anisotropy` accepts 1, 2, 4, 8 or 16. `--msaa` accepts 1, 2 or 4. Use 1 to disable either.
+- `--anisotropy` accepts 1, 2, 4, 8 or 16. `--msaa` accepts 1, 2 or 4. Use 1 to disable either. If the device cannot provide the requested multisampling, OpenGL uses a supported count no higher than requested. A request for 2× does not imply that 2× is available.
 - `--visibility-width original` follows the installed [scenery settings](scenery.md#visibility-and-mesh-detail), as do Classic and Classic Plus. Use `--visibility-width 100` through `1200` to set the full width around the camera. Low uses 200, Medium 225, High 300, Ultra and `--enhanced` 600, Cinematic 900. This does not extend fog or change collision.
 - `--smooth-rider` interpolates [recorded headings](replay-animation.md#on-course-placement). `--replay-clearance` lifts race replay cameras over terrain. These are separate from `--smooth-camera`.
 - **Light falling snow → Original** reads the installed `snowflakes_lit` switch. `--light-snow` adds ambient light and nearby lamps from the flake’s [light grid cell](scenery.md#vertex-lighting) to the sunlight. `--no-light-snow` uses sunlight alone. `--shadows` and `--no-shadows` control local sun shadows separately.

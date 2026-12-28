@@ -101,6 +101,44 @@ void border_height() {
     }
 }
 
+void panel_elevation_rounding() {
+    const HeightField flat{32, 32, 1, std::vector<float>(32 * 32, 1)};
+    const auto placement = parse_settings("fence", R"(
+        control_points={{0,0,0},{6,0,0},{12,0,0},{18,0,0}};
+    )");
+    for (bool rigid : {false, true}) {
+        FenceLayout layout(placement, flat, glm::vec3(0));
+        std::uint32_t random = 1;
+        check(layout.place({0, 1, 0, rigid}, random), "Flat panel did not advance");
+        // At z=0 the three nonzero float weights sum to 1 + 2^-25.
+        // G 1001f9b0 stores the rigid height first; 1001fae0 adds the
+        // vertex height before rounding, so the melted panel keeps the tail.
+        check(layout.transform({0, -1, 0}).y == (rigid ? 0.f : 0x1p-25f),
+              "Rigid and melted fence vertices rounded their elevation at the same stage");
+    }
+}
+
+void group_rounding() {
+    FenceGroupBounds group;
+    const SceneryBounds visual{{120, 0, 0}, {128, 0, 0}};
+    const SceneryBounds space{{1 - 0x1p-19f, 0, 0}, {21, 0, 0}};
+    // G 1001f380 / 1001ae3e: the low endpoint rounds to -63.5 in
+    // panel space, then back to 1 in the group. Its raw radius exceeds ten.
+    const auto center = group.append(visual, space, 1);
+    check(center.x == 64.5f && group.bounds.low.x == 1 && !group.full(),
+          "A space vertex skipped its panel-local round trip before grouping");
+
+    // G 1001b2aa..1001b2d4: the rounded midpoint, not half the extent,
+    // is subtracted from the high corner. Move the same width by one ULP.
+    constexpr float step = 0x1p-16f;
+    for (int shift : {0, 1}) {
+        group = {};
+        const SceneryBounds box{{128 + shift * step, 0, 0}, {148 + (shift + 1) * step, 0, 0}};
+        group.append(box, box, 1);
+        check(group.full() == (shift == 0), "Fence split ignored high-corner midpoint rounding");
+    }
+}
+
 void random_dimensions() {
     const HeightField flat{32, 32, 1, std::vector<float>(32 * 32)};
     const auto placement = parse_settings("fence", R"(
@@ -124,6 +162,8 @@ int main() try {
     translated_knots();
     panel_extent();
     border_height();
+    panel_elevation_rounding();
+    group_rounding();
     random_dimensions();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
