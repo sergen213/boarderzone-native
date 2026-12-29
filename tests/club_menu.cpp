@@ -510,7 +510,7 @@ ClubEventResult finish_exhibition_with_default_judges(const RoundResult& round) 
         }
     });
     close_dialog.start(0);
-    const auto result = finish_club_event(nullptr, Discipline::BigAir, QByteArray::fromStdString(report.dump()));
+    const auto result = finish_club_event(nullptr, Discipline::BigAir, report);
     close_dialog.stop();
     require(!extra_dialog && result.message.contains("21.50"),
             "Default Exhibition judges interrupted Next Event or lost the score after the ceremony");
@@ -548,6 +548,56 @@ void check_next_race_return(const Installation& game, const fs::path& root, cons
     require(menu->choose(target(*menu, next_race)) == Action::page &&
             menu->initial_focus() == target(*menu, time_race),
             "Club Next Race did not open the chooser with the remembered method");
+}
+
+void check_downhill_standings_reentry(const Installation& game, const fs::path& root, const PlayerProfiles& profiles,
+                                      const fs::path& folder, MenuFont& font, MenuSprites& sprites,
+                                      const MenuStrings& strings) {
+    constexpr auto downhill = Discipline::Downhill;
+    constexpr auto reset_option = "--reopen-downhill-standings";
+    constexpr std::size_t rival = 0, human = 1;
+    const auto leader = [](const Championship& player) {
+        return club_ranking(player.career, downhill, player.standings).front();
+    };
+
+    Championship player;
+    player.career.human = {"Downhill Ties", "Akiko", "Board_1"};
+    player.career.opponents.push_back({"Rival", "Akiko", "Board_1"});
+    save_championship(folder, player);
+    {
+        ClubSession session(game, root, profiles, folder, downhill);
+        for (const auto& order : std::array{std::array{human, rival}, std::array{rival, human}}) {
+            auto child = load_championship(folder);
+            child.skip_qualification(game);
+            require(child.finish_race(order).standing == 1, "A tied race lost the previous round's leader");
+            save_championship(folder, child);
+            auto [menu, destination] = resume_club(game, font, sprites, strings, session, "ID_IN_GAME_NEXT_RACE");
+            require(destination == ClubResume::Target::club && menu && leader(session.player()) == human &&
+                    !session.arguments("time", QApplication::primaryScreen()).contains(reset_option),
+                    "Next Race reopened the club instead of continuing the previous standings");
+        }
+        require(session.player().career.human.standings[0].points == 16 &&
+                session.player().career.opponents[0].standings[0].points == 16,
+                "Expected an exact tie after swapping first and second place");
+        session.skip_qualification();
+        session.save();
+    }
+
+    ClubSession reopened(game, root, profiles, folder, downhill);
+    const auto saved = load_championship(folder);
+    require(leader(saved) == human && leader(reopened.player()) == rival && saved.revision == reopened.player().revision &&
+            reopened.player().qualifier == Qualifier::Skip && reopened.player().grid.order == saved.grid.order,
+            "Fresh entry did not rebuild the tie without changing the saved revision or staged grid");
+    auto [menu, destination] = resume_club(game, font, sprites, strings, reopened, "ID_IN_GAME_QUIT_GAME");
+    const auto arguments = reopened.arguments("race", QApplication::primaryScreen());
+    const auto reset = arguments.indexOf(reset_option);
+    require(destination == ClubResume::Target::club && menu && leader(reopened.player()) == rival &&
+            reset >= 0 && arguments.value(reset + 1) == QString::number(saved.revision),
+            "Returning without a new snapshot lost the fresh tie order before the next race launch");
+    reopened.save();
+    require(leader(load_championship(folder)) == rival &&
+            !reopened.arguments("race", QApplication::primaryScreen()).contains(reset_option),
+            "Saving the reopened table did not publish its order or retire the child handoff");
 }
 
 void check_next_exhibition_return(const Installation& game, const fs::path& root, const PlayerProfiles& profiles,
@@ -631,7 +681,7 @@ void check_next_exhibition_after_transfer(const fs::path& root, const fs::path& 
             "The new club did not offer its first event after the ceremony");
     const auto loading = session.loading(strings, "event");
     require(loading.course == venue, "Compete used the old club's venue after relegation");
-    reject([&] { race_loading_picture(game, font, loading); });
+    reject([&] { MenuLoadingScreen(game, font, loading); });
 
     const auto saved = profiles.read(folder);
     require(saved.revision == player.revision && saved.seed == player.seed &&
@@ -1310,10 +1360,13 @@ void check_disk_confirmation(const Installation& game, const fs::path& root, con
         if (menu) menu->done(0);
         else QApplication::exit(1);
     });
-    auto ride = +[](const Installation&, NetworkSession&) -> nlohmann::json {
+    auto ride = +[](const Installation&, NetworkSession&, const QScreen*) -> nlohmann::json {
         throw std::logic_error("Unexpected network race from Disk Operations");
     };
-    show_original_menu(root, {}, {}, *ride);
+    auto race = +[](const QStringList&) -> nlohmann::json {
+        throw std::logic_error("Unexpected club event from Disk Operations");
+    };
+    show_original_menu(root, {}, {}, *ride, *race);
     if (failure) std::rethrow_exception(failure);
     require(profiles.forget(folder), "Could not unlist the Disk Operations test player");
 }
@@ -1398,8 +1451,9 @@ void check_installation(const fs::path& root, const fs::path& folder) {
         require(exit == RaceMenu::Action::play, "Equipment left uncommitted");
         session.equip(equipment.new_player());
         require(career_board(profiles.read(folder).career.human) == equipment.new_player().board, "Lost fitted board");
-        const auto practice = session.arguments("practice");
-        const auto event = session.arguments(discipline == Discipline::Downhill ? "race" : "event");
+        const auto* screen = QApplication::primaryScreen();
+        const auto practice = session.arguments("practice", screen);
+        const auto event = session.arguments(discipline == Discipline::Downhill ? "race" : "event", screen);
         const auto pipe = discipline == Discipline::Halfpipe;
         require(practice.contains("--goofy") && !practice.contains("--record-book") && event.contains("--record-book") &&
                 practice.at(2) == (discipline == Discipline::Downhill ? "practice" : pipe ? "pipe-practice" : "air-practice") &&
@@ -1444,6 +1498,7 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     check_next_exhibition_return(game, root, profiles, folder.parent_path() / "NextExhibitionReturn", font, sprites, strings);
     check_next_exhibition_after_transfer(root, folder.parent_path() / "TransferredExhibition", strings, font, sprites);
     check_next_race_return(game, root, profiles, folder.parent_path() / "NextRaceReturn", font, sprites, strings);
+    check_downhill_standings_reentry(game, root, profiles, folder.parent_path() / "DownhillReentry", font, sprites, strings);
     check_shared_loadout(game, root, font, sprites, strings);
 }
 } // namespace

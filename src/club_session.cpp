@@ -12,6 +12,11 @@ ClubSession::ClubSession(const Installation& game, const fs::path& root, const P
     : game_(game), root_(root), profiles_(profiles), folder_(std::move(folder)), discipline_(discipline),
       goofy_(QSettings("boarderzone-native", "viewer").value("originalMenu/goofy", read_course_defaults(game).goofy).toBool()) {
     refresh();
+    if (discipline_ == Discipline::Downhill &&
+        !player_.standings.disciplines[static_cast<std::size_t>(Discipline::Downhill)].empty()) {
+        standings_reset_revision_ = player_.revision;
+        player_.reopen_downhill_standings();
+    }
     if (!profiles_.remember(folder_)) throw std::runtime_error("Cannot update the player list");
 }
 
@@ -22,6 +27,9 @@ void ClubSession::refresh() {
     player.recover_unlocks(game_);
     menu_promotions(root_).apply(*player.unlocks);
     if (discipline_ == Discipline::Downhill) player.enable_current_level();
+    // A ride that did not publish must not restore the old table on return.
+    if (standings_reset_revision_ == player.revision) player.reopen_downhill_standings();
+    else standings_reset_revision_.reset();
     player_ = std::move(player);
 }
 
@@ -66,11 +74,14 @@ RaceLoading ClubSession::loading(const MenuStrings& strings, std::string_view ac
     return race_loading(strings, std::move(course), "TEXT_ID_QUALIFICATION");
 }
 
-QStringList ClubSession::arguments(QString action) const {
+QStringList ClubSession::arguments(QString action, const QScreen* screen) const {
     if (discipline_ != Discipline::Downhill) {
         const auto prefix = discipline_ == Discipline::BigAir ? "air-" : "pipe-";
         action.prepend(prefix);
     }
-    return club_event_arguments(folder_, std::move(action), goofy_);
+    auto arguments = club_event_arguments(folder_, std::move(action), goofy_, screen);
+    if (standings_reset_revision_ == player_.revision)
+        arguments << "--reopen-downhill-standings" << QString::number(player_.revision);
+    return arguments;
 }
 } // namespace boarder

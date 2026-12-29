@@ -10,6 +10,7 @@
 namespace boarder {
 
 struct HeightField;
+class PowderWorkers;
 
 // Half-open row interval in a flattened volume. All other rows are neutral.
 struct PowderRows {
@@ -59,12 +60,15 @@ private:
         PowderPlume::Deposit deposit;
         float mass, tick; // Gaussian volume (up to a constant) and tick offset in the batch.
         unsigned kicks;
+        glm::vec3 motion;
+        void update_motion();
         float age(unsigned ticks) const;
         glm::vec3 position(unsigned ticks) const;
     };
     struct Batch {
         unsigned ordinal = 0, count = 0, anchor_mask = 0;
         std::array<Source, pushes_per_batch> sources;
+        std::array<std::uint8_t, pushes_per_batch> order;
         std::array<glm::vec3, ticks_per_batch> anchors;
     };
     struct Bounds {
@@ -83,11 +87,11 @@ private:
     struct AirRun {
         std::uint8_t begin_x, end_x, y, z;
     };
-    // State just before the newest (still editable) batch. Its input density
-    // and stretch fields remain in the inactive ping-pong buffers.
+    // State after all whole batches before next. A partial step writes only
+    // the other side of the ping-pong fields, so this state stays available.
     struct Prefix {
         glm::ivec3 corner, from, to;
-        unsigned begin, last, dust;
+        unsigned begin, next, buffer;
         bool valid = false;
     };
     struct StretchFields {
@@ -107,10 +111,10 @@ private:
         std::array<glm::vec3, padded_columns> floor_normal;
         // In the worst case, one-cell runs alternate with solid cells in a row.
         std::array<AirRun, ((width + 1) / 2) * height * depth> air_runs;
-        unsigned air_run_count = 0;
+        unsigned air_run_count = 0, air_cells = 0;
         Grid<std::uint8_t> wall_faces;
-        Grid<glm::vec3> wind, carried, swirl, prefix_wind;
-        Grid<float> spin, pressure, relaxed, density[2], forward, prefix_pressure;
+        Grid<glm::vec3> wind[2], carried, swirl;
+        Grid<float> spin, pressure[2], relaxed, density[2], forward;
         std::array<std::uint8_t, width * height * depth * 4> pixels;
         StretchFields stretch;
     };
@@ -119,17 +123,22 @@ private:
     glm::vec3 cell_position(glm::vec3 world) const;
     bool prepare_floor(Bounds& bounds, const HeightField* terrain, bool compare);
     void clear_window();
-    template<class F> void each_air(F f) const;
-    void copy_prefix(bool save);
+    template<class F> void each_air(unsigned first, unsigned end, F f) const;
+    template<class F> void each_air(PowderWorkers* workers, F f) const;
     void integrate(const Batch& batch, unsigned ordinal, unsigned ticks, float wind, bool seeded,
-                   const std::array<unsigned, 2>& latest_turn);
-    void advect_stretch(unsigned ordinal, unsigned ticks, const std::array<unsigned, 2>& latest_turn);
-    void pack_stretch();
-    void light(glm::vec3 toward_sun, bool new_density);
+                   const std::array<unsigned, 2>& latest_turn, PowderWorkers* workers);
+    void advect_stretch(unsigned ordinal, unsigned ticks, const std::array<unsigned, 2>& latest_turn, PowderWorkers* workers);
+    void pack_stretch(PowderWorkers* workers);
+    void light(glm::vec3 toward_sun, bool new_density, PowderWorkers* workers);
     static constexpr int index(int x, int y, int z) { return x + 1 + row * (y + 1) + slice * (z + 1); }
     static constexpr int column(int x, int z) { return x + 1 + row * (z + 1); }
-    template<class T, class F> static T sample(const Grid<T>& field, glm::vec3 p, F inspect);
-    template<class T> static T sample(const Grid<T>& field, glm::vec3 p);
+    struct SamplePoint {
+        explicit SamplePoint(glm::vec3 p);
+        int i, x, y, z;
+        glm::vec3 f;
+        template<class T, class F> T read(const Grid<T>& field, F inspect) const;
+        template<class T> T read(const Grid<T>& field) const;
+    };
 
     std::array<Batch, batch_count> history_;
     unsigned tick_ = 0, first_emission_ = 0, last_emission_ = 0;

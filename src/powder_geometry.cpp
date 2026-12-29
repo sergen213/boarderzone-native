@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace boarder {
 namespace {
@@ -62,6 +64,7 @@ Vertex interpolate(const Corners& corners, const Weights& w, unsigned n) {
 
 struct Seam {
     Triangle points;
+    std::array<float, 3> coverage{1.f, 1.f, 1.f};
     std::array<bool, 3> pinned_corner{};
     std::array<float, 3> altitude{}; // Zero opposite a shared edge, otherwise XZ distance to the locked side.
 
@@ -82,9 +85,11 @@ struct Seam {
     }
 };
 
-void subdivide(PowderGeometry& output, const Corners& corners, const Indices& source, const Seam& seam, unsigned n) {
+void subdivide(PowderGeometry& output, const Corners& corners, const Indices& source, const Seam& seam, unsigned n,
+               bool record, const auto& record_strip) {
     std::array<std::uint32_t, (max_divisions + 1) * (max_divisions + 2) / 2> grid;
     const auto at = [n](unsigned b, unsigned c) { return b * (2 * n + 3 - b) / 2 + c; };
+    const bool weighted = seam.coverage != std::array{1.f, 1.f, 1.f};
     for (unsigned b = 0; b <= n; ++b) {
         for (unsigned c = 0; c <= n - b; ++c) {
             const Weights w{n - b - c, b, c};
@@ -92,7 +97,7 @@ void subdivide(PowderGeometry& output, const Corners& corners, const Indices& so
             const auto nearest = unsigned(std::max_element(w.begin(), w.end()) - w.begin());
             if (w[nearest] == n) {
                 index = source[nearest];
-                output.vertices[index].uv1.x = seam.pinned_corner[nearest] ? 0.f : 1.f;
+                output.vertices[index].uv1.x = seam.pinned_corner[nearest] ? 0.f : seam.coverage[nearest];
                 continue;
             }
             if ((!w[0] && seam.altitude[0] > 0) || (!w[1] && seam.altitude[1] > 0) || (!w[2] && seam.altitude[2] > 0)) {
@@ -104,6 +109,11 @@ void subdivide(PowderGeometry& output, const Corners& corners, const Indices& so
             index = std::uint32_t(output.vertices.size());
             auto vertex = interpolate(corners, w, n);
             vertex.uv1.x = seam.gate({vertex.position.x, vertex.position.z}, w, n);
+            if (weighted) {
+                const auto& p = seam.coverage;
+                // Use the same interpolation on both copies of a shared edge.
+                vertex.uv1.x *= float((double(p[0]) * w[0] + double(p[1]) * w[1] + double(p[2]) * w[2]) / n);
+            }
             output.vertices.push_back(vertex);
         }
     }
@@ -111,11 +121,31 @@ void subdivide(PowderGeometry& output, const Corners& corners, const Indices& so
         if (grid[a] != grid[b] && grid[b] != grid[c] && grid[c] != grid[a])
             output.indices.insert(output.indices.end(), {grid[a], grid[b], grid[c]});
     };
+    const auto row_bounds = [&](unsigned b) {
+        constexpr float infinity = std::numeric_limits<float>::infinity();
+        glm::vec2 low(infinity), high(-infinity);
+        for (unsigned c = 0, i = at(b, 0); c <= n - b; ++c) {
+            const auto& p = output.vertices[grid[i + c]].position;
+            const glm::vec2 xz(p.x, p.z);
+            low = glm::min(low, xz);
+            high = glm::max(high, xz);
+        }
+        return glm::vec4(low, high);
+    };
+    auto row = record ? row_bounds(0) : glm::vec4{};
     for (unsigned b = 0; b < n; ++b) {
         for (unsigned c = 0; c < n - b; ++c) {
             const unsigned a = at(b, c), right = at(b + 1, c);
             emit(a, right, a + 1);
             if (c + 1 < n - b) emit(right, right + 1, a + 1);
+        }
+        if (record) {
+            // Bound the emitted strip by its two actual lattice rows, including
+            // endpoints used to collapse locked edges. Keep draw order at seams.
+            const auto next = row_bounds(b + 1);
+            record_strip(glm::vec4(glm::min(glm::vec2(row), glm::vec2(next)),
+                                   glm::max(glm::vec2(row.z, row.w), glm::vec2(next.z, next.w))));
+            row = next;
         }
     }
 }
@@ -142,19 +172,26 @@ float PowderGeometry::displacement_weight(glm::vec2 xz) const {
     auto face = std::ranges::lower_bound(faces_, xz.x, {}, &Footprint::prefix_right);
     const auto signed_area = [](glm::dvec2 a, glm::dvec2 b) { return a.x * b.y - a.y * b.x; };
     const auto point = glm::dvec2(xz);
+    const auto relative = [&](const Vertex& v) { return glm::dvec2(v.position.x, v.position.z) - point; };
     for (; face != faces_.end() && face->bounds.x <= xz.x; ++face) {
         if (xz.x > face->bounds.z || xz.y < face->bounds.y || xz.y > face->bounds.w) continue;
-        const auto relative = [&](const Vertex& v) { return glm::dvec2(v.position.x, v.position.z) - point; };
-        for (auto i = face->index_first; i < face->index_end; i += 3) {
-            const auto& a = vertices[indices[i]];
-            const auto& b = vertices[indices[i + 1]];
-            const auto& c = vertices[indices[i + 2]];
-            const auto u = relative(a), v = relative(b), w = relative(c);
-            const double wa = signed_area(v, w), wb = signed_area(w, u), wc = signed_area(u, v);
-            if (std::min({wa, wb, wc}) < 0 && std::max({wa, wb, wc}) > 0) continue;
-            const double sum = wa + wb + wc;
-            if (sum == 0) continue;
-            return std::clamp(float((wa * a.uv1.x + wb * b.uv1.x + wc * c.uv1.x) / sum), 0.f, 1.f);
+        auto first = face->index_first;
+        for (auto s = face->strip_first; s < face->strip_end; ++s) {
+            const auto& strip = strips_[s];
+            auto i = std::exchange(first, strip.index_end);
+            const auto bounds = strip.bounds;
+            if (xz.x < bounds.x || xz.x > bounds.z || xz.y < bounds.y || xz.y > bounds.w) continue;
+            for (; i < strip.index_end; i += 3) {
+                const auto& a = vertices[indices[i]];
+                const auto& b = vertices[indices[i + 1]];
+                const auto& c = vertices[indices[i + 2]];
+                const auto u = relative(a), v = relative(b), w = relative(c);
+                const double wa = signed_area(v, w), wb = signed_area(w, u), wc = signed_area(u, v);
+                if (std::min({wa, wb, wc}) < 0 && std::max({wa, wb, wc}) > 0) continue;
+                const double sum = wa + wb + wc;
+                if (sum == 0) continue;
+                return std::clamp(float((wa * a.uv1.x + wb * b.uv1.x + wc * c.uv1.x) / sum), 0.f, 1.f);
+            }
         }
     }
     return 0;
@@ -163,49 +200,88 @@ float PowderGeometry::displacement_weight(glm::vec2 xz) const {
 bool PowderGeometry::refine(std::span<const Vertex> source_vertices, std::span<const std::uint32_t> source_indices,
                             const GroundDrawRanges& source_ranges, const PowderPatch& patch, unsigned powder_materials) {
     faces_.clear();
+    strips_.clear();
+    displaced_passes_ = 0;
     if (!patch.divisions || !powder_materials) return false;
     const unsigned powder_passes = powder_materials | (powder_materials << 16);
     const auto read_triangle = [&](std::uint32_t first) {
         return Indices{source_indices[first], source_indices[first + 1], source_indices[first + 2]};
     };
-    struct Face { unsigned passes = 0; bool recorded = false; };
+    struct Face {
+        unsigned passes = 0;
+        std::array<float, 3> snow{};
+        bool moving = false, recorded = false;
+    };
+    struct EdgeUse {
+        unsigned moving = 0;
+        bool transition = false;
+        bool shared() const { return moving == 2 && !transition; }
+    };
     struct Candidate { std::uint32_t first; Face* face; };
     std::map<Triangle, Face> faces;
+    std::map<Edge, EdgeUse> edges;
     std::vector<Candidate> candidates;
     for (unsigned pass = 0; pass < source_ranges.size(); ++pass) {
         const auto [first, count] = source_ranges[pass];
+        const unsigned bit = 1u << pass;
         for (auto at = first; at < first + count; at += 3) {
-            auto triangle = footprint(corners_of(source_vertices, read_triangle(at)));
-            if (!overlaps(triangle, patch.bounds)) continue;
-            const auto a = vector(triangle[0]), b = vector(triangle[1]), c = vector(triangle[2]);
-            // Vertical LOD seams carry their authored triangles unchanged.
-            if (cross(b - a, c - a) == 0.f) continue;
-            std::ranges::sort(triangle);
-            auto& face = faces[triangle];
-            face.passes |= 1u << pass;
-            if (powder_passes & (1u << pass)) candidates.push_back({at, &face});
+            const auto corners = corners_of(source_vertices, read_triangle(at));
+            const auto points = footprint(corners);
+            if (!overlaps(points, patch.bounds)) continue;
+            const auto a = vector(points[0]), b = vector(points[1]), c = vector(points[2]);
+            if (cross(b - a, c - a) == 0.f) {
+                // Vertical LOD transitions keep their authored topology and
+                // must meet fine ground at the original height.
+                for (unsigned i = 0; i < 3; ++i) {
+                    const auto side = edge(points, i);
+                    if (side[0] != side[1]) edges[side].transition = true;
+                }
+                continue;
+            }
+            std::array<unsigned, 3> order{0, 1, 2};
+            std::ranges::sort(order, {}, [&](unsigned i) { return points[i]; });
+            auto& face = faces[{points[order[0]], points[order[1]], points[order[2]]}];
+            face.passes |= bit;
+            if (powder_passes & bit)
+                for (unsigned i = 0; i < 3; ++i) face.snow[i] += corners[order[i]]->uv1.y;
+            candidates.push_back({at, &face});
         }
     }
-    // Coincident triangles are the original base/paint overlay. Mixed paint
-    // touching a non-powder or void layer stays fixed; both powder passes move
-    // together, and each keeps its own interpolated baked light and paint.
-    std::erase_if(candidates, [&](const Candidate& part) { return part.face->passes & ~powder_passes; });
-    if (candidates.empty()) return false;
-    std::map<Edge, unsigned> edges;
+
+    // One displacement surface for the base and every coincident paint pass.
+    // Preserve the full gate on all-snow faces. Mixed strips tint at /256
+    // even though their two paint weights nominally total 255.
+    std::map<Point, float> reduced_coverage;
     std::size_t eligible_faces = 0;
-    for (const auto& [triangle, face] : faces) {
-        if (face.passes & ~powder_passes) continue;
+    for (auto& [triangle, face] : faces) {
+        if (!(face.passes & powder_passes)) continue;
+        if (face.passes & ~powder_passes) {
+            if (std::ranges::none_of(face.snow, [](float weight) { return weight > 0; })) continue;
+            for (unsigned i = 0; i < 3; ++i) {
+                const float coverage = std::min(1.f, face.snow[i] * (256.f / 255.f));
+                if (coverage == 1.f) continue;
+                // At a paint-pair change a corner may omit a material. Both
+                // incident faces use the share that both can actually draw.
+                const auto [corner, inserted] = reduced_coverage.try_emplace(triangle[i], coverage);
+                if (!inserted) corner->second = std::min(corner->second, coverage);
+            }
+        }
+        face.moving = true;
+        displaced_passes_ |= face.passes;
         ++eligible_faces;
-        for (unsigned i = 0; i < 3; ++i) ++edges[edge(triangle, i)];
+        for (unsigned i = 0; i < 3; ++i) ++edges[edge(triangle, i)].moving;
     }
+    if (!eligible_faces) return false;
+    std::erase_if(candidates, [](const Candidate& part) { return !part.face->moving; });
     std::set<Point> pinned;
-    for (const auto& [side, count] : edges) {
-        if (count != 2) pinned.insert(side.begin(), side.end());
+    for (const auto& [side, use] : edges) {
+        if (!use.shared()) pinned.insert(side.begin(), side.end());
     }
 
     const unsigned n = patch.divisions;
     const auto samples_per_face = (n + 1) * (n + 2) / 2;
     faces_.reserve(eligible_faces);
+    strips_.reserve(eligible_faces * n);
     vertices.reserve(source_vertices.size() + candidates.size() * (samples_per_face - 3));
     vertices.assign(source_vertices.begin(), source_vertices.end());
     indices.clear();
@@ -223,17 +299,21 @@ bool PowderGeometry::refine(std::span<const Vertex> source_vertices, std::span<c
             Seam seam{footprint(corners)};
             for (unsigned i = 0; i < 3; ++i) {
                 seam.pinned_corner[i] = pinned.contains(seam.points[i]);
+                if (const auto corner = reduced_coverage.find(seam.points[i]); corner != reduced_coverage.end())
+                    seam.coverage[i] = corner->second;
                 const auto side = edge(seam.points, i);
-                if (edges.at(side) == 2) continue;
+                if (edges.at(side).shared()) continue;
                 const auto delta = vector(side[1]) - vector(side[0]);
                 seam.altitude[i] = std::abs(cross(delta, vector(seam.points[i]) - vector(side[0]))) / glm::length(delta);
             }
-            const auto first_new_index = std::uint32_t(indices.size());
-            subdivide(*this, corners, triangle, seam, n);
+            const auto first_new_index = std::uint32_t(indices.size()), first_strip = std::uint32_t(strips_.size());
+            subdivide(*this, corners, triangle, seam, n, !candidate->face->recorded, [&](glm::vec4 bounds) {
+                strips_.push_back({bounds, std::uint32_t(indices.size())});
+            });
             if (!candidate->face->recorded) {
                 const auto a = vector(seam.points[0]), b = vector(seam.points[1]), c = vector(seam.points[2]);
                 const auto low = glm::min(a, glm::min(b, c)), high = glm::max(a, glm::max(b, c));
-                faces_.push_back({{low, high}, high.x, first_new_index, std::uint32_t(indices.size())});
+                faces_.push_back({{low, high}, high.x, first_new_index, first_strip, std::uint32_t(strips_.size())});
                 candidate->face->recorded = true;
             }
         }

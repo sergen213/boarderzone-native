@@ -71,7 +71,22 @@ layout(location = 6) out vec2 vEnvUv; // ReflectionLerp: per-vertex camera-space
 
 void main()
 {
-    vec4 world = draw.model * vec4(inPos, 1.0);
+    vec3 position = inPos;
+    vec2 uv0 = inUv0;
+    if (draw.flags1.y == 3) {
+#ifdef VULKAN
+        int corner = gl_VertexIndex;
+#else
+        int corner = gl_VertexID;
+#endif
+        bool right = corner == 1 || corner == 2;
+        bool top = corner >= 2;
+        vec3 halfUp = vec3(inUv0, inUv1.x);
+        position += right ? inNormal : -inNormal;
+        position += top ? halfUp : -halfUp;
+        uv0 = vec2(right, top);
+    }
+    vec4 world = draw.model * vec4(position, 1.0);
     if (draw.snowEffects.w > .5 && inUv1.x > 0.0) {
         vec2 uv = (world.xz - frame.snowWindow.xy) * frame.snowWindow.z;
         float border = max(abs(uv.x - .5), abs(uv.y - .5));
@@ -82,7 +97,7 @@ void main()
     vec4 viewPos = frame.view * world;
     vWorld = world.xyz;
     vNormal = mat3(draw.normalMat) * inNormal;
-    vUv0 = inUv0 + draw.baseOffset;
+    vUv0 = uv0 + draw.baseOffset;
     vUv1 = inUv1;
     vColor = inColor;
     vViewDepth = -viewPos.z;

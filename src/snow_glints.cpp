@@ -115,7 +115,7 @@ void SnowGlints::load(const CourseSource& source) {
     draw_.material.lit = false;
     draw_.material.depthWrite = false;
     draw_.mesh = source.renderer.createMesh({.vertices = vertices_, .indices = indices_, .dynamic = true,
-                                             .debugName = "Snow glints"});
+                                             .debugName = "Snow glints", .retainUpdates = true, .fixedIndices = true});
 }
 
 unsigned SnowGlints::prepare(hr::render::IRenderer& renderer, const CourseScene& scene, const SnowCover& cover,
@@ -169,12 +169,20 @@ unsigned SnowGlints::prepare(hr::render::IRenderer& renderer, const CourseScene&
             const float edge = glm::max(std::abs(clip.x), std::abs(clip.y));
             if (!(edge < clip.w && std::abs(clip.z) < clip.w)) continue;
 
+            // The radius fade is already zero when the receiver clips the
+            // diamond this close to a triangle edge. Skip the facet sampling.
+            const float clearance = surface.step * glm::min(glm::min(face.local.x, face.local.y),
+                                                             1.f - face.local.x - face.local.y);
+            const float radius_limit = .95f * clearance;
+            if (radius_limit <= .025f) continue;
             const auto slopes = face.slopes(surface.step);
             const auto normal = glm::normalize(glm::vec3(slopes.x, -1.f, slopes.y));
+            const float incoming = glm::dot(normal, sun);
+            if (incoming <= .05f) continue;
             const float distance = std::sqrt(distance2);
             const auto eye_ray = delta / distance;
-            const float incoming = glm::dot(normal, sun), outgoing = glm::dot(normal, eye_ray);
-            if (incoming <= .05f || outgoing <= .04f) continue;
+            const float outgoing = glm::dot(normal, eye_ray);
+            if (outgoing <= .04f) continue;
             const float reflection = facet_response(normal, sun, eye_ray, seed);
             if (reflection == 0.f) continue;
 
@@ -185,9 +193,7 @@ unsigned SnowGlints::prepare(hr::render::IRenderer& renderer, const CourseScene&
 
             // A soft diamond on one face. Shrink rather than extrapolating
             // over a crease, material edge, or outside the ground lattice.
-            const float clearance = surface.step * glm::min(glm::min(face.local.x, face.local.y),
-                                                             1.f - face.local.x - face.local.y);
-            const float radius = glm::min(.09f + .06f * fractions(mix_bits(seed ^ 0x349a3ce3u)).x, .95f * clearance);
+            const float radius = glm::min(.09f + .06f * fractions(mix_bits(seed ^ 0x349a3ce3u)).x, radius_limit);
             // Firm, shallow snow still contains ice. Only fade at bare patches,
             // unlike the deep powder needed for the spray emitter.
             const float opacity = reflection * band * glm::smoothstep(0.f, .25f, snow) *
@@ -210,8 +216,7 @@ unsigned SnowGlints::prepare(hr::render::IRenderer& renderer, const CourseScene&
     }
     if (count) {
         draw_.indexCount = count * indices_per_glint;
-        renderer.updateMesh(draw_.mesh, std::span(vertices_).first(count * vertices_per_glint),
-                            std::span(indices_).first(draw_.indexCount));
+        renderer.updateMesh(draw_.mesh, std::span(vertices_).first(count * vertices_per_glint), {});
     }
     return count;
 }

@@ -2,6 +2,7 @@
 #include "course_view.hpp"
 #include "detail_arguments.hpp"
 #include "detail_settings.hpp"
+#include "display_modes.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -11,11 +12,15 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
+#include <QScreen>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <QWindow>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 
 namespace boarder {
 namespace {
@@ -38,6 +43,42 @@ struct NumberSetting {
 };
 constexpr NumberSetting width_setting{"windowWidth", 64, 8192, 1280};
 constexpr NumberSetting height_setting{"windowHeight", 64, 8192, 720};
+
+QSize read_resolution(const QSettings& settings) {
+    if (!settings.contains(width_setting.key) && !settings.contains(height_setting.key)) return {};
+    return {width_setting.read(settings), height_setting.read(settings)};
+}
+
+bool valid_resolution(QSize size) {
+    return size.width() >= width_setting.minimum && size.width() <= width_setting.maximum &&
+           size.height() >= height_setting.minimum && size.height() <= height_setting.maximum;
+}
+
+QSize automatic_resolution(QSize current) {
+    if (current.isEmpty()) return {width_setting.initial, height_setting.initial};
+    if (current.width() > width_setting.maximum || current.height() > height_setting.maximum)
+        current.scale(width_setting.maximum, height_setting.maximum, Qt::KeepAspectRatio);
+    return current.expandedTo({width_setting.minimum, height_setting.minimum});
+}
+
+QSize resolve_resolution(QSize fixed, const QScreen* screen) {
+    if (!fixed.isEmpty()) return fixed;
+    return automatic_resolution(screen ? current_screen_resolution(*screen) : QSize{});
+}
+
+QString resolution_label(QSize size) {
+    return QString("%1 × %2").arg(size.width()).arg(size.height());
+}
+
+QString resolution_preset_label(QSize size) {
+    constexpr std::array aspects{std::pair{5. / 4., "5:4"}, std::pair{4. / 3., "4:3"},
+                                 std::pair{3. / 2., "3:2"}, std::pair{16. / 10., "16:10"},
+                                 std::pair{16. / 9., "16:9"}, std::pair{32. / 9., "32:9"}};
+    const auto ratio = double(size.width()) / size.height();
+    for (const auto& [aspect, label] : aspects)
+        if (std::abs(ratio - aspect) < aspect * .01) return resolution_label(size) + " · " + label;
+    return ratio >= 2.2 ? resolution_label(size) + " · Ultrawide" : resolution_label(size);
+}
 // The spin box reserves the position below 20 for the non-integer
 // original lens. Never serialize this UI position as a camera angle.
 constexpr int original_lens = 19;
@@ -57,16 +98,73 @@ MenuPresentation read_presentation(const QSettings& settings) {
 }
 
 struct Graphics {
-    int renderer, camera, course_fog, width, height;
+    int renderer, camera, course_fog;
+    QSize resolution;
     GraphicsQuality quality;
     int vertical_fov, flakes, extra_haze, light, hud_percent, crosswind;
-    bool snow, lamps;
+    bool snow, lamps, replay_hud;
     std::optional<BoardTracks> tracks;
     std::optional<bool> powder;
     OriginalGraphics original;
     MenuPresentation menu;
     bool operator==(const Graphics&) const = default;
 };
+
+// Share the persisted names between reading and writing optional modern effects.
+constexpr std::pair<const char*, bool GraphicsQuality::*> quality_switches[] = {
+    {"replayClearance", &GraphicsQuality::clear_replay_camera},
+    {"smoothRider", &GraphicsQuality::smooth_rider},
+    {"shadows", &GraphicsQuality::shadows},
+    {"contactShadows", &GraphicsQuality::contact_shadows},
+    {"powderShadows", &GraphicsQuality::powder_shadows},
+    {"smoothCamera", &GraphicsQuality::smooth_camera},
+    {"terrainOcclusion", &GraphicsQuality::terrain_occlusion},
+    {"lampHalos", &GraphicsQuality::lamp_halos},
+    {"rayShadows", &GraphicsQuality::ray_shadows},
+    {"snowBounce", &GraphicsQuality::snow_bounce},
+    {"snowGlints", &GraphicsQuality::snow_glints},
+    {"driftingSnow", &GraphicsQuality::drifting_snow},
+    {"clouds", &GraphicsQuality::clouds},
+    {"mountainFog", &GraphicsQuality::mountain_fog},
+    {"wobbleSnow", &GraphicsQuality::wobble_snow},
+    {"finePowder", &GraphicsQuality::fine_powder},
+    {"deckClearance", &GraphicsQuality::deck_clearance},
+    {"fadeGhosts", &GraphicsQuality::fade_ghosts},
+};
+
+GraphicsQuality read_quality(const QSettings& settings) {
+    const auto previous_preset = settings.value("quality");
+    bool has_preferences = previous_preset.isValid();
+    const auto preference = [&](const char* key) {
+        auto value = settings.value(key);
+        has_preferences |= value.isValid();
+        return value;
+    };
+    GraphicsQuality quality;
+    if (previous_preset.toString() == "Enhanced") {
+        // The old preset predated the newer lighting, snow and draw-distance effects.
+        quality.anisotropy = enhanced_quality.anisotropy;
+        quality.light_snow = enhanced_quality.light_snow;
+        quality.clear_replay_camera = enhanced_quality.clear_replay_camera;
+        quality.smooth_rider = enhanced_quality.smooth_rider;
+    }
+    const auto factor = [&](const char* key, int fallback, int maximum) {
+        const int value = preference(key).toInt();
+        return value >= 1 && value <= maximum && !(value & (value - 1)) ? value : fallback;
+    };
+    quality.anisotropy = factor("anisotropy", quality.anisotropy, 16);
+    quality.samples = factor("msaa", quality.samples, 4);
+    const auto light_snow = preference("lightSnow");
+    if (!light_snow.toString().isEmpty()) quality.light_snow = light_snow.toBool();
+    const int visibility = preference("visibilityWidth").toInt();
+    if (std::ranges::find(visibility_widths, visibility) != visibility_widths.end())
+        quality.visibility_width = visibility;
+    for (const auto& [key, field] : quality_switches) {
+        const auto value = preference(key);
+        if (value.isValid()) quality.*field = value.toBool();
+    }
+    return has_preferences ? quality : enhanced_quality;
+}
 
 Graphics read_graphics(const QSettings& settings) {
     const auto index = [&](const char* key, const QStringList& choices) {
@@ -80,47 +178,93 @@ Graphics read_graphics(const QSettings& settings) {
     }
     std::optional<bool> powder;
     if (settings.contains("powder")) powder = settings.value("powder").toBool();
-    const auto baseline = settings.value("quality").toString() == "Enhanced" ? enhanced_quality : GraphicsQuality{};
-    const auto factor = [&](const char* key, int fallback, int maximum) {
-        const int value = settings.value(key, fallback).toInt();
-        return value >= 1 && value <= maximum && !(value & (value - 1)) ? value : fallback;
-    };
-    const int visibility = settings.value("visibilityWidth", 0).toInt();
-    const auto light_snow = settings.value("lightSnow");
-    const GraphicsQuality quality{
-        .anisotropy = factor("anisotropy", baseline.anisotropy, 16),
-        .samples = factor("msaa", 1, 4),
-        .light_snow = light_snow.toString().isEmpty() ? baseline.light_snow : std::optional(light_snow.toBool()),
-        .clear_replay_camera = settings.value("replayClearance", baseline.clear_replay_camera).toBool(),
-        .smooth_rider = settings.value("smoothRider", baseline.smooth_rider).toBool(),
-        .shadows = settings.value("shadows", false).toBool(),
-        .contact_shadows = settings.value("contactShadows", false).toBool(),
-        .powder_shadows = settings.value("powderShadows", false).toBool(),
-        .smooth_camera = settings.value("smoothCamera", false).toBool(),
-        .terrain_occlusion = settings.value("terrainOcclusion", false).toBool(),
-        .lamp_halos = settings.value("lampHalos", baseline.lamp_halos).toBool(),
-        .ray_shadows = settings.value("rayShadows", false).toBool(),
-        .snow_bounce = settings.value("snowBounce", false).toBool(),
-        .snow_glints = settings.value("snowGlints", false).toBool(),
-        .drifting_snow = settings.value("driftingSnow", false).toBool(),
-        .clouds = settings.value("clouds", false).toBool(),
-        .mountain_fog = settings.value("mountainFog", false).toBool(),
-        .wobble_snow = settings.value("wobbleSnow", false).toBool(),
-        .fine_powder = settings.value("finePowder", false).toBool(),
-        .deck_clearance = settings.value("deckClearance", false).toBool(),
-        .fade_ghosts = settings.value("fadeGhosts", false).toBool(),
-        .visibility_width = std::ranges::find(visibility_widths, visibility) != visibility_widths.end() ? visibility : 0};
     return {index("renderer", renderers), index("camera", cameras), index("courseFog", override_choices),
-            width_setting.read(settings), height_setting.read(settings), quality,
+            read_resolution(settings), read_quality(settings),
             fov.read(settings), density.read(settings), haze.read(settings), sunlight.read(settings),
             hud_scale.read(settings), wind.read(settings), settings.value("snow", true).toBool(),
-            settings.value("lamps", true).toBool(), tracks, powder,
+            settings.value("lamps", true).toBool(), settings.value("replayHud", true).toBool(), tracks, powder,
             read_original_graphics(settings), read_presentation(settings)};
 }
 
-void append_renderer(QStringList& args, int renderer, int width, int height, const GraphicsQuality& quality) {
+void write_graphics(QSettings& settings, const Graphics& graphics, bool edit_replay_hud) {
+    settings.setValue("renderer", renderers.at(graphics.renderer));
+    if (graphics.resolution.isEmpty()) {
+        settings.remove(width_setting.key);
+        settings.remove(height_setting.key);
+    } else {
+        settings.setValue(width_setting.key, graphics.resolution.width());
+        settings.setValue(height_setting.key, graphics.resolution.height());
+    }
+    const auto& quality = graphics.quality;
+    settings.setValue("anisotropy", quality.anisotropy);
+    settings.setValue("msaa", quality.samples);
+    if (quality.light_snow) settings.setValue("lightSnow", *quality.light_snow);
+    else settings.remove("lightSnow");
+    for (const auto& [key, field] : quality_switches) settings.setValue(key, quality.*field);
+    settings.setValue("visibilityWidth", quality.visibility_width);
+    settings.remove("quality");
+
+    if (graphics.camera) settings.setValue("camera", cameras.at(graphics.camera));
+    else settings.remove("camera");
+    if (graphics.vertical_fov == original_lens) settings.remove(fov.key);
+    else settings.setValue(fov.key, graphics.vertical_fov);
+    if (graphics.flakes == original_density) settings.remove(density.key);
+    else settings.setValue(density.key, graphics.flakes);
+    settings.setValue("courseFog", override_choices.at(graphics.course_fog));
+    settings.setValue(haze.key, graphics.extra_haze);
+    settings.setValue(sunlight.key, graphics.light);
+    settings.setValue(hud_scale.key, graphics.hud_percent);
+    settings.setValue(menu_size.key, graphics.menu.size_percent);
+    settings.setValue(intro_mode.key, int(graphics.menu.intro));
+    settings.setValue("reduceMenuMotion", graphics.menu.reduce_motion);
+    settings.setValue("highlightMenuFocus", graphics.menu.highlight_focus);
+    settings.setValue(wind.key, graphics.crosswind);
+    settings.setValue("snow", graphics.snow);
+    settings.setValue("lamps", graphics.lamps);
+    if (graphics.tracks) settings.setValue("boardTracks", track_choices.at(int(*graphics.tracks) + 1));
+    else settings.remove("boardTracks");
+    settings.remove("marks");
+    if (graphics.powder) settings.setValue("powder", *graphics.powder);
+    else settings.remove("powder");
+    if (edit_replay_hud) settings.setValue("replayHud", graphics.replay_hud);
+}
+
+enum class Merge { refresh, save };
+
+Graphics merge_graphics(const Graphics& previous, Graphics draft, const Graphics& disk, Merge operation) {
+    // On return from the game, apply its changed fields without dropping unrelated edits.
+    // Before a launch/save, a pending deliberate edit wins over a newer disk value.
+    const auto accept_change = [&](auto field) {
+        if ((operation == Merge::refresh || draft.*field == previous.*field) &&
+            disk.*field != previous.*field)
+            draft.*field = disk.*field;
+    };
+    accept_change(&Graphics::renderer);
+    accept_change(&Graphics::camera);
+    accept_change(&Graphics::course_fog);
+    accept_change(&Graphics::resolution);
+    accept_change(&Graphics::quality);
+    accept_change(&Graphics::vertical_fov);
+    accept_change(&Graphics::flakes);
+    accept_change(&Graphics::extra_haze);
+    accept_change(&Graphics::light);
+    accept_change(&Graphics::hud_percent);
+    accept_change(&Graphics::crosswind);
+    accept_change(&Graphics::snow);
+    accept_change(&Graphics::lamps);
+    accept_change(&Graphics::replay_hud);
+    accept_change(&Graphics::tracks);
+    accept_change(&Graphics::powder);
+    accept_change(&Graphics::menu);
+    if (operation == Merge::refresh && previous.original.preset != disk.original.preset)
+        draft.original = disk.original;
+    return draft;
+}
+
+void append_renderer(QStringList& args, int renderer, QSize resolution, const GraphicsQuality& quality) {
     if (renderer) args << "--renderer=" + renderers.at(renderer).toLower();
-    args << "--width" << QString::number(width) << "--height" << QString::number(height)
+    args << "--size-in-pixels" << "--width" << QString::number(resolution.width())
+         << "--height" << QString::number(resolution.height())
          << "--anisotropy" << QString::number(quality.anisotropy) << "--msaa" << QString::number(quality.samples);
 }
 
@@ -129,10 +273,11 @@ void append_detail(QStringList& args, const OriginalGraphics& original) {
         args << "--game-detail" << QString::fromStdString(detail_argument(original));
 }
 
-void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::CourseLaunch mode, bool show_hud) {
+void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::CourseLaunch mode, bool show_hud,
+                   const QScreen* screen) {
     using CourseLaunch = GraphicsEditor::CourseLaunch;
     const bool board_motion = mode != CourseLaunch::Terrain;
-    append_renderer(args, graphics.renderer, graphics.width, graphics.height, graphics.quality);
+    append_renderer(args, graphics.renderer, resolve_resolution(graphics.resolution, screen), graphics.quality);
     append_detail(args, graphics.original);
     if (mode == CourseLaunch::CourseCameras) args << "--course-cameras";
     // The viewer keeps camera 1 by default; a static preview has no rider.
@@ -181,6 +326,10 @@ MenuPresentation menu_presentation() {
     return read_presentation(QSettings("boarderzone-native", "viewer"));
 }
 
+QSize selected_display_resolution() {
+    return read_resolution(QSettings("boarderzone-native", "viewer"));
+}
+
 struct GraphicsEditor::Form final : QWidget {
     QSettings& settings;
     Graphics saved;
@@ -191,7 +340,9 @@ struct GraphicsEditor::Form final : QWidget {
     QComboBox* antialiasing = new QComboBox;
     QComboBox* visibility = new QComboBox;
     QComboBox* course_fog = new QComboBox;
-    QSpinBox *window_width, *window_height;
+    QComboBox* resolution = new QComboBox;
+    ScreenResolutions resolutions;
+    QMetaObject::Connection window_screen_changed, screen_geometry_changed;
     QComboBox* light_snow = new QComboBox;
     QCheckBox* clear_replay_camera = new QCheckBox("Lift race replay cameras over terrain");
     QCheckBox* smooth_rider = new QCheckBox("Smooth recorded rider and board turns");
@@ -241,8 +392,10 @@ struct GraphicsEditor::Form final : QWidget {
         };
         renderer->addItems(renderers);
         layout->addRow("Renderer", renderer);
-        window_width = number("Window width", width_setting, " px");
-        window_height = number("Window height", height_setting, " px");
+        resolution->setObjectName("resolution");
+        resolution->setAccessibleName("Resolution");
+        resolution->setToolTip("Automatic uses the current screen resolution. Fixed sizes do not change when you move to another screen.");
+        layout->addRow("Resolution", resolution);
         original_preset->addItems({"Installed", "Low", "Standard", "High", "Very High", "Custom"});
         original_preset->setAccessibleName("Original graphics preset");
         layout->addRow("Original graphics preset", original_preset);
@@ -254,6 +407,7 @@ struct GraphicsEditor::Form final : QWidget {
         for (const auto& choice : graphics_presets) preset->addItem(choice.label);
         preset->addItem("Custom");
         preset->setAccessibleName("Graphics preset");
+        preset->setToolTip("Enhanced is recommended for new installations. Classic uses the original presentation.");
         layout->addRow("Modern graphics preset", preset);
         filtering->addItems(filters);
         filtering->setAccessibleName("Anisotropic filtering");
@@ -352,7 +506,7 @@ struct GraphicsEditor::Form final : QWidget {
                                        "Use Up and Down to scroll results.");
         motion_help->setWordWrap(true);
         layout->addRow(motion_help);
-        display();
+        display(saved);
 
         connect(preset, &QComboBox::activated, this, [this](int index) {
             if (index >= 0 && index < int(graphics_presets.size())) display_quality(graphics_presets[index].quality);
@@ -370,19 +524,19 @@ struct GraphicsEditor::Form final : QWidget {
         connect(powder, &QComboBox::currentIndexChanged, this, enable_fine_powder);
         enable_fine_powder();
 
-        QString help = "Modern presets leave window size, weather and field of view unchanged. "
-                       "Automatic tries Vulkan first, then OpenGL.";
+        QString help = "Modern presets leave resolution, weather and field of view unchanged. "
+                       "The Automatic renderer tries Vulkan first, then OpenGL.";
         if (context == Context::Launcher) {
             setObjectName("graphicsPanel");
             save_run = new QCheckBox("Save completed ride as a replay");
             save_run->setToolTip("Choose a new DAT before riding. Only a finish with all checkpoints is saved, on exit.");
             layout->addRow(save_run);
             replay_hud = new QCheckBox("Time and speed on selected recordings (H to toggle)");
-            replay_hud->setChecked(settings.value("replayHud", true).toBool());
+            replay_hud->setChecked(saved.replay_hud);
             layout->addRow(replay_hud);
             hud_percent->setEnabled(replay_hud->isChecked());
             connect(replay_hud, &QCheckBox::toggled, hud_percent, &QSpinBox::setEnabled);
-            help.prepend("Settings are saved when opening a course or the original menus. ");
+            help.prepend("Settings are saved when opening a course or a game menu. ");
             help += "\n\nSpace: pause or resume. Left / Right: one sample, or hold Shift for one second. "
                     "Home / End: start or finish. F: free camera. Use the mouse and W A S D to fly, "
                     "E / Q for height, Shift for speed. F1 nearer, F2 farther, C cycles cameras. − and = change speed. Esc: close.";
@@ -392,15 +546,27 @@ struct GraphicsEditor::Form final : QWidget {
         layout->addRow(note);
     }
 
-    bool preset_changed() const {
-        return original_preset->currentIndex() != int(saved.original.preset);
+    OriginalGraphics selected_detail(OriginalGraphics original) const {
+        // Only the preset is editable here. Keep the original menu's latest Custom draft.
+        if (original_preset->currentIndex() != int(saved.original.preset))
+            original.preset = GameDetail(original_preset->currentIndex());
+        return original;
     }
 
-    OriginalGraphics selected_detail() const {
-        // Only the preset is editable here. Keep the original menu's latest Custom draft.
-        auto original = read_original_graphics(settings);
-        if (preset_changed()) original.preset = GameDetail(original_preset->currentIndex());
-        return original;
+    Graphics selection(const OriginalGraphics& original) const {
+        return {renderer->currentIndex(), camera->currentIndex(), course_fog->currentIndex(),
+                resolution->currentData().toSize(), quality(), vertical_fov->value(), flakes->value(),
+                extra_haze->value(), light->value(), hud_percent->value(), crosswind->value(),
+                snow->isChecked(), lamps->isChecked(), replay_hud ? replay_hud->isChecked() : saved.replay_hud,
+                tracks->currentIndex() ? std::optional(BoardTracks(tracks->currentIndex() - 1)) : std::nullopt,
+                override_values[powder->currentIndex()], selected_detail(original),
+                {menu_percent->value(), reduce_motion->isChecked(), highlight_focus->isChecked(),
+                 IntroPreference(intro->currentIndex())}};
+    }
+
+    void show_selection(const Graphics& value, const Graphics& draft) {
+        if (value != draft) display(value);
+        else original_preset->setCurrentIndex(int(value.original.preset));
     }
 
     GraphicsQuality quality() const {
@@ -459,31 +625,70 @@ struct GraphicsEditor::Form final : QWidget {
         match_preset();
     }
 
-    void display() {
-        renderer->setCurrentIndex(saved.renderer);
-        window_width->setValue(saved.width);
-        window_height->setValue(saved.height);
-        original_preset->setCurrentIndex(int(saved.original.preset));
-        display_quality(saved.quality);
-        camera->setCurrentIndex(saved.camera);
-        vertical_fov->setValue(saved.vertical_fov);
-        flakes->setValue(saved.flakes);
-        course_fog->setCurrentIndex(saved.course_fog);
-        extra_haze->setValue(saved.extra_haze);
-        light->setValue(saved.light);
-        hud_percent->setValue(saved.hud_percent);
-        menu_percent->setValue(saved.menu.size_percent);
-        intro->setCurrentIndex(int(saved.menu.intro));
-        reduce_motion->setChecked(saved.menu.reduce_motion);
-        highlight_focus->setChecked(saved.menu.highlight_focus);
-        crosswind->setValue(saved.crosswind);
-        snow->setChecked(saved.snow);
-        flakes->setEnabled(saved.snow);
-        lamps->setChecked(saved.lamps);
-        halos->setEnabled(saved.lamps);
-        tracks->setCurrentIndex(saved.tracks ? int(*saved.tracks) + 1 : 0);
-        powder->setCurrentIndex(!saved.powder ? 0 : *saved.powder ? 1 : 2);
-        light_snow->setEnabled(saved.snow);
+    void display_resolutions(QSize selected) {
+        const QSignalBlocker blocked(resolution);
+        resolution->clear();
+        resolution->addItem(QString("Automatic — %1 (recommended)")
+                                .arg(resolution_label(automatic_resolution(resolutions.current))));
+        for (const auto size : resolutions.presets)
+            if (valid_resolution(size)) resolution->addItem(resolution_preset_label(size), size);
+
+        int index = 0;
+        if (!selected.isEmpty()) {
+            index = resolution->findData(selected);
+            if (index < 0) {
+                index = resolution->count();
+                resolution->addItem(resolution_label(selected) + " (custom)", selected);
+            }
+        }
+        resolution->setCurrentIndex(index);
+    }
+
+    void update_resolutions(const QScreen* screen) {
+        resolutions = screen ? screen_resolutions(*screen, false) : ScreenResolutions{};
+        display_resolutions(resolution->currentData().toSize());
+    }
+
+    void follow_screen(QScreen* screen) {
+        disconnect(screen_geometry_changed);
+        if (screen)
+            screen_geometry_changed = connect(screen, &QScreen::geometryChanged, this,
+                                              [this, screen] { update_resolutions(screen); });
+        update_resolutions(screen);
+    }
+
+    void follow_window(QWidget* owner) {
+        disconnect(window_screen_changed);
+        if (auto* handle = owner->windowHandle())
+            window_screen_changed = connect(handle, &QWindow::screenChanged, this, &Form::follow_screen);
+        follow_screen(owner->screen());
+    }
+
+    void display(const Graphics& value) {
+        renderer->setCurrentIndex(value.renderer);
+        display_resolutions(value.resolution);
+        original_preset->setCurrentIndex(int(value.original.preset));
+        display_quality(value.quality);
+        camera->setCurrentIndex(value.camera);
+        vertical_fov->setValue(value.vertical_fov);
+        flakes->setValue(value.flakes);
+        course_fog->setCurrentIndex(value.course_fog);
+        extra_haze->setValue(value.extra_haze);
+        light->setValue(value.light);
+        hud_percent->setValue(value.hud_percent);
+        if (replay_hud) replay_hud->setChecked(value.replay_hud);
+        menu_percent->setValue(value.menu.size_percent);
+        intro->setCurrentIndex(int(value.menu.intro));
+        reduce_motion->setChecked(value.menu.reduce_motion);
+        highlight_focus->setChecked(value.menu.highlight_focus);
+        crosswind->setValue(value.crosswind);
+        snow->setChecked(value.snow);
+        flakes->setEnabled(value.snow);
+        lamps->setChecked(value.lamps);
+        halos->setEnabled(value.lamps);
+        tracks->setCurrentIndex(value.tracks ? int(*value.tracks) + 1 : 0);
+        powder->setCurrentIndex(!value.powder ? 0 : *value.powder ? 1 : 2);
+        light_snow->setEnabled(value.snow);
     }
 };
 
@@ -492,87 +697,43 @@ GraphicsEditor::GraphicsEditor(QSettings& settings, Context context) : form_(new
     setWidget(form_);
 }
 
+void GraphicsEditor::showEvent(QShowEvent* event) {
+    QScrollArea::showEvent(event);
+    form_->follow_window(window());
+}
+
 void GraphicsEditor::refresh() {
     form_->settings.sync();
-    const auto saved = read_graphics(form_->settings);
-    // Changing just the original preset or draft shouldn't reset pending modern edits.
-    if (saved.original.preset != form_->saved.original.preset)
-        form_->original_preset->setCurrentIndex(int(saved.original.preset));
-    form_->saved.original = saved.original;
-    if (saved == form_->saved) return;
-    form_->saved = saved;
-    form_->display();
+    const auto disk = read_graphics(form_->settings);
+    if (disk == form_->saved) return;
+    const auto draft = form_->selection(disk.original);
+    const auto merged = merge_graphics(form_->saved, draft, disk, Merge::refresh);
+    form_->saved = disk;
+    form_->show_selection(merged, draft);
 }
 
 void GraphicsEditor::save() {
     auto& settings = form_->settings;
     settings.sync();
-    if (form_->preset_changed()) save_original_graphics(settings, form_->selected_detail());
-    settings.setValue("renderer", form_->renderer->currentText());
-    settings.setValue(width_setting.key, form_->window_width->value());
-    settings.setValue(height_setting.key, form_->window_height->value());
-    const auto quality = form_->quality();
-    settings.setValue("anisotropy", quality.anisotropy);
-    settings.setValue("msaa", quality.samples);
-    if (quality.light_snow) settings.setValue("lightSnow", *quality.light_snow);
-    else settings.remove("lightSnow");
-    settings.setValue("replayClearance", quality.clear_replay_camera);
-    settings.setValue("smoothRider", quality.smooth_rider);
-    settings.remove("quality");
-    if (form_->camera->currentIndex()) settings.setValue("camera", form_->camera->currentText());
-    else settings.remove("camera");
-    if (form_->vertical_fov->value() == original_lens) settings.remove(fov.key);
-    else settings.setValue(fov.key, form_->vertical_fov->value());
-    if (form_->flakes->value() == original_density) settings.remove(density.key);
-    else settings.setValue(density.key, form_->flakes->value());
-    settings.setValue("courseFog", form_->course_fog->currentText());
-    settings.setValue(haze.key, form_->extra_haze->value());
-    settings.setValue(sunlight.key, form_->light->value());
-    settings.setValue(hud_scale.key, form_->hud_percent->value());
-    settings.setValue(menu_size.key, form_->menu_percent->value());
-    settings.setValue(intro_mode.key, form_->intro->currentIndex());
-    settings.setValue("reduceMenuMotion", form_->reduce_motion->isChecked());
-    settings.setValue("highlightMenuFocus", form_->highlight_focus->isChecked());
-    settings.setValue(wind.key, form_->crosswind->value());
-    settings.setValue("snow", form_->snow->isChecked());
-    settings.setValue("lamps", form_->lamps->isChecked());
-    settings.setValue("shadows", form_->shadows->isChecked());
-    settings.setValue("contactShadows", quality.contact_shadows);
-    settings.setValue("powderShadows", quality.powder_shadows);
-    settings.setValue("smoothCamera", form_->smooth->isChecked());
-    settings.setValue("terrainOcclusion", form_->occlusion->isChecked());
-    settings.setValue("lampHalos", form_->halos->isChecked());
-    settings.setValue("rayShadows", quality.ray_shadows);
-    settings.setValue("snowBounce", quality.snow_bounce);
-    settings.setValue("snowGlints", quality.snow_glints);
-    settings.setValue("wobbleSnow", quality.wobble_snow);
-    settings.setValue("finePowder", quality.fine_powder);
-    settings.setValue("deckClearance", quality.deck_clearance);
-    settings.setValue("fadeGhosts", quality.fade_ghosts);
-    settings.setValue("driftingSnow", quality.drifting_snow);
-    settings.setValue("clouds", quality.clouds);
-    settings.setValue("mountainFog", quality.mountain_fog);
-    settings.setValue("visibilityWidth", quality.visibility_width);
-    if (form_->tracks->currentIndex()) settings.setValue("boardTracks", form_->tracks->currentText());
-    else settings.remove("boardTracks");
-    settings.remove("marks");
-    if (const auto powder = override_values[form_->powder->currentIndex()]) settings.setValue("powder", *powder);
-    else settings.remove("powder");
-    if (form_->replay_hud) settings.setValue("replayHud", form_->replay_hud->isChecked());
-    form_->saved = read_graphics(settings);
-    form_->original_preset->setCurrentIndex(int(form_->saved.original.preset));
+    const auto disk = read_graphics(settings);
+    const auto draft = form_->selection(disk.original);
+    const auto merged = merge_graphics(form_->saved, draft, disk, Merge::save);
+    if (merged.original.preset != disk.original.preset) save_original_graphics(settings, merged.original);
+    if (merged != disk) write_graphics(settings, merged, form_->replay_hud != nullptr);
+    form_->saved = merged;
+    form_->show_selection(merged, draft);
 }
 
 void GraphicsEditor::append_rider_arguments(QStringList& arguments) const {
-    append_renderer(arguments, form_->renderer->currentIndex(), form_->window_width->value(),
-                    form_->window_height->value(), form_->quality());
-    append_detail(arguments, form_->selected_detail());
+    append_renderer(arguments, form_->renderer->currentIndex(),
+                    resolve_resolution(form_->resolution->currentData().toSize(), screen()), form_->quality());
+    append_detail(arguments, form_->selected_detail(read_original_graphics(form_->settings)));
 }
 
 void GraphicsEditor::append_course_arguments(QStringList& arguments, CourseLaunch mode) const {
-    const bool show_hud = mode == CourseLaunch::Ride ||
-                          (mode != CourseLaunch::Terrain && form_->replay_hud->isChecked());
-    append_course(arguments, form_->saved, mode, show_hud);
+    const auto graphics = form_->selection(read_original_graphics(form_->settings));
+    const bool show_hud = mode == CourseLaunch::Ride || (mode != CourseLaunch::Terrain && graphics.replay_hud);
+    append_course(arguments, graphics, mode, show_hud, screen());
 }
 
 bool GraphicsEditor::record_ride() const {
@@ -602,19 +763,22 @@ void show_graphics_menu(QWidget* parent) {
     dialog.exec();
 }
 
-QStringList live_graphics_arguments() {
+QStringList live_graphics_arguments(const QScreen* screen) {
     QStringList args;
-    append_course(args, read_graphics(QSettings("boarderzone-native", "viewer")), GraphicsEditor::CourseLaunch::Ride, true);
+    append_course(args, read_graphics(QSettings("boarderzone-native", "viewer")),
+                  GraphicsEditor::CourseLaunch::Ride, true, screen);
     return args;
 }
 
-void apply_live_graphics(ViewOptions& view) {
+void apply_live_graphics(ViewOptions& view, const QScreen* screen) {
     const auto graphics = read_graphics(QSettings("boarderzone-native", "viewer"));
     view.renderer = graphics.renderer ? renderers.at(graphics.renderer).toLower().toStdString() : "";
     view.quality = graphics.quality;
     view.original_graphics = graphics.original;
-    view.width = graphics.width;
-    view.height = graphics.height;
+    const auto resolution = resolve_resolution(graphics.resolution, screen);
+    view.width = resolution.width();
+    view.height = resolution.height();
+    view.size_in_pixels = true;
     view.camera = graphics.camera ? std::optional(graphics.camera) : std::nullopt;
     view.vertical_fov = graphics.vertical_fov == original_lens ? original_vertical_fov : float(graphics.vertical_fov);
     view.wind = graphics.crosswind;

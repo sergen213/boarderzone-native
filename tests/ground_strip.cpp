@@ -118,6 +118,25 @@ void scan_regions() {
     const auto* lateral_row = row_at(lateral[0], 256);
     check(lateral_row && lateral_row->right == 296, "an X-aligned split bounds the span, not its row count");
 
+    // Inspect the world-space scan, not just the projection matrix: the road
+    // straight ahead must not disappear when the window is widened.
+    const auto footprint = [&](unsigned w, unsigned h) {
+        glm::mat4 lens(1);
+        lens[1][1] = 4.f / 3.f;
+        lens[0][0] = lens[1][1] * h / w;
+        return scan(450, GroundDetail::read(mesh, 4), {1024, 0, 256}, view, lens);
+    };
+    const auto reference = footprint(4, 3);
+    const auto last = reference[0].rows.back().z;
+    const auto* center_row = row_at(reference[0], 416);
+    check(center_row && row_at(footprint(5, 4)[0], last), "The center of the road vanished at 5:4");
+    for (auto ratio : {glm::uvec2{16, 10}, {16, 9}, {21, 9}, {32, 9}}) {
+        const auto screen = footprint(ratio.x, ratio.y);
+        const auto* side = row_at(screen[0], 416);
+        check(side && side->left < center_row->left && side->right > center_row->right &&
+              screen[0].rows.back().z == last, "Widescreen clipped the forward or side terrain");
+    }
+
     projection[0][0] = .5f;
     projection[1][1] = 2;
     glm::mat4 rolled = view;

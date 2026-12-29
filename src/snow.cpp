@@ -4,6 +4,7 @@
 #include "remote_rider.hpp"
 #include "mesh_materials.hpp"
 #include "powder_field.hpp"
+#include "powder_workers.hpp"
 #include "recorded_rig.hpp"
 #include "replay_clock.hpp"
 #include "review_actor.hpp"
@@ -113,9 +114,10 @@ void Snowfall::load(const CourseSource& source, CourseScene& scene, const Course
     snow_.material.cull = render::CullMode::None;
     snow_.material.depthWrite = snow_.material.lit = false;
     // G 1004278f uses the diagonal from UV 00 to UV 11.
-    prepare_quads(vertices_, indices_, flakes, {0, 1, 3, 3, 2, 0});
-    snow_.mesh = source.renderer.createMesh(
-        {.vertices = vertices_, .indices = indices_, .dynamic = true, .debugName = "Course snowfall"});
+    std::vector<std::uint32_t> indices;
+    prepare_quads(vertices_, indices, flakes, {0, 1, 3, 3, 2, 0});
+    snow_.mesh = source.renderer.createMesh({.vertices = vertices_, .indices = indices, .dynamic = true,
+                                             .debugName = "Course snowfall", .retainUpdates = true, .fixedIndices = true});
     if (!snow_.mesh) throw std::runtime_error("Cannot upload snowfall geometry");
 }
 
@@ -147,8 +149,7 @@ void Snowfall::draw(render::IRenderer& renderer, const CourseScene& scene, Scene
     }
     if (!visible_) return;
     snow_.indexCount = visible_ * 6;
-    renderer.updateMesh(snow_.mesh, std::span(vertices_).first(visible_ * 4),
-                        std::span(indices_).first(snow_.indexCount));
+    renderer.updateMesh(snow_.mesh, std::span(vertices_).first(visible_ * 4), {});
     renderer.draw(snow_);
 }
 
@@ -493,7 +494,7 @@ struct PlumeView {
                depth + std::min(0.f, travel) - drift <= far_plane;
     }
 
-    bool grain(render::Vertex* quad, const PowderPlume::Puff& puff, const PowderPlume::Shape& pose, float age) const {
+    bool grain(render::Vertex& instance, const PowderPlume::Puff& puff, const PowderPlume::Shape& pose, float age) const {
         if (pose.opacity <= 0.f) return false;
         const auto offset = pose.center - lighting.cameraPosition;
         const glm::vec3 eye = eye_from_world * offset;
@@ -542,13 +543,12 @@ struct PlumeView {
         // camera-axis projection of a world-space streak omits its change
         // in perspective when moving toward or away from the camera.
         const auto to_world = [&](glm::vec2 p) { return world_from_eye * glm::vec3(p * (depth / focal_pixels), 0); };
-        const auto center = pose.center - to_world(half_exposure);
-        const auto right = to_world(right_pixels), up = to_world(up_pixels);
-        quad[0].position = center - right - up;
-        quad[1].position = center + right - up;
-        quad[2].position = center + right + up;
-        quad[3].position = center - right + up;
-        for (unsigned i = 0; i < 4; ++i) quad[i].color = color;
+        instance.position = pose.center - to_world(half_exposure);
+        instance.normal = to_world(right_pixels);
+        const auto up = to_world(up_pixels);
+        instance.uv0 = glm::vec2(up);
+        instance.uv1.x = up.z;
+        instance.color = color;
         return true;
     }
 };
@@ -617,7 +617,7 @@ void BoardEffects::load_plume(const CourseSource& source, float wind, PowderPlum
     clumps_.vertices.resize(vertices);
     std::vector<std::uint32_t> indices;
     indices.reserve(std::max(shape.indices.size() * plume_->clump_capacity(),
-                             dust_corners.size() * plume_->grain_capacity()));
+                             dust_corners.size() * PowderPlume::max_mist));
     repeat_faces(indices, plume_->clump_capacity(), vertices, shape.indices);
     clumps_.item.material.lit = false;
     clumps_.item.material.cull = render::CullMode::None;
@@ -641,23 +641,30 @@ void BoardEffects::load_plume(const CourseSource& source, float wind, PowderPlum
         .pixels = grain_mask(), .debugName = "Wobble grain coverage",
     });
     if (!disc) throw std::runtime_error("Cannot upload Wobble grain coverage");
-    batch(grains_, plume_->grain_capacity(), render::BlendMode::Premultiplied, disc, "Wobble snow grains");
-    grains_.item.material.fog = render::FogMode::None;
+    grains_.vertices.reserve(plume_->grain_capacity());
+    grains_.vertices.emplace_back();
+    auto& grain = grains_.item.material;
+    grain.baseTexture = disc;
+    grain.lit = grain.depthWrite = false;
+    grain.cull = render::CullMode::None;
+    grain.blend = render::BlendMode::Premultiplied;
+    grain.fog = render::FogMode::None;
+    grains_.create(source.renderer, "Wobble snow grains", dust_corners);
     const auto mist = source.textures.texture("data/snow_effect/particles/gfx/particle.tga", "8888");
     batch(mist_, PowderPlume::max_mist, render::BlendMode::AlphaBlend, mist, "Wobble snow dust");
 }
 
 PowderContact BoardEffects::plume_contact(const HeightField& grid, const BoardFrame& board, const TrackPoint& body,
-                                         glm::vec3 velocity, bool airborne) const {
+                                         glm::vec3 velocity, bool airborne, const DeckSnowContact* support) const {
     PowderContact contact{.velocity = velocity, .airborne = airborne};
     if (airborne) return contact;
     const auto axes = board_axes(board);
     // The contact flag includes solid scenery strikes. Check that the
     // board's probe really approached the snow before projecting the edge.
-    if (!near_snow(grid, body, axes[2])) return contact;
+    if (!support && !near_snow(grid, body, axes[2])) return contact;
     const auto edge = dust_probe(grid, board.position, velocity, axes, board_half_extent_,
                                  board_slip(grid, body, velocity, axes[2]));
-    contact.center = board.position;
+    contact.center = support ? support->point : board.position;
     contact.center.y = float(ride_surface_height(grid, contact.center.x, contact.center.z));
     contact.edge = glm::mix(contact.center, edge.position, .25f + .75f * std::abs(edge.cant));
     contact.edge.y = float(ride_surface_height(grid, contact.edge.x, contact.edge.z));
@@ -671,11 +678,11 @@ PowderContact BoardEffects::plume_contact(const HeightField& grid, const BoardFr
 }
 
 void BoardEffects::step_plume(const HeightField& grid, const SnowCover& cover, const BoardFrame& board,
-                              const TrackPoint& body, glm::vec3 velocity, bool airborne) {
+                              const TrackPoint& body, glm::vec3 velocity, bool airborne, const DeckSnowContact* support) {
     plume_grid_ = &grid;
     plume_cover_ = &cover;
     const PlumeTerrain terrain{grid, cover, *scene_};
-    plume_->step(terrain.ground(), plume_contact(grid, board, body, velocity, airborne));
+    plume_->step(terrain.ground(), plume_contact(grid, board, body, velocity, airborne, support));
     ++next_sample_;
 }
 
@@ -785,20 +792,48 @@ void BoardEffects::draw_plume(render::IRenderer& renderer, BoardEffectStats& sta
 
     if (view.focal_pixels <= 0) return;
     unsigned count = 0;
-    // Blend in storage order, skipping expired sections of the ring. Only
-    // initialize new quad UVs when the visible high-water mark grows.
+    // Keep blend order. The GPU expands each surviving grain into four
+    // corners, so even a full landing plume needs only six shared indices.
     for (const auto range : plume_->visible_grain_ranges()) {
-        for (const auto& puff : range) {
-            const float elapsed = age(puff.launch);
-            if (!view.grain_may_be_visible(puff.launch, elapsed, grain_drift_speed_bound_)) continue;
-            const auto pose = plume_->sample(puff, visible_ground);
-            if (!pose) continue;
-            if (4 * count == grains_.vertices.size())
-                size_dust_vertices(grains_.vertices, std::min(count + 1024u, plume_->grain_capacity()));
-            if (view.grain(grains_.vertices.data() + 4 * count, puff, *pose, elapsed)) ++count;
+        const auto n = unsigned(range.size());
+        if (!n) continue;
+        auto& instances = grains_.vertices;
+        if (instances.size() < count + n) instances.resize(count + n);
+        auto* output = instances.data() + count;
+        const auto project = [&](unsigned begin, unsigned end) {
+            unsigned written = begin;
+            for (const auto& puff : range.subspan(begin, end - begin)) {
+                const float elapsed = age(puff.launch);
+                if (!view.grain_may_be_visible(puff.launch, elapsed, grain_drift_speed_bound_)) continue;
+                const auto pose = plume_->sample(puff, visible_ground);
+                if (pose && view.grain(output[written], puff, *pose, elapsed)) ++written;
+            }
+            return written;
+        };
+        auto* workers = n >= 4096 ? PowderWorkers::acquire() : nullptr;
+        if (!workers) {
+            count += project(0, n);
+            continue;
         }
+        // Each partition compacts in place. Close the gaps in launch order
+        // after the workers finish; transparency must not depend on scheduling.
+        struct Span { unsigned begin, end; };
+        std::array<Span, 4> spans{};
+        workers->for_ranges(n, [&](unsigned begin, unsigned end, unsigned worker) {
+            spans[worker] = {begin, project(begin, end)};
+        });
+        unsigned next = 0;
+        for (const auto [begin, end] : spans) {
+            if (begin == end) continue;
+            if (next != begin) std::move(output + begin, output + end, output + next);
+            next += end - begin;
+        }
+        count += next;
     }
-    grains_.submit(renderer, count * 4, count * 6);
+    if (count) {
+        grains_.item.quadInstances = count;
+        grains_.submit(renderer, count, dust_corners.size());
+    }
     stats.powder_mist += count;
 }
 
@@ -908,7 +943,7 @@ void BoardEffects::reposition() {
     if (plume_) plume_->break_contact();
 }
 
-void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitting) {
+void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitting, const DeckSnowContact* support) {
     const auto generation = ride.recovery_count();
     if (generation != recoveries_) {
         // G 10088150 reopens the emitters after the pre-move visibility
@@ -924,7 +959,7 @@ void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitt
     const TrackPoint body{p.x, p.y, p.z};
     const auto velocity = ride.published_velocity();
     // Live motion already places this board at the completed tick's body.
-    if (plume_) step_plume(ride.terrain(), cover, ride.physics_board(), body, velocity, ride.frame().airborne);
+    if (plume_) step_plume(ride.terrain(), cover, ride.physics_board(), body, velocity, ride.frame().airborne, support);
     if (action) refresh(action, ride.terrain(), cover, ride.physics_board(), body, velocity);
 }
 

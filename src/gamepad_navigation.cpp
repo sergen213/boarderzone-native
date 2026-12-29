@@ -105,7 +105,9 @@ class GamepadNavigation final : public QObject {
         moving_focus_ = was_moving;
     }
 
+    bool race_input_ = false;
     void poll(bool deliver) {
+        if (race_input_) return;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             const auto key = gamepad_.navigation(event);
@@ -138,6 +140,7 @@ class GamepadNavigation final : public QObject {
 
     void reset_focus() {
         ++focus_epoch_;
+        if (race_input_) return;
         poll(false);
         // An in-process ride also pumps SDL. It may have drained the release
         // or disconnect event while the Qt menu was disabled.
@@ -167,6 +170,10 @@ class GamepadNavigation final : public QObject {
 
 public:
     bool connected() const { return gamepad_.connected(); }
+    void race_input(bool active) {
+        race_input_ = active;
+        reset_focus();
+    }
 
     GamepadNavigation() : QObject(qApp) {
         // Consume held edges and hotplug even while a child has the display.
@@ -186,6 +193,10 @@ QPointer<GamepadNavigation> navigation;
 
 void install_gamepad_navigation() {
     navigation = new GamepadNavigation;
+}
+
+void set_race_input_active(bool active) {
+    if (navigation) navigation->race_input(active);
 }
 
 bool gamepad_connected() {

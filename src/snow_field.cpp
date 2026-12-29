@@ -1,6 +1,5 @@
 #include "snow_field.hpp"
 #include "career.hpp"
-#include "ride_surface.hpp"
 #include "scenery_detail.hpp"
 #include "world_config.hpp"
 
@@ -115,6 +114,7 @@ void SnowField::fill(std::uint32_t& seed) {
 
 void SnowField::fill_origin(std::uint32_t& seed) {
     if (initialized_) return;
+    seek_phase_.reset();
     // G 10040f29 fills the origin box and caches the terrain before placement.
     center_ = glm::vec3(0);
     fill(seed);
@@ -130,6 +130,7 @@ void SnowField::paint_race(glm::vec3 eye, glm::vec3 forward, unsigned cycles, st
 }
 
 void SnowField::advance(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate, std::uint32_t* race_seed) {
+    seek_phase_.reset();
     auto& seed = race_seed ? *race_seed : random_state_;
     // G 10041ac1: multiply the Paint cycle count by speed and the latest
     // signed playback rate. Only the translation spills before maintenance.
@@ -206,24 +207,51 @@ void SnowField::recycle(std::uint32_t& seed) {
 void SnowField::seek(glm::vec3 eye, glm::vec3 forward, double tick, float wind) {
     // Native DAT/video and crosswind mode: a sample must be reproducible
     // without visiting the previous camera locations or consuming live RNG.
-    const bool first = starts_.empty();
-    if (first) {
+    const auto half = size_ * .5f;
+    if (starts_.empty()) {
         random_state_ = 1;
         starts_.reserve(particles_.size());
         for (std::size_t i = 0; i < particles_.size(); ++i)
-            starts_.push_back(random_fractions(random_state_) * size_ - size_ * .5f);
+            starts_.push_back(random_fractions(random_state_) * size_ - half);
     }
     center_ = target(eye, forward);
-    const auto low = center_ - size_ * .5f;
+    const auto low = center_ - half;
     const glm::vec3 drift(float(std::fmod(tick * .01 * wind, size_.x)), float(std::fmod(tick * speed_, size_.y)), 0);
-    for (std::size_t i = 0; i < particles_.size(); ++i) {
-        auto& flake = particles_[i];
-        auto p = starts_[i] + drift;
-        p -= size_ * glm::floor((p - low) / size_);
-        if (first || p.x != flake.position.x || p.z != flake.position.z) flake.ground = surface(p);
-        if (p.y >= flake.ground && flake.ground > low.y)
-            p.y = low.y + std::fmod(p.y - flake.ground, flake.ground - low.y);
-        flake.position = p;
+    const auto same = [](float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); };
+    if (seek_phase_ && same(low.x, seek_phase_->low.x) && same(low.y, seek_phase_->low.y) &&
+        same(low.z, seek_phase_->low.z) && same(drift.x, seek_phase_->drift.x) && same(drift.y, seek_phase_->drift.y))
+        return;
+
+    const bool first = !seek_phase_;
+    const bool cached_rows = !first && !seek_rows_.empty();
+    const auto update = [&]<bool Wind>() {
+        const RideHeightSampler sampler(terrain_);
+        for (std::size_t i = 0; i < particles_.size(); ++i) {
+            auto& flake = particles_[i];
+            auto p = starts_[i] + drift;
+            p -= size_ * glm::floor((p - low) / size_);
+            if constexpr (Wind) {
+                // Crosswind changes X each frame, but only flakes wrapping
+                // across the Z edge need different downhill spline rows.
+                auto& rows = seek_rows_[i];
+                const bool new_rows = !cached_rows || p.z != flake.position.z;
+                if (new_rows) rows = sampler.prepare_rows(p.z);
+                if (new_rows || p.x != flake.position.x) flake.ground = float(sampler.height(p.x, rows));
+            } else if (first || p.x != flake.position.x || p.z != flake.position.z) {
+                flake.ground = surface(p);
+            }
+            if (p.y >= flake.ground && flake.ground > low.y)
+                p.y = low.y + std::fmod(p.y - flake.ground, flake.ground - low.y);
+            flake.position = p;
+        }
+    };
+    if (wind != 0) {
+        if (seek_rows_.empty()) seek_rows_.resize(particles_.size());
+        update.template operator()<true>();
+    } else {
+        seek_rows_.clear();
+        update.template operator()<false>();
     }
+    seek_phase_ = SeekPhase{low, drift};
 }
 } // namespace boarder

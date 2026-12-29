@@ -6,6 +6,7 @@
 #include "trajectory.hpp"
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -50,6 +51,7 @@ public:
     void step(const LiveRide& ride, bool emitting = true);
     void step_review(const PoseSampler& rig, const ReviewFrame& frame, bool reversing, float dispatch_time);
     void step_remote(const RemoteRider& remote, bool visible_before);
+    std::optional<glm::vec2> deck_support() const;
     // Align live steps with the field clock. Review stamps already use raw recording ticks.
     void press(PowderField& field, double tick) const;
     void present();

@@ -165,7 +165,8 @@ public:
     void step(RideActions actions, bool return_to_track = false);
     // Continue moving and observing tricks between finish and review.
     // A book ghost may retain this runout; standalone export ends at the crossing.
-    void ride_out(RideActions actions, std::array<float, 3>* standings = nullptr, bool record_ghost_runout = false);
+    void ride_out(RideActions actions, std::array<float, 3>* standings = nullptr, bool record_ghost_runout = false,
+                  bool return_to_track = false);
     void restart();
     nlohmann::json report() const;
 private:

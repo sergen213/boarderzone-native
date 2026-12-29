@@ -7,6 +7,8 @@
 #include "race_field.hpp"
 #include "network_field.hpp"
 #include "arcade.hpp"
+#include "record_book.hpp"
+#include "snapshot.hpp"
 #include "ride_objects.hpp"
 #include "ride_script.hpp"
 #include "ride_metrics.hpp"
@@ -454,21 +456,42 @@ void air_missed_checkpoint(const char* directory, const Installation& original) 
     const auto& frame = ride.frame();
     while (frame.tick < 2193 && !frame.terminal()) ride.step(village_air_input(frame.tick));
     require(frame.phase == RacePhase::missed_checkpoint && frame.checkpoints == 1 &&
-            frame.results == std::array{0.f, 0.f, 0.f} && !frame.score && !ride.report().contains("score"),
-            "Missing the Air checkpoint should leave a DNF without a published score");
+            frame.results == std::array{0.f, 0.f, 0.f} && !eligible_race_time(ride.posted_times()),
+            "Missing the Air checkpoint incorrectly qualified the clock");
+    constexpr std::array components{1.02834988f, 0.f, 0.f, 2.4648478f};
+    constexpr float total = 3.49319768f;
+    require(frame.score && frame.score->components == components && frame.score->total == total,
+            "The missed checkpoint changed the judged Air score");
+    const auto finish = ride.report();
+    require(finish.at("score").at("total").get<float>() == total,
+            "The missed checkpoint hid the judged Air score");
     const auto speech = ride.speech();
     require(std::ranges::count_if(speech, big_air_verdict) == 1 &&
             std::ranges::any_of(speech, [](const TrickSpeech& request) { return request.rule == "big_air_failure"; }),
-            "Missing the Air checkpoint should still give one Big Air verdict at the finish");
+            "The low Air score should produce exactly one failure verdict at the finish");
 
     const auto crossing = ride.scene_tick();
     constexpr unsigned dispatches = 12;
     for (unsigned i = 0; i < dispatches; ++i) {
         ride.ride_out({});
-        require(std::ranges::none_of(ride.speech(), big_air_verdict), "DNF runout repeated the finish verdict");
+        require(std::ranges::none_of(ride.speech(), big_air_verdict), "Runout repeated the finish verdict");
     }
-    require(ride.scene_tick() == crossing + dispatches && frame.phase == RacePhase::missed_checkpoint && !frame.score,
-            "DNF runout should advance the scene without publishing a score");
+    require(ride.scene_tick() == crossing + dispatches && frame.phase == RacePhase::missed_checkpoint &&
+            ride.report().at("score") == finish.at("score"), "Runout changed the missed-gate Air score");
+
+    const auto& records = overlay.root;
+    Snapshot initial(records / (game_edition(game) + "-village_ramp_easy_high_scores"), 0);
+    write_new(initial.saves() / "village_ramp_easy_high_scores.txt", "{}");
+    initial.publish();
+    RecordBook book(game, village_ramp, records);
+    const auto entry = book.finish(ride, "Akiko", "night", false);
+    require(entry.at("place") == 1 && book.scores().size() == 1 &&
+            book.scores().front().components == components && book.scores().front().total() == total,
+            "The missed checkpoint prevented the live Air score from ranking");
+    const RecordBook reloaded(game, village_ramp, records);
+    require(reloaded.scores().size() == 1 && reloaded.scores().front().rider == "Akiko" &&
+            reloaded.scores().front().components == std::array{1.02835f, 0.f, 0.f, 2.46485f},
+            "The missed checkpoint prevented the Air score from persisting");
 }
 
 void rider_contacts(const char* directory) {
@@ -784,6 +807,59 @@ void finish_lines(const char* directory) {
     check_timed_runout(RacePhase::finished);
 }
 
+void runout_return(const char* directory) {
+    Workspace overlay(fs::temp_directory_path() / "runout-return");
+    const auto folder = overlay.root / "data/levels/village/tracks/easy";
+    fs::create_directories(folder);
+    std::ofstream(overlay.root / "data/detail_config.txt")
+        << "object_location_offset_x=0; object_location_offset_z=0;";
+    // The marker is behind the split, so sweeping the teleport would
+    // replace the review's finish mark with a checkpoint on the return tick.
+    std::ofstream(folder / "object_data.txt") << R"(
+        Player_Start_Location { loc={741,0,224}; };
+        Player_Start_Location { loc={731,0,225}; };
+        Start_Point { loc={731,0,225.1}; };
+        Check_Point_1 { loc={731,0,225.8}; };
+        Finish_Point { loc={731,0,226.3}; };
+        Fence { safety_spline=1; control_points={{732,0,221},{732,0,222},{732,0,223},{732,0,224}}; };
+    )";
+    const Installation game(directory, {overlay.root});
+    const auto character = "data/characters/akiko/plrcnf.txt";
+    auto race = arcade_race(game, "data/levels/village/tracks/easy/resource_config.txt",
+                            character, "data/boards/board_1/boardcnf.txt", 17);
+    race.opponents.resize(1);
+    LiveRide human(game, race.course, character, career_board(race.human), "night");
+    RaceField field(game, race, human);
+    human.enable_review();
+    for (int tick = 0; tick < 500 && !human.frame().terminal(); ++tick) field.step_live({}, false);
+    const auto crossing = human.frame();
+    const auto rank = field.rank();
+    const auto& review = human.review().path;
+    const auto finish_mark = review.markers.back();
+    require(crossing.phase == RacePhase::finished && field.finish_pending() && rank > 0 &&
+            crossing.position.z > 225.8f && finish_mark == crossing.tick - 1,
+            "Runout return fixture did not reach a live, valid finish");
+
+    field.step_live({}, true);
+    const auto returned = human.frame();
+    require(std::abs(returned.position.x - 732.f) < .2f && returned.position.z < 225.f &&
+            human.report().at("manual_recoveries") == 1,
+            "Return during runout did not relaunch at the stored safety marker");
+    require(review.points.size() == crossing.tick + 1 && review.points.back().x == returned.position.x &&
+            review.points.back().z == returned.position.z,
+            "Runout return was not captured as a live review sample");
+
+    field.step_live({}, false);
+    const auto& after = human.frame();
+    require(human.report().at("manual_recoveries") == 1 && after.position != returned.position &&
+            human.scene_tick() == crossing.tick + 2,
+            "Runout return repeated or stopped the next live dispatch");
+    require(field.finish_pending() && field.results().empty() && field.rank() == rank &&
+            after.phase == crossing.phase && after.tick == crossing.tick && after.elapsed == crossing.elapsed &&
+            after.results == crossing.results && review.markers.back() == finish_mark,
+            "Runout return advanced to replay or changed the crossing snapshot or gate marks");
+}
+
 void namesake_checkpoint_posts(const char* directory) {
     Workspace overlay(fs::temp_directory_path() / "namesake-checkpoints");
     const auto folder = overlay.root / "data/levels/village/tracks/easy";
@@ -1096,6 +1172,7 @@ void installed(const char* directory) {
     overlapping_arcade_grid(directory);
     rival_visibility(directory);
     finish_lines(directory);
+    runout_return(directory);
     namesake_checkpoint_posts(directory);
     namesake_finish(directory);
     ordered_rider_settings(directory);
@@ -1240,6 +1317,10 @@ void installed(const char* directory) {
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
+    if (argc > 2 && mode == "--runout-return") {
+        for (int i = 2; i < argc; ++i) runout_return(argv[i]);
+        return 0;
+    }
     if ((argc == 4 && (mode == "--finish" || mode == "--practice")) ||
         (argc == 5 && (mode == "--event" || mode == "--race" || mode == "--qualify")) ||
         (argc == 6 && mode == "--network") ||

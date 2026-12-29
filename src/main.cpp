@@ -35,6 +35,7 @@
 #include "sound_browser.hpp"
 #include "studio.hpp"
 #include <QApplication>
+#include <QFile>
 #include <QSettings>
 #include <algorithm>
 #include <charconv>
@@ -158,7 +159,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--smooth-camera] [--snow-density original|PERCENT] [--haze PERCENT] [--powder]
     [--rider PLAYER_CONFIG BOARD_CONFIG]  Animate this rig on the recording and comparisons
     [--hud] [--hud-scale SCALE]      Show recorded time and speed (0.5–2×)
-    [--renderer=opengl|vulkan] [--width N] [--height N] [--fov original|DEGREES]
+    [--renderer=opengl|vulkan] [--width N] [--height N] [--size-in-pixels] [--fov original|DEGREES]
     Original vertical FOV is 73.74 degrees. Manual range: 20–120.
     [--classic|--enhanced|--preset classic|classic-plus|enhanced|low|medium|high|ultra|cinematic]
     [--game-detail installed|low|standard|high|very-high|custom] Original detail, independent of --preset
@@ -187,8 +188,7 @@ void print_json(const nlohmann::json& value) {
 
 bool confirm_career_ceremony(const Installation& game, const nlohmann::json& round,
                              bool exhibition, int next_club) {
-    install_gamepad_navigation();
-    return show_club_ceremony(nullptr, game, round, exhibition, next_club);
+    return show_club_ceremony(QApplication::activeWindow(), game, round, exhibition, next_club);
 }
 
 template<class Number>
@@ -321,7 +321,25 @@ void check_renderer(nlohmann::json& report, const fs::path& root, const std::str
     }
 }
 
-int run(int argc, char** argv) {
+int run(int argc, char** argv, nlohmann::json* menu_result = nullptr);
+
+// Use the same course options and validation as direct launches. The menu
+// already owns the application, so return the report without a process or pipe.
+nlohmann::json menu_race(const QStringList& arguments) {
+    std::vector<QByteArray> storage;
+    storage.reserve(arguments.size() + 1);
+    storage.emplace_back("boarderzone-native");
+    for (const auto& argument : arguments) storage.push_back(QFile::encodeName(argument));
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (auto& value : storage) argv.push_back(value.data());
+    argv.push_back(nullptr);
+    nlohmann::json result;
+    run(int(storage.size()), argv.data(), &result);
+    return result;
+}
+
+int run(int argc, char** argv, nlohmann::json* menu_result) {
     std::string command, parameter, renderer, disc_language;
     std::string career_argument;
     bool weather_selected = false;
@@ -353,6 +371,8 @@ int run(int argc, char** argv) {
         else if (option == "--disc-language") disc_language = argument();
         else if (option == "--portable") portable = true;
         else if (option == "--career-seed") career_seed = numeric(argument(), 0u, UINT32_MAX);
+        else if (option == "--reopen-downhill-standings")
+            view.reopened_club_revision = numeric(argument(), 0u, UINT32_MAX);
         else if (option == "--headless") headless = true;
         else if (option == "--test-audio") probes.audio = true;
         else if (option == "--test-loopback") probes.loopback = true;
@@ -405,6 +425,7 @@ int run(int argc, char** argv) {
         else if (option == "--overlay") overlays.emplace_back(argument());
         else if (option == "--profile") profile = argument();
         else if (option == "--safe-mode" || option == "--no-mods") safe_mode = true;
+        else if (option == "--size-in-pixels") view_option = view.size_in_pixels = true;
         else if (option == "--width" || option == "--height" || option == "--fov" || option == "--paused" ||
                  option == "--speed" || option == "--enhanced" || option == "--classic" ||
                  option == "--msaa" || option == "--anisotropy" || option == "--preset" || option == "--game-detail") {
@@ -716,6 +737,8 @@ int run(int argc, char** argv) {
     if (view.arcade_seed && (command != "--play-course" || view.time_attack || view.guide))
         throw std::runtime_error("Arcade requires --play-course without a time trial, ghost or guide");
     const bool career_run = command == "--career-run";
+    if (view.reopened_club_revision && !career_run)
+        throw std::runtime_error("--reopen-downhill-standings requires --career-run");
     const bool scoring_career = career_run &&
         (career_argument == "race" || career_argument == "air-event" || career_argument == "pipe-event");
     if (view.goofy && command != "--play-course" && command != "--verify-ride" && !career_run && !network_race)
@@ -851,8 +874,16 @@ int run(int argc, char** argv) {
         const bool interactive_scoring = scoring_career && !view.simulate_only && view.capture.empty();
         std::optional<QApplication> gui_application;
         std::optional<QCoreApplication> core_application;
-        if (interactive_scoring) gui_application.emplace(argc, argv);
-        else core_application.emplace(argc, argv);
+        if (!menu_result) {
+            if (interactive_scoring) {
+                gui_application.emplace(argc, argv);
+                install_gamepad_navigation();
+            } else core_application.emplace(argc, argv);
+        }
+        const auto finish_ride = [&](nlohmann::json report) {
+            if (menu_result) *menu_result = std::move(report);
+            else print_json(report);
+        };
         std::optional<CourseProject> route_project;
         if (!ai_path_project.empty()) {
             if (!fs::is_directory(fs::symlink_status(ai_path_project)))
@@ -870,7 +901,7 @@ int run(int argc, char** argv) {
         }
         else if (career_run) {
             if (!weather_selected) view.weather.clear();
-            const auto report = run_career(game, parameter, career_argument, view,
+            auto report = run_career(game, parameter, career_argument, view,
                                            interactive_scoring ? &confirm_career_ceremony : nullptr);
             // Only publish after the new profile generation has committed.
             if (career_argument == "race" && report.contains("round")) {
@@ -878,9 +909,9 @@ int run(int argc, char** argv) {
                 if (club > report.at("round").at("previous_club").get<int>() && !save_promotion(destination, club))
                     std::cerr << "Championship saved, but other menus could not save the promotion.\n";
             }
-            print_json(report);
+            finish_ride(std::move(report));
         }
-        else if (live) print_json(play_course(game, view));
+        else if (live) finish_ride(play_course(game, view));
         else if (command == "--benchmark-all-tracks") {
             if (!capture.empty() || !view.recording.empty() || view.sample || !view.comparisons.empty() ||
                 view.tracks.value_or(BoardTracks::off) != BoardTracks::off || view.powder.value_or(false) ||
@@ -894,7 +925,7 @@ int run(int argc, char** argv) {
             }
             if (results.empty()) throw std::runtime_error("No courses in this installation");
             print_json(results);
-        } else print_json(view_course(game, view));
+        } else finish_ride(view_course(game, view));
         return 0;
     }
     if (view_option) throw std::runtime_error("View options require --view-course or --view-rider");
@@ -905,7 +936,7 @@ int run(int argc, char** argv) {
         if (headless) qputenv("QT_QPA_PLATFORM", "offscreen");
         QApplication application(argc, argv);
         if (capture.empty()) install_gamepad_navigation();
-        show_original_menu(destination, overlays, capture, play_network_session);
+        show_original_menu(destination, overlays, capture, play_network_session, menu_race);
         return 0;
     }
     if (command == "--preview") {

@@ -1,6 +1,7 @@
 #include "powder_field.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace boarder {
@@ -50,6 +51,19 @@ std::uint32_t world_cell(float origin) {
 int clipped_cell(float x) { return static_cast<int>(std::clamp(x / cell_width, 0.f, float(side - 1))); }
 
 std::uint8_t unorm(float x) { return static_cast<std::uint8_t>(255.f * std::clamp(x, 0.f, 1.f) + .5f); }
+
+bool same_point(glm::vec2 a, glm::vec2 b) {
+    return std::bit_cast<std::uint32_t>(a.x) == std::bit_cast<std::uint32_t>(b.x) &&
+           std::bit_cast<std::uint32_t>(a.y) == std::bit_cast<std::uint32_t>(b.y);
+}
+
+bool same_stroke(const SnowStroke& a, const SnowStroke& b) {
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    return same_point(a.from, b.from) && same_point(a.to, b.to) &&
+           bits(a.half_width) == bits(b.half_width) && bits(a.pressure) == bits(b.pressure) &&
+           bits(a.edge) == bits(b.edge) && bits(a.impact) == bits(b.impact) &&
+           std::bit_cast<std::uint64_t>(a.tick) == std::bit_cast<std::uint64_t>(b.tick);
+}
 } // namespace
 
 float powder_refill_rate(float wind, float snowfall) {
@@ -61,25 +75,44 @@ PowderField::PowderField() {
     for (unsigned cell = 0; cell < size * size; ++cell) rgba_[cell * 4] = 128;
 }
 
-void PowderField::discard_raster() {
+void PowderField::clear_pixels() {
+    if (!active_) return;
     for (auto i : touched_) {
-        contacts_[i] = {};
         rgba_[i * 4] = 128;
         rgba_[i * 4 + 1] = rgba_[i * 4 + 2] = rgba_[i * 4 + 3] = 0;
     }
+}
+
+void PowderField::discard_raster() {
+    clear_pixels();
+    for (auto i : touched_) contacts_[i] = {};
     touched_.clear();
+    previous_strokes_.clear();
+    rasterized_ = 0;
 }
 
 void PowderField::clear(glm::vec2 low, double tick, float wind, float snowfall) {
-    discard_raster();
+    const float rate = powder_refill_rate(wind, snowfall), direction = wind < 0 ? -1.f : 1.f;
+    const bool located = finite(low);
+    const auto world_x = located ? world_cell(low.x) : 0, world_z = located ? world_cell(low.y) : 0;
+    if (!same_point(low, low_) || world_x != world_x_ || world_z != world_z_ || rate != rate_ || direction != wind_) {
+        discard_raster();
+        rate_ = rate;
+        wind_ = direction;
+    } else {
+        clear_pixels();
+        if (rasterized_ && *rasterized_ != 0) {
+            strokes_.resize(*rasterized_);
+            previous_strokes_.swap(strokes_);
+            rasterized_.reset();
+        }
+    }
     strokes_.clear();
     sorted_ = true;
     low_ = low;
-    world_x_ = finite(low) ? world_cell(low.x) : 0;
-    world_z_ = finite(low) ? world_cell(low.y) : 0;
+    world_x_ = world_x;
+    world_z_ = world_z;
     tick_ = tick;
-    rate_ = powder_refill_rate(wind, snowfall);
-    wind_ = wind < 0 ? -1.f : 1.f;
     bounds_ = glm::vec4(0);
     active_ = 0;
     dirty_ = false;
@@ -300,18 +333,32 @@ void PowderField::spread_refill() {
 
 std::span<const std::uint8_t> PowderField::pixels() {
     if (!dirty_) return rgba_;
-    discard_raster();
     if (!sorted_) {
+        if (rasterized_ && *rasterized_ != 0) discard_raster();
         std::stable_sort(strokes_.begin(), strokes_.end(), [](const SnowStroke& a, const SnowStroke& b) { return a.tick < b.tick; });
         sorted_ = true;
     }
-    strokes_.erase(strokes_.begin(), std::upper_bound(strokes_.begin(), strokes_.end(), tick_ - max_age_ticks,
-        [](double cutoff, const SnowStroke& stroke) { return cutoff < stroke.tick; }));
+    const auto first = std::upper_bound(strokes_.begin(), strokes_.end(), tick_ - max_age_ticks,
+        [](double cutoff, const SnowStroke& stroke) { return cutoff < stroke.tick; });
+    if (first != strokes_.begin()) {
+        if (rasterized_ && *rasterized_ != 0) discard_raster();
+        strokes_.erase(strokes_.begin(), first);
+    }
+    if (!rasterized_) {
+        if (strokes_.size() >= previous_strokes_.size() &&
+            std::equal(previous_strokes_.begin(), previous_strokes_.end(), strokes_.begin(), same_stroke)) {
+            rasterized_ = previous_strokes_.size();
+            previous_strokes_.clear();
+        } else {
+            discard_raster();
+        }
+    }
     if (contacts_.empty() && !strokes_.empty()) {
         contacts_.resize(size * size);
         samples_.resize(size * size);
     }
-    for (const auto& stroke : strokes_) rasterize(stroke);
+    for (const auto& stroke : std::span(strokes_).subspan(*rasterized_)) rasterize(stroke);
+    rasterized_ = strokes_.size();
     for (auto i : touched_) {
         const auto& contact = contacts_[i];
         const float seconds = static_cast<float>((tick_ - contact.tick) * .01);

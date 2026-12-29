@@ -11,7 +11,6 @@ public:
 
 private:
     std::vector<render::Vertex> vertices_;
-    std::vector<std::uint32_t> indices_;
     render::DrawItem drift_;
 };
 } // namespace boarder

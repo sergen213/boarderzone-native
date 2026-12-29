@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <random>
 #include <span>
@@ -957,6 +958,22 @@ void cd_ride_music(const Fixture& fixture) {
            "CD audio sector range exceeds image");
     settings.remove(ride_music_directory_key);
 }
+
+void failed_ride_music() {
+    using namespace boarder;
+    music_counters("village/day") = {5, 3, {.pipes = {2, 1}, .tracks = {1, 4, 0}}};
+    set_ride_sound_phase(2);
+    remember_music_position({{"music", music_position()}});
+
+    music_counters("alpine/night") = {7, 4, {.pipes = {0}, .tracks = {2, 1}}};
+    set_ride_sound_phase(1);
+    restore_music_position();
+
+    const auto& retry = music_counters("village/day");
+    check(retry.tracks == 5 && retry.halfpipe == 3 && retry.order.pipes == std::vector<std::size_t>{2, 1} &&
+              retry.order.tracks == std::vector<std::size_t>{1, 4, 0} && ride_sound_phase() == 2,
+          "A failed ride discarded the last completed ride's music position");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -980,6 +997,7 @@ int main(int argc, char** argv) {
         configured_mono_music(Fixture{});
         cd_ride_music(Fixture{});
         ride_music(Fixture{});
+        failed_ride_music();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

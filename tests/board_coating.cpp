@@ -1,4 +1,5 @@
 #include "board_coating.hpp"
+#include "live_ride.hpp"
 #include "snow_contact.hpp"
 
 #include <array>
@@ -105,19 +106,78 @@ void contact_and_landing() {
     slow.step(contact);
     check(slow.map().cells == first.cells, "retry also clears the old contact latch");
 
-    // At racing speed, ordinary pickup cannot overcome shedding from an
-    // empty board. The contact still counts, and only a new impact can splash.
     auto fast_impact = contact;
     fast_impact.speed = 32.f;
     auto fast_contact = fast_impact;
     fast_contact.landing_speed = 0.f;
-    BoardCoating fast;
+    BoardCoating fast, fast_quiet;
     fast.step(fast_contact);
+    fast_quiet.step(fast_contact);
     fast.step(fast_impact);
-    check(clear(fast.map()), "a zero-pickup contact still suppresses repeated landing splash");
+    fast_quiet.step(fast_contact);
+    check(fast.map().cells == fast_quiet.map().cells, "remaining in racing contact does not repeat a landing splash");
     fast.step({.speed = fast_impact.speed});
+    fast_quiet.step({.speed = fast_impact.speed});
     fast.step(fast_impact);
-    check(!clear(fast.map()), "fast shedding does not skip a new landing splash");
+    fast_quiet.step(fast_contact);
+    check(face_totals(fast.map()).y > face_totals(fast_quiet.map()).y, "a new racing-speed landing still splashes");
+}
+
+void racing_contact() {
+    const BoardCoatingTick contact{.speed = 21.f, .powder_depth = .06f, .touching = true};
+    auto dry = contact;
+    dry.powder_depth = 0.f;
+    BoardCoating snow, ice;
+    snow.step(contact);
+    const auto first = face_totals(snow.map());
+    for (int i = 0; i < 24; ++i) {
+        snow.step(contact);
+        ice.step(dry);
+    }
+    const auto sustained = face_totals(snow.map());
+    check(sustained.x == 0.f && sustained.y > first.y && sustained.y > 0.f,
+          "steady racing contact accumulates packed snow on the immersed sole without a landing");
+    check(clear(ice.map()), "grounded racing on ice deposits no snow");
+    snow.step({.speed = contact.speed});
+    const auto departed = face_totals(snow.map());
+    check(departed.y > 0.f && departed.y < sustained.y, "leaving powder begins to shed the coat without clearing it");
+    for (int i = 0; i < 60; ++i) snow.step({.speed = contact.speed});
+    check(clear(snow.map()), "sustained exposed motion can shed the coat completely");
+}
+
+void live_racing_contact(const char* directory) {
+    const Installation game(directory);
+    LiveRide ride(game, "data/levels/village/tracks/easy/resource_config.txt",
+                  "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "night");
+    const auto& grid = ride.terrain();
+    SnowCover snow, ice;
+    snow.map = &ride.material_map();
+    snow.set_world_extent(grid.columns * grid.spacing, grid.rows * grid.spacing);
+    snow.softness[0] = SnowCover::response(.2f, 0.f, .1f); // Village packed snow
+    snow.softness[3] = 1.f; // Village powder
+    BoardCoating coated, dry;
+    float first = 0.f;
+    unsigned settled = 0;
+    for (int i = 0; i < 600; ++i) {
+        ride.step({});
+        const auto& frame = ride.frame();
+        if (frame.airborne || frame.falling || frame.speed < 10.f) {
+            if (settled) {
+                coated.reset();
+                dry.reset();
+                settled = 0;
+            }
+            continue;
+        }
+        // Starting from an empty board on an already grounded tick isolates
+        // ordinary pickup from falling snow and the impact splash.
+        const float amount = coated.step(ride, snow, 0.f);
+        dry.step(ride, ice, 0.f);
+        check(clear(dry.map()), "the same live deck cannot pick up a coat with no loose snow");
+        if (++settled == 1) first = amount;
+        if (settled >= 16 && amount > first && face_totals(coated.map()).y > 0.f) return;
+    }
+    check(false, "real grounded Village speed did not accumulate snow without a landing");
 }
 
 void fresh_snow() {
@@ -283,14 +343,16 @@ void replay_bare_ground() {
 }
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     mirrored_contact();
     contact_and_landing();
+    racing_contact();
     fresh_snow();
     replay_pickup_at_powder_edge();
     replay_landing_on_slope();
     replay_seeks();
     replay_bare_ground();
+    for (int i = 1; i < argc; ++i) live_racing_contact(argv[i]);
     return EXIT_SUCCESS;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

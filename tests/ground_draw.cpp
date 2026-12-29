@@ -3,6 +3,7 @@
 #include "snow_interaction.hpp"
 #include "world.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -28,7 +29,7 @@ public:
     bool beginFrame(const glm::vec4&) override { unexpected(); }
     void setViewport(const render::Rect&) override { unexpected(); }
     void setScene(const render::SceneParams&) override { unexpected(); }
-    void draw(const render::DrawItem&) override { unexpected(); }
+    void draw(const render::DrawItem& draw) override { materials.push_back(draw.material); }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
     void sprite(const render::Sprite&) override { unexpected(); }
     void endFrame(render::FrameSync) override { unexpected(); }
@@ -38,6 +39,8 @@ public:
     render::FrameStats stats() const override { unexpected(); }
     render::RendererProfile profile() const override { unexpected(); }
     bool deviceLost() const override { unexpected(); }
+
+    std::vector<render::Material> materials;
 
 private:
     render::MeshHandle last_ = 0;
@@ -97,6 +100,7 @@ void prepared_powder_contact() {
     auto& surface = scene.ground_surface;
     surface.step = 2.5f;
     surface.palette[0].powder = 1.f;
+    surface.palette[1].texture = 2;
     surface.levels[0] = {16, 16, std::vector<GroundPoint>(17 * 17, {0, {0, -1, 0}, 0xffffffffu, {0, 0, 255, 0}}), {}};
     for (unsigned z = 0; z < 17; ++z) {
         for (unsigned x = 7; x < 17; ++x) surface.levels[0].points[z * 17 + x].paint = {0, 1, 48, 207};
@@ -116,7 +120,14 @@ void prepared_powder_contact() {
     ground.prepare(renderer, scene, full, eye, clip);
     check(ground.powder_weight(snow) == 1 && ground.powder_weight({12.5f, snow.y}) == 0,
           "Visible snow did not report full interior and pinned edge weights");
-    check(ground.powder_weight(mixed) == 0, "A snow ribbon with a nonpowder overlay deformed under contact");
+    const auto partial_snow = [&] { return std::abs(ground.powder_weight(mixed) - 48.f / 255.f) < 1e-6f; };
+    check(partial_snow(), "The hard overlay prevented the underlying snow from moving in proportion to its paint");
+    ground.submit(renderer, scene, 0);
+    const auto matching_surface = [&](const render::Material& material) {
+        return material.baseTexture == 2 && material.snowField == scene.snow_field && material.snowPowder == 0;
+    };
+    check(std::ranges::any_of(renderer.materials, matching_surface),
+          "The hard overlay did not share the displaced snow geometry with its original shading");
     check(ground.powder_weight({11.25f, snow.y}) == 0, "An unrefined near surface reported powder contact");
 
     surface.palette[1].powder = 1.f;
@@ -125,8 +136,8 @@ void prepared_powder_contact() {
           "Reordering bands lost the visible powder strip or its newly eligible paint");
     surface.palette[1].void_surface = true;
     ground.prepare(renderer, scene, reordered, eye, clip);
-    check(ground.powder_weight(snow) == 1 && ground.powder_weight(mixed) == 0,
-          "A void overlay shared the preceding frame's powder contact");
+    check(ground.powder_weight(snow) == 1 && partial_snow(),
+          "Void paint contributed to the snow coverage or stopped the remaining snow from moving");
 
     glm::mat4 vertical(1);
     vertical[1][1] = vertical[2][2] = 0;

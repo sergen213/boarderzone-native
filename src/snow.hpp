@@ -12,6 +12,7 @@ class LiveRide;
 class RemoteRider;
 class PoseSampler;
 struct BoardFrame;
+struct DeckSnowContact;
 struct ReviewFrame;
 struct TrailPose;
 glm::vec3 particle_light(const render::SceneParams& camera, glm::vec3 position);
@@ -34,7 +35,6 @@ private:
     unsigned visible_ = 0;
     bool illuminated_ = false;
     std::vector<render::Vertex> vertices_;
-    std::vector<std::uint32_t> indices_;
     render::DrawItem snow_;
 };
 
@@ -111,7 +111,7 @@ public:
     void load(const CourseSource& source, const CourseScene& scene, bool original_tracks, bool powder,
               float wind, glm::vec2 board_half_extent, PoseSampler* recorded_sampler = nullptr,
               PowderPlume::Detail detail = PowderPlume::Detail::background);
-    void step(const LiveRide& ride, const SnowCover& cover, bool emitting);
+    void step(const LiveRide& ride, const SnowCover& cover, bool emitting, const DeckSnowContact* support);
     void step_remote(const HeightField& grid, const SnowCover& cover, const RemoteRider& remote, bool leaving);
     void step_review(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
                      const ReviewFrame& frame, bool emitting, bool reversing, float dispatch_time);
@@ -126,11 +126,11 @@ private:
     void load_plume(const CourseSource& source, float wind, PowderPlume::Detail detail);
     void draw_plume(render::IRenderer& renderer, BoardEffectStats& stats);
     void step_plume(const HeightField& grid, const SnowCover& cover, const BoardFrame& board,
-                    const TrackPoint& body, glm::vec3 velocity, bool airborne);
+                    const TrackPoint& body, glm::vec3 velocity, bool airborne, const DeckSnowContact* support = nullptr);
     void seek_plume(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
                     const Trajectory& recording, std::size_t tick);
     PowderContact plume_contact(const HeightField& grid, const BoardFrame& board, const TrackPoint& body,
-                                glm::vec3 velocity, bool airborne) const;
+                                glm::vec3 velocity, bool airborne, const DeckSnowContact* support = nullptr) const;
     void draw_stream(render::IRenderer& renderer, const SnowStream& stream, BoardEffectStats& stats);
     void load_stream_shadow(const CourseSource& source, const StreamConfig& config);
     struct Sample {

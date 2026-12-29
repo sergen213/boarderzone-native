@@ -28,16 +28,21 @@ public:
     }
     render::MeshHandle createMesh(const render::MeshDesc& desc) override {
         topology = desc.topology;
-        return ++meshes;
+        mesh_indices.emplace_back(desc.indices.begin(), desc.indices.end());
+        return mesh_indices.size();
     }
     void updateMesh(render::MeshHandle mesh, std::span<const render::Vertex> points,
                     std::span<const std::uint32_t> triangles) override {
         vertices.assign(points.begin(), points.end());
-        indices.assign(triangles.begin(), triangles.end());
+        if (!triangles.empty()) mesh_indices.at(mesh - 1).assign(triangles.begin(), triangles.end());
         updated = mesh;
         ++uploads;
     }
     void draw(const render::DrawItem& item) override {
+        const auto& stored = mesh_indices.at(item.mesh - 1);
+        require(item.firstIndex + item.indexCount <= stored.size(), "Snow drew past the stored triangles");
+        const auto first = stored.begin() + item.firstIndex;
+        indices.assign(first, first + item.indexCount);
         packet = item;
         ++draws;
     }
@@ -65,7 +70,8 @@ public:
     render::FrameStats stats() const override { unexpected(); }
     render::RendererProfile profile() const override { unexpected(); }
 
-    render::MeshHandle meshes = 0, updated = 0;
+    render::MeshHandle updated = 0;
+    std::vector<std::vector<std::uint32_t>> mesh_indices;
     render::TextureHandle textures = 0;
     render::PrimitiveTopology topology{};
     unsigned uploads = 0, draws = 0;

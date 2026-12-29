@@ -310,8 +310,9 @@ private:
                 poll_.start(25);
                 return;
             }
+            const auto* display = screen();
             hide();
-            const auto report = play_network_session(game_, *session_);
+            const auto report = play_network_session(game_, *session_, display);
             session_.reset();
             results_->setPlainText(results_text(report));
             pages_->setCurrentWidget(summary_);
@@ -353,9 +354,9 @@ private:
 };
 } // namespace
 
-nlohmann::json play_network_session(const Installation& game, NetworkSession& session) {
+nlohmann::json play_network_session(const Installation& game, NetworkSession& session, const QScreen* screen) {
     ViewOptions view;
-    apply_live_graphics(view);
+    apply_live_graphics(view, screen);
     return run_network_game(game, session, std::move(view));
 }
 

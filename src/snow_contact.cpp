@@ -37,6 +37,43 @@ float blend(MaterialBlend tile, const auto& value) {
 }
 } // namespace
 
+std::optional<DeckSnowContact> deck_snow_contact(const HeightField& grid, const SnowCover& cover,
+                                                glm::vec3 center, const glm::mat3& axes, glm::vec2 half_extent) {
+    constexpr std::array<glm::vec2, 9> probes{{
+        {0, 0}, {0, 1}, {0, -1}, {1, 0}, {-1, 0},
+        {.7f, .7f}, {-.7f, .7f}, {.7f, -.7f}, {-.7f, -.7f},
+    }};
+    // The stock terrain probes reach .1 m below the deck origin. Loose snow
+    // can support the board above the terrain; use the same depth as coating.
+    const float reach = .1f * std::abs(axes[1].y);
+    const float width = grid.columns * grid.spacing, depth = grid.rows * grid.spacing;
+    float total = 0.f, rear = half_extent.y, front = -half_extent.y;
+    DeckSnowContact contact{glm::vec3(0), {}, 0.f};
+    for (const auto probe : probes) {
+        const auto local = probe * half_extent;
+        const auto point = center + axes[0] * local.x + axes[2] * local.y;
+        if (point.x < 0 || point.z < 0 || point.x > width || point.z > depth) continue;
+        const auto snow = cover.trail_at(point.x, point.z);
+        if (snow.softness <= 0.f) continue;
+        const float gap = float(ride_surface_height(grid, point.x, point.z) - point.y);
+        const float loose = .165f * snow.softness;
+        if (gap < -.2f || gap >= reach + loose) continue;
+        const float load = std::clamp((reach + loose - gap) / loose, 0.f, 1.f);
+        total += load;
+        contact.point += (point - center) * load;
+        contact.snow.softness += snow.softness * load;
+        contact.snow.width_scale += snow.width_scale * load;
+        rear = std::min(rear, local.y);
+        front = std::max(front, local.y);
+    }
+    if (total == 0.f) return std::nullopt;
+    contact.point = center + contact.point / total;
+    contact.snow.softness /= total;
+    contact.snow.width_scale /= total;
+    contact.half_length = .5f * (front - rear);
+    return contact;
+}
+
 float SnowCover::response(float depth, float player_depth, float solidity) {
     // Scale from packed snow to loose powder, with no marks on bare pavement.
     const float loose = std::clamp(1.f - solidity, 0.f, 1.f);

@@ -958,11 +958,12 @@ private:
 
     void run_tool(QStringList arguments) {
         if (busy_ || !ready_ || pending_location_) return;
-        if (arguments.contains("--menu")) {
+        if (arguments.contains("--menu") || arguments.contains("--championship") ||
+            arguments.contains("--network-menu")) {
             graphics_->save();
             preferences_.sync();
             if (preferences_.status() != QSettings::NoError) {
-                QMessageBox::warning(this, "Game menus", "Could not save graphics and menu settings.");
+                QMessageBox::warning(this, "Game settings", "Could not save graphics and menu settings.");
                 return;
             }
         }

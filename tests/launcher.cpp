@@ -1,6 +1,7 @@
 #include "course_view.hpp"
 #include "detail_arguments.hpp"
 #include "detail_settings.hpp"
+#include "display_modes.hpp"
 #include "graphics_menu.hpp"
 #include "installation.hpp"
 #include "score_table.hpp"
@@ -142,6 +143,71 @@ bool check_camera_preference(boarder::GraphicsEditor& launcher, QComboBox& camer
            camera_argument(arguments(CourseLaunch::Replay)) == "1";
 }
 
+bool check_default_graphics(QSettings& settings) {
+    boarder::ViewOptions live;
+    boarder::apply_live_graphics(live);
+    const auto args = boarder::live_graphics_arguments();
+    if (live.quality != boarder::enhanced_quality || !args.contains("--wobble-snow") ||
+        !args.contains("--snow-glints") || !args.contains("--contact-shadows")) return false;
+
+    settings.setValue("quality", "Classic");
+    boarder::apply_live_graphics(live);
+    if (live.quality != boarder::GraphicsQuality{}) return false;
+
+    // A Custom selection saved by the current UI has individual keys and no old preset name.
+    settings.remove("quality");
+    settings.setValue("msaa", 4);
+    boarder::apply_live_graphics(live);
+    const auto custom = boarder::GraphicsQuality{.samples = 4};
+    settings.remove("msaa");
+    return live.quality == custom;
+}
+
+bool check_resolution_preference(boarder::GraphicsEditor& launcher, QComboBox& resolution) {
+    const auto* screen = launcher.screen();
+    if (!screen || !resolution.currentText().startsWith("Automatic") ||
+        !resolution.currentText().contains("recommended")) return false;
+    const auto current = boarder::current_screen_resolution(*screen);
+    const int fixed = resolution.findData(current);
+    if (fixed < 1) return false;
+
+    const auto matches_size = [](const QStringList& arguments, QSize size) {
+        const int width = arguments.indexOf("--width"), height = arguments.indexOf("--height");
+        return width >= 0 && height >= 0 && arguments.contains("--size-in-pixels") &&
+               arguments.value(width + 1).toInt() == size.width() &&
+               arguments.value(height + 1).toInt() == size.height();
+    };
+    QStringList automatic;
+    launcher.append_rider_arguments(automatic);
+    if (!matches_size(automatic, current) || !matches_size(boarder::live_graphics_arguments(screen), current))
+        return false;
+
+    QSettings settings("boarderzone-native", "viewer");
+    resolution.setCurrentIndex(fixed);
+    launcher.save();
+    settings.sync();
+    if (settings.value("windowWidth").toInt() != current.width() ||
+        settings.value("windowHeight").toInt() != current.height()) return false;
+
+    resolution.setCurrentIndex(0);
+    launcher.save();
+    settings.sync();
+    if (settings.contains("windowWidth") || settings.contains("windowHeight")) return false;
+
+    // Manually entered sizes from an older install must survive reopening the selector.
+    const QSize legacy{3440, 1440};
+    settings.setValue("windowWidth", legacy.width());
+    settings.setValue("windowHeight", legacy.height());
+    settings.sync();
+    launcher.refresh();
+    if (resolution.currentData().toSize() != legacy ||
+        !resolution.currentText().contains("3440 × 1440")) return false;
+
+    QStringList course;
+    launcher.append_course_arguments(course, CourseLaunch::Terrain);
+    return matches_size(course, legacy);
+}
+
 bool check_graphics(QWidget* window) {
     boarder::GraphicsEditor* launcher = nullptr;
     for (auto* area : window->findChildren<QScrollArea*>())
@@ -150,8 +216,7 @@ bool check_graphics(QWidget* window) {
     auto* fov = field(launcher, "Vertical field of view");
     auto* flakes = field(launcher, "Flakes relative to course");
     QComboBox *light_snow = nullptr, *detail = nullptr, *powder = nullptr;
-    auto* width = field(launcher, "Window width");
-    auto* height = field(launcher, "Window height");
+    auto* resolution = launcher->findChild<QComboBox*>("resolution");
     auto* rays = checkbox(launcher, "Ray-traced shadows");
     auto* contact = checkbox(launcher, "Board contact shadows");
     auto* powder_shadows = checkbox(launcher, "Powder cloud shadows");
@@ -182,7 +247,7 @@ bool check_graphics(QWidget* window) {
         if (box->accessibleName() == "Course fog") course_fog = box;
         if (box->accessibleName() == "Light falling snow") light_snow = box;
     }
-    if (!fov || !width || !height || !preset || !filter || !aa || !rays || !bounce || !glints) return false;
+    if (!fov || !resolution || !preset || !filter || !aa || !rays || !bounce || !glints) return false;
     // An older Enhanced setting does not opt in to the new lighting or fine powder.
     const auto legacy = boarder::live_graphics_arguments();
     if (glints->isChecked() || !legacy.contains("--no-snow-glints") || !contact || contact->isChecked() ||
@@ -194,14 +259,13 @@ bool check_graphics(QWidget* window) {
     if (!fov->text().startsWith("Original")) return false;
     if (!course_fog || course_fog->currentText() != "Original") return false;
     if (!flakes || flakes->text() != "Original" || !light_snow || light_snow->currentText() != "On") return false;
-    flakes->setValue(150);
-    course_fog->setCurrentText("On");
-     if (!visibility || visibility->currentText() != "Original") return false;
+    if (!visibility || visibility->currentText() != "Original") return false;
     // Old Enhanced settings without a halo preference get authored halos, not new shadows or MSAA.
     if (filter->currentText() != "8×" || aa->currentText() != "Off" ||
         !halos->isChecked() || rays->isChecked() || bounce->isChecked()) return false;
-    width->setValue(3440);
-    height->setValue(1440);
+    if (!check_resolution_preference(*launcher, *resolution)) return false;
+    flakes->setValue(150);
+    course_fog->setCurrentText("On");
     for (const auto& choice : boarder::graphics_presets) {
         rays->setChecked(true);
         preset->activated(preset->findText(choice.label));
@@ -416,6 +480,20 @@ bool check_graphics(QWidget* window) {
         quality.powder_shadows || quality.fine_powder ||
         !quality.drifting_snow || !quality.mountain_fog || !quality.clouds || network.wind != -7 ||
         !live.contains("--light-snow") || !replay.contains("--smooth-rider")) return false;
+
+    // Play saves the launcher form. It must retain a newer in-game graphics change
+    // without losing an unrelated adjustment that was pending in the launcher.
+    QSettings newer("boarderzone-native", "viewer");
+    newer.setValue("snowGlints", true);
+    newer.sync();
+    wind->setValue(-5);
+    launcher->save();
+    boarder::apply_live_graphics(network);
+    QStringList next_ride;
+    launcher->append_course_arguments(next_ride, CourseLaunch::Ride);
+    if (!glints->isChecked() || !network.quality.snow_glints || network.wind != -5 ||
+        !next_ride.contains("--snow-glints") || next_ride.contains("--no-snow-glints")) return false;
+
     preset->activated(preset->findText("Classic"));
     launcher->save();
     const auto classic = boarder::live_graphics_arguments();
@@ -632,10 +710,10 @@ const char* check_home_actions(QWidget* window, QLineEdit& source) {
     if (!click_visible(back) || !click_visible(browse) || !courses->isVisible() || !select_course(window, practice))
         return "Browse Courses must still open a selectable Tracks tab after browsing the catalog";
 
-    auto* width = field(window, "Window width");
+    auto* resolution = window->findChild<QComboBox*>("resolution");
     if (!click_visible(back) || !home->isVisible() || courses->isVisible() ||
         !click_visible(settings) || home->isVisible() || courses->isVisible() ||
-        !width || !width->isVisible() || !width->isEnabled())
+        !resolution || !resolution->isVisible() || !resolution->isEnabled())
         return "Open Settings must show the workspace 3D settings tab";
     if (!capture(*window, "launcher-3d-settings.png")) return "3D settings screenshot failed";
     window->resize(720, 650);
@@ -1472,6 +1550,7 @@ int main(int argc, char** argv) {
         return 1;
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, config);
     QSettings settings("boarderzone-native", "viewer");
+    if (!check_default_graphics(settings)) return 1;
     settings.setValue("quality", "Enhanced");
     settings.setValue("marks", true);
     settings.setValue("powder", true);

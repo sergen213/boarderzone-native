@@ -693,7 +693,10 @@ vec4 powderVolume()
     vec3 cell = uvw * size;
     vec3 inside = min(uvw, 1.0 - uvw) * powderExtent;
     float dust = powderDust(cell, size) * smoothstep(.0, .55, min(inside.x, inside.z));
-    if (dust <= .004) discard;
+    // For dust < .8, the shape term below can only reduce the density:
+    // (.8 + (dust - .8) / left) <= dust. Even at maximum shape, .0195
+    // times its smoothstep is < .002. Skip both stretch and noise lookups.
+    if (dust <= .0195) discard;
     // Two advected fields fade out in turn before their 0.75 s resets.
     vec2 turns = fract(vec2(draw.snowEffects.y / 75.0) + vec2(.0, .5));
     vec2 part = 1.0 - abs(turns * 2.0 - 1.0);
@@ -777,9 +780,10 @@ void main()
         }
     }
     if (draw.flags0.w == BLEND_PREMULTIPLIED) {
-        // The draw already supplies lit, premultiplied RGB. Air light must carry the same coverage.
-        vec3 V = normalize(frame.cameraPos.xyz - vWorld);
-        outColor = vec4(sceneFog(base.rgb, V, base.a), base.a);
+        // Grains arrive fully shaded. Only fogged layers need the eye ray.
+        outColor = base;
+        if (draw.flags0.z != 0)
+            outColor.rgb = sceneFog(base.rgb, normalize(frame.cameraPos.xyz - vWorld), base.a);
         return;
     }
     // Evaluate the geometric seam test before any fragment discards.

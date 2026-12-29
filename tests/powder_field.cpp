@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 
@@ -216,9 +217,46 @@ void seek_and_clear() {
         for (int x = 0; x < size; ++x) check(cell(clear, x, z) == untouched, "Cleared tile retained a powder texel");
     }
 }
+
+void recollected_tracks_match_a_fresh_raster() {
+    const SnowStroke first{{4, 8}, {10, 8}, .22f, .8f, .4f, 0.f, 100};
+    const SnowStroke inserted{{7, 5}, {7, 12}, .20f, .9f, -.4f, .1f, 115};
+    const SnowStroke last{{11, 7}, {5, 10}, .24f, .7f, .3f, .3f, 130};
+    PowderField replay;
+    const auto frame = [&](int tick, float wind, std::initializer_list<SnowStroke> strokes) {
+        PowderField direct;
+        replay.clear({0, 0}, tick, wind, .5f);
+        check(replay.active() == 0 && replay.bounds() == glm::vec4(0), "Clear must hide last frame's tracks");
+        direct.clear({0, 0}, tick, wind, .5f);
+        for (const auto& stroke : strokes) {
+            replay.press(stroke);
+            direct.press(stroke);
+        }
+        const auto pixels = replay.pixels(), expected = direct.pixels();
+        check(std::ranges::equal(pixels, expected) && replay.active() == direct.active() && replay.bounds() == direct.bounds(),
+              "Recollected tracks must match a fresh raster when contacts or weather change");
+    };
+    frame(129, 5.f, {first});
+    frame(132, 5.f, {last, first});
+    frame(134, 5.f, {last, first, inserted});
+    frame(142, 5.f, {first, last});
+    frame(142, -5.f, {first, last});
+    frame(142, -5.f, {});
+    frame(149, -5.f, {first, inserted, last});
+}
 } // namespace
 
 int main() {
-    try { crossing(); displaced_snow_crosses_old_cut(); landing_and_roughness(); edge(); slump_and_refill(); seek_and_clear(); }
-    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    try {
+        crossing();
+        displaced_snow_crosses_old_cut();
+        landing_and_roughness();
+        edge();
+        slump_and_refill();
+        seek_and_clear();
+        recollected_tracks_match_a_fresh_raster();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

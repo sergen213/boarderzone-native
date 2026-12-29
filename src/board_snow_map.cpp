@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/vec3.hpp>
@@ -27,7 +26,6 @@ constexpr std::array<float, Size> texel_centers() {
 
 constexpr auto columns = texel_centers<width>();
 constexpr auto rows = texel_centers<height>();
-constexpr float maximum_touch = tick_seconds * 60.f * .12f;
 
 float smooth_unit(float t) {
     t = std::clamp(t, 0.f, 1.f);
@@ -70,7 +68,6 @@ float wave(glm::vec2 p) {
 struct DonorMap {
     std::array<glm::vec2, width * height> cling, flakes, splash, shed;
     std::array<glm::vec3, width * height> deck_direction;
-    float empty_coat_shed = 0.f;
 
     DonorMap() {
         for (unsigned z = 0; z < height; ++z) {
@@ -88,15 +85,6 @@ struct DonorMap {
                     flakes[i][face] = .75f + .5f * patch;
                     splash[i][face] = std::max(0.f, patch + .5f * wave(xy * 11.f + 3.f) - .35f);
                     shed[i][face] = std::max(0.f, .3f + patch);
-                    if (cling[i][face] > 0.f) {
-                        // Bound pickup from zero at full coverage and maximum
-                        // burial, including rounding in the smoothstep polynomial.
-                        constexpr float upper_burial = 1.f + 4.f * std::numeric_limits<float>::epsilon();
-                        const float pickup = maximum_touch * upper_burial * cling[i][face] * resting_coat;
-                        const float required = std::nextafter(pickup / shed[i][face],
-                                                              std::numeric_limits<float>::infinity());
-                        empty_coat_shed = std::max(empty_coat_shed, required);
-                    }
                 }
             }
         }
@@ -118,14 +106,15 @@ void BoardSnowMap::step(const BoardCoatingTick& tick, bool landing, const Contac
     if (peak_ == 0.f && !touching && fall == 0.f) return;
 
     static const DonorMap donor;
-    const float shed = tick_seconds * (.012f + std::max(0.f, tick.speed - 1.5f) * .12f);
+    const float motion = std::max(0.f, tick.speed - 1.5f) * .12f;
+    const float dry_shed = tick_seconds * (.012f + motion);
+    const float motion_shed = tick_seconds * motion;
     const float smack = touching && landing ? std::clamp((tick.landing_speed - 1.f) * .05f, 0.f, 1.f) : 0.f;
     const bool bare_pickup = peak_ == 0.f && fall == 0.f && smack == 0.f;
-    if (bare_pickup && shed >= donor.empty_coat_shed) return;
     glm::vec2 peak(0.f);
     if (!touching && fall == 0.f) {
         for (std::size_t i = 0; i < cells.size(); ++i) {
-            cells[i] = glm::max(glm::vec2(0.f), cells[i] - shed * donor.shed[i]);
+            cells[i] = glm::max(glm::vec2(0.f), cells[i] - dry_shed * donor.shed[i]);
             peak = glm::max(peak, cells[i]);
         }
     } else {
@@ -133,12 +122,12 @@ void BoardSnowMap::step(const BoardCoatingTick& tick, bool landing, const Contac
         // wrap around the rails according to the folded donor directions.
         const glm::vec2 falling = fall * glm::vec2(smooth_unit((tick.up - .25f) / .75f),
                                                       smooth_unit((-tick.up - .25f) / .75f));
-        const auto put = [&](std::size_t i, glm::vec2 coat) {
+        const auto put = [&](std::size_t i, glm::vec2 coat, glm::vec2 shed) {
             cells[i] = glm::clamp(coat + falling * donor.flakes[i] - shed * donor.shed[i], 0.f, max_amount);
             peak = glm::max(peak, cells[i]);
         };
         if (!touching) {
-            for (std::size_t i = 0; i < cells.size(); ++i) put(i, cells[i]);
+            for (std::size_t i = 0; i < cells.size(); ++i) put(i, cells[i], glm::vec2(dry_shed));
         } else {
             const float touch = std::min(1.f, .15f + tick.speed) * tick_seconds * 60.f * .12f;
             const float uniform_contact = contact && std::all_of(contact->begin() + 1, contact->end(),
@@ -170,6 +159,7 @@ void BoardSnowMap::step(const BoardCoatingTick& tick, bool landing, const Contac
                 for (unsigned x = 0; x < width; ++x) {
                     const auto i = z * width + x;
                     auto coat = cells[i];
+                    glm::vec2 shed(dry_shed);
                     // Only the part of the board in powder picks up snow.
                     // The donor's landing splash can still reach dry texels.
                     if (pickup) {
@@ -183,6 +173,10 @@ void BoardSnowMap::step(const BoardCoatingTick& tick, bool landing, const Contac
                         const glm::vec2 buried(deck >= 0.f ? deck : smooth_unit(deck_depth(low) / burial_width),
                                                sole >= 0.f ? sole : smooth_unit(sole_depth(low) / burial_width));
                         coat += loose * buried * donor.cling[i] * glm::max(glm::vec2(0.f), resting_coat - coat);
+                        // Loose snow shields the immersed face from airflow;
+                        // exposed patches and ordinary shedding are unchanged.
+                        if (motion_shed > 0.f)
+                            shed -= motion_shed * smooth_unit(local_depth / burial_width) * buried;
                     }
                     if (smack > 0.f) {
                         const auto skin = donor.deck_direction[i];
@@ -192,7 +186,7 @@ void BoardSnowMap::step(const BoardCoatingTick& tick, bool landing, const Contac
                                              smooth_unit((.95f - across + up) / 1.35f));
                         coat += smack * wrap * donor.splash[i];
                     }
-                    put(i, coat);
+                    put(i, coat, shed);
                 }
             }
         }

@@ -30,7 +30,7 @@ void TimedQualification::advance(RideActions keys, bool recover, std::array<floa
     if (ride_.frame().crossed_finish()) {
         // Count the preceding virtual 100 Hz Paint, including the crossing one, independent of snow cadence.
         wait_.painted(SimulationFrame{0, 0, 1, 1, {}});
-        ride_.ride_out(keys, standings);
+        ride_.ride_out(keys, standings, false, recover);
         ++runout_ticks_;
     } else ride_.step(keys, recover);
     voices_.moved(ride_);

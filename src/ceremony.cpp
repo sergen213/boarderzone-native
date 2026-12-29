@@ -2,15 +2,14 @@
 #include "graphics_menu.hpp"
 #include "menu_keys.hpp"
 #include "menu_results.hpp"
+#include "menu_surface.hpp"
+#include "menu_view.hpp"
 #include "music_session.hpp"
 #include "sound.hpp"
 #include <QDialog>
 #include <QKeyEvent>
 #include <QMouseEvent>
-#include <QScreen>
-#include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -35,7 +34,8 @@ class ClubCeremony final : public QDialog {
     float title_scale_, subtitle_scale_;
     bool pressed_ = false;
     std::optional<MenuSoundPlayer> sounds_;
-    MenuMusic music_;
+    std::optional<MenuMusic> own_music_;
+    MenuMusic& music_;
     QTimer transition_, scroll_, audio_tick_;
     Clock::time_point opened_, animation_tick_;
 
@@ -77,15 +77,10 @@ class ClubCeremony final : public QDialog {
     void start_audio(const Installation& game, const Settings& templates) {
         // Both hosts open the menu stream at 42634d before 437c95 or
         // 41fbc6 enters the ceremony's menu cycle. Do not start it twice.
-        const auto* host = std::getenv(menu_music_host_key);
-        if (host && std::string_view(host) == "1") {
-            std::cout << ceremony_music_ready << std::flush;
-        } else {
-            try {
-                music_.set_master(music_gain());
-            } catch (const std::runtime_error& error) {
-                std::cerr << "Cannot start ceremony music: " << error.what() << '\n';
-            }
+        try {
+            music_.set_master(music_gain());
+        } catch (const std::runtime_error& error) {
+            std::cerr << "Cannot start ceremony music: " << error.what() << '\n';
         }
         play_entry_sound(game, templates);
         if (!music_ && !sounds_) return;
@@ -102,12 +97,7 @@ class ClubCeremony final : public QDialog {
         for (const auto& control : page_.controls) if (control.id == id) return control;
         throw std::runtime_error("Missing ceremony control: " + std::string(id));
     }
-    QTransform canvas() const {
-        const double scale = std::min(width() / 1024., height() / 768.);
-        QTransform transform;
-        transform.translate((width() - 1024 * scale) / 2, (height() - 768 * scale) / 2);
-        return transform.scale(scale, scale);
-    }
+    QTransform canvas() const { return menu_canvas_transform(size()); }
     QRectF forward_bounds() const {
         return sprites_.at(forward_.mesh + "_focus").bounds(point(forward_.position));
     }
@@ -141,11 +131,10 @@ class ClubCeremony final : public QDialog {
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.fillRect(rect(), QColor(11, 24, 35));
-        painter.setWorldTransform(canvas());
-        painter.setClipRect(QRectF(0, 0, 1024, 768));
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        const auto visible = set_menu_canvas(painter, size());
         const auto seconds = elapsed();
-        background_.draw(painter, background_.transition().pose());
+        background_.draw(painter, background_.transition().pose(), visible);
+        painter.setClipRect(menu_canvas);
         // Both series enter B 4286e0. Input is live while the template
         // moves; Button_Pressed (42e4a0) ends the loop at 428902 without
         // starting Main_Menu's separate fade-out state (1001ea50).
@@ -163,13 +152,13 @@ class ClubCeremony final : public QDialog {
         if (options_.highlight_focus) draw_menu_focus(painter, forward_bounds());
     }
 public:
-    ClubCeremony(QWidget* parent, const Installation& game, const MenuStrings& strings,
-                 const Settings& templates, const nlohmann::json& round, bool exhibition, int next_club)
+    ClubCeremony(QWidget* parent, const Installation& game, const MenuStrings& strings, const Settings& templates,
+                 const nlohmann::json& round, bool exhibition, int next_club, MenuMusic* menu_music)
         : QDialog(parent), page_(menu_selection_page(game, strings,
               (exhibition ? "ID_OEE_CEREMONY_" : "ID_CHAMPIONSHIP_CEREMONY_") + std::to_string(round.at("previous_club").get<int>()))),
           background_(game, page_.background_template, films_, this, block(templates, page_.background_template)),
           font_(game, {}), forward_(find("ID_OK")),
-          results_(font_, find("Results"), round), music_(game) {
+          results_(font_, find("Results"), round), music_(menu_music ? *menu_music : own_music_.emplace(game)) {
         const auto previous = round.at("previous_club").get<int>();
         // B 455e40 and 456cb0 select the transfer message for each series.
         const auto prefix = next_club > previous ? "TEXT_ID_RISE_TO_" :
@@ -191,9 +180,7 @@ public:
         font_.include(page_.title);
         font_.include(page_.subtitle);
         setWindowTitle(QString::fromLatin1(page_.title.c_str()));
-        const auto available = screen()->availableGeometry().size();
-        const auto scale = std::min({options_.size_percent / 100., available.width() / 960., available.height() / 720.});
-        resize(qRound(960 * scale), qRound(720 * scale));
+        size_menu_window(*this, options_.size_percent);
         background_.play(!options_.reduce_motion);
         opened_ = animation_tick_ = Clock::now();
         if (!options_.reduce_motion) {
@@ -221,8 +208,9 @@ public:
 
 bool show_club_ceremony(QWidget* parent, const Installation& game, const nlohmann::json& round,
                         bool exhibition, int next_club) {
+    const auto* surface = MenuSurface::active();
     return ClubCeremony(parent, game, menu_captions(game),
                         read_settings(game.require("data/main_menu/templates/page_list.txt")),
-                        round, exhibition, next_club).exec() == QDialog::Accepted;
+                        round, exhibition, next_club, surface ? surface->music : nullptr).exec() == QDialog::Accepted;
 }
 } // namespace boarder

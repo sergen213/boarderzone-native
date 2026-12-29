@@ -3,6 +3,7 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -222,6 +223,29 @@ void high_dpi_finish_pointer(RideMenu& menu) {
             "A click in the wide side bar activated a finish command");
     require(wide.click({500, 257.66796875f}) == "ID_CONTINUE" && !menu.visible(),
             "A logical click inside Continue missed on a fractionally scaled wide window");
+}
+
+void fitted_finish_pointer(RideMenu& menu) {
+    // The Continue mesh begins at (307.2, 265.6) on the original finish page.
+    // Check near its top and left rather than at the center, where a missed
+    // half-margin or a stretched page can still look clickable.
+    for (const auto drawable : {glm::ivec2{900, 720}, {960, 720}, {1152, 720}, {1280, 720},
+                                {1680, 720}, {2560, 720}, {1379, 811}}) {
+        const glm::ivec2 window((drawable * 2 + 1) / 3);
+        const Pointer pointer{.menu = menu, .window_size = window, .drawable_size = drawable};
+        const float scale = std::min(drawable.x / 1024.f, drawable.y / 768.f);
+        const glm::vec2 margin = (glm::vec2(drawable) - glm::vec2(menu_size) * scale) * .5f;
+        const auto logical = [&](glm::vec2 point) {
+            return (margin + point * scale) / glm::vec2(drawable) * glm::vec2(window);
+        };
+        menu.open({.replaying = true});
+        require(pointer.click(logical({304, 280})).empty() && menu.visible(),
+                "A click left of the fitted Continue button activated it");
+        require(pointer.click(logical({500, 262})).empty() && menu.visible(),
+                "A click above the fitted Continue button activated it");
+        require(pointer.click(logical({310, 268})) == "ID_CONTINUE" && !menu.visible(),
+                "The fitted Continue button missed a click inside its corner");
+    }
 }
 
 void confirmations(RideMenu& menu) {
@@ -580,6 +604,7 @@ int main(int argc, char** argv) try {
     confirmations(menu);
     pointer_pages(menu);
     high_dpi_finish_pointer(menu);
+    fitted_finish_pointer(menu);
     arcade_music_commands(source);
     network_commands(source);
     career_commands(source);

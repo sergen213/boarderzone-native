@@ -54,11 +54,13 @@ MusicSession read_session(const nlohmann::json& music) {
     return session;
 }
 
+MusicSession inherited_session() {
+    const char* value = std::getenv(session_key);
+    return value ? read_session(nlohmann::json::parse(value, nullptr, false)) : MusicSession{};
+}
+
 MusicSession& current() {
-    static MusicSession session = [] {
-        const char* value = std::getenv(session_key);
-        return value ? read_session(nlohmann::json::parse(value, nullptr, false)) : MusicSession{};
-    }();
+    static MusicSession session = inherited_session();
     return session;
 }
 } // namespace
@@ -127,5 +129,9 @@ void remember_music_position(const nlohmann::json& ride) {
     current() = read_session(*music);
     const auto value = music->dump();
     if (setenv(session_key, value.c_str(), 1)) std::cerr << "Cannot pass music position to the next ride\n";
+}
+
+void restore_music_position() {
+    current() = inherited_session();
 }
 } // namespace boarder

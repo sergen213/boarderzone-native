@@ -73,21 +73,16 @@ std::string display_name(const Trajectory& recording) {
 
 } // namespace
 
-struct ReplayHud::Canvas {
+struct ReplayHud::Canvas : HudViewport {
     render::IRenderer& renderer;
-    float pixels_per_unit, x, y;
 
     Canvas(render::IRenderer& target, int width, int height, float scale, float min_height)
-        : renderer(target), pixels_per_unit(std::min({height * scale / 768.f, width / 512.f, height / min_height})),
-          x(width / pixels_per_unit), y(height / pixels_per_unit) {}
+        : HudViewport(width, height, scale, min_height), renderer(target) {}
 
     void sprite(render::TextureHandle texture, glm::vec2 origin, glm::vec2 size, glm::vec4 tint = glm::vec4(1),
                 glm::vec2 uv_min = {0, 0}, glm::vec2 uv_max = {1, 1}) const {
-        // Quantize both edges, not the advance. Half-pixel edges can cover a
-        // different row on GL and Vulkan when the framebuffer Y axis flips.
-        const auto pixel = [&](float n) { return std::round(n * pixels_per_unit); };
-        const glm::vec2 start(pixel(origin.x), pixel(origin.y));
-        const glm::vec2 end(pixel(origin.x + size.x), pixel(origin.y + size.y));
+        const auto start = pixel(origin);
+        const auto end = pixel(origin + size);
         if (end.x > start.x && end.y > start.y)
             renderer.sprite({.texture = texture, .pos = start, .size = end - start,
                              .uvMin = uv_min, .uvMax = uv_max, .color = tint});
@@ -510,7 +505,13 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
     const bool standings = !tricks_ && !results_.empty() && terminal;
     const float spacing = results_.size() > 9 ? 34.f : 44.f;
     const float panel_height = 140 + spacing * results_.size();
-    const Canvas canvas(renderer, width, height, scale, standings ? panel_height : ghosts.size() > 1 ? 560 : 384);
+    const auto trick = hud_tricks(ride.trick_caption());
+    const auto prompt = paused ? pause_text : terminal ? (failed ? missed : finished) : std::string_view{};
+    const bool show_status = terminal || !status.empty();
+    const auto notice = layout_.notice(!trick.caption.empty(), ghosts.size() > 1, !prompt.empty(), show_status);
+    const float race_height = ghosts.size() > 1 ? 560.f : 384.f;
+    const Canvas canvas(renderer, width, height, scale,
+                        standings ? panel_height : std::max(race_height, notice.min_height()));
     if (!standings && !terminal) {
         meters_->draw(renderer, width, height, canvas.pixels_per_unit, tracks_tricks_ ? 330.f : 270.f,
                       frame.jump_load, frame.spin_load, frame.flip_load);
@@ -624,25 +625,21 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
     // G 10045526..10045530: the motion interface returns the last published
     // velocity, not launch momentum or a rider impact since the physics step.
     speed(canvas, live_speed_kmh(ride.published_velocity()));
-    const auto trick = hud_tricks(ride.trick_caption());
     if (!trick.caption.empty())
         label(canvas, trick.caption, trick.x, trick.y - layout_.baseline, Align::left, canvas.x - 72, 1,
               {1, 1, 1, trick.alpha});
     if (menu_open) return;
 
-    std::string_view prompt;
-    if (paused) prompt = pause_text;
-    else if (terminal) prompt = failed ? missed : finished;
-    else if (frame.ready || frame.go)
+    if (!paused && !terminal && (frame.ready || frame.go))
         prompts_.draw(ride.prompt_seconds(), frame.ready, frame.go, canvas.x, canvas.y,
                       [&](unsigned char code) { return glyphs_[code].bounds.width(); },
                       [&](unsigned char code, float x, float y, float w, float h) {
                           canvas.sprite(glyphs_[code].texture, {x, y}, {w, h}, hud_ink);
                       });
-    // Keep native status prompts below both stacks even on a narrow window.
-    const float y = std::max(ghosts.size() > 1 ? 384.f : !trick.caption.empty() ? 324.f : 264.f, canvas.y / 2 - 32);
-    label(canvas, prompt, canvas.x / 2, y, Align::center, canvas.x - 64, 2);
-    if (terminal || !status.empty())
-        label(canvas, status.empty() ? controls : status, canvas.x / 2, y + 68, Align::center, canvas.x - 64);
+    const float y = notice.top(canvas.y);
+    label(canvas, prompt, canvas.x / 2, y, Align::center, canvas.x - 64, HudNotice::title_scale);
+    if (show_status)
+        label(canvas, status.empty() ? controls : status, canvas.x / 2, y + HudNotice::status_offset,
+              Align::center, canvas.x - 64);
 }
 } // namespace boarder

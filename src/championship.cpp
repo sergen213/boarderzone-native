@@ -151,8 +151,13 @@ std::uint32_t Championship::load_clock() const {
     return fixed_clock ? *fixed_clock : static_cast<std::uint32_t>(std::time(nullptr));
 }
 
+void Championship::reopen_downhill_standings() {
+    // B/E 405a9e -> 41c280: clear the old table and rank rivals before the
+    // human on ties. An empty table is seeded from the saved roster on use.
+    standings.clear(static_cast<std::size_t>(Discipline::Downhill));
+}
+
 void Championship::enter_series(Discipline discipline) {
-    // The original menu entry rebuilds its table (B 405a9e, 40da47).
     // Consecutive rounds of one series retain the previous tie order.
     for (std::size_t i = 0; i < standings.disciplines.size(); ++i)
         if (i != std::size_t(discipline)) standings.clear(i);

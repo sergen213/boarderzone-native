@@ -53,6 +53,26 @@ double combine(const Weights& w, const std::array<float, 4>& samples) {
     return (w[0] * samples[0] + w[1] * samples[1]) + (w[2] * samples[2] + w[3] * samples[3]);
 }
 
+RideHeightSampler::Rows height_rows(const ContactAxis& axis, unsigned columns) {
+    return {{axis.index[0] * columns, axis.index[1] * columns, axis.index[2] * columns, axis.index[3] * columns},
+            axis.value};
+}
+
+std::array<float, 4> row_taps(const HeightField& grid, const ContactAxis& axis, unsigned row, float reciprocal) {
+    std::array<float, 4> taps;
+    for (unsigned j = 0; j < 4; ++j) taps[j] = grid.heights[row + axis.index[j]] * reciprocal;
+    return taps;
+}
+
+double sample_height(const HeightField& grid, const ContactAxis& across, const RideHeightSampler::Rows& rows,
+                     float reciprocal) {
+    std::array<float, 4> values;
+    for (unsigned i = 0; i < 4; ++i)
+        values[i] = float(combine(across.value, row_taps(grid, across, rows.offsets[i], reciprocal)));
+    // G 100c9047–100c9067 leaves the last sum in ST(0).
+    return combine(rows.weights, values);
+}
+
 enum class CollisionQuery { height, normal, point };
 
 template<CollisionQuery Query>
@@ -61,18 +81,15 @@ auto sample_cells(const HeightField& grid, float x, float z, float reciprocal) {
     constexpr bool HeightOnly = Query == CollisionQuery::height;
     const auto across = contact_axis<NormalOnly>(x, grid.columns);
     const auto downhill = contact_axis<NormalOnly>(z, grid.rows);
-    std::array<float, 4> values, slopes;
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto row = downhill.index[i] * grid.columns;
-        std::array<float, 4> taps;
-        for (unsigned j = 0; j < 4; ++j) taps[j] = grid.heights[row + across.index[j]] * reciprocal;
-        values[i] = float(combine(across.value, taps));
-        if constexpr (!HeightOnly) slopes[i] = float(combine(across.slope, taps));
-    }
     if constexpr (HeightOnly) {
-        // G 100c9047–100c9067 leaves the last sum in ST(0).
-        return combine(downhill.value, values);
+        return sample_height(grid, across, height_rows(downhill, grid.columns), reciprocal);
     } else {
+        std::array<float, 4> values, slopes;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto taps = row_taps(grid, across, downhill.index[i] * grid.columns, reciprocal);
+            values[i] = float(combine(across.value, taps));
+            slopes[i] = float(combine(across.slope, taps));
+        }
         const double dx = float(combine(downhill.value, slopes)), dz = float(combine(downhill.slope, values));
         const double inv = ride_inverse_root(float(dx * dx + dz * dz + 1));
         const glm::vec3 normal(dx * inv, -inv, dz * inv);
@@ -94,6 +111,15 @@ double ride_surface_cell_height(const HeightField& grid, float x, float z) {
 
 double ride_surface_height(const HeightField& grid, float x, float z) {
     return collision_surface<CollisionQuery::height>(grid, x, z) * grid.spacing;
+}
+
+RideHeightSampler::Rows RideHeightSampler::prepare_rows(float z) const {
+    return height_rows(contact_axis<false>(z * reciprocal_, grid_.rows), grid_.columns);
+}
+
+double RideHeightSampler::height(float x, const Rows& rows) const {
+    const auto across = contact_axis<false>(x * reciprocal_, grid_.columns);
+    return sample_height(grid_, across, rows, reciprocal_) * grid_.spacing;
 }
 
 // G 100cb7d0: positive Y is down. An already penetrating point only snaps in Y.

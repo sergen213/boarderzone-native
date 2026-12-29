@@ -11,7 +11,7 @@ For the optional [opening movie](media.md#opening-movie) and replay export, inst
 **Arch Linux and CachyOS** (also installs the standard packaging dependencies):
 
 ```sh
-sudo pacman -Syu --needed base-devel cmake ninja pkgconf qt6-base qt6-wayland qt6-svg \
+sudo pacman -Syu --needed base-devel cmake ninja pkgconf qt6-base qt6-wayland qt6-svg libxcb \
   ttf-dejavu sdl3 libarchive unshield openssl glm nlohmann-json vulkan-headers vulkan-icd-loader shaderc \
   desktop-file-utils librsvg squashfs-tools tar zstd
 ```
@@ -19,7 +19,7 @@ sudo pacman -Syu --needed base-devel cmake ninja pkgconf qt6-base qt6-wayland qt
 **Fedora** ([SDL3](https://packages.fedoraproject.org/pkgs/SDL3/SDL3-devel/), [unshield](https://packages.fedoraproject.org/pkgs/unshield/unshield-devel/), [JSON](https://packages.fedoraproject.org/pkgs/json/json-devel/), [GLM](https://packages.fedoraproject.org/pkgs/glm/glm-devel/)):
 
 ```sh
-sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config qt6-qtbase-devel \
+sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config qt6-qtbase-devel qt6-qtbase-private-devel libxcb-devel \
   qt6-qtwayland qt6-qtsvg SDL3-devel libarchive-devel unshield-devel \
   openssl-devel glm-devel json-devel vulkan-loader-devel vulkan-headers glslc
 ```
@@ -28,7 +28,7 @@ sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config qt6-qtbase-devel \
 
 ```sh
 sudo apt update
-sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev \
+sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev qt6-base-private-dev libxcb1-dev \
   qt6-qpa-plugins qt6-wayland libqt6svg6 libsdl3-dev libarchive-dev \
   libunshield-dev libssl-dev libglm-dev nlohmann-json3-dev libvulkan-dev glslc
 ```

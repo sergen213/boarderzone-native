@@ -239,10 +239,12 @@ struct PipelineKey {
     std::uint8_t depthTest = 0;
     std::uint8_t depthWrite = 0;
     std::uint8_t topology = 0;
+    bool instanced = false;
     std::uint32_t pack() const
     {
         return std::uint32_t(kind) | std::uint32_t(blend) << 4 | std::uint32_t(cull) << 8 |
-               std::uint32_t(depthTest) << 12 | std::uint32_t(depthWrite) << 13 | std::uint32_t(topology) << 16;
+               std::uint32_t(depthTest) << 12 | std::uint32_t(depthWrite) << 13 |
+               std::uint32_t(instanced) << 14 | std::uint32_t(topology) << 16;
     }
 };
 
@@ -1611,7 +1613,7 @@ VkPipeline VkRendererImpl::pipeline(const PipelineKey& key)
                  {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(SpriteVertex, u)},
                  {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(SpriteVertex, color)}};
     } else {
-        bind = {0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        bind = {0, sizeof(Vertex), key.instanced ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
         attrs = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
                  {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
                  {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv0)},
@@ -2100,6 +2102,7 @@ void VkRendererImpl::recordDraw(VkCommandBuffer cmd, const DrawRec& d, std::uint
     PipelineKey key;
     key.kind = kind;
     key.topology = std::uint8_t(d.topology);
+    key.instanced = d.item.quadInstances != 0;
     if (kind == 0) {
         const Material& m = d.item.material;
         key.blend = std::uint8_t(m.blend);
@@ -2129,14 +2132,14 @@ void VkRendererImpl::recordDraw(VkCommandBuffer cmd, const DrawRec& d, std::uint
     vkCmdBindVertexBuffers(cmd, 0, 1, &d.vb, &d.vOff);
     if (d.indexed) {
         vkCmdBindIndexBuffer(cmd, d.ib, d.iOff, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, d.count, 1, d.first, 0, 0);
+        vkCmdDrawIndexed(cmd, d.count, std::max(1u, d.item.quadInstances), d.first, 0, 0);
     } else {
         vkCmdDraw(cmd, d.count, 1, d.first, 0);
     }
     ++curStats_.drawCalls;
     if (kind == 1)
         ++curStats_.shadowDrawCalls;
-    curStats_.triangles += d.topology == PrimitiveTopology::Triangles       ? d.count / 3
+    curStats_.triangles += d.topology == PrimitiveTopology::Triangles       ? d.count / 3 * std::max(1u, d.item.quadInstances)
                                : d.topology == PrimitiveTopology::TriangleStrip ? (d.count >= 3 ? d.count - 2 : 0)
                                                                                 : 0;
 }

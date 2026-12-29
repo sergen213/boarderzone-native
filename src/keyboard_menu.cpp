@@ -5,6 +5,7 @@
 #include "ride_device.hpp"
 #include "menu_art.hpp"
 #include "menu_keys.hpp"
+#include "menu_view.hpp"
 #include <QDialog>
 #include <QGuiApplication>
 #include <QKeyEvent>
@@ -76,12 +77,7 @@ class KeyboardMenu final : public QDialog {
     }
     const Page& page() const { return editing_ ? keyboard_ : devices_; }
     int back_index() const { return editing_ ? int(rows_.size()) : devices_back; }
-    QTransform canvas() const {
-        const double scale = std::min(width() / 1024., height() / 768.);
-        QTransform transform;
-        transform.translate((width() - 1024 * scale) / 2, (height() - 768 * scale) / 2);
-        return transform.scale(scale, scale);
-    }
+    QTransform canvas() const { return menu_canvas_transform(size()); }
     QRectF radio_bounds(int index) const {
         auto bounds = radios_[index].normal.bounds();
         // The stock icons include transparent margins. Stop the focus
@@ -92,7 +88,7 @@ class KeyboardMenu final : public QDialog {
     }
     int hit(QPointF cursor) const {
         const auto pos = canvas().inverted().map(cursor);
-        if (!QRectF(0, 0, 1024, 768).contains(pos)) return -1;
+        if (!menu_canvas.contains(pos)) return -1;
         if (page().back.bounds().contains(pos)) return back_index();
         if (!editing_) {
             for (int i = int(radios_.size()); i-- > 0;)
@@ -283,10 +279,9 @@ class KeyboardMenu final : public QDialog {
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.fillRect(rect(), QColor(11, 24, 35));
-        painter.setWorldTransform(canvas());
-        painter.setClipRect(QRectF(0, 0, 1024, 768));
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        background_.draw(painter, still_);
+        const auto visible = set_menu_canvas(painter, size());
+        background_.draw(painter, still_, visible);
+        painter.setClipRect(menu_canvas);
         font_.draw(painter, title_, page().title, title_scale_, 820);
         font_.draw(painter, subtitle_, page().subtitle, subtitle_scale_, 820);
         page().empty.draw(painter);
@@ -399,7 +394,7 @@ public:
         }
         setMouseTracking(true);
         setWindowTitle(QString::fromLatin1(devices_.title.c_str()));
-        resize(parent->size());
+        size_menu_window(*this);
     }
 };
 } // namespace

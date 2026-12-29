@@ -4,6 +4,7 @@
 #include <glm/vec4.hpp>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -46,6 +47,7 @@ private:
     };
     struct Sample { Snow snow; float settle = 0, bury = 0, gain = 0; };
 
+    void clear_pixels();
     void discard_raster();
     void rasterize(const SnowStroke& stroke);
     Snow aged(Snow snow, float seconds, std::uint16_t cell) const;
@@ -54,6 +56,11 @@ private:
     void spread_refill();
 
     std::vector<SnowStroke> strokes_;
+    // Normally contacts_ covers this many strokes in the current queue.
+    // After clear() on the same tile, they cover previous_strokes_ until the
+    // new collection can be compared with that sequence.
+    std::optional<std::size_t> rasterized_ = 0;
+    std::vector<SnowStroke> previous_strokes_;
     std::vector<Contact> contacts_;
     std::vector<Sample> samples_;
     std::vector<std::uint16_t> touched_;

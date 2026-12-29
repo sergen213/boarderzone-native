@@ -218,7 +218,7 @@ void GroundDraw::submit(render::IRenderer& renderer, CourseScene& scene, double 
             // Base and additive paint must lose the same light at a seam.
             draw.material.contactReceiver = scene.lighting.deckCount != 0;
             const auto& layer = scene.ground_surface.palette[id];
-            if (layer.powder > 0) {
+            if (layer.powder > 0 && !layer.void_surface) {
                 draw.material.snowPowder = layer.powder;
                 draw.material.snowField = scene.snow_field;
                 draw.material.powderLight = scene.powder_light;
@@ -229,6 +229,9 @@ void GroundDraw::submit(render::IRenderer& renderer, CourseScene& scene, double 
             } else {
                 draw.material.baseTexture = layer.texture;
                 draw.material.baseOffset = scroll[id];
+                // A hard or void paint layer retains its original shading,
+                // but its vertices must follow the coincident snow layer.
+                if (mesh.refined && powder_.displaces(pass)) draw.material.snowField = scene.snow_field;
             }
             if (pass >= 16) {
                 draw.material.blend = render::BlendMode::Sum;

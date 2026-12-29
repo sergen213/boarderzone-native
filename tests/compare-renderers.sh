@@ -96,9 +96,8 @@ for backend in opengl vulkan; do
         "$prefix-pressed.json" "$prefix-open.json" >/dev/null
     magick "$prefix-pressed.png" "$prefix-open.png" -compose difference -composite \
         -colorspace gray -threshold 1% -format '%[fx:mean]\n' info: | awk '$1 > .00001 && $1 < .05 {local=1} END {exit !local}'
-    # The local rider's hard landing fills more than one 16-bit quad batch.
-    # Exercise the upper vertices, not just the scattered clumps near the board.
-    jq -e '.powder_mist * 4 > 65535' "$prefix-both.json" >/dev/null
+    # Exercise a sustained burst of grain instances, not just clumps near the board.
+    jq -e '.powder_mist > 16383' "$prefix-both.json" >/dev/null
     # The base picks up more powder than the exposed face on this landing.
     # A uniform coat or swapped deck axes must not pass on clump counts alone.
     jq -e '.powder_clumps > 0 and .powder_volume and .snow_contact_cells > 0 and
@@ -117,6 +116,20 @@ for backend in opengl vulkan; do
         "$prefix-both.json" "$prefix-touchdown.json" >/dev/null
     cmp "$prefix-both.png" "$prefix-touchdown.png"
     printf '%s: carved surface, touchdown cloud and direct seek agree\n' "$backend"
+    # This live board crosses mixed snow and rock. Old or rival tracks
+    # alone must not pass: measure the local deck and compare the actual cut.
+    ride=(--game-dir "$game" --play-course "$course/resource_config.txt" --renderer="$backend"
+          --rider data/characters/akiko/plrcnf.txt data/boards/board_1/boardcnf.txt --name Player
+          --headless --weather night --width 704 --height 440 --arcade --arcade-seed 17 --sample 795 --enhanced)
+    "$program" "${ride[@]}" --dump-frame "$prefix-ride.png" >"$prefix-ride.json"
+    "$program" "${ride[@]}" --no-tracks --dump-frame "$prefix-firm.png" >"$prefix-firm.json"
+    jq -se '.[0].airborne == false and .[0].falling == false and .[0].board_settle_mm > 0 and
+        .[0].board_snow_mean.sole > 0 and .[0].powder_particles > 0 and
+        .[1].board_settle_mm == 0 and .[1].snow_contact_cells == 0 and
+        (map({position,velocity,board_origin}) | .[0] == .[1])' "$prefix-ride.json" "$prefix-firm.json" >/dev/null
+    magick "$prefix-ride.png" "$prefix-firm.png" -compose difference -composite \
+        -colorspace gray -threshold 1% -format '%[fx:mean]\n' info: | awk '$1 > .0001 {cut=1} END {exit !cut}'
+    printf '%s: live board presses mixed snow without changing ride physics\n' "$backend"
     # Facets stay fixed on the snow instead of drawing new random points
     # every frame. The same patch in daylight must actually reflect light.
     sun=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"

@@ -1,11 +1,39 @@
 #include "hud_layout.hpp"
 #include "font_data.hpp"
+#include <algorithm>
 #include <stdexcept>
 
 using namespace boarder;
 
+namespace {
+void display_geometry(const HudLayout& hud) {
+    const auto notice = hud.notice(true, false, true, true);
+    constexpr int height = 720;
+    for (int width : {900, 960, 1152, 1280, 1680, 2560}) {
+        const HudViewport viewport(width, height, 1, 384);
+        const auto left = viewport.pixel({0, 0});
+        const auto right = viewport.pixel({viewport.x, 0});
+        const auto middle = viewport.pixel({viewport.x / 2, 0});
+        const auto size = viewport.pixel(hud.cell);
+        if (left.x != 0 || right.x != width || middle.x != width / 2 || size.x != size.y || size.y != 39)
+            throw std::runtime_error("Display aspect changed the HUD font proportions or screen anchors");
+
+        const HudViewport enlarged(width, height, 2, std::max(384.f, notice.min_height()));
+        const auto top = notice.top(enlarged.y);
+        const auto title = enlarged.pixel({enlarged.x / 2, top});
+        const auto last_row = enlarged.pixel({enlarged.x / 2, top + notice.status_offset + hud.cell.y});
+        if (title.y < enlarged.pixel({0, 324}).y || last_row.y >= height || last_row.x != width / 2)
+            throw std::runtime_error("Enlarged HUD clipped or overlapped the finish notice after a trick");
+    }
+    const HudViewport classic(1024, 768, 1, std::max(384.f, notice.min_height()));
+    if (notice.top(classic.y) != 352 || classic.pixel({classic.x / 2, classic.y / 2}) != glm::vec2(512, 384))
+        throw std::runtime_error("Fitting enlarged HUD notices moved the original 4:3 HUD");
+}
+} // namespace
+
 int main() {
     const auto font = parse_settings("frnk.dat", "default_width=42; default_height=42; default_base_y=46;");
+    display_geometry(HudLayout({}, font));
     const auto settings = parse_settings("HUD_Config.txt", R"(
         bg_x_scale = 352; bg_y_scale = 80; bg_y_displace = 5;
         Player_Name_Pos = {30,96,0}; current_time_pos = {37,130,0};

@@ -1,5 +1,7 @@
 #include "arcade.hpp"
 #include "menu_art.hpp"
+#include "menu_progress.hpp"
+#include "race_field.hpp"
 #include "race_menu.hpp"
 #include <QApplication>
 #include <QFile>
@@ -11,6 +13,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
 
@@ -347,6 +350,50 @@ void arcade_name_entry(const Installation& game, const fs::path& root, MenuFont&
             "Reopening the cleared field replaced its buffer with the saved race-name fallback");
 }
 
+void arcade_forest_routes(const Installation& game, const fs::path& progress, MenuFont& font, MenuSprites& sprites,
+                          const MenuStrings& strings) {
+    using Action = RaceMenu::Action;
+    // Unlock both difficulties in a private progress namespace without changing the stock race data.
+    require(save_promotion(progress, 3), "Cannot unlock the Forest tracks for the Arcade test");
+    QSettings prefs("boarderzone-native", "viewer");
+    for (const bool hard : {false, true}) {
+        prefs.setValue("originalMenu/character", "Akiko");
+        RaceMenu menu(game, progress, font, sprites, strings, "ID_ARCADE_RACE_SEQUENCE", true);
+        const auto press = [&](const char* id) { return menu.choose(control(menu, id)); };
+        press("ID_ENVIRONMENT_SELECTION_ENVIRONMENT_2");
+        press(hard ? "ID_TRACK_SELECTION_TRACK_3" : "ID_TRACK_SELECTION_TRACK_2");
+        require(press("ID_OK") == Action::page, "Cannot reach the Arcade rider page");
+        press("Character_Next");
+        press("Character_Next");
+        require(press("ID_OK") == Action::page && press("ID_OK") == Action::play,
+                "Cannot start the selected Forest Arcade race");
+
+        const auto args = menu.arguments();
+        require(args.contains("--arcade"), "Forest menu did not launch Arcade Race");
+        const auto arg = [&](const char* option, int offset = 1) {
+            return args.value(args.indexOf(option) + offset).toStdString();
+        };
+        const auto course = arg("--play-course");
+        const auto weather = arg("--weather");
+        const auto race = arcade_race(game, course, arg("--rider"), arg("--rider", 2), 1, arg("--name"));
+        LiveRide human(game, race.course, career_character(race.human), career_board(race.human), weather,
+                       false, RaceDistance::Full, args.contains("--goofy"));
+        const RaceField field(game, race, human);
+        const auto report = field.report();
+        const auto& riders = report.at("riders");
+        require(riders.at(field.human_lane()).at("character") == "Vincent", "Forest Arcade did not start as Vincent");
+        const auto expect_route = [&](const char* name, int route, int bucket) {
+            const auto rival = std::ranges::find_if(riders, [&](const auto& row) { return row.at("character") == name; });
+            if (rival == riders.end() || rival->value("route", -1) != route || rival->value("bucket", -1.f) != bucket)
+                throw std::runtime_error("Wrong Arcade route or speed bucket for " + std::string(name) + " on " + course);
+        };
+        // Both originals skip Vincent's rating slot; Mike wraps to player_0, not Hard's extra player_5.
+        // The selected buckets and their single routes are the same for all fourteen rating offsets.
+        expect_route("Ulrika", hard ? 6 : 9, hard ? 63 : 78);
+        if (hard) expect_route("Mike", 3, 0);
+    }
+}
+
 void installed(const fs::path& root, const fs::path& fixture, const fs::path& work, const char* capture) {
     const Installation game(root);
     const auto strings = menu_captions(game);
@@ -383,8 +430,26 @@ void installed(const fs::path& root, const fs::path& fixture, const fs::path& wo
     require(launch.location == strings.at("TEXT_ID_LOADING") + " " + strings.at("TEXT_ID_Practice_Tracks_Easy") &&
             launch.event == strings.at("TEXT_ID_GET_READY_FOR") + " " + strings.at("TEXT_ID_PRACTISE"),
             "Practice selection used a different course or event for the loading picture");
-    const auto picture = race_loading_picture(game, font, launch);
-    const auto blank = race_loading_picture(game, font, {launch.course, {}, {}});
+    const auto render = [&](const MenuLoadingScreen& screen, QSize size) {
+        QImage image(size, QImage::Format_ARGB32);
+        {
+            QPainter painter(&image);
+            const auto visible = set_menu_canvas(painter, size);
+            screen.draw(painter, font, visible);
+        }
+        return image;
+    };
+    const QSize classic_size(1024, 768);
+    const MenuLoadingScreen screen(game, font, launch);
+    const MenuLoadingScreen no_text(game, font, {launch.course, {}, {}});
+    const auto picture = render(screen, classic_size);
+    const auto blank = render(no_text, classic_size);
+    const auto wide = render(screen, {1536, 768});
+    const auto wide_blank = render(no_text, {1536, 768});
+    require(wide.copy(256, 0, 1024, 768) == picture, "Wide loading screen rescaled the original canvas or its captions");
+    require(wide.copy(0, 0, 256, 768) == wide_blank.copy(0, 0, 256, 768) &&
+            wide.copy(1280, 0, 256, 768) == wide_blank.copy(1280, 0, 256, 768),
+            "Loading captions leaked into the extended background");
     for (int band : {250, 300}) {
         int marked = 0;
         for (int y = band; y < band + 50; ++y) for (int x = 200; x < 1024; ++x)
@@ -402,12 +467,18 @@ void installed(const fs::path& root, const fs::path& fixture, const fs::path& wo
         tile(overlay / "data/general/loading" / ("load" + std::to_string(slot) + ".tga"), 10 + slot);
     tile(overlay / "data/levels/forest/ramp/easy/load6.tga", 240);
     const Installation modded(root, {overlay});
-    const auto custom = race_loading_picture(modded, font, {"data/levels/forest/ramp/resource_config.txt", {}, {}});
+    const MenuLoadingScreen custom_course(modded, font, {"data/levels/forest/ramp/resource_config.txt", {}, {}});
+    const auto custom = render(custom_course, classic_size);
+    const auto custom_wide = render(custom_course, {1536, 768});
+    require(custom_wide.pixel(128, 128) == custom.pixel(128, 128) &&
+            custom_wide.pixel(1408, 128) == custom.pixel(896, 128),
+            "Loading tile artwork was not extended into both sides");
     for (int slot = 0; slot < 12; ++slot) {
         const auto sample = custom.pixel(128 + (slot % 4) * 256, 128 + (slot / 4) * 256);
         const auto red = unsigned(slot == 6 ? 240 : 10 + slot);
         require(sample == (0xff000000u | (red << 16)), "Local override changed a neighboring loading tile or row");
     }
+    arcade_forest_routes(game, work, font, sprites, strings);
     if (root != fixture) import_game(root, fixture, {});
     cancelled_setup(game, root, font, sprites, strings);
     race_choices(fixture, work / "race-options", font, sprites, strings);

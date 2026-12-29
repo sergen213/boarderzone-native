@@ -6,13 +6,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(CTest)
 find_package(SDL3 3.2 REQUIRED CONFIG)
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets GuiPrivate)
 find_package(glm REQUIRED CONFIG)
 find_package(nlohmann_json 3.11 REQUIRED CONFIG)
 find_package(LibArchive REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
 pkg_check_modules(Unshield REQUIRED IMPORTED_TARGET libunshield)
+pkg_check_modules(Xcb REQUIRED IMPORTED_TARGET xcb)
 add_subdirectory(third_party/hotrod)
 add_compile_options(-Wall -Wextra -Wpedantic)
 
@@ -90,14 +92,14 @@ add_library(boarder_launcher STATIC src/launcher.cpp src/menu_progress.cpp src/m
     src/desktop_entry.cpp src/launcher_payload.cpp
     src/sound_options.cpp src/scene_transform.cpp src/track_validation.cpp src/course_assets.cpp src/material_audio_editor.cpp
     src/landscape_editor.cpp src/material_editor.cpp src/route_editor.cpp src/menu_art.cpp src/menu_view.cpp src/menu_model.cpp
-    src/intro_movie.cpp src/intro_decoder.cpp
+    src/intro_movie.cpp src/intro_decoder.cpp src/menu_surface.cpp src/display_modes.cpp
     src/race_menu.cpp src/menu_results.cpp src/championship_menu.cpp src/ceremony.cpp src/graphics_menu.cpp
     src/detail_menu.cpp src/detail_settings.cpp
     src/profile_menu.cpp src/player_profiles.cpp src/menu_list.cpp src/club_session.cpp src/club_menu.cpp src/club_event.cpp
     src/network_flow.cpp src/network_endpoint.cpp src/network_picker.cpp src/network_wait.cpp src/network_summary.cpp
     src/keyboard_menu.cpp src/keyboard_bindings.cpp src/ride_device.cpp src/music_session.cpp
     src/gamepad.cpp src/gamepad_navigation.cpp src/controller_name.cpp src/replay_snapshot.cpp)
-target_link_libraries(boarder_launcher PUBLIC boarder_data Qt6::Widgets PRIVATE SDL3::SDL3)
+target_link_libraries(boarder_launcher PUBLIC boarder_data Qt6::Widgets PRIVATE SDL3::SDL3 Qt6::GuiPrivate PkgConfig::Xcb)
 set(launcher_icon packaging/io.github.sergen213.BoarderZoneNative.svg)
 set_source_files_properties(${launcher_icon} PROPERTIES QT_RESOURCE_ALIAS icon.svg)
 set(launcher_entry packaging/io.github.sergen213.BoarderZoneNative.desktop)
@@ -111,7 +113,7 @@ add_library(boarder_lighting STATIC src/textures.cpp src/light_occlusion.cpp src
     src/board_coating.cpp src/board_snow_map.cpp src/tree_snow.cpp
     src/powder_flow.cpp src/powder_cloud.cpp
     src/snow.cpp src/rider_model.cpp src/rider_shadow.cpp)
-target_link_libraries(boarder_lighting PUBLIC boarder_data Qt6::Gui hr_render)
+target_link_libraries(boarder_lighting PUBLIC boarder_data Qt6::Gui hr_render PRIVATE Threads::Threads)
 add_executable(boarderzone-native src/main.cpp src/preview.cpp src/course_view.cpp
     src/career_run.cpp src/network_game.cpp src/network_menu.cpp src/ride_music.cpp src/ride_menu.cpp
     src/scenery.cpp src/scenery_motion.cpp src/snow_drift.cpp src/snow_glints.cpp src/cloud_layer.cpp
@@ -162,7 +164,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_sound PRIVATE SDL3::SDL3 Qt6::Core)
     target_link_options(test_sound PRIVATE "LINKER:--wrap=SDL_OpenAudioDeviceStream")
     target_link_libraries(test_downhill_sound PRIVATE SDL3::SDL3)
-    foreach(suite IN ITEMS desktop_entry ride_device keyboard_bindings gamepad gamepad_navigation menu_keys replay_snapshot
+    foreach(suite IN ITEMS desktop_entry display_modes ride_device keyboard_bindings gamepad gamepad_navigation menu_keys replay_snapshot
                            event_standings ceremony_timing network_summary track_validation)
         add_executable(test_${suite} tests/${suite}.cpp)
         target_link_libraries(test_${suite} PRIVATE boarder_launcher SDL3::SDL3)

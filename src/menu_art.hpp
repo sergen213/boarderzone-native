@@ -10,6 +10,11 @@
 #include <cstdint>
 
 namespace boarder {
+inline constexpr QRectF menu_canvas(0, 0, 1024, 768);
+QTransform menu_canvas_transform(QSizeF viewport);
+// Set up the unscaled classic canvas and return the visible area in its coordinates.
+QRectF set_menu_canvas(QPainter& painter, QSize viewport);
+
 struct MenuSprite {
     QImage image;
     QPointF origin;
@@ -41,6 +46,7 @@ public:
     void play(bool animated, bool loop);
     void stop();
     void draw(QPainter& painter, const MenuMoviePlane& plane, QPointF position) const;
+    void draw_error(QPainter& painter) const;
 };
 using MenuFilms = std::map<std::string, MenuFilm>;
 
@@ -81,6 +87,7 @@ class MenuBackdrop {
     MenuTransition transition_;
     MenuMoviePlane plane_;
     bool loop_animation_;
+    QImage fallback_art_;
     MenuFilm* film_ = nullptr;
 public:
     MenuBackdrop(const Installation& game, const std::string& name, MenuFilms& films, QWidget* viewer,
@@ -90,8 +97,10 @@ public:
     void stop() const { if (film_) film_->stop(); }
     void stop_unshared_movie(const MenuBackdrop& next) const { if (film_ != next.film_) stop(); }
     void observe(QWidget* viewer) const { if (film_) film_->observe(viewer); }
-    void draw(QPainter& painter, const MenuPose& pose) const;
-    void draw(QPainter& painter, int index) const { draw(painter, {index, index, 0}); }
+    void draw(QPainter& painter, const MenuPose& pose, QRectF visible = menu_canvas) const;
+    void draw(QPainter& painter, int index, QRectF visible = menu_canvas) const {
+        draw(painter, {index, index, 0}, visible);
+    }
 };
 class MenuFont {
 public:
@@ -119,5 +128,11 @@ public:
 };
 QImage menu_texture(const Installation& game, const std::string& key, int limit);
 QImage loading_backdrop(const Installation& game, std::string_view course_directory = {});
-QImage race_loading_picture(const Installation& game, MenuFont& font, const RaceLoading& loading);
+class MenuLoadingScreen {
+    QImage artwork_;
+    std::string location_, event_;
+public:
+    MenuLoadingScreen(const Installation& game, MenuFont& font, const RaceLoading& loading);
+    void draw(QPainter& painter, const MenuFont& font, QRectF visible) const;
+};
 } // namespace boarder

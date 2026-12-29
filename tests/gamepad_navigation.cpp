@@ -238,6 +238,16 @@ void virtual_menu() {
     // Let the menu consume the attachment before injecting a fresh edge.
     await([] { return !SDL_HasEvent(SDL_EVENT_JOYSTICK_ADDED) && !SDL_HasEvent(SDL_EVENT_GAMEPAD_ADDED); },
           "The running menu did not consume the mapped pad's attachment");
+    // Focus moves to the native render child and back while a race is live.
+    // Qt cannot drain the game's controller edges, or replay them on return.
+    boarder::set_race_input_active(true);
+    pad.tap(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+    change_name.setFocus();
+    riders.setFocus();
+    require(SDL_HasEvent(SDL_EVENT_GAMEPAD_BUTTON_DOWN), "A Qt focus change stole the ride's gamepad input");
+    boarder::set_race_input_active(false);
+    require(!SDL_HasEvent(SDL_EVENT_GAMEPAD_BUTTON_DOWN) && riders.currentRow() == 3,
+            "The ride's last controller command was delivered to the returning menu");
     pad.button(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
     await([&] { return riders.currentRow() == 2; },
           "A mapped pad hotplugged into the running menu did not take over from the raw joystick");

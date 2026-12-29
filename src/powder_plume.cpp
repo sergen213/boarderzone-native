@@ -116,8 +116,11 @@ struct WaveCell {
 using WaveCache = std::array<WaveCell, 512>;
 
 float wave(WaveCache& cache, glm::vec2 p) {
-    const auto origin = glm::floor(p);
-    const auto base = glm::uvec2(glm::ivec2(origin));
+    // This lattice already uses integer cells. Convert once, correcting
+    // truncation on the negative side before recovering the fraction.
+    const glm::ivec2 truncated(p);
+    const auto lattice = truncated - glm::ivec2(glm::greaterThan(glm::vec2(truncated), p));
+    const auto base = glm::uvec2(lattice);
     const std::uint64_t key = (std::uint64_t(base.y) << 32) | base.x;
     auto& cell = cache[(base.x + 13u * base.y) % cache.size()];
     if (!cell.occupied || cell.key != key) {
@@ -133,7 +136,7 @@ float wave(WaveCache& cache, glm::vec2 p) {
         cell.key = key;
         cell.occupied = true;
     }
-    const auto f = p - origin;
+    const auto f = p - glm::vec2(lattice);
     const auto fade = f * f * f * (f * (f * 6.f - 15.f) + 10.f);
     float corner[4];
     for (int i = 0; i < 4; ++i)

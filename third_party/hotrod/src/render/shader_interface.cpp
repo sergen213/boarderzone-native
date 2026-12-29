@@ -100,7 +100,7 @@ DrawUBO makeDrawUBO(const DrawItem& item)
     d.snowEffects = glm::vec4(m.powderCloud ? -1.f : float(m.snowRibbon), m.snowClock, snowFieldParams);
     const int second = m.secondTexture && !m.snowPowder && !m.powderCloud ? (m.decalBlend ? 2 : 1) : 0;
     const int env = m.envTexture && !m.snowPowder ? (m.envMapping == EnvMapping::ReflectionLerp ? 2 : 1) : 0;
-    d.flags1 = glm::ivec4(second, int(m.coordinates), env, m.lit || castsShadow(m));
+    d.flags1 = glm::ivec4(second, item.quadInstances ? 3 : int(m.coordinates), env, m.lit || castsShadow(m));
     d.params2 = glm::vec4(m.mipBias, m.minMipLevel, float(int(m.mipFilter)), float(m.vertexColorLit));
     if (m.coordinates == TextureCoordinates::Mesh) d.baseOffset = m.baseOffset;
     d.atInfinity = float(m.atInfinity);

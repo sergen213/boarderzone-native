@@ -434,7 +434,7 @@ void RaceField::advance(RideActions keys, bool recover, const RivalUpdate& obser
     }
     auto& times = results_[riders_[human_lane_].result_lane].times;
     if (racing) human_.move(keys, recover, leading, review_grid, &times);
-    else human_.ride_out(keys, &times);
+    else human_.ride_out(keys, &times, false, recover);
     finish_update(human_);
 
     // G 100949fc..10094ae1 gathers models AFTER the countdown increments.

@@ -362,14 +362,40 @@ void race_paint_cadence() {
 }
 
 void seek() {
-    const HeightField flat{4, 4, 1, std::vector<float>(16, 0)};
-    SnowField field(flat, {50, 40, 50}, .03f, 512);
-    const vec3 eye(133, -6, 200), forward(0, 0, 1);
-    field.seek(eye, forward, 343.25, -10);
-    const auto original = field.particles()[301].position;
-    field.seek(-eye, -forward, 605, 0);
-    field.seek(eye, forward, 343.25, -10);
-    require(field.particles()[301].position == original && original.y < 0, "Seek depended on the previous camera");
+    HeightField terrain{16, 24, 2.75f, std::vector<float>(16 * 24)};
+    for (unsigned z = 0; z < terrain.rows; ++z)
+        for (unsigned x = 0; x < terrain.columns; ++x)
+            terrain.heights[z * terrain.columns + x] = .25f * ((x * x + 5 * z + (x * z) % 7) % 33) - 4;
+    constexpr vec3 box(14.625f, 7.375f, 17.25f), forward(0, .125f, 1);
+    constexpr float speed = .03175f;
+    SnowField field(terrain, box, speed, 512);
+    const auto check = [&](vec3 eye, double tick, float wind) {
+        field.seek(eye, forward, tick, wind);
+        const auto center = vec3(glm::dvec3(eye) + glm::dvec3(forward) * glm::dvec3(box) * glm::dvec3(.5, .33f, .5));
+        const auto low = center - box * .5f;
+        const vec3 drift(float(std::fmod(tick * .01 * wind, box.x)), float(std::fmod(tick * speed, box.y)), 0);
+        std::uint32_t seed = 1;
+        for (const auto& flake : field.particles()) {
+            const float z = career_random(seed) / 32768.f, y = career_random(seed) / 32768.f, x = career_random(seed) / 32768.f;
+            auto expected = vec3(x, y, z) * box - box * .5f + drift;
+            expected -= box * glm::floor((expected - low) / box);
+            const float ground = float(ride_surface_height(terrain, expected.x, expected.z));
+            if (expected.y >= ground && ground > low.y)
+                expected.y = low.y + std::fmod(expected.y - ground, ground - low.y);
+            require(flake.position == expected && flake.ground == ground,
+                    "Seek changed a flake or its terrain sample across wind, wrap, or a camera cut");
+        }
+    };
+    const vec3 eye(14.375f, -2.25f, 12.125f);
+    check(eye, 343.25, -10);
+    check(eye, 343.25, -10);
+    check(eye, 345, -10);
+    check(eye + vec3(1.25f, 1, .3125f), 350.25, 15);
+    check(eye + vec3(0, 0, box.z), -110.5, -4);
+    check(-eye, 605, 0);
+    field.paint(eye, forward, 5, 1);
+    check(-eye, 605, 0);
+    check(eye, 343.25, -10);
 }
 } // namespace
 

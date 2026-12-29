@@ -34,7 +34,8 @@ void SnowDrift::load(const CourseSource& source) {
     const auto limit = number(mesh, "max_items", 400);
     if (!(limit >= 1 && limit <= 16384 && std::floor(limit) == limit))
         throw std::runtime_error("Invalid snow dust limit");
-    prepare_quads(vertices_, indices_, std::min(diameter * diameter, unsigned(limit)));
+    std::vector<std::uint32_t> indices;
+    prepare_quads(vertices_, indices, std::min(diameter * diameter, unsigned(limit)));
     // G 10070345 skips the texture lookup for an untextured mesh.
     const auto texture = text(mesh, "texture_file", "");
     if (!texture.empty()) drift_.material.baseTexture = source.textures.texture(texture, text(mesh, "texture_format", "4444"));
@@ -42,8 +43,8 @@ void SnowDrift::load(const CourseSource& source) {
     drift_.material.depthWrite = false;
     drift_.material.cull = render::CullMode::None;
     drift_.material.lit = false;
-    drift_.mesh = source.renderer.createMesh({.vertices = vertices_, .indices = indices_, .dynamic = true,
-                                              .debugName = "Drifting snow"});
+    drift_.mesh = source.renderer.createMesh({.vertices = vertices_, .indices = indices, .dynamic = true,
+                                              .debugName = "Drifting snow", .retainUpdates = true, .fixedIndices = true});
     if (!drift_.mesh) throw std::runtime_error("Cannot upload drifting snow");
 }
 
@@ -87,13 +88,6 @@ unsigned SnowDrift::draw(render::IRenderer& renderer, const render::SceneParams&
             const float fade = std::min({1.f, (distance - 8.f) / 6.f, (horizon - distance) / 16.f});
             if (fade <= 0) continue;
 
-            // Long gust lanes move with the cells, staying coherent through
-            // a camera move or seek. The gust period divides the travel wrap.
-            constexpr unsigned gust_period = repeat / 16;
-            constexpr float gust_angle = 2.f * std::numbers::pi_v<float> / gust_period;
-            const float lane = float((unsigned(x) + 3u * unsigned(z)) % gust_period);
-            const float swell = .75f + .25f * std::sin(gust_angle * (lane + .5f * fraction(24)));
-
             // Stretch along the projected wind, following the grade at both
             // tips. Fade out at breaks in the slope rather than bridging air.
             const auto spread = right * ((.75f + .65f * fraction(16)) * (1 + strength * std::abs(right.x)));
@@ -103,6 +97,12 @@ unsigned SnowDrift::draw(render::IRenderer& renderer, const render::SceneParams&
             left.y = float(ride_surface_height(terrain, left.x, left.z)) - .04f;
             right_tip.y = float(ride_surface_height(terrain, right_tip.x, right_tip.z)) - .04f;
             const float gap = std::abs(.5f * (left.y + right_tip.y) + .04f - ground);
+            // Long gust lanes move with the cells, staying coherent through
+            // a camera move or seek. The gust period divides the travel wrap.
+            constexpr unsigned gust_period = repeat / 16;
+            constexpr float gust_angle = 2.f * std::numbers::pi_v<float> / gust_period;
+            const float lane = float((unsigned(x) + 3u * unsigned(z)) % gust_period);
+            const float swell = .75f + .25f * std::sin(gust_angle * (lane + .5f * fraction(24)));
             const float opacity = std::min(.36f, .7f * powder * strength * swell * fade * (1 - 4 * gap));
             if (opacity < 1.f / 255) continue;
 
@@ -125,7 +125,7 @@ unsigned SnowDrift::draw(render::IRenderer& renderer, const render::SceneParams&
     }
     if (count) {
         drift_.indexCount = count * 6;
-        renderer.updateMesh(drift_.mesh, std::span(vertices_).first(count * 4), std::span(indices_).first(drift_.indexCount));
+        renderer.updateMesh(drift_.mesh, std::span(vertices_).first(count * 4), {});
         renderer.draw(drift_);
     }
     return count;

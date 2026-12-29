@@ -230,7 +230,11 @@ GroundVisibility::GroundVisibility(float width, GroundDetail detail, glm::vec3 e
     const glm::vec2 tangent(-normal.y, normal.x);
     const float x = 1 / projection[0][0], y = 1 / projection[1][1];
     const float distance = width * .5f * 1.5733334f;
-    const float scale = distance / std::sqrt(x * x + y * y + 1);
+    // Expanding the lens horizontally must not pull the forward edge of
+    // the snow toward the rider. Retain the stock 4:3 reach, but project
+    // the sides through the actual window corners below.
+    const float depth_x = std::min(x, y * (4.f / 3.f));
+    const float scale = distance / std::sqrt(depth_x * depth_x + y * y + 1);
     Polygon footprint;
     auto& projected = detail.quality == 4 ? bands_[0] : footprint;
     // G 100d3056 (EU 100d2fb6), 100b5123, 100b56a6: normalized 3D

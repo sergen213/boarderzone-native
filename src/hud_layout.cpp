@@ -1,6 +1,8 @@
 #include "hud_layout.hpp"
 #include "font_data.hpp"
 #include "installation.hpp"
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace boarder {
@@ -20,6 +22,19 @@ float fixed_gap(HudSpacing spacing) {
     return spacing == HudSpacing::clock ? -24.f : -20.f;
 }
 } // namespace
+
+HudViewport::HudViewport(int width, int height, float scale, float min_height)
+    : pixels_per_unit(std::min({height * scale / 768.f, width / 512.f, height / min_height})),
+      x(width / pixels_per_unit), y(height / pixels_per_unit) {}
+
+glm::vec2 HudViewport::pixel(glm::vec2 point) const {
+    // Snap both sprite edges so they cover the same rows on GL and Vulkan.
+    return glm::round(point * pixels_per_unit);
+}
+
+float HudNotice::top(float viewport_height) const {
+    return std::clamp(viewport_height / 2 - 32, first_row, std::max(first_row, viewport_height - height));
+}
 
 HudLayout::HudLayout(const Settings& config, const Settings& font)
     : backgrounds(number(config, "bg_enabled", 1) != 0),
@@ -62,5 +77,15 @@ float HudLayout::glyph_offset(const GlyphBounds& bounds, HudSpacing spacing, flo
     // 1000f06e adds the gap after scaling, including on the first glyph.
     if (spacing == HudSpacing::proportional) return -bounds.left * scale;
     return (cell.x - bounds.right) * .5f * scale + fixed_gap(spacing);
+}
+
+HudNotice HudLayout::notice(bool trick, bool multiple_ghosts, bool title, bool status) const {
+    const float first_row = multiple_ghosts ? 384.f : trick ? 324.f : 264.f;
+    // Reserve the full raster cells, including a lower margin, before
+    // choosing scale. At high UI scale the status used to start off-screen
+    // below a trick caption, in both paused rides and trick events' results.
+    const float height = std::max(title ? HudNotice::title_scale * cell.y : 0.f,
+                                  status ? HudNotice::status_offset + cell.y : 0.f);
+    return {first_row, height > 0 ? height + 8 : 0};
 }
 } // namespace boarder

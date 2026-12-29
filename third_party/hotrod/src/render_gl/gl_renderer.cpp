@@ -826,13 +826,20 @@ void GlRenderer::drawMesh(const DrawItem& item)
     if (item.firstIndex >= total)
         return;
     const std::uint32_t count = std::min(item.indexCount ? item.indexCount : total - item.firstIndex, total - item.firstIndex);
-    if (indexed)
+    if (item.quadInstances) {
+        glVertexArrayBindingDivisor(m.vao, 0, 1);
+        glDrawElementsInstanced(m.mode, GLsizei(count), GL_UNSIGNED_INT,
+                                reinterpret_cast<const void*>(std::uintptr_t(item.firstIndex) * 4),
+                                GLsizei(item.quadInstances));
+        glVertexArrayBindingDivisor(m.vao, 0, 0);
+    } else if (indexed)
         glDrawElements(m.mode, GLsizei(count), GL_UNSIGNED_INT,
                        reinterpret_cast<const void*>(std::uintptr_t(item.firstIndex) * 4));
     else
         glDrawArrays(m.mode, GLint(item.firstIndex), GLsizei(count));
     ++stats_.drawCalls;
-    stats_.triangles += m.mode == GL_TRIANGLES ? count / 3 : m.mode == GL_TRIANGLE_STRIP && count >= 3 ? count - 2 : 0;
+    stats_.triangles += m.mode == GL_TRIANGLES ? count / 3 * std::max(1u, item.quadInstances)
+                      : m.mode == GL_TRIANGLE_STRIP && count >= 3 ? count - 2 : 0;
 }
 
 void GlRenderer::flushScene()

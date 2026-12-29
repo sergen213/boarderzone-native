@@ -162,6 +162,30 @@ void snow_materials() {
           "Reconstructed world width sampled the wrong side of the material boundary");
 }
 
+void live_deck_contact() {
+    const HeightField grid{16, 16, 1, std::vector<float>(256, 10)};
+    SnowCover cover;
+    cover.softness[0] = .7f;
+    const glm::vec2 size(.14f, .55f);
+    const glm::vec3 deck(8.f, 9.9f, 8.f);
+    const auto flat = deck_snow_contact(grid, cover, deck, glm::mat3(1), size);
+    check(flat && glm::length(flat->point - deck) < 1e-5f && std::abs(flat->half_length - size.y) < 1e-5f,
+          "Grounded deck lost its full, centered footprint");
+    check(!deck_snow_contact(grid, cover, {8, 9, 8}, glm::mat3(1), size),
+          "A deck over snow but out of reach produced a footprint");
+
+    const glm::mat3 pitch{glm::vec3(1, 0, 0), glm::vec3(0, .8f, -.6f), glm::vec3(0, .6f, .8f)};
+    const auto nose = deck_snow_contact(grid, cover, {8, 9.57f, 8}, pitch, size);
+    check(nose && nose->point.z > 8.3f && nose->half_length < .2f,
+          "A nose touchdown was centered under the floating deck or pressed its lifted tail");
+    const glm::mat3 roll{glm::vec3(.6f, .8f, 0), glm::vec3(-.8f, .6f, 0), glm::vec3(0, 0, 1)};
+    const auto heel = deck_snow_contact(grid, cover, {8, 9.75f, 8}, roll, size);
+    check(heel && heel->point.x > 8.04f, "A low edge did not engage while the deck center was above the snow");
+
+    cover.softness[0] = 0.f;
+    check(!deck_snow_contact(grid, cover, deck, glm::mat3(1), size), "A hard surface retained a powder footprint");
+}
+
 void contacts() {
     const HeightField grid{16, 16, 1, std::vector<float>(256, 10)};
     const auto snow = SnowCover::response(.2f, 0, .1f);
@@ -204,6 +228,6 @@ void contacts() {
 }
 } // namespace
 int main() {
-    try { contacts(); snow_materials(); shadow_geometry(); snow_light(); }
+    try { contacts(); live_deck_contact(); snow_materials(); shadow_geometry(); snow_light(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

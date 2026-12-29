@@ -308,11 +308,10 @@ struct LiveRide::Data : RiderMotion {
         frame.elapsed = timer.elapsed_seconds();
         if (completes_trick_ride) {
             // G 1007fa6d still calls 10085370 with a zero time for a missed split.
-            // The judge gives its verdict; only a valid finish publishes a score.
+            // The finish callback posts the judged score independently of that time.
             if (mode != CourseMode::Practice && frame.crossed_finish()) {
-                const auto score = judge_tricks(*judge, tricks.hits());
-                tricks.finish(*judge, score);
-                if (frame.phase == RacePhase::finished) frame.score = score;
+                frame.score = judge_tricks(*judge, tricks.hits());
+                tricks.finish(*judge, *frame.score);
             } else tricks.clear_caption();
         }
         std::ranges::copy(timer.results(), frame.results.begin());
@@ -798,13 +797,14 @@ void LiveRide::project_runout(const std::function<void()>& advance_field) {
     static_cast<RiderMotion&>(data) = std::move(crossing);
 }
 
-void LiveRide::ride_out(RideActions actions, std::array<float, 3>* standings, bool record_ghost_runout) {
+void LiveRide::ride_out(RideActions actions, std::array<float, 3>* standings, bool record_ghost_runout,
+                        bool return_to_track) {
     auto& data = *data_;
     if (!data.frame.crossed_finish()) return;
     data.begin_draw_tick();
     data.keys.poll(actions);
     data.keys = data.keys.finish_turn();
-    data.move(Data::Driver::human, false, data.random_state, data.projecting ? nullptr : data.review_sink(),
+    data.move(Data::Driver::human, return_to_track, data.random_state, data.projecting ? nullptr : data.review_sink(),
               {}, false, !data.projecting, standings);
     ++data.runout_step;
     if (!data.projecting) {

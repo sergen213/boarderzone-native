@@ -1,6 +1,7 @@
 #include "sound_options.hpp"
 #include "menu_art.hpp"
 #include "menu_keys.hpp"
+#include "menu_view.hpp"
 #include "graphics_menu.hpp"
 #include "music_session.hpp"
 #include "sound.hpp"
@@ -61,15 +62,10 @@ class SoundOptions final : public QDialog {
         // The browser also accepts intermediate percentages. Only round for display.
         return row * levels + (live_percent(row) + step / 2) / step;
     }
-    QTransform canvas() const {
-        const double scale = std::min(width() / 1024., height() / 768.);
-        QTransform transform;
-        transform.translate((width() - 1024 * scale) / 2, (height() - 768 * scale) / 2);
-        return transform.scale(scale, scale);
-    }
+    QTransform canvas() const { return menu_canvas_transform(size()); }
     int hit(QPointF cursor) const {
         const auto pos = canvas().inverted().map(cursor);
-        if (!QRectF(0, 0, 1024, 768).contains(pos)) return -1;
+        if (!menu_canvas.contains(pos)) return -1;
         if (back_.bounds().contains(pos)) return back;
         for (int i = back - 1; i >= 0; --i)
             if (radios_[i].normal.bounds().contains(pos)) return i;
@@ -168,10 +164,9 @@ class SoundOptions final : public QDialog {
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.fillRect(rect(), QColor(11, 24, 35));
-        painter.setWorldTransform(canvas());
-        painter.setClipRect(QRectF(0, 0, 1024, 768));
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        background_.draw(painter, still_);
+        const auto visible = set_menu_canvas(painter, size());
+        background_.draw(painter, still_, visible);
+        painter.setClipRect(menu_canvas);
         const auto draw = [&](const Caption& c) { font_.draw(painter, c.pos, c.label, c.scale, c.width); };
         draw(title_);
         draw(subtitle_);
@@ -231,7 +226,7 @@ public:
         focused_ = checked(0);
         setMouseTracking(true);
         setWindowTitle(QString::fromLatin1(page.title.c_str()));
-        resize(parent->size());
+        size_menu_window(*this);
     }
 };
 } // namespace

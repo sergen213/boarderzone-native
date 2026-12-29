@@ -29,9 +29,10 @@ struct PowderGeometry {
     GroundDrawRanges ranges;
 
     float displacement_weight(glm::vec2 xz) const;
+    bool displaces(unsigned pass) const { return displaced_passes_ & (1u << pass); }
 
-    // Replaces eligible triangles in-place in draw order. The original mesh
-    // remains the source for clearance and occlusion. False needs no new upload.
+    // Refine painted snow and its coincident layers in draw order. The
+    // original mesh remains the source for clearance and occlusion.
     bool refine(std::span<const hr::render::Vertex> source_vertices, std::span<const std::uint32_t> source_indices,
                 const GroundDrawRanges& source_ranges, const PowderPatch& patch, unsigned powder_materials);
 
@@ -40,8 +41,14 @@ private:
     struct Footprint {
         glm::vec4 bounds;
         float prefix_right;
-        std::uint32_t index_first, index_end;
+        std::uint32_t index_first, strip_first, strip_end;
+    };
+    struct Strip {
+        glm::vec4 bounds;
+        std::uint32_t index_end;
     };
     std::vector<Footprint> faces_;
+    std::vector<Strip> strips_;
+    unsigned displaced_passes_ = 0;
 };
 } // namespace boarder

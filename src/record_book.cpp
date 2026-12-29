@@ -223,8 +223,9 @@ json RecordBook::finish(const LiveRide& ride, const std::string& name, std::stri
     }
     const auto times = timed_ ? ride.posted_times() : std::array<float, 3>{};
     const bool eligible = timed_ && eligible_race_time(times);
+    // US 43e000 / EU 43dff0 admit the selected rider's score regardless of split validity.
     if (folder_.empty() || timed_ == frame.score.has_value() ||
-        !(frame.phase == RacePhase::finished || (frame.crossed_finish() && eligible)))
+        (timed_ && frame.phase != RacePhase::finished && !(frame.crossed_finish() && eligible)))
         throw std::runtime_error("Expected a completed event and a private record folder");
     normalize_conditions(conditions);
     json result{{"table", filename_}, {"revision", revision_}};

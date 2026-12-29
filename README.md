@@ -16,6 +16,8 @@ If you moved your imported game, the startup warning identifies the folder that 
 
 After import, **Play** opens the original game menus for Arcade, Practice and other events. The launcher reads the ice backdrop, buttons, rider and snowboard from your copy of Boarder Zone or Supreme Snowboarding. **Game data** brings back import, repair, storage and the **Tools** menu. Choose **Home** to return to the title screen.
 
+Races started from the game menu stay in that window. In **3D settings → Resolution**, **Automatic** follows your current screen. Choose a fixed size for a smaller window. Widescreen expands the view to the sides without stretching the rider or the menu controls. New graphics settings start on **Enhanced**. To try it on an existing installation, select **Enhanced** under **Modern graphics preset**.
+
 Choose **Tracks & replays** to select a rider, board, course and lighting, then **Ride solo (test)**. Check **Goofy** to start with the opposite foot forward. Without saved settings the game starts on Alpine Easy in daylight. Try Village Easy at night for the truck approach. Hard courses are previewable before they unlock. **Characters** and **Boards** browse all installed assets independently of your racing selection. Movement, falls, camera, sound and results are experimental.
 
 - Left/Right steer, Up pushes or tucks, Down brakes. Hold Shift to edge.

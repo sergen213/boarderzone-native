@@ -42,8 +42,9 @@ QImage frame(QWidget& widget) {
     widget.render(&picture);
     return picture;
 }
-void mouse(QWidget& menu, QEvent::Type type, QPointF menu_point, Qt::MouseButtons held) {
-    const QPointF pos = menu_point * scale;
+void mouse(QWidget& menu, QEvent::Type type, QPointF menu_point, Qt::MouseButtons held,
+           double canvas_scale = scale, QPointF origin = {}) {
+    const QPointF pos = origin + menu_point * canvas_scale;
     QMouseEvent event(type, pos, menu.mapToGlobal(pos),
                       type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton, held, Qt::NoModifier);
     QApplication::sendEvent(&menu, &event);
@@ -108,6 +109,44 @@ void check_translation(const QImage& before, const QImage& after, const MenuSpri
     }
     require(artwork_samples >= 8, "Button artwork did not move by the press displacement");
     require(caption_edges >= 8 && moved_edges == caption_edges, "Caption did not move with the button artwork");
+}
+
+void check_expanded_menu(QDialog& menu, const Installation& game) {
+    const auto varied = [](const QImage& image, QRect area) {
+        const auto first = image.pixel(area.topLeft());
+        for (int y = area.top(); y <= area.bottom(); y += 3)
+            for (int x = area.left(); x <= area.right(); x += 3)
+                if (image.pixel(x, y) != first) return true;
+        return false;
+    };
+    menu.resize(1024, 768);
+    const auto classic = frame(menu);
+    menu.resize(1366, 768);
+    const auto wide = frame(menu);
+    require(wide.copy(171, 0, 1024, 768) == classic, "Wide menu moved or stretched the original canvas");
+    require(varied(wide, {0, 0, 171, 768}) && varied(wide, {1195, 0, 171, 768}),
+            "Wide menu replaced the extended artwork with side bars");
+
+    menu.resize(1024, 820);
+    const auto tall = frame(menu);
+    require(tall.copy(0, 26, 1024, 768) == classic, "Tall menu moved or stretched the original canvas");
+    require(varied(tall, {0, 794, 1024, 26}), "Tall menu replaced the extended artwork with a bottom bar");
+
+    menu.resize(1366, 768);
+    const auto home = menu_page(game, menu_captions(game), "ID_MAIN_MENU");
+    const auto& arcade = button(home, "ID_ARCADE_MENU");
+    MenuSprites sprites;
+    load_menu_sprites(sprites, game, arcade.mesh);
+    const auto center = sprites.at(arcade.mesh).bounds(pos(arcade.position)).center();
+    const auto click = [&](QPointF at) {
+        mouse(menu, QEvent::MouseButtonPress, at, Qt::LeftButton, 1, {171, 0});
+        mouse(menu, QEvent::MouseButtonRelease, at, Qt::NoButton, 1, {171, 0});
+    };
+    click({-100, center.y()});
+    require(frame(menu) == wide, "Clicking extended artwork activated a control");
+    click(center);
+    require(frame(menu).copy(390, 12, 560, 62) != wide.copy(390, 12, 560, 62),
+            "Clicking the centered Arcade button missed its wide-menu hit bounds");
 }
 
 void check_press_lifecycle(QDialog& menu, const Installation& game, const fs::path& sample) {
@@ -617,10 +656,13 @@ void with_original_menu(const fs::path& root, const std::vector<fs::path>& overl
         if (menu) menu->done(0);
         else QApplication::exit(1);
     });
-    auto ride = +[](const Installation&, NetworkSession&) -> nlohmann::json {
-        throw std::runtime_error("Unexpected race launch from the game menu");
+    auto ride = +[](const Installation&, NetworkSession&, const QScreen*) -> nlohmann::json {
+        throw std::runtime_error("Unexpected network race launch from the game menu");
     };
-    show_original_menu(root, overlays, {}, *ride);
+    auto race = +[](const QStringList&) -> nlohmann::json {
+        throw std::runtime_error("Unexpected solo race launch from the game menu");
+    };
+    show_original_menu(root, overlays, {}, *ride, *race);
     if (failure) std::rethrow_exception(failure);
     require(checked, "The game menu closed before running its checks");
 }
@@ -635,6 +677,7 @@ int main(int argc, char** argv) try {
     QSettings settings("boarderzone-native", "viewer");
     settings.setValue("openingMovie", 2);
     settings.setValue("reduceMenuMotion", true);
+    settings.setValue("menuSize", 75);
     settings.setValue("sound/music", 0);
     settings.sync();
     qputenv("SDL_AUDIO_DRIVER", "dummy");
@@ -656,6 +699,7 @@ int main(int argc, char** argv) try {
     write_sample(sample, "not AU");
     write_sample(type_sample, ".snd");
 
+    with_original_menu(root, {}, [&](QDialog& menu) { check_expanded_menu(menu, game); });
     with_original_menu(root, {overlay}, [&](QDialog& menu) {
         check_press_lifecycle(menu, game, sample);
         check_arcade_key_cues(menu, game, sample, type_sample);

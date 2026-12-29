@@ -1,8 +1,8 @@
 #pragma once
 
 #include "config.hpp"
-#include "installation.hpp"
 #include "lamp_grid.hpp"
+#include "ride_surface.hpp"
 #include <glm/glm.hpp>
 #include <array>
 #include <cstdint>
@@ -94,8 +94,13 @@ private:
     float speed_, accumulated_ = 1;
     bool initialized_ = false;
     std::uint32_t random_state_ = 1;
+    struct SeekPhase {
+        glm::vec3 low, drift;
+    };
     std::vector<SnowParticle> particles_;
     std::vector<glm::vec3> starts_;
+    std::vector<RideHeightSampler::Rows> seek_rows_;
+    std::optional<SeekPhase> seek_phase_;
 
     static glm::vec3 random_fractions(std::uint32_t& seed);
     glm::vec3 target(glm::vec3 eye, glm::vec3 forward) const;

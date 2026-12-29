@@ -30,6 +30,7 @@ struct Championship {
     std::string_view draw_lighting(LightingDraw event);
     std::uint32_t load_clock() const;
 
+    void reopen_downhill_standings();
     void enter_series(Discipline discipline);
     void enable_current_level();
     std::string course() const;

@@ -124,7 +124,7 @@ void ghost_dispatch(const Installation& game) {
     }
     track.orientations[1] = track.orientations[2] = glm::mat3({0,0,-1}, {0,1,0}, {1,0,0});
 
-    ReplayAnimation received;
+    ReplayAnimation received{}; // canting_down0 at phase zero, with no blend or reflection
     const glm::vec3 remote{8, 2, 7};
     check_point(effects.placed(received, remote, track.orientations[1]).left_hand, {10, 2, 8},
                 "Remote hand did not use the current predicted basis");

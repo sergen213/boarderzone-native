@@ -2,6 +2,7 @@
 #include "surface.hpp"
 #include "trajectory.hpp"
 #include <glm/vec3.hpp>
+#include <optional>
 
 namespace boarder {
 // Visual response only. Borrow the course's decoded map; never paint into it.
@@ -34,6 +35,15 @@ private:
 };
 
 bool near_snow(const HeightField& grid, const TrackPoint& point, glm::vec3 along);
+
+struct DeckSnowContact {
+    glm::vec3 point;
+    SnowCover::Trail snow;
+    float half_length;
+};
+// Visual snow support from the published deck transform, not the rider's display origin.
+std::optional<DeckSnowContact> deck_snow_contact(const HeightField& grid, const SnowCover& cover,
+                                                glm::vec3 center, const glm::mat3& axes, glm::vec2 half_extent);
 // Derived from displayed positions, not a collision response or landing verdict.
 inline constexpr unsigned landing_lookback = 12;
 float landing_impact(const HeightField& grid, const TrackPoint& point, const TrackPoint& previous,

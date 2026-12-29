@@ -30,37 +30,43 @@ struct Terrain {
     GroundDrawRanges ranges{};
     std::array<std::vector<std::uint32_t>, 32> passes;
 
-    void square(float x, unsigned pass) {
+    void square(float x, unsigned pass, std::array<float, 4> paint = {0, 0, .25f, .25f}) {
         const auto first = std::uint32_t(vertices.size());
         for (unsigned z : {0u, 2u}) {
             for (float u : {x, x + 2.f}) {
                 const auto red = std::uint32_t(10 * u + 6 * z + (pass == 17 ? 30 : 0));
                 vertices.push_back({{u, ground_y(u, float(z)), float(z)}, {.25f * u, -1, .125f * z},
-                                    {.25f * u + float(pass), .25f * z}, {0, .125f * z},
+                                    {.25f * u + float(pass), .25f * z}, {0, paint[vertices.size() - first]},
                                     pass == 18 ? 0xff000000u : 0xff302000u | red});
             }
         }
         passes[pass].insert(passes[pass].end(), {first, first + 1, first + 2, first + 1, first + 3, first + 2});
     }
 
-    Terrain() {
-        square(0, 0);
-        square(2, 0);
-        square(8, 0);
-        square(0, 17);
-        square(2, 18);
-        // An authored transition face lies edge-on in XZ and must survive.
-        const auto first = std::uint32_t(vertices.size());
-        vertices.push_back({{2, ground_y(2, 0), 0}});
-        vertices.push_back({{2, ground_y(2, 1) + .2f, 1}});
-        vertices.push_back({{2, ground_y(2, 2), 2}});
-        passes[0].insert(passes[0].end(), {first, first + 1, first + 2});
+    void pack() {
         for (unsigned pass = 0; pass < passes.size(); ++pass) {
             ranges[pass] = {std::uint32_t(indices.size()), std::uint32_t(passes[pass].size())};
             indices.insert(indices.end(), passes[pass].begin(), passes[pass].end());
         }
     }
 };
+
+Terrain layered_terrain() {
+    Terrain terrain;
+    terrain.square(0, 0);
+    terrain.square(2, 2);
+    terrain.square(8, 0);
+    terrain.square(0, 17);
+    terrain.square(2, 18);
+    // An authored transition face lies edge-on in XZ and must survive.
+    const auto first = std::uint32_t(terrain.vertices.size());
+    terrain.vertices.push_back({{2, ground_y(2, 0), 0}});
+    terrain.vertices.push_back({{2, ground_y(2, 1) + .2f, 1}});
+    terrain.vertices.push_back({{2, ground_y(2, 2), 2}});
+    terrain.passes[0].insert(terrain.passes[0].end(), {first, first + 1, first + 2});
+    terrain.pack();
+    return terrain;
+}
 
 void inactive(const Terrain& source) {
     PowderGeometry refined;
@@ -78,13 +84,14 @@ std::span<const std::uint32_t> draw(const PowderGeometry& mesh, unsigned pass) {
 }
 
 void preserved_triangles(const Terrain& source, const PowderGeometry& mesh) {
-    // The right cell is in the patch, but it carries a fully transparent non-powder paint pass.
-    // Beyond it, the untouched snow cell and LOD transition are still the exact source triangles.
+    // Outside terrain, the LOD transition, and the hard cell in the patch
+    // retain their original triangles.
     const auto base = draw(mesh, 0);
     const auto unchanged = std::span(source.passes[0]).subspan(6);
     require(base.size() > unchanged.size() && std::ranges::equal(base.last(unchanged.size()), unchanged),
-            "Patch moved a non-powder paint edge, outside terrain or a vertical LOD seam");
-    require(std::ranges::equal(draw(mesh, 18), source.passes[18]), "Transparent paint pass was lost or moved");
+            "Patch replaced outside terrain or a vertical LOD seam");
+    for (unsigned pass : {2u, 18u})
+        require(std::ranges::equal(draw(mesh, pass), source.passes[pass]), "Hard paint was lost or refined");
     for (const auto index : unchanged)
         require(mesh.vertices[index].position == source.vertices[index].position && mesh.vertices[index].uv1.x == 0,
                 "A retained coarse triangle acquired vertex displacement");
@@ -143,7 +150,7 @@ void coverage_and_interpolation(const Terrain& source, const PowderGeometry& mes
     }
 }
 
-void mixed_layers(const Terrain& source) {
+void fully_covered_layers(const Terrain& source) {
     PowderGeometry mesh;
     const auto patch = powder_patch(0, 2, dirty, active_window);
     require(mesh.refine(source.vertices, source.indices, source.ranges, patch, powder_materials),
@@ -168,22 +175,78 @@ void mixed_layers(const Terrain& source) {
         fractional |= expected > 0 && expected < 1;
         require(std::abs(mesh.displacement_weight({center.x, center.z}) - expected) < .00001f,
                 "Contact did not interpolate the rendered triangle's displacement weight");
+        // Contact exactly on an edge must still find the displaced surface,
+        // including the long triangles left by collapsing the locked sides.
+        const std::array corners{&a, &b, &c};
+        for (unsigned k = 0; k < corners.size(); ++k) {
+            const auto& u = *corners[k];
+            const auto& v = *corners[(k + 1) % corners.size()];
+            const auto edge = (u.position + v.position) * .5f;
+            const float edge_weight = (u.uv1.x + v.uv1.x) * .5f;
+            require(std::abs(mesh.displacement_weight({edge.x, edge.z}) - edge_weight) < .00001f,
+                    "Contact at a rendered edge did not use the joined surface's displacement");
+        }
     }
     require(fractional && mesh.displacement_weight({1, 1}) == 1 && mesh.displacement_weight({2, 1}) == 0,
             "Contact failed to distinguish feathered, fully moving and pinned snow");
     require(mesh.displacement_weight({3, 1}) == 0 && mesh.displacement_weight({5, 1}) == 0 &&
                 mesh.displacement_weight({9, 1}) == 0,
-            "Mixed paint, a hole or an outside-patch surface accepted powder contact");
+            "Hard paint, a hole or an outside-patch surface accepted powder contact");
     require(!mesh.refine(source.vertices, source.indices, source.ranges, patch, 0) &&
                 mesh.displacement_weight({1, 1}) == 0,
             "A failed rebuild retained the previous patch's contact weight");
 }
+void partial_coverage() {
+    Terrain terrain;
+    const auto paint = [](unsigned left, unsigned right) {
+        return std::array{left / 256.f, right / 256.f, left / 256.f, right / 256.f};
+    };
+    terrain.square(0, 0, paint(64, 128));   // Snow base, hard overlay.
+    terrain.square(0, 18, paint(191, 127));
+    terrain.square(2, 3, paint(159, 255));  // Void base, snow overlay.
+    terrain.square(2, 17, paint(96, 0));
+    terrain.square(4, 2, paint(255, 255));  // Hard edge, then a hole.
+    terrain.square(8, 2, paint(255, 255));
+    terrain.square(8, 17, paint(0, 0));     // Invisible snow cannot move hard ground.
+    terrain.pack();
+
+    PowderGeometry mesh;
+    require(mesh.refine(terrain.vertices, terrain.indices, terrain.ranges, {{0, 0, 10, 2}, 23}, powder_materials),
+            "Partly snow-covered terrain did not follow the powder field");
+    const auto snow_overlay = draw(mesh, 17);
+    const auto same_surface = [&](std::span<const std::uint32_t> base, std::span<const std::uint32_t> overlay) {
+        require(base.size() == overlay.size() && base.size() > 6, "Mixed layers lost matching fine topology");
+        for (std::size_t i = 0; i < base.size(); ++i) {
+            const auto& a = mesh.vertices[base[i]];
+            const auto& b = mesh.vertices[overlay[i]];
+            require(a.position == b.position && a.uv1.x == b.uv1.x, "Mixed layers split in depth");
+            require(std::abs(a.uv1.y + b.uv1.y - 255.f / 256.f) < .00001f,
+                    "Snow displacement changed baked paint coverage");
+        }
+    };
+    same_surface(draw(mesh, 0), draw(mesh, 18));
+    same_surface(draw(mesh, 3), snow_overlay.first(snow_overlay.size() - 6));
+
+    const auto expect_weight = [&](glm::vec2 point, float expected) {
+        require(std::abs(mesh.displacement_weight(point) - expected) < .00001f,
+                "Contact did not follow the shared snow coverage");
+    };
+    expect_weight({1, 1}, 80.f / 255.f);
+    expect_weight({2, 1}, 96.f / 255.f);
+    expect_weight({3, 1}, 48.f / 255.f);
+    for (glm::vec2 point : {glm::vec2(4, 1), glm::vec2(5, 1), glm::vec2(7, 1), glm::vec2(9, 1)})
+        expect_weight(point, 0);
+    require(std::ranges::equal(draw(mesh, 2), terrain.passes[2]) &&
+                std::ranges::equal(snow_overlay.last(6), std::span(terrain.passes[17]).last(6)),
+            "A zero-coverage region was needlessly tessellated");
+}
 } // namespace
 
 int main() try {
-    const Terrain source;
+    const Terrain source = layered_terrain();
     inactive(source);
-    mixed_layers(source);
+    fully_covered_layers(source);
+    partial_coverage();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

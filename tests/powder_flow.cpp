@@ -1,4 +1,5 @@
 #include "powder_flow.hpp"
+#include "powder_stretch.hpp"
 #include "ride_surface.hpp"
 
 #include <algorithm>
@@ -128,6 +129,18 @@ bool stretch_is_zero(const PowderFlow& flow, unsigned field) {
         for (unsigned axis = 0; axis < 3; ++axis)
             if (stretch_component(sheet, cell, 3 * field + axis) != 0) return false;
     return true;
+}
+
+void stretch_rounds_half_away_from_zero() {
+    std::array<std::uint8_t, 12> bytes{};
+    const auto near = std::nextafter(.5f, 0.f);
+    boarder::pack_powder_stretch(bytes, 1, 0, glm::vec3(near, .5f, 1.5f) / 4096.f,
+                                glm::vec3(-near, -.5f, -1.5f) / 4096.f);
+    constexpr std::array expected{0, 1, 2, 0, -1, -2};
+    for (unsigned i = 0; i < expected.size(); ++i) {
+        const int value = int(bytes[2 * i]) + 256 * int(bytes[2 * i + 1]) - 32768;
+        expect(value == expected[i], "Positive and negative stretch ties round away from zero, not adjacent values");
+    }
 }
 
 void stretch_follows_air() {
@@ -543,6 +556,36 @@ void editable_batch_reuses_only_unchanged_history() {
     }
 }
 
+template<class Flow>
+void completed_batches_match_a_fresh_solve() {
+    auto continuous = std::make_unique<Flow>();
+    auto direct = std::make_unique<Flow>();
+    const Deposit held{{.05f, .05f, .05f}, {.5f, -.45f, .35f}, .24f, .2f, .9f};
+    const Deposit extra{held.position, {-2.f, -.6f, .1f}, .24f, .5f, 1.3f};
+    const auto initial = std::span(&held, 1), edit = std::span(&extra, 1);
+    continuous->push(0, initial);
+    continuous->push(4, {});
+    expect(continuous->solve(.7f, sun), "The unedited batch is visible before its final tick is amended");
+    const auto pixels = continuous->pixels();
+    const std::vector before(pixels.begin(), pixels.end());
+    continuous->push(4, edit);
+    expect(continuous->solve(.7f, sun) && !std::ranges::equal(before, continuous->pixels()),
+           "A same-tick deposit following a completed batch is not ignored");
+
+    for (unsigned tick : {4u, 5u, 14u, 35u, 37u, 38u, 40u}) {
+        continuous->push(tick, {});
+        direct->reset();
+        direct->push(0, initial);
+        direct->push(4, edit);
+        direct->push(tick, {});
+        expect(continuous->solve(.7f, sun) && direct->solve(.7f, sun) &&
+                   continuous->low() == direct->low() &&
+                   std::ranges::equal(continuous->pixels(), direct->pixels()) &&
+                   std::ranges::equal(continuous->stretch(), direct->stretch()),
+               "A completed, skipped or amended batch matches a fresh solve through the noise reset");
+    }
+}
+
 void retained_history_sets_origin() {
     auto full = std::make_unique<PowderFlow>();
     auto window = std::make_unique<PowderFlow>();
@@ -656,6 +699,7 @@ void desktop_window_replay_and_expiry() {
 
 int main() try {
     deposition_and_light();
+    stretch_rounds_half_away_from_zero();
     stretch_follows_air();
     stretch_turns();
     stretch_restarts_after_idle();
@@ -668,6 +712,8 @@ int main() try {
     sloping_floor();
     replay_and_reset();
     editable_batch_reuses_only_unchanged_history();
+    completed_batches_match_a_fresh_solve<PowderFlow>();
+    completed_batches_match_a_fresh_solve<DesktopPowderFlow>();
     retained_history_sets_origin();
     desktop_sampling_and_units();
     desktop_window_replay_and_expiry();

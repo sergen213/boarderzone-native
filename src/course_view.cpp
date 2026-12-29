@@ -5,6 +5,8 @@
 #include "keyboard_bindings.hpp"
 #include "ride_device.hpp"
 #include "gamepad.hpp"
+#include "gamepad_navigation.hpp"
+#include "menu_surface.hpp"
 #include "live_ride.hpp"
 #include "board_config.hpp"
 #include "race_field.hpp"
@@ -85,13 +87,31 @@ constexpr glm::vec3 up{0, -1, 0};
 
 class Display {
     struct VideoSession {
-        VideoSession() { if (!SDL_Init(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError()); }
-        ~VideoSession() { SDL_Quit(); }
+        MenuSurface* host = MenuSurface::active();
+        VideoSession() {
+            if (host) host->prepare_video();
+            if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
+            if (host) set_race_input_active(true);
+        }
+        ~VideoSession() {
+            if (host) {
+                host->release_window();
+                host->release_video();
+            }
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            if (host) set_race_input_active(false);
+        }
     } session_;
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window_{nullptr, SDL_DestroyWindow};
 public:
     std::unique_ptr<render::IRenderer> renderer;
     SDL_Window* window() const { return window_.get(); }
+    SDL_Window* input_window() const {
+        return session_.host ? session_.host->input_window() : window();
+    }
+    void pump_menu() const {
+        if (session_.host) session_.host->pump();
+    }
     Display(const ViewOptions& options, bool batch, const char* title) {
         render::InitOptions settings;
         settings.vsync = !batch;
@@ -104,7 +124,18 @@ public:
             render::prepareWindowHints(backend, settings);
             auto flags = render::requiredWindowFlags(backend) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
             if (batch) flags |= SDL_WINDOW_HIDDEN;
-            window_.reset(SDL_CreateWindow(title, options.width, options.height, flags));
+            if (session_.host) {
+                window_.reset(session_.host->create_window(title, options.width, options.height, flags));
+            } else {
+                window_.reset(SDL_CreateWindow(title, options.width, options.height, flags));
+                if (window_ && options.size_in_pixels) {
+                    const float density = SDL_GetWindowPixelDensity(window());
+                    if (density > 0.f && density != 1.f &&
+                        !SDL_SetWindowSize(window(), int(std::lround(options.width / density)),
+                                           int(std::lround(options.height / density))))
+                        throw std::runtime_error(SDL_GetError());
+                }
+            }
             std::string error;
             if (window_) renderer = render::createRenderer(backend, window(), settings, error);
             else error = SDL_GetError();
@@ -114,6 +145,7 @@ public:
             }
             failures += std::string(render::backendName(backend)) + ": " + error + "\n";
             window_.reset();
+            if (session_.host) session_.host->release_window();
         }
         throw std::runtime_error("Cannot start a course renderer: " + failures);
     }
@@ -232,6 +264,7 @@ struct Explorer : ReplayPlayback {
         };
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            if (auto* host = MenuSurface::active()) host->translate_input(event);
             if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
             const auto screen = free ? Gamepad::Screen::flight : Gamepad::Screen::viewer;
             const auto command = gamepad.navigation(event, screen);
@@ -1071,7 +1104,8 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
             else viewer.advance(now - previous, last);
             elapsed = std::chrono::duration<double>(now - previous).count();
             previous = now;
-            const bool sought = viewer.events(view.display.window(), last, course_cameras.views, shots != nullptr, *gamepad);
+            view.display.pump_menu();
+            const bool sought = viewer.events(view.display.input_window(), last, course_cameras.views, shots != nullptr, *gamepad);
             if (viewer.quit) break;
             if (has_timed_shots) {
                 if (sought) shots->reset_playback();
@@ -1088,7 +1122,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         }
         const double primary_sample = pose_sample(route);
         if (viewer.free) {
-            if (SDL_GetKeyboardFocus() == view.display.window()) viewer.fly(float(elapsed), gamepad->flight());
+            if (SDL_GetKeyboardFocus() == view.display.input_window()) viewer.fly(float(elapsed), gamepad->flight());
             roll = 0;
         } else follow(primary_sample);
         ChasePose camera{viewer.pose.eye, viewer.pose.forward, roll};
@@ -1953,12 +1987,15 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     };
     const auto result_ready = [&] {
         if (field) return !field->results().empty();
+        const auto& frame = ride.frame();
+        // US 43e000 / EU 43dff0 stage the judged row without testing the split.
+        if (tricks) return frame.score.has_value();
         // B/E 426645, 424a10: the host sees the posted row after the
         // wait, independently of the raw timer's validation at the line.
-        if (options.time_qualifier) return ride.frame().crossed_finish();
-        if (options.time_attack && ride.frame().phase == RacePhase::missed_checkpoint)
+        if (options.time_qualifier) return frame.crossed_finish();
+        if (options.time_attack && frame.phase == RacePhase::missed_checkpoint)
             return eligible_race_time(ride.posted_times());
-        return ride.frame().phase == RacePhase::finished;
+        return frame.phase == RacePhase::finished;
     };
     const auto publish_result = [&] {
         // B/E 426ef8: the replay shows this event's judge, not the record book.
@@ -2408,7 +2445,8 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         add_pace_models(source);
     };
 
-    RideMouse mouse(view.display.window());
+    auto* input_window = view.display.input_window();
+    RideMouse mouse(input_window);
     RideKeyboard keyboard;
     AutomaticRideInput automatic_input;
     std::optional<Gamepad> gamepad;
@@ -2520,6 +2558,10 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         return RideMenuState{.replaying = playback.has_value(), .terminal = ride.frame().terminal(),
                              .running_out = running_out()};
     };
+    const auto accepting_ride_controls = [&] {
+        // B/E 408f90 still targets the live rider during runout.
+        return !playback && (!ride.frame().terminal() || running_out());
+    };
     const auto vote_for_menu = [&] {
         // The finish page can still vote while riders elsewhere are racing.
         if (!network || !started || players->finished()) return;
@@ -2544,7 +2586,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             return;
         }
         if (action == "ID_IN_GAME_RESTART") retry();
-        else if (action == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK") recover = true;
+        else if (action == "ID_IN_GAME_RETURN_PLAYER_TO_TRACK") recover = accepting_ride_controls();
         else if (action == "ID_CONTINUE") {
             if (!network && !review_unavailable && menu_state().continue_starts_replay()) {
                 start_review();
@@ -2574,7 +2616,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     const auto other_controls = [&]() -> std::optional<RideActions> {
         if (device == ControlDevice::mouse) return mouse.actions();
         if (menu->visible()) return RideActions{};
-        const bool focused = SDL_GetKeyboardFocus() == view.display.window();
+        const bool focused = SDL_GetKeyboardFocus() == input_window;
         if (device == ControlDevice::joystick) {
             if (const auto actions = gamepad->actions(focused)) {
                 if (focused) keyboard.synchronize();
@@ -2599,7 +2641,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (device == ControlDevice::mouse)
             mouse.capture(!paused && !shared_pause && !playback && !menu->visible() &&
                           (!ride.frame().terminal() || running_out() || (players && !players->finished())) &&
-                          SDL_GetKeyboardFocus() == view.display.window());
+                          SDL_GetKeyboardFocus() == input_window);
     };
     std::array<RideMap::RemoteMarker, max_race_players> remote_map_markers{};
     int due = 0;
@@ -2610,7 +2652,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (hold) gamepad->clear_vibration();
         due = 0;
         clock = {};
-        if (!hold && SDL_GetKeyboardFocus() == view.display.window()) keyboard.synchronize();
+        if (!hold && SDL_GetKeyboardFocus() == input_window) keyboard.synchronize();
         else keyboard.reset();
         if (audio) audio->sound.pause_network(hold);
         // Deliberately keep any explicit recovery until a slot can accept it.
@@ -2620,13 +2662,15 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     while (!quit) {
         const bool first_grid = !view.frame_limit && view.frames == 0;
         if (!view.frame_limit) {
+            view.display.pump_menu();
             music->update();
             bool reset_time = paused || first_grid;
             SDL_Event event;
             while (!quit && SDL_PollEvent(&event)) {
+                if (auto* host = MenuSurface::active()) host->translate_input(event);
                 if ((event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
                      event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) &&
-                    event.window.windowID != SDL_GetWindowID(view.display.window())) continue;
+                    event.window.windowID != SDL_GetWindowID(input_window)) continue;
                 if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                     quit = true;
                     break;
@@ -2652,7 +2696,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 const auto command = gamepad->navigation(event, screen);
                 const SDL_JoystickID source_pad = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? event.gbutton.which : 0;
                 if (command != SDLK_UNKNOWN) {
-                    if (SDL_GetKeyboardFocus() != view.display.window()) continue;
+                    if (SDL_GetKeyboardFocus() != input_window) continue;
                     const auto timestamp = event.common.timestamp;
                     event = {};
                     event.type = SDL_EVENT_KEY_DOWN;
@@ -2661,13 +2705,15 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 }
                 if (menu->visible()) {
                     if (mouse.stale_menu_button(event)) continue;
-                    const glm::ivec2 drawable_size(view.width, view.height);
+                    glm::ivec2 drawable_size(view.width, view.height);
                     auto window_size = drawable_size;
                     if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                         event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-                        if (!drawable_size.x || !drawable_size.y) continue;
-                        if (!SDL_GetWindowSize(view.display.window(), &window_size.x, &window_size.y))
+                        // Resizes and scale changes can arrive before the next painted frame.
+                        if (!SDL_GetWindowSize(input_window, &window_size.x, &window_size.y) ||
+                            !SDL_GetWindowSizeInPixels(view.display.window(), &drawable_size.x, &drawable_size.y))
                             throw std::runtime_error(SDL_GetError());
+                        if (!window_size.x || !window_size.y || !drawable_size.x || !drawable_size.y) continue;
                     }
                     const auto choice = menu->input(event, window_size, drawable_size);
                     if (!choice.empty()) keyboard.synchronize();
@@ -2677,7 +2723,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     continue;
                 }
                 if (event.type != SDL_EVENT_KEY_DOWN) continue;
-                const bool use_bindings = command == SDLK_UNKNOWN && !playback && !ride.frame().terminal() &&
+                const bool use_bindings = command == SDLK_UNKNOWN && accepting_ride_controls() &&
                                           device != ControlDevice::mouse;
                 const auto shortcut = use_bindings ? keyboard.shortcut(event.key) : event.key.key;
                 switch (shortcut) {
@@ -2686,7 +2732,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 case SDLK_LCTRL:
                 case SDLK_RCTRL:
                     if (!menu->open_for_shortcut(shortcut, menu_state(), can_restart())) {
-                        if (shortcut == SDLK_BACKSPACE) recover = true;
+                        if (shortcut == SDLK_BACKSPACE && accepting_ride_controls()) recover = true;
                         break;
                     }
                     if (playback) playback->controls.clear();
@@ -2767,7 +2813,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             capture_mouse();
             auto* output = use_pad() &&
                            !paused && !shared_pause && !menu->visible() &&
-                           SDL_GetKeyboardFocus() == view.display.window() ? &*gamepad : nullptr;
+                           SDL_GetKeyboardFocus() == input_window ? &*gamepad : nullptr;
             if (!output) gamepad->clear_vibration();
             else if (reset_feedback) output->reset_feedback();
             reset_feedback = false;
@@ -2822,9 +2868,10 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                             } else if (!completed) completed = finish();
                             if (audio) audio->observe(camera, true);
                             if (announcer) announcer->update();
-                            if (field) field->step_live(keys, false, observe_rival);
-                            else if (timed) timed->step(keys);
-                            else ride.ride_out(keys, nullptr, record_ghost);
+                            if (field) field->step_live(keys, recover, observe_rival);
+                            else if (timed) timed->step(keys, recover);
+                            else ride.ride_out(keys, nullptr, record_ghost, recover);
+                            recover = false;
                             step_snow();
                             observe_ghosts();
                             if (audio) audio->step(true);
@@ -2911,7 +2958,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         }
         const double scene_tick = players ? players->tick() : ride.scene_tick() + (playback ? playback->dispatches : 0);
         if (view.interaction) {
-            const auto center = playback ? playback->target().origin : frame.display_position();
+            const auto center = playback ? playback->target().origin : ride.physics_board().position;
             const double snow_tick = playback ? double(playback->target().cursor) : scene_tick;
             view.interaction->prepare(view.scene, *view.display.renderer, {center.x, center.z}, snow_tick,
                                       options.wind, view.snow_rate, [&](PowderField& field_map) {
@@ -2936,9 +2983,9 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 const auto& review = playback->target();
                 surface.recorded_contact(review.path, std::size_t(review.cursor));
             } else {
-                const auto center = frame.display_position();
-                surface.position = {center.x, center.z};
-                surface.airborne = frame.airborne || frame.falling;
+                const auto support = board_snow->deck_support();
+                surface.airborne = !support;
+                if (support) surface.position = *support;
             }
         }
         const bool draw_player = !camera.first_person() && (!playback || playback->target().visible);

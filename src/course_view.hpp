@@ -22,6 +22,7 @@ struct ViewOptions {
     std::string renderer;
     fs::path capture;
     int width = 1280, height = 720;
+    bool size_in_pixels = false;
     double sample = 0;
     int benchmark_frames = 0;
     fs::path video;
@@ -63,6 +64,8 @@ struct ViewOptions {
     bool time_qualifier = false;
     enum class CareerEvent { none, practice, qualification, downhill, exhibition };
     CareerEvent career_event = CareerEvent::none;
+    // A new visit to the club rebuilds ties before the first ride saves the profile.
+    std::optional<unsigned> reopened_club_revision;
     bool guide = false;
     bool menu_guide = false;
     bool goofy = false;

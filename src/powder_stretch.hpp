@@ -17,8 +17,11 @@ inline void pack_powder_stretch(std::span<std::uint8_t> sheet, unsigned width,
                                 std::size_t cell, glm::vec3 a, glm::vec3 b) {
     auto* pixel = sheet.data() + 4 * (cell + 2 * width * (cell / width));
     const auto store = [](std::uint8_t* target, float displacement) {
+        const float scaled = std::clamp(displacement * 4096.f, -32768.f, 32767.f);
+        // Add the half in double so the float just below a tie does not
+        // round to an integer before truncation. The signed half breaks ties away from zero.
         const auto value = static_cast<unsigned>(32768 + static_cast<int>(
-            std::round(std::clamp(displacement * 4096.f, -32768.f, 32767.f))));
+            double(scaled) + std::copysign(.5, double(scaled))));
         target[0] = static_cast<std::uint8_t>(value);
         target[1] = static_cast<std::uint8_t>(value >> 8);
     };

@@ -27,10 +27,6 @@ private:
     float master_ = 0;
 };
 
-// A menu-launched child announces entry into the ceremony before writing its
-// final JSON report. The parent owns the stream across the modal and return.
-inline constexpr char menu_music_host_key[] = "BZ_MENU_MUSIC_HOST";
-inline constexpr char ceremony_music_ready[] = "\x1e" "ceremony-music\n";
 // Share next-song cursors and the ride sound phase across rides, and both
 // permutations across relaunches of the same course and weather. Nothing goes into saves.
 RideMusicCounters& music_counters(std::string level);
@@ -38,4 +34,6 @@ unsigned ride_sound_phase();
 void set_ride_sound_phase(unsigned phase);
 nlohmann::json music_position();
 void remember_music_position(const nlohmann::json& ride);
+// Discard the failed ride's changes, keeping the last published position.
+void restore_music_position();
 } // namespace boarder

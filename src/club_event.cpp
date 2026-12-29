@@ -9,14 +9,14 @@
 #include <nlohmann/json.hpp>
 
 namespace boarder {
-QStringList club_event_arguments(const fs::path& folder, QString action, bool goofy) {
+QStringList club_event_arguments(const fs::path& folder, QString action, bool goofy, const QScreen* screen) {
     QStringList arguments{"--career-run", QFile::decodeName(folder.c_str()), action};
     if (goofy) arguments << "--goofy";
     if (action == "race" || action.endsWith("-event")) {
         const auto records = default_installation().parent_path() / "records";
         arguments << "--record-book" << QFile::decodeName(records.c_str());
     }
-    return arguments + live_graphics_arguments();
+    return arguments + live_graphics_arguments(screen);
 }
 
 void show_club_warning(QWidget* parent, const QString& message) {
@@ -25,11 +25,9 @@ void show_club_warning(QWidget* parent, const QString& message) {
     box.exec();
 }
 
-ClubEventResult finish_club_event(QWidget* parent, Discipline discipline, const QByteArray& output) {
-    using nlohmann::json;
+ClubEventResult finish_club_event(QWidget* parent, Discipline discipline, const nlohmann::json& report) {
     ClubEventResult result;
     try {
-        const auto report = json::parse(output.begin(), output.end());
         if (report.contains("ride")) {
             const auto& ride = report.at("ride");
             remember_music_position(ride);
@@ -55,7 +53,7 @@ ClubEventResult finish_club_event(QWidget* parent, Discipline discipline, const 
                 break;
             }
         }
-    } catch (const json::exception& error) {
+    } catch (const nlohmann::json::exception& error) {
         show_club_warning(parent, QString("Cannot read event report: %1").arg(QString::fromUtf8(error.what())));
     } catch (const std::exception& error) {
         show_club_warning(parent, QString("Cannot show results: %1").arg(QString::fromUtf8(error.what())));

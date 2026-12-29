@@ -8,6 +8,24 @@ struct CourseMaterials;
 // The original combined and normal-only queries round different polynomial
 // intermediates. Contact response uses both, not the render mesh normals.
 double ride_surface_height(const HeightField& grid, float x, float z);
+
+// Reuse the downhill spline column for queries whose Z stays fixed.
+class RideHeightSampler {
+public:
+    struct Rows {
+        std::array<unsigned, 4> offsets;
+        std::array<double, 4> weights;
+    };
+
+    explicit RideHeightSampler(const HeightField& grid) : grid_(grid), reciprocal_(1.f / grid.spacing) {}
+    Rows prepare_rows(float z) const;
+    double height(float x, const Rows& rows) const;
+
+private:
+    const HeightField& grid_;
+    float reciprocal_;
+};
+
 // For probes that already run in grid cells. Both inputs and result are in cells.
 double ride_surface_cell_height(const HeightField& grid, float x, float z);
 // Search opposite the supplied direction. Stride and budget are in world units;

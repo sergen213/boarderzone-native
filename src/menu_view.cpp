@@ -1,6 +1,8 @@
 #include "menu_view.hpp"
 #include "menu_art.hpp"
 #include "menu_keys.hpp"
+#include "menu_surface.hpp"
+#include "display_modes.hpp"
 #include "graphics_menu.hpp"
 #include "detail_menu.hpp"
 #include "intro_movie.hpp"
@@ -17,17 +19,16 @@
 #include "sound_options.hpp"
 #include "world_config.hpp"
 #include <QApplication>
-#include <QCoreApplication>
-#include <QProcess>
-#include <QProcessEnvironment>
 #include <QDialog>
 #include <QFile>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QWheelEvent>
 #include <QScreen>
 #include <QSettings>
 #include <QTimer>
+#include <QWindow>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -36,10 +37,62 @@
 #include <utility>
 
 namespace boarder {
+void size_menu_window(QDialog& menu, int size_percent) {
+    if (const auto* parent = menu.parentWidget()) {
+        menu.resize(parent->size());
+        if (parent->isFullScreen()) menu.setWindowState(Qt::WindowFullScreen);
+        return;
+    }
+
+    const auto& monitor = *menu.screen();
+    const auto native = current_screen_resolution(monitor);
+    const auto selected = selected_display_resolution();
+    const auto resolution = selected.isEmpty() ? native : selected;
+    const double fraction = size_percent / 100.;
+    const auto platform = QGuiApplication::platformName();
+    const bool wayland = platform.startsWith(u"wayland");
+    // The exact native mode and Wayland's logical output can differ by a
+    // fractional scale even before the dialog has a QWindow of its own.
+    const double scale = wayland ? double(native.width()) / monitor.size().width() : monitor.devicePixelRatio();
+    const QSize native_logical = wayland ? monitor.size() : native / scale;
+    const QRect full(monitor.geometry().topLeft(), native_logical);
+    const bool native_aspect = qint64(resolution.width()) * native.height() ==
+                               qint64(resolution.height()) * native.width();
+    if (native_aspect && resolution.width() * fraction >= native.width()) {
+        // Size the client even on an X server without a window manager,
+        // where the fullscreen state request alone need not resize it.
+        if (!menu.isFullScreen()) {
+            menu.setGeometry(full);
+            if (menu.isVisible()) menu.showFullScreen();
+            else menu.setWindowState(Qt::WindowFullScreen);
+        }
+        // RandR's reported monitor can extend past the real framebuffer.
+        if (platform == u"xcb" && native_logical != monitor.size()) {
+            QTimer::singleShot(0, &menu, [&menu, full, output = QPointer(menu.screen())] {
+                if (output && menu.screen() == output && menu.isFullScreen() && menu.geometry() != full)
+                    menu.setGeometry(full);
+            });
+        }
+        return;
+    }
+
+    if (menu.isFullScreen() || menu.isMaximized()) {
+        if (menu.isVisible()) menu.showNormal();
+        else menu.setWindowState(Qt::WindowNoState);
+    }
+    const auto work_area = monitor.availableGeometry().intersected(full);
+    const auto available = work_area.isEmpty() ? full : work_area;
+    auto preferred = QSizeF(resolution) * (fraction / scale);
+    if (preferred.width() > available.width() || preferred.height() > available.height())
+        preferred.scale(available.size(), Qt::KeepAspectRatio);
+    QRect target(QPoint{}, preferred.toSize());
+    target.moveCenter(available.center());
+    menu.setGeometry(target);
+}
+
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto home = "ID_MAIN_MENU";
-constexpr QRectF menu_canvas(0, 0, 1024, 768);
 // US 10032160 / EU 10032150 initialize the press displacement. The
 // installed Menu_Text_Offsets.txt controls label alignment, not this motion.
 constexpr QPointF button_press_offset(1.5, 1.5);
@@ -86,12 +139,15 @@ class MenuViewer final : public QDialog {
     std::unique_ptr<ClubSession> session_;
     std::unique_ptr<ClubMenu> club_;
     NetworkRide& ride_;
+    MenuRide& race_;
     std::unique_ptr<NetworkFlow> network_;
     QSettings detail_preferences_{"boarderzone-native", "viewer"};
     std::unique_ptr<DetailMenu> detail_;
     int return_focus_ = 0;
-    QProcess child_;
-    QImage loading_;
+    bool race_active_ = false, resize_after_race_ = false;
+    QPointer<QScreen> menu_screen_;
+    QMetaObject::Connection screen_geometry_;
+    std::optional<MenuLoadingScreen> loading_;
     QPointF title_, subtitle_;
     float title_scale_, subtitle_scale_;
     Clock::time_point started_, animation_tick_;
@@ -105,19 +161,28 @@ class MenuViewer final : public QDialog {
     QString warning_;
 
     void size_menu() {
-        const auto available = screen()->availableGeometry().size();
-        const auto scale = std::min({presentation_.size_percent / 100., available.width() / 960.,
-                                     available.height() / 720.});
-        resize(qRound(960 * scale), qRound(720 * scale));
+        if (screen() != menu_screen_) {
+            disconnect(screen_geometry_);
+            menu_screen_ = screen();
+            screen_geometry_ = connect(screen(), &QScreen::geometryChanged, this, &MenuViewer::size_menu,
+                                       Qt::QueuedConnection);
+        }
+        if (race_active_) resize_after_race_ = true;
+        else size_menu_window(*this, presentation_.size_percent);
+    }
+    void end_race() {
+        race_active_ = false;
+        if (std::exchange(resize_after_race_, false)) size_menu();
+    }
+    void showEvent(QShowEvent* event) override {
+        QDialog::showEvent(event);
+        connect(windowHandle(), &QWindow::screenChanged, this, &MenuViewer::size_menu,
+                static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::UniqueConnection));
+        if (screen() != menu_screen_) size_menu();
     }
     const MenuPage& page() const { return pages_.at(current_); }
     const auto& buttons() const { return page().buttons; }
-    QTransform canvas() const {
-        const double scale = std::min(width() / 1024., height() / 768.);
-        QTransform transform;
-        transform.translate((width() - 1024 * scale) / 2, (height() - 768 * scale) / 2);
-        return transform.scale(scale, scale);
-    }
+    QTransform canvas() const { return menu_canvas_transform(size()); }
     const MenuSprite& prompt_button(int index) const {
         const auto& mesh = prompt_dialog_.controls[index].mesh;
         return sprites_.at(index == prompt_focus_ ? mesh + "_focus" : mesh);
@@ -191,15 +256,6 @@ class MenuViewer final : public QDialog {
         }
     }
     void start_music() { set_music_master(music_gain()); }
-    void start_ceremony_music() {
-        // Only a dedicated leading record is consumed; diagnostic stderr
-        // and the child's final JSON report keep their existing paths.
-        constexpr qint64 size = sizeof ceremony_music_ready - 1;
-        char prefix[size];
-        if (child_.peek(prefix, size) != size || std::string_view(prefix, size) != ceremony_music_ready) return;
-        child_.skip(size);
-        start_music();
-    }
     void move_to(int index) {
         auto& focus = prompt_focus_ >= 0 ? prompt_focus_ : selected_;
         if (index < 0 || focus == index) return;
@@ -212,29 +268,48 @@ class MenuViewer final : public QDialog {
         return &backgrounds_.try_emplace(name, game_, name, films_, this, block(templates_, name)).first->second;
     }
     bool page_ready() const {
-        return !incoming_ && background_->transition().phase() == MenuTransition::Phase::idle;
+        return !race_active_ && !incoming_ && background_->transition().phase() == MenuTransition::Phase::idle;
     }
     void launch(QStringList args, const RaceLoading& loading) {
         for (const auto& overlay : overlays_) args << "--overlay" << QFile::decodeName(overlay.c_str());
-        loading_ = race_loading_picture(game_, font_, loading);
+        args.prepend(QFile::decodeName(root_.c_str()));
+        args.prepend("--game-dir");
+        loading_.emplace(game_, font_, loading);
+        race_active_ = true;
         sounds_.stop();
         music_.stop();
         tick_.stop();
         background_->stop();
-        setEnabled(false);
-        update();
-        auto env = QProcessEnvironment::systemEnvironment();
-        env.insert(QString::fromLatin1(menu_music_host_key), QStringLiteral("1"));
-        child_.setProcessEnvironment(env);
-        child_.start(QCoreApplication::applicationFilePath(),
-                     QStringList{"--game-dir", QFile::decodeName(root_.c_str())} + args);
+        // Leave the initiating input event before drawing and handing the
+        // still-enabled host widget to the course renderer.
+        QTimer::singleShot(0, this, [this, args = std::move(args)] {
+            try {
+                repaint();
+                const auto report = [&] {
+                    MenuSurface surface(*this);
+                    surface.music = &music_;
+                    try {
+                        return race_(args);
+                    } catch (const std::exception&) {
+                        restore_music_position();
+                        throw;
+                    }
+                }();
+                if (club_) return club_returned(report);
+                remember_music_position(report);
+                returned({});
+            } catch (const std::exception& failure) {
+                const auto message = QString::fromUtf8(failure.what());
+                returned(message.isEmpty() ? tr("Could not start race") : message);
+            }
+        });
     }
     void launch_club(const char* action) {
-        launch(session_->arguments(action), session_->loading(strings_, action));
+        launch(session_->arguments(action, screen()), session_->loading(strings_, action));
     }
     void returned(QString error) {
-        loading_ = {};
-        setEnabled(true);
+        loading_.reset();
+        end_race();
         warning_ = error;
         start_music();
         if (error.isEmpty() && selection_) {
@@ -330,10 +405,9 @@ class MenuViewer final : public QDialog {
         case Action::compete: return launch_club("event");
         }
     }
-    void club_returned(const QByteArray& output) {
+    void club_returned(const nlohmann::json& report) {
         loading_ = {};
-        setEnabled(true);
-        const auto result = finish_club_event(this, session_->discipline(), output);
+        const auto result = finish_club_event(this, session_->discipline(), report);
         using Target = ClubResume::Target;
         auto [menu, target] = resume_club(game_, font_, sprites_, strings_, *session_, result.next_action);
         if (menu) club_ = std::move(menu);
@@ -385,11 +459,13 @@ class MenuViewer final : public QDialog {
             selected_ = return_focus_;
             return leave(current_);
         }
+        const auto resolution = selected_display_resolution();
         show_graphics_menu(this);
         const auto previous = presentation_;
         presentation_ = menu_presentation();
         background_->play(!presentation_.reduce_motion);
-        if (presentation_.size_percent != previous.size_percent && !isMaximized()) size_menu();
+        if (presentation_.size_percent != previous.size_percent || selected_display_resolution() != resolution)
+            size_menu();
         open_detail();
         update();
     }
@@ -418,28 +494,33 @@ class MenuViewer final : public QDialog {
             warning_.clear();
             selected_ = return_focus_;
             return leave(current_);
-        case Action::race:
-            // The live session owns sockets and buffered messages. Hand it
-            // directly to the native race, not to the solo child process.
+        case Action::race: {
+            // The live session owns sockets and buffered messages. Keep
+            // that session for both the course and the return to its lobby.
+            const auto* monitor = screen();
+            race_active_ = true;
             tick_.stop();
             background_->stop();
             sounds_.stop();
             music_.stop();
-            setEnabled(false);
             try {
-                const auto report = ride_(game_, network_->session());
+                const auto report = [&] {
+                    MenuSurface surface(*this);
+                    return ride_(game_, network_->session(), monitor);
+                }();
                 if (const auto rounds = report.find("rounds"); rounds != report.end() && !rounds->empty())
                     remember_music_position(rounds->back());
                 action = network_->finish(report);
             } catch (const std::exception& error) {
-                setEnabled(true);
+                end_race();
                 start_music();
                 network_->disconnected(error);
                 break;
             }
-            setEnabled(true);
+            end_race();
             start_music();
             return step(action);
+        }
         case Action::page: break;
         }
         selected_ = network_->initial_focus();
@@ -467,7 +548,7 @@ class MenuViewer final : public QDialog {
                 selection_.reset();
                 return step(action);
             }
-            if (!profiles_) return launch(selection_->arguments() + live_graphics_arguments(), selection_->loading());
+            if (!profiles_) return launch(selection_->arguments() + live_graphics_arguments(screen()), selection_->loading());
             if (club_) {
                 session_->equip(selection_->new_player());
                 selection_.reset();
@@ -567,9 +648,9 @@ class MenuViewer final : public QDialog {
         intro_.reset();
         start_music();
         enter();
-        update();
     }
     void advance() {
+        if (race_active_) return;
         if (intro_) {
             try {
                 const auto step = intro_->advance();
@@ -588,11 +669,6 @@ class MenuViewer final : public QDialog {
                 music_.stop();
                 update();
             }
-        }
-        // Only pump music while a ceremony is open over the loading page.
-        if (child_.state() != QProcess::NotRunning) {
-            if (!music_) tick_.stop();
-            return;
         }
         bool sounds_playing = true;
         try {
@@ -638,7 +714,6 @@ class MenuViewer final : public QDialog {
         background_->stop_unshared_movie(*incoming_);
         background_ = std::exchange(incoming_, nullptr);
         enter();
-        update();
     }
     void enter() {
         background_->play(!presentation_.reduce_motion);
@@ -654,6 +729,8 @@ class MenuViewer final : public QDialog {
             }
         } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); }
         tick_.start();
+        // A still page has no animation tick to replace the race loading frame.
+        update();
     }
     void reject() override {
         if (intro_) return begin_menu();
@@ -818,13 +895,11 @@ class MenuViewer final : public QDialog {
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         if (intro_) return intro_->draw(painter, rect());
-        painter.fillRect(rect(), QColor(11, 24, 35));
-        painter.setWorldTransform(canvas());
+        painter.fillRect(rect(), QColor(46, 76, 96));
+        const auto visible = set_menu_canvas(painter, size());
+        if (loading_) return loading_->draw(painter, font_, visible);
+        background_->draw(painter, background_->transition().pose(), visible);
         painter.setClipRect(menu_canvas);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        if (!loading_.isNull()) return painter.drawImage(QPointF(), loading_);
-        painter.fillRect(QRectF(0, 0, 1024, 768), QColor(46, 76, 96));
-        background_->draw(painter, background_->transition().pose());
         const bool ready = page_ready();
         if (ready && has_panel()) {
             active_panel([&](const auto& panel) {
@@ -865,30 +940,12 @@ class MenuViewer final : public QDialog {
     }
 public:
     MenuViewer(const Installation& game, const fs::path& root, const std::vector<fs::path>& overlays, bool interactive,
-               NetworkRide& ride)
+               NetworkRide& ride, MenuRide& race)
         : game_(game), root_(root), overlays_(overlays), strings_(menu_captions(game)),
           pages_(load_pages(game, strings_)), prompt_dialog_(menu_selection_page(game, strings_, "ID_ARE_YOU_SURE_DIALOG")),
           templates_(read_settings(game.require("data/main_menu/templates/page_list.txt"))),
-          font_(game, pages_), ride_(ride), sounds_(game), page_sounds_(game, templates_), music_(game) {
+          font_(game, pages_), ride_(ride), race_(race), sounds_(game), page_sounds_(game, templates_), music_(game) {
         setWindowTitle("Boarder Zone — Game menus");
-        connect(&child_, &QProcess::readyReadStandardOutput, this, &MenuViewer::start_ceremony_music);
-        connect(&child_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-            if (error == QProcess::FailedToStart) returned(child_.errorString());
-        });
-        connect(&child_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-            start_ceremony_music();
-            const auto error = QString::fromUtf8(child_.readAllStandardError()).trimmed();
-            const auto output = child_.readAllStandardOutput();
-            if (code || status != QProcess::NormalExit)
-                return returned(error.isEmpty() ? tr("Could not start race") : error.right(400));
-            try {
-                if (club_) return club_returned(output);
-                if (!output.isEmpty()) remember_music_position(nlohmann::json::parse(output.begin(), output.end()));
-                returned({});
-            } catch (const std::exception& failure) {
-                returned(QString::fromUtf8(failure.what()));
-            }
-        });
         if (interactive) size_menu();
         else resize(960, 720);
         setMouseTracking(true);
@@ -937,9 +994,9 @@ public:
 } // namespace
 
 void show_original_menu(const fs::path& root, const std::vector<fs::path>& overlays, const fs::path& capture,
-                        NetworkRide& ride) {
+                        NetworkRide& ride, MenuRide& race) {
     const Installation game(root, overlays);
-    MenuViewer viewer(game, root, overlays, capture.empty(), ride);
+    MenuViewer viewer(game, root, overlays, capture.empty(), ride, race);
     if (capture.empty()) {
         viewer.exec();
         return;

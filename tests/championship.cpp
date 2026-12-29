@@ -542,6 +542,9 @@ void standings_round_trip() {
     const auto table = session.summary().at("exhibitions").at("air").at("standings");
     require(table[0].at("human") == true && table[0].at("points") == table[1].at("points"),
             "Tied results changed order on resume");
+    session.reopen_downhill_standings();
+    require(session.summary().at("exhibitions").at("air").at("standings") == table,
+            "Opening a downhill club changed the saved order of a tied Exhibition");
     auto corrupt = session;
     corrupt.standings.disciplines[1] = {1, 1};
     reject([&] { save_championship(path, corrupt); });
@@ -583,6 +586,11 @@ void standings_round_trip() {
     session.qualify_for_race(Installation(parent.root), Qualifier::Skip, {});
     require(session.finish_race(lose).standing == 1 && !session.summary().contains("defaulted_file"),
             "Downhill tie or completed qualifying state changed after resume");
+    session.reopen_downhill_standings();
+    require(club_ranking(session.career, Discipline::Downhill, session.standings) ==
+                std::vector<std::size_t>{0, 1} &&
+            session.career.human.standings[0].points == 16 && session.career.opponents[0].standings[0].points == 16,
+            "Fresh downhill entry did not put the rival first without changing the tied totals");
 
     const auto metadata = path / "round-4/session.json";
     auto data = nlohmann::json::parse(std::ifstream(metadata));

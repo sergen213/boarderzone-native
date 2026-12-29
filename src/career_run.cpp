@@ -78,6 +78,9 @@ nlohmann::json run_career(const Installation& game, const fs::path& directory,
                           ConfirmClubCeremony confirm_ceremony) {
     auto session = load_championship(directory);
     session.recover_unlocks(game);
+    // A later save supersedes the club menu's in-memory order.
+    if (options.reopened_club_revision == session.revision)
+        session.reopen_downhill_standings();
     auto& human = session.career.human;
     options.course = session.course();
     options.player = career_character(human);
@@ -107,7 +110,7 @@ nlohmann::json run_career(const Installation& game, const fs::path& directory,
         const auto choice = ride.value("menu_action", "");
         if (!practice && judged.event.order.empty() &&
             (choice == "ID_IN_GAME_RETIRE_RACE" || choice == "ID_QUIT_OEE")) {
-            const auto human = ride.at("phase") == "finished" ? judged_score(ride) : QualifyingResult{};
+            const auto human = ride.contains("score") ? judged_score(ride) : QualifyingResult{};
             judged.judge(game, human, choice == "ID_QUIT_OEE");
         }
         if (!judged.event.order.empty()) judged.settle(report);
@@ -135,7 +138,7 @@ nlohmann::json run_career(const Installation& game, const fs::path& directory,
             JudgedEvent judged{session, discipline, true};
             const auto& ride = launch(session.draw_lighting(LightingDraw::Qualification), nullptr, &judged);
             if (judged.event.order.empty() && ride.value("menu_action", "") == "ID_IN_GAME_SKIP_QUALIFICATION") {
-                const auto posted = type != Qualifier::Time && ride.at("phase") == "finished"
+                const auto posted = type != Qualifier::Time && ride.contains("score")
                     ? judged_score(ride) : QualifyingResult{};
                 session.qualify_for_race(game, Qualifier::Skip, posted);
             } else if (!judged.event.order.empty()) judged.settle(report);

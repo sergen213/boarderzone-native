@@ -161,7 +161,13 @@ public:
                 return;
             }
             const auto discipline = static_cast<Discipline>(discipline_->currentIndex());
-            const auto [message, next_action] = finish_club_event(this, discipline, output);
+            ClubEventResult result;
+            try {
+                result = finish_club_event(this, discipline, json::parse(output.begin(), output.end()));
+            } catch (const json::exception& error) {
+                failure(QString("Cannot read event report: %1").arg(QString::fromUtf8(error.what())));
+            }
+            const auto& [message, next_action] = result;
             if (!load(pending_)) return;
             result_->setText(message);
             if (next_action == "ID_IN_GAME_QUALIFICATION_RACE" || next_action == "ID_IN_GAME_SKIP_QUALIFICATION")
@@ -440,7 +446,7 @@ private:
     }
 
     void run(const QString& action) {
-        start(current_, club_event_arguments(current_, action, goofy_->isChecked()));
+        start(current_, club_event_arguments(current_, action, goofy_->isChecked(), screen()));
     }
 
     void start(const fs::path& directory, const QStringList& options) {

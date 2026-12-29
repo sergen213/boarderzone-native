@@ -10,6 +10,21 @@
 #include <stdexcept>
 
 namespace boarder {
+QTransform menu_canvas_transform(QSizeF viewport) {
+    const double scale = std::min(viewport.width() / menu_canvas.width(), viewport.height() / menu_canvas.height());
+    QTransform transform;
+    transform.translate((viewport.width() - menu_canvas.width() * scale) / 2,
+                        (viewport.height() - menu_canvas.height() * scale) / 2);
+    return transform.scale(scale, scale);
+}
+
+QRectF set_menu_canvas(QPainter& painter, QSize viewport) {
+    const auto transform = menu_canvas_transform(viewport);
+    painter.setWorldTransform(transform);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    return transform.inverted().mapRect(QRectF(QPointF{}, viewport));
+}
+
 QImage menu_texture(const Installation& game, const std::string& key, int limit) {
     QImage image;
     decode_tga(game.require(key), [&](int width, int height) -> std::span<std::uint8_t> {
@@ -22,6 +37,27 @@ QImage menu_texture(const Installation& game, const std::string& key, int limit)
 }
 
 namespace {
+// Reflect only the backing layer at the original canvas edges. Adjacent
+// tiles meet at the same artwork edge and use the same scale in both axes.
+void draw_menu_wings(QPainter& painter, QRectF visible, const auto& draw) {
+    if (menu_canvas.contains(visible)) return;
+    const double width = menu_canvas.width(), height = menu_canvas.height();
+    const int right = int(std::ceil(visible.right() / width)), bottom = int(std::ceil(visible.bottom() / height));
+    const int left = int(std::floor(visible.left() / width)), top = int(std::floor(visible.top() / height));
+    for (int row = top; row < bottom; ++row) {
+        for (int col = left; col < right; ++col) {
+            if (!row && !col) continue;
+            const bool flip_x = col % 2 != 0, flip_y = row % 2 != 0;
+            painter.save();
+            painter.translate((col + flip_x) * width, (row + flip_y) * height);
+            painter.scale(flip_x ? -1 : 1, flip_y ? -1 : 1);
+            painter.setClipRect(menu_canvas, Qt::IntersectClip);
+            draw();
+            painter.restore();
+        }
+    }
+}
+
 float cross(glm::vec2 a, glm::vec2 b) { return a.x * b.y - a.y * b.x; }
 struct MenuPlaneMaterial {
     QImage texture;
@@ -233,6 +269,9 @@ void MenuFilm::draw(QPainter& painter, const MenuMoviePlane& plane, QPointF posi
     painter.drawImage(plane.bounds.translated(position), image_,
                       QRectF(uv.x() * image_.width(), uv.y() * image_.height(),
                              uv.width() * image_.width(), uv.height() * image_.height()));
+}
+
+void MenuFilm::draw_error(QPainter& painter) const {
     if (!error_.isEmpty()) {
         painter.save();
         // Keep the message clear of the moving left logo and navigation arrows.
@@ -326,13 +365,18 @@ MenuBackdrop::MenuBackdrop(const Installation& game, const std::string& name, Me
     // disc availability; a missing individual award film is still an error.
     const auto end = plane_.mesh.find('_', 5);
     if (end == std::string::npos || end < 7) throw std::runtime_error("Invalid movie name: " + plane_.mesh);
-    const auto path = game.files().contains("data/anims/snow.hms")
+    const bool has_movies = game.files().contains("data/anims/snow.hms");
+    const auto path = has_movies
         ? "data/anims/" + resource_key(std::string_view(plane_.mesh).substr(5, end - 6)) + ".hms"
         : "data/anims/error.hms";
     film_ = &films.try_emplace(path, game.require(path), viewer).first->second;
+    // The disc fallback frame has a logo and diagnostic text baked in.
+    // Keep that original frame in the center, not on the extended canvas.
+    if (!has_movies)
+        fallback_art_ = menu_texture(game, "data/main_menu/inksplash.tga", 1024).convertToFormat(QImage::Format_RGB32);
 }
 
-void MenuBackdrop::draw(QPainter& painter, const MenuPose& pose) const {
+void MenuBackdrop::draw(QPainter& painter, const MenuPose& pose, QRectF visible) const {
     const auto position = [&](const std::string& key) {
         // Preserve signed timing samples, but keep both fetches within the
         // actual track: VUE appends records independently for each object.
@@ -345,9 +389,26 @@ void MenuBackdrop::draw(QPainter& painter, const MenuPose& pose) const {
         const auto& q = track[second];
         return QPointF(p.x + (q.x - p.x) * pose.blend, p.y + (q.y - p.y) * pose.blend);
     };
-    for (const auto& [mesh, panel] : opaque_panels_) panel.draw(painter, position(mesh));
-    if (film_) film_->draw(painter, plane_, position(plane_.mesh));
+    const auto draw_art = [&] {
+        for (const auto& [mesh, panel] : opaque_panels_) panel.draw(painter, position(mesh));
+        if (film_) film_->draw(painter, plane_, position(plane_.mesh));
+    };
+    if (fallback_art_.isNull()) {
+        draw_menu_wings(painter, visible, draw_art);
+    } else {
+        draw_menu_wings(painter, visible, [&] {
+            const auto cover = QSizeF(fallback_art_.size()).scaled(menu_canvas.size(), Qt::KeepAspectRatioByExpanding);
+            QRectF target(QPointF{}, cover);
+            target.moveCenter(menu_canvas.center());
+            painter.drawImage(target, fallback_art_);
+        });
+    }
+    painter.save();
+    painter.setClipRect(menu_canvas, Qt::IntersectClip);
+    draw_art();
+    if (film_) film_->draw_error(painter);
     for (const auto& [mesh, panel] : panels_) panel.draw(painter, position(mesh));
+    painter.restore();
 }
 
 void draw_menu_focus(QPainter& painter, QRectF bounds) {
@@ -448,16 +509,24 @@ QImage loading_backdrop(const Installation& game, std::string_view course_direct
     return page;
 }
 
-QImage race_loading_picture(const Installation& game, MenuFont& font, const RaceLoading& loading) {
+MenuLoadingScreen::MenuLoadingScreen(const Installation& game, MenuFont& font, const RaceLoading& loading)
+    : artwork_(make_loading_page()), location_(loading.location), event_(loading.event) {
+    QPainter painter(&artwork_);
     const auto course = course_content_directory(loading.course);
-    auto page = make_loading_page();
-    QPainter painter(&page);
     draw_loading_tiles(painter, game, std::string_view(course));
-    font.include(loading.location);
-    font.include(loading.event);
-    font.draw(painter, {200, 250}, loading.location, 1.2f, 824);
-    font.draw(painter, {200, 300}, loading.event, 1.2f, 824);
-    return page;
+    font.include(location_);
+    font.include(event_);
+}
+
+void MenuLoadingScreen::draw(QPainter& painter, const MenuFont& font, QRectF visible) const {
+    const auto draw_art = [&] { painter.drawImage(QPointF{}, artwork_); };
+    draw_menu_wings(painter, visible, draw_art);
+    painter.save();
+    painter.setClipRect(menu_canvas, Qt::IntersectClip);
+    draw_art();
+    font.draw(painter, {200, 250}, location_, 1.2f, 824);
+    font.draw(painter, {200, 300}, event_, 1.2f, 824);
+    painter.restore();
 }
 
 void MenuFont::draw_button(QPainter& painter, QRectF bounds, QPointF offset, std::string_view label) const {

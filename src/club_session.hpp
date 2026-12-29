@@ -2,6 +2,8 @@
 #include "menu_data.hpp"
 #include "player_profiles.hpp"
 
+class QScreen;
+
 namespace boarder {
 struct NewPlayer;
 
@@ -18,7 +20,7 @@ public:
     void skip_qualification();
     void save();
     RaceLoading loading(const MenuStrings& strings, std::string_view action) const;
-    QStringList arguments(QString action) const;
+    QStringList arguments(QString action, const QScreen* screen) const;
 private:
     const Installation& game_;
     const fs::path& root_;
@@ -27,5 +29,6 @@ private:
     Discipline discipline_;
     bool goofy_;
     Championship player_;
+    std::optional<unsigned> standings_reset_revision_;
 };
 } // namespace boarder

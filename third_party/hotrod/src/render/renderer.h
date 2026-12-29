@@ -147,6 +147,10 @@ struct DrawItem {
     Material material;
     glm::mat4 model{1.0f};
     float sortDepth = 0.0f;        // backend sorts transparent draws back-to-front by this (view-space depth)
+    // Indexed unlit particle quads: one Vertex per instance. Position is
+    // the center, normal the half-right vector and (uv0, uv1.x) half-up.
+    // Indices 0..3 select the four corners in perimeter order.
+    std::uint32_t quadInstances = 0;
 };
 
 struct DirectionalLight {

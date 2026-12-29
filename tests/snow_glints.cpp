@@ -25,10 +25,13 @@ public:
     render::TextureHandle createTexture(const render::TextureDesc&) override { unexpected(); }
     void updateTexture(render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
     void destroyTexture(render::TextureHandle) override { unexpected(); }
-    render::MeshHandle createMesh(const render::MeshDesc&) override { return 1; }
+    render::MeshHandle createMesh(const render::MeshDesc& mesh) override {
+        indices.assign(mesh.indices.begin(), mesh.indices.end());
+        return 1;
+    }
     void updateMesh(render::MeshHandle, std::span<const render::Vertex> data, std::span<const std::uint32_t> faces) override {
         vertices.assign(data.begin(), data.end());
-        for (auto index : faces) require(index < vertices.size(), "Glint drew outside its active vertex range");
+        if (!faces.empty()) indices.assign(faces.begin(), faces.end());
     }
     void destroyMesh(render::MeshHandle) override { unexpected(); }
     bool beginFrame(const glm::vec4&) override { unexpected(); }
@@ -37,6 +40,10 @@ public:
     void draw(const render::DrawItem& item) override {
         require(item.material.depthTest && !item.material.depthWrite && item.material.blend == render::BlendMode::Additive,
                 "Glint can shine through scenery or occlude another effect");
+        require(item.firstIndex + item.indexCount <= indices.size() && item.indexCount == vertices.size() / 5 * 12,
+                "Glint drew the wrong triangle prefix");
+        for (auto index : std::span(indices).subspan(item.firstIndex, item.indexCount))
+            require(index < vertices.size(), "Glint drew outside its active vertex range");
         ++submissions;
     }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
@@ -48,6 +55,9 @@ public:
     render::FrameStats stats() const override { unexpected(); }
     render::RendererProfile profile() const override { unexpected(); }
     bool deviceLost() const override { unexpected(); }
+
+private:
+    std::vector<std::uint32_t> indices;
 };
 
 constexpr unsigned size = 48;
