@@ -1056,8 +1056,9 @@ private:
                 };
                 QString line = QString("%1.   ").arg(list->count() + 1) + field("rider") +
                                "   " + value + "   " + field("light") + "   " + field("date");
-                auto* item = new QListWidgetItem(line, list);
+                list->addItem(line);
                 if (row.contains("slot")) {
+                    auto* item = list->item(list->count() - 1);
                     const auto slot = row.at("slot").get<unsigned>();
                     const bool has_replay = book.has_ghost(*installation_, slot);
                     item->setText(line + (has_replay ? "   Replay saved" : "   Replay unavailable"));
