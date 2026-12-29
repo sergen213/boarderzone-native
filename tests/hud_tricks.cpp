@@ -29,11 +29,33 @@ void record_bar() {
     check(hud_score(9.999499f) == "9.999" && hud_score(9.999501f) == "10.000", "score rounding across ten");
 }
 
+void combined_trick_caption() {
+    constexpr RideBasis upright{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    constexpr RideBasis inverted{-1, 0, 0, 0, -1, 0, 0, 0, 1};
+    TrickTracker tracker;
+    TrickJudge judge{};
+    tracker.takeoff(0, false, upright, -.5f, 1, {});
+    for (int tick = 0; tick < 50; ++tick) {
+        // The first named grab wins over a later, shorter grab even if
+        // neither button is down at contact (G 100aa744, 100abd50).
+        tracker.begin_tick(judge, tick == 0 ? 1 : tick == 40 ? 8 : 0, false);
+        tracker.air(3, tick == 24 ? inverted : upright, {0, tick == 24 ? 12.f : -12.f, 0});
+    }
+    tracker.landing(1);
+    check(hud_tricks(tracker.caption()).caption.empty(), "early contact published a trick name");
+    tracker.air(3, upright, {0, -12, 0});
+    tracker.landing(1);
+    check(hud_tricks(tracker.caption()).caption == "Fs 360 Frontflip Mute ",
+          "the accepted landing must publish rotation, inversion and the longest retained grab together");
+    tracker.finish(judge, judge_tricks(judge, tracker.hits()));
+    check(hud_tricks(tracker.caption()).caption.empty(), "a score verdict must replace the active trick line");
+}
+
 void caption_lifetime(int side) {
     constexpr RideBasis upright{1, 0, 0, 0, 1, 0, 0, 0, 1};
     TrickTracker tracker;
     auto ticks = [&](int count) {
-        while (count-- > 0) tracker.air(0, upright, false, {});
+        while (count-- > 0) tracker.air(0, upright, {});
     };
     tracker.takeoff(side, false, upright, 0, 1, {});
     ticks(51);
@@ -60,6 +82,7 @@ void caption_lifetime(int side) {
 
 int main() try {
     record_bar();
+    combined_trick_caption();
     caption_lifetime(0);
     caption_lifetime(1);
 } catch (const std::exception& error) {

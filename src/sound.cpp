@@ -1,5 +1,7 @@
 #include "sound.hpp"
 
+#include "cd_audio.hpp"
+#include "cd_track.hpp"
 #include "media_reader.hpp"
 #include "music.hpp"
 #include "wave_track.hpp"
@@ -11,6 +13,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <format>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -237,9 +240,11 @@ std::span<const std::int16_t> WaveTrack::next() {
 namespace {
 using detail::WaveTrack;
 
-using Source = std::variant<EffectTrack, MusicTrack, WaveTrack>;
-Source open_source(const fs::path& file, SoundGroup group, int rate, AdpLayout layout = AdpLayout::stereo) {
+using Source = std::variant<EffectTrack, MusicTrack, WaveTrack, detail::CdTrack>;
+Source open_source(const fs::path& file, SoundGroup group, int rate, AdpLayout layout = AdpLayout::stereo,
+                   CueRange cd_audio = {}) {
     if (group != SoundGroup::music) return Source(std::in_place_type<EffectTrack>, file);
+    if (cd_audio.size) return Source(std::in_place_type<detail::CdTrack>, file, cd_audio);
     if (wave_file(file)) return Source(std::in_place_type<WaveTrack>, file);
     return Source(std::in_place_type<MusicTrack>, file, rate, layout);
 }
@@ -346,7 +351,7 @@ std::vector<SoundEntry> music_playlist(const Installation& game, PlaylistUse use
         // an omitted name still takes a draw, and an explicitly listed menu
         // song is ordinary race music, not the front end's half-rate stream.
         const auto* filename = find_setting(fields, "filename");
-        const auto key = filename ? resource_key(text(*filename)) : std::string{};
+        auto key = filename ? resource_key(text(*filename)) : std::string{};
         if (filename && !key.ends_with(".adp")) continue;
         const auto file = filename ? files.find(key) : files.end();
         SoundEntry entry{{}, SoundGroup::music, {}};
@@ -359,9 +364,10 @@ std::vector<SoundEntry> music_playlist(const Installation& game, PlaylistUse use
         // G 10107fa0 passes both flags, but 10107358 selects the ADPCM
         // sample type by stereo alone. is_16_bit does not change decoding.
         flag(fields, "is_16_bit");
-        if (!flag(fields, "stereo")) throw std::runtime_error("Only stereo ADP is supported: " + key);
+        entry.music_stereo = flag(fields, "stereo");
         entry.volume = volume(fields, "volume", 0.065f);
         if (file != files.end()) entry.key = file->first;
+        else if (race) entry.label = std::move(key);
         if (!race) {
             if (entry.key.empty()) continue;
             entry.label = text(fields, "track", "");
@@ -402,11 +408,18 @@ std::vector<SoundEntry> sound_catalog(const Installation& game) {
     return result;
 }
 
-MusicDirectory::MusicDirectory(const fs::path& directory) {
-    if (!directory.is_absolute() || directory.native().contains('\0') ||
-        !fs::is_directory(fs::symlink_status(directory)))
-        throw std::runtime_error("Select an existing music folder, not a link.");
-    const auto root = fs::canonical(directory);
+MusicDirectory::MusicDirectory(const fs::path& folder_or_sheet) {
+    if (!folder_or_sheet.is_absolute() || folder_or_sheet.native().contains('\0'))
+        throw std::runtime_error("Select an existing music folder or CUE sheet.");
+    const auto status = fs::symlink_status(folder_or_sheet);
+    if (fs::is_regular_file(status) && SDL_strcasecmp(folder_or_sheet.extension().c_str(), ".cue") == 0) {
+        for (auto& track : read_cd_audio(folder_or_sheet))
+            files_.emplace(std::format("Track {:02}", track.number), Song{std::move(track.file), track.range});
+        return;
+    }
+    if (!fs::is_directory(status))
+        throw std::runtime_error("Select an existing music folder or CUE sheet, not a link.");
+    const auto root = fs::canonical(folder_or_sheet);
     std::size_t candidates = 0;
     for (const auto& item : fs::directory_iterator(root)) {
         const auto& file = item.path();
@@ -435,7 +448,7 @@ MusicDirectory::MusicDirectory(const fs::path& directory) {
             ++skipped_;
             continue;
         }
-        files_.emplace(name.native(), file);
+        files_.emplace(name.native(), Song{file});
     }
     if (files_.empty()) throw std::runtime_error("No playable stereo ADP or 8- or 16-bit PCM WAV files in this folder.");
 }
@@ -443,26 +456,34 @@ MusicDirectory::MusicDirectory(const fs::path& directory) {
 std::vector<SoundEntry> MusicDirectory::playlist() const & {
     std::vector<SoundEntry> songs;
     songs.reserve(files_.size());
-    for (const auto& [name, file] : files_) {
+    for (const auto& [name, song] : files_) {
         // Match the supplied disc songs' mix, not the fallback for missing config fields.
-        songs.push_back({name, SoundGroup::music, wave_file(file) ? "PCM WAV" : "Stereo ADP", .3f, 0, true, true});
+        if (song.cd_audio.size) {
+            const auto seconds = song.cd_audio.size / (2352 * 75);
+            songs.push_back({name, SoundGroup::music, std::format("CD audio · {}:{:02}", seconds / 60, seconds % 60),
+                             .3f, 44100, true, true, true, song.cd_audio});
+        } else {
+            songs.push_back({name, SoundGroup::music, wave_file(song.file) ? "PCM WAV" : "Stereo ADP",
+                             .3f, 0, true, true});
+        }
     }
     return songs;
 }
 
 const fs::path& MusicDirectory::require(std::string_view filename) const {
     const auto found = files_.find(filename);
-    if (found == files_.end() || !fs::is_regular_file(fs::symlink_status(found->second)) ||
-        fs::canonical(found->second) != found->second)
+    if (found == files_.end() || !fs::is_regular_file(fs::symlink_status(found->second.file)) ||
+        fs::canonical(found->second.file) != found->second.file)
         throw std::runtime_error("Custom music file missing or replaced by a link");
-    return found->second;
+    return found->second.file;
 }
 
 struct SoundPlayback::State {
     Source source;
     const SDL_AudioSpec spec;
-    // Validate the first block before touching an audio device.
-    const std::span<const std::int16_t> first = next();
+    // A decoder's PCM buffer survives EOF but is reused on the next read.
+    std::span<const std::int16_t> first = next();
+    std::vector<std::int16_t> short_loop;
     AudioSubsystem audio;
     std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream;
     float gain = 1;
@@ -470,8 +491,9 @@ struct SoundPlayback::State {
     Uint64 finish = 0, last_progress = 0;
     int last_pending = 0;
 
-    State(const fs::path& file, SoundGroup group, int rate, AdpLayout layout = AdpLayout::stereo)
-        : source(open_source(file, group, rate, layout)),
+    State(const fs::path& file, SoundGroup group, int rate, AdpLayout layout = AdpLayout::stereo,
+          CueRange cd_audio = {})
+        : source(open_source(file, group, rate, layout, cd_audio)),
           spec(source_format(source)),
           stream(open_output([this](SDL_AudioDeviceID id) {
                      return SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
@@ -490,6 +512,30 @@ struct SoundPlayback::State {
         finish = 0;
     }
 
+    static constexpr int refill_blocks = 16;
+
+    std::span<const std::int16_t> refill(bool repeat, int target) {
+        if (repeat && !short_loop.empty()) return short_loop;
+        const auto block = next();
+        if (!block.empty()) {
+            first = {};
+            return block;
+        }
+        if (!repeat) return {};
+
+        // A whole song can be as short as one stereo frame. Tile complete
+        // cycles once if even 16 reads wouldn't fill the playback queue.
+        if (!first.empty() && first.size_bytes() * refill_blocks <= std::size_t(target)) {
+            const auto copies = 1 + target / (first.size_bytes() * refill_blocks);
+            short_loop.reserve(copies * first.size());
+            for (std::size_t i = 0; i < copies; ++i)
+                short_loop.insert(short_loop.end(), first.begin(), first.end());
+            return short_loop;
+        }
+        rewind();
+        return next();
+    }
+
     bool update(float volume, bool repeat) {
         auto* output = stream.get();
         if (volume != gain) {
@@ -505,8 +551,8 @@ struct SoundPlayback::State {
         if (pending < 0) audio_error("Cannot query audio stream");
         if (pending != last_pending || !started) last_progress = now;
         else if (pending && now - last_progress > 5000) throw std::runtime_error("Audio device did not drain");
-        last_pending = pending;
         if (flushed) {
+            last_pending = pending;
             if (pending) return true;
             // An empty stream doesn't mean the device has played the last buffer.
             SDL_AudioSpec device;
@@ -518,14 +564,9 @@ struct SoundPlayback::State {
         }
 
         const int target = spec.freq * spec.channels * int(sizeof(std::int16_t)) / 4;
-        // Bound each UI tick even when looping a one-frame file.
-        for (int block = 0; block < 16 && pending <= target; ++block) {
-            const auto samples = next();
+        for (int block = 0; block < refill_blocks && pending <= target; ++block) {
+            const auto samples = refill(repeat, target);
             if (samples.empty()) {
-                if (repeat) {
-                    rewind();
-                    continue;
-                }
                 if (!SDL_FlushAudioStream(output)) audio_error("Cannot flush audio stream");
                 flushed = true;
                 break;
@@ -535,6 +576,11 @@ struct SoundPlayback::State {
             pending += bytes;
             last_progress = now;
         }
+        // Compare against the bytes provided, not the amount left before
+        // refill. Two long UI frames can both drain down to the same small
+        // resampler tail even while playback is progressing normally.
+        // After flush the next reading switches to converted bytes.
+        last_pending = flushed ? 0 : pending;
         if (!started) {
             if (!SDL_ResumeAudioStreamDevice(output)) audio_error("Cannot start playback");
             started = true;
@@ -547,6 +593,9 @@ SoundPlayback::SoundPlayback(const fs::path& file, SoundGroup group, int music_r
     : state_(std::make_unique<State>(file, group, music_rate)) {}
 SoundPlayback::SoundPlayback(const fs::path& file, AdpLayout layout, int music_rate)
     : state_(std::make_unique<State>(file, SoundGroup::music, music_rate, layout)) {}
+SoundPlayback::SoundPlayback(const fs::path& file, const SoundEntry& entry)
+    : state_(std::make_unique<State>(file, entry.group, entry.music_rate,
+                                    entry.music_stereo ? AdpLayout::stereo : AdpLayout::mono, entry.cd_audio)) {}
 SoundPlayback::~SoundPlayback() = default;
 bool SoundPlayback::update(float gain, bool repeat) { return state_->update(gain, repeat); }
 

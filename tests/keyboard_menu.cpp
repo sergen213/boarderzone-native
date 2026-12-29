@@ -46,6 +46,8 @@ void check_installation(const fs::path& root) {
     };
     const auto keyboard = bounds(controls, "ID_CONTROL_DEVICE_SELECTION_KEYBOARD");
     const auto joystick = bounds(controls, "ID_CONTROL_DEVICE_SELECTION_JOYSTICK");
+    if (!sprites.contains("radio")) load_menu_sprites(sprites, game, "radio");
+    const auto automatic = sprites.at("radio").bounds({380, 496}).center();
     const auto configure = bounds(controls, "ID_OPTIONS_CONTROLS_KBD").center();
     const auto jump = bounds(keys, "Keyboard_Configurer").center();
 
@@ -73,8 +75,8 @@ void check_installation(const fs::path& root) {
             };
             const auto down = [&](QPointF point) { mouse(QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton); };
             const auto up = [&](QPointF point) { mouse(QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton); };
-            const auto key = [&](int code, bool repeat = false) {
-                QKeyEvent event(QEvent::KeyPress, code, Qt::NoModifier, {}, repeat);
+            const auto key = [&](int code, bool repeat = false, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+                QKeyEvent event(QEvent::KeyPress, code, modifiers, {}, repeat);
                 QApplication::sendEvent(dialog, &event);
             };
             const auto capturing = [&] { return dialog->property("capturingKeyboard").toBool(); };
@@ -142,6 +144,24 @@ void check_installation(const fs::path& root) {
             require(presses == before_keyboard + 1 && saved_device() == "Keyboard" &&
                     snapshot(joystick) == joystick_unchecked, "Keyboard activation did not replace the choice exactly once");
 
+            down(automatic);
+            require(saved_device() == "Keyboard", "Pressing Auto committed it before release");
+            up(automatic);
+            require(saved_device() == "Auto", "Clicking Auto did not replace forced Keyboard");
+
+            down(joystick.center());
+            up(joystick.center());
+            require(saved_device() == "Joystick", "Auto could not be replaced by forced Joystick");
+            move(keyboard.center());
+            key(Qt::Key_Down);
+            require(saved_device() == "Joystick", "Moving focus toward Auto changed the device");
+            key(Qt::Key_Return);
+            require(saved_device() == "Auto", "Arrow and Enter did not replace forced Joystick with Auto");
+
+            down(keyboard.center());
+            up(keyboard.center());
+            require(saved_device() == "Keyboard", "Auto could not be replaced by forced Keyboard");
+
             down(joystick.center());
             move(configure, Qt::LeftButton);
             key(Qt::Key_Return);
@@ -149,14 +169,51 @@ void check_installation(const fs::path& root) {
             require(!capturing() && saved_device() == "Keyboard" && !preferences.contains("controls/keyboard"),
                     "A pending radio leaked into the keyboard configurer");
             down(jump);
-            up(jump);
-            require(capturing(), "The stock Jump row did not acquire keyboard capture");
+            require(capturing(), "The stock Jump row did not acquire keyboard capture on press");
+            move(outside, Qt::LeftButton);
+            up(outside);
+            require(capturing(), "Releasing outside the keyboard row cancelled capture");
             down(joystick.center());
             up(joystick.center());
             require(capturing() && saved_device() == "Keyboard", "Pointer input interrupted a key binding");
             key(Qt::Key_Space);
-            require(!capturing() && preferences.value("controls/keyboard").toString().section(',', 0, 0) == "SPACE" &&
+            const auto with_jump = preferences.value("controls/keyboard").toString();
+            require(!capturing() && with_jump.section(',', 0, 0) == "SPACE" &&
                     saved_device() == "Keyboard", "A menu trigger was not stored as the captured Jump key");
+
+            key(Qt::Key_Down);
+            key(Qt::Key_Return);
+            require(capturing(), "The next keyboard row did not acquire capture");
+            key(Qt::Key_Escape);
+            require(!capturing() && preferences.value("controls/keyboard").toString() == with_jump,
+                    "Cancelling capture changed a keyboard binding");
+            key(Qt::Key_Return);
+            require(capturing(), "Cancelling capture left Configure instead of keeping the selected row");
+            key(Qt::Key_Backspace);
+            const auto with_cant = preferences.value("controls/keyboard").toString();
+            require(!capturing() && with_cant.section(',', 0, 0) == "SPACE" &&
+                    with_cant.section(',', 1, 1) == "BACKSPACE" && with_cant.section(',', 2) == with_jump.section(',', 2),
+                    "Backspace was not assigned exclusively to the same row after cancelling capture");
+            key(Qt::Key_Return);
+            require(capturing(), "Assigning Backspace left Configure");
+            key(Qt::Key_Backspace);
+            require(!capturing() && preferences.value("controls/keyboard").toString() == with_cant,
+                    "Reassigning the same key failed to leave the binding unchanged and finish capture");
+
+            down(jump);
+            up(jump);
+            key(Qt::Key_End);
+            const auto with_end = preferences.value("controls/keyboard").toString();
+            require(!capturing() && with_end.section(',', 0, 0) == "END",
+                    "The dedicated End key was not saved as navigation");
+            down(jump);
+            up(jump);
+            key(Qt::Key_End, false, Qt::KeypadModifier);
+            const auto with_keypad = preferences.value("controls/keyboard").toString();
+            require(!capturing() && with_keypad.section(',', 0, 0) == "NUMPAD_1" &&
+                    with_keypad.section(',', 1) == with_end.section(',', 1),
+                    "Keypad End with Num Lock off did not replace Jump with keypad 1");
+
             key(Qt::Key_Escape);
             const int before_back = presses;
             key(Qt::Key_Return);

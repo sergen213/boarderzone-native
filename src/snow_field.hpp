@@ -6,7 +6,9 @@
 #include <glm/glm.hpp>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 
 namespace boarder {
 struct SnowfallTexture {
@@ -73,9 +75,17 @@ struct SnowParticle {
 class SnowField {
 public:
     SnowField(const HeightField& terrain, glm::vec3 size, float speed, unsigned count);
+    static std::optional<SnowField> race_weather(const Installation& game, std::string_view course,
+                                                 std::string_view weather, const HeightField& terrain);
+    // Cold course load, before route placement: fill the origin box once from the shared stream.
+    void fill_origin(std::uint32_t& seed);
     // Cycles admitted since the previous Paint, scaled by the current signed playback rate.
     void paint(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate);
+    // One live race Paint at normal playback rate, using its observer sample
+    // and the shared post-route RNG. A camera move can consume draws even for zero cycles.
+    void paint_race(glm::vec3 eye, glm::vec3 forward, unsigned cycles, std::uint32_t& seed);
     void seek(glm::vec3 eye, glm::vec3 forward, double tick, float wind);
+    glm::vec3 center() const { return center_; }
     std::span<const SnowParticle> particles() const { return particles_; }
 
 private:
@@ -87,10 +97,11 @@ private:
     std::vector<SnowParticle> particles_;
     std::vector<glm::vec3> starts_;
 
-    glm::vec3 random_fractions();
+    static glm::vec3 random_fractions(std::uint32_t& seed);
     glm::vec3 target(glm::vec3 eye, glm::vec3 forward) const;
     float surface(glm::vec3 position) const;
-    void fill();
-    void recycle();
+    void fill(std::uint32_t& seed);
+    void advance(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate, std::uint32_t* race_seed);
+    void recycle(std::uint32_t& seed);
 };
 } // namespace boarder

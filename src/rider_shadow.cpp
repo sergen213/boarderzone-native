@@ -90,10 +90,10 @@ void RiderShadow::load(const CourseSource& source, const CourseScene& scene, con
 void RiderShadow::prepare(const CourseScene& scene, glm::vec3 eye, const LiveRide& ride, bool first_person) {
     if (!enabled()) return;
     const auto& frame = ride.frame();
-    // At the live endpoint both the node and the origin subtracted from
-    // physical board corners use the same displayed pose (G 1008f270).
-    project(scene, eye, ride.sampler(), ride.foot_animation(), {frame.display_position(), frame.rotation},
-            ride.physics_board(), first_person);
+    // Geometry t=0 pairs the prior captured position with the current
+    // physics basis (G 10084e90 and 10084dd7), not the previous basis.
+    project(scene, eye, ride.sampler(), ride.foot_animation(),
+            {ride.draw_origin(), frame.rotation, frame.display_position()}, ride.physics_board(), first_person);
 }
 
 void RiderShadow::prepare(const CourseScene& scene, glm::vec3 eye, PoseSampler& rig, const Trajectory& path,
@@ -121,6 +121,29 @@ void RiderShadow::prepare_review(const CourseScene& scene, glm::vec3 eye, const 
     // the visible destination basis or the previous board used by snow.
     project(scene, eye, rig, rig.helper_animation(frame.rig.helpers), {frame.origin, frame.basis},
             rig.published_board(frame.path, frame.rig), first_person);
+}
+
+void RiderShadow::observe_rival_visibility(bool visible, unsigned recovery_generation) {
+    // The visibility dispatch precedes movement. Warp and fall recovery both
+    // call G 10088150, reopening +40 for shadow Paint without showing the model.
+    rival_projection_ = visible ? RivalProjection::normal
+        : recovery_generation != rival_recovery_generation_ ? RivalProjection::shadow_only
+        : RivalProjection::hidden;
+    rival_recovery_generation_ = recovery_generation;
+}
+
+void RiderShadow::prepare_rival(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig,
+                                const ReplayAnimation& pose, const LiveFrame& frame, glm::vec3 paint_origin,
+                                const BoardFrame& board) {
+    if (!enabled()) return;
+    if (rival_projection_ == RivalProjection::hidden) {
+        hide();
+        return;
+    }
+    // G 10087f65/100a7621 allow the selected shadow to paint. A hidden
+    // mesh cannot cast into the enhanced sun map, so retain projected sun.
+    project(scene, eye, rig, pose, {paint_origin, frame.rotation, frame.display_position()}, board,
+            rival_projection_ == RivalProjection::shadow_only);
 }
 
 void RiderShadow::prepare_remote(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig,

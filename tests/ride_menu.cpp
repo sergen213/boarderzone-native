@@ -3,12 +3,17 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <SDL3/SDL.h>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace boarder;
@@ -22,6 +27,96 @@ struct VideoSession {
     ~VideoSession() { SDL_Quit(); }
 };
 
+constexpr glm::ivec2 menu_size(1024, 768);
+constexpr int render_size = 128;
+
+void texture_row_updates(render::IRenderer& renderer) {
+    constexpr auto side = 8u;
+    using Image = std::array<std::uint8_t, side * side * 4>;
+    const auto paint = [](Image& image, unsigned first, unsigned count, std::uint8_t red) {
+        for (auto y = first; y < first + count; ++y) {
+            for (unsigned x = 0; x < side; ++x) {
+                const auto offset = (y * side + x) * 4;
+                image[offset] = red;
+                image[offset + 1] = std::uint8_t(x * 31);
+                image[offset + 2] = std::uint8_t(y * 31);
+                image[offset + 3] = 255;
+            }
+        }
+    };
+    const auto make_texture = [&](const Image& image, bool streaming, bool mips) {
+        const auto texture = renderer.createTexture({
+            .width = side, .height = side, .filter = mips ? render::Filter::Trilinear : render::Filter::Linear,
+            .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp, .generateMips = mips,
+            .pixels = image, .debugName = "Row update comparison", .streaming = streaming,
+        });
+        require(texture != 0, "Cannot create texture row update fixture");
+        return texture;
+    };
+    const auto capture = [&](render::TextureHandle texture, float sprite_size) {
+        require(renderer.beginFrame({0, 0, 0, 1}), "Cannot begin texture row update frame");
+        renderer.setCanvas(glm::vec2(render_size), {0, 0, render_size, render_size});
+        renderer.sprite({.texture = texture, .size = glm::vec2(sprite_size)});
+        renderer.endFrame(render::FrameSync::complete);
+        std::vector<std::uint8_t> pixels;
+        int width = 0, height = 0;
+        require(renderer.readback(pixels, width, height) && width == render_size && height == render_size,
+                "Cannot read texture row update frame");
+        require(pixels[(width + 1) * 4] != 0, "Texture row update sprite was not visible");
+        return pixels;
+    };
+    const auto compare_fresh = [&](const std::vector<std::uint8_t>& actual, const Image& image,
+                                   float sprite_size, bool mips, const char* failure) {
+        const auto fresh = make_texture(image, false, mips);
+        const auto expected = capture(fresh, sprite_size);
+        renderer.destroyTexture(fresh);
+        require(actual == expected, failure);
+    };
+
+    Image initial{};
+    paint(initial, 0, side, 40);
+    auto image = initial;
+    const auto stream = make_texture(image, true, false);
+    compare_fresh(capture(stream, 32), image, 32, false, "Initial streaming texture differs from a fresh texture");
+    const auto change = [&](unsigned first, unsigned count, std::uint8_t red) {
+        paint(image, first, count, red);
+        renderer.updateTextureRows(stream, image, first, count);
+    };
+    const auto before = renderer.profile().textureUploadBytes;
+    // Disjoint writes with an untouched gap, then overwrite a previously queued row.
+    change(1, 2, 95);
+    change(4, 2, 155);
+    change(4, 1, 230);
+    const auto middle = capture(stream, 32);
+    const auto uploaded = renderer.profile().textureUploadBytes - before;
+    require(uploaded >= 4 * side * 4 && uploaded < image.size(),
+            "Coalesced streaming writes did not transfer a partial image");
+    compare_fresh(middle, image, 32, false, "Coalesced middle rows differ from a fresh texture");
+
+    change(0, 1, 100);
+    change(side - 1, 1, 180);
+    const auto edges = capture(stream, 32);
+    compare_fresh(edges, image, 32, false, "Updated edge rows differ from a fresh texture");
+
+    const auto before_invalid = renderer.profile().textureUploadBytes;
+    renderer.updateTextureRows(stream, initial, 0, 0);
+    renderer.updateTextureRows(stream, initial, side, 1);
+    renderer.updateTextureRows(stream, initial, side - 1, 2);
+    renderer.updateTextureRows(stream, initial, 2, std::numeric_limits<std::uint32_t>::max());
+    renderer.updateTextureRows(stream, std::span(initial).first(initial.size() - 1), 0, 1);
+    require(capture(stream, 32) == edges && renderer.profile().textureUploadBytes == before_invalid,
+            "Invalid texture row updates changed the image or uploaded bytes");
+    renderer.destroyTexture(stream);
+
+    const auto mipmapped = make_texture(initial, false, true);
+    image = initial;
+    paint(image, 2, 2, 200);
+    renderer.updateTextureRows(mipmapped, image, 2, 2);
+    // Minify by two so the changed rows must be present in mip level one.
+    compare_fresh(capture(mipmapped, 4), image, 4, true, "Texture row update left mip levels stale");
+    renderer.destroyTexture(mipmapped);
+}
+
 std::string_view key_edge(RideMenu& menu, SDL_EventType type, SDL_Keycode key, bool repeat = false) {
     SDL_Event event{};
     event.key.type = type;
@@ -29,7 +124,7 @@ std::string_view key_edge(RideMenu& menu, SDL_EventType type, SDL_Keycode key, b
     event.key.repeat = repeat;
     if (key == SDLK_ESCAPE) event.key.scancode = SDL_SCANCODE_ESCAPE;
     if (key == SDLK_BACKSPACE) event.key.scancode = SDL_SCANCODE_BACKSPACE;
-    return menu.input(event, 1024, 768);
+    return menu.input(event, menu_size, menu_size);
 }
 
 std::string_view press_key(RideMenu& menu, SDL_Keycode key) {
@@ -41,6 +136,8 @@ std::string_view press_key(RideMenu& menu, SDL_Keycode key) {
 struct Pointer {
     RideMenu& menu;
     Uint8 button = SDL_BUTTON_LEFT;
+    glm::ivec2 window_size = menu_size;
+    glm::ivec2 drawable_size = menu_size;
 
     std::string_view edge(SDL_EventType type, glm::vec2 point) const {
         SDL_Event event{};
@@ -48,7 +145,7 @@ struct Pointer {
         event.button.button = button;
         event.button.x = point.x;
         event.button.y = point.y;
-        return menu.input(event, 1024, 768);
+        return menu.input(event, window_size, drawable_size);
     }
     void down(glm::vec2 point) const {
         require(edge(SDL_EVENT_MOUSE_BUTTON_DOWN, point).empty(), "Pointer press activated before release");
@@ -65,12 +162,12 @@ struct Pointer {
         event.motion.type = SDL_EVENT_MOUSE_MOTION;
         event.motion.x = point.x;
         event.motion.y = point.y;
-        menu.input(event, 1024, 768);
+        menu.input(event, window_size, drawable_size);
     }
     void window(SDL_EventType type) const {
         SDL_Event event{};
         event.type = type;
-        menu.input(event, 1024, 768);
+        menu.input(event, window_size, drawable_size);
     }
 };
 
@@ -108,6 +205,23 @@ void pointer_pages(RideMenu& menu) {
     require(pointer.up(quit).empty() && menu.command_visible(), "Opening the finish page retained the ghost press");
     require(pointer.click(quit) == "ID_IN_GAME_QUIT_GAME" && !menu.visible(),
             "Finish Quit did not replace ghost prompt input");
+}
+
+void high_dpi_finish_pointer(RideMenu& menu) {
+    const Pointer classic{.menu = menu, .window_size = {800, 600}, .drawable_size = {1200, 900}};
+    menu.open({.replaying = true});
+    require(classic.click({500, 247.78515625f}) == "ID_CONTINUE" && !menu.visible(),
+            "A logical click inside Continue missed at 4:3");
+
+    // At 150%, the odd width rounds up while height stays exactly 1.5x.
+    // The click maps to y=386.502, before the mesh ends at 386.561.
+    // Using the width ratio for Y instead maps to y=386.618 and misses.
+    const Pointer wide{.menu = menu, .window_size = {1109, 624}, .drawable_size = {1664, 936}};
+    menu.open({.replaying = true});
+    require(wide.click({100, 257.66796875f}).empty() && menu.visible(),
+            "A click in the wide side bar activated a finish command");
+    require(wide.click({500, 257.66796875f}) == "ID_CONTINUE" && !menu.visible(),
+            "A logical click inside Continue missed on a fractionally scaled wide window");
 }
 
 void confirmations(RideMenu& menu) {
@@ -158,7 +272,7 @@ void confirmations(RideMenu& menu) {
     key_edge(menu, SDL_EVENT_KEY_DOWN, SDLK_ESCAPE);
     SDL_Event lost{};
     lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
-    require(menu.input(lost, 1024, 768).empty() && menu.visible(), "Focus loss resumed the ride");
+    require(menu.input(lost, menu_size, menu_size).empty() && menu.visible(), "Focus loss resumed the ride");
     require(press(SDLK_BACKSPACE) == "ID_CONTINUE" && !menu.visible(),
             "A missed key release during focus loss left Back disabled");
 
@@ -168,9 +282,9 @@ void confirmations(RideMenu& menu) {
     SDL_Event controller_back{};
     controller_back.type = SDL_EVENT_KEY_DOWN;
     controller_back.key.key = SDLK_ESCAPE;
-    require(menu.input(controller_back, 1024, 768).empty() && menu.visible(),
+    require(menu.input(controller_back, menu_size, menu_size).empty() && menu.visible(),
             "Controller Back did not dismiss the prompt while the physical latch was closed");
-    require(menu.input(controller_back, 1024, 768) == "ID_CONTINUE" && !menu.visible(),
+    require(menu.input(controller_back, menu_size, menu_size) == "ID_CONTINUE" && !menu.visible(),
             "A second controller Back required a nonexistent key release");
 }
 
@@ -206,12 +320,12 @@ void network_commands(const CourseSource& source) {
     const auto press = [&](SDL_Keycode key) { return press_key(menu, key); };
     SDL_Event lost{};
     lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
-    menu.input(lost, 1024, 768);
+    menu.input(lost, menu_size, menu_size);
     require(!menu.command_visible(), "Focus loss opened a network command page");
 
     menu.open();
     require(menu.command_visible(), "Live network commands did not open");
-    menu.input(lost, 1024, 768);
+    menu.input(lost, menu_size, menu_size);
     require(menu.command_visible(), "Focus loss closed the live network commands");
     // Live commands are Continue, Quit, Recover, Next Music, Prev Music.
     press(SDLK_TAB);
@@ -292,13 +406,23 @@ void career_commands(const CourseSource& source) {
                 "Continuing an active replay replaced that replay");
         menu.open(replay);
         require(press(SDLK_RETURN) == event.accept && !menu.visible(), "Replay did not enable its authored accept action");
+
+        for (const auto key : {SDLK_LCTRL, SDLK_RCTRL}) {
+            require(menu.open_for_shortcut(key, replay, false), "Control did not open the replay command page");
+            require(key_edge(menu, SDL_EVENT_KEY_UP, key).empty() && menu.visible(),
+                    "Releasing the opening Control advanced the series");
+            require(key_edge(menu, SDL_EVENT_KEY_DOWN, key) == event.accept && !menu.visible(),
+                    "Pressing Control in the replay command page did not advance the series");
+        }
     }
 
     RideMenu practice(source, "PRACTISE", true, false, false);
     practice.open(runout);
     press_key(practice, SDLK_TAB);
-    require(press_key(practice, SDLK_RETURN) == "ID_IN_GAME_RESTART" && !practice.visible(),
-            "Practice did not allow a new run from the live menu");
+    require(key_edge(practice, SDL_EVENT_KEY_UP, SDLK_SPACE).empty() && practice.visible(),
+            "Releasing Space activated the focused Practice Restart");
+    require(key_edge(practice, SDL_EVENT_KEY_DOWN, SDLK_SPACE) == "ID_IN_GAME_RESTART" && !practice.visible(),
+            "Pressing Space did not activate the focused Practice Restart");
     practice.open(replay);
     require(press_key(practice, SDLK_RETURN) == "ID_IN_GAME_RESTART" && !practice.visible(),
             "Practice did not allow another run from the replay menu");
@@ -421,7 +545,8 @@ Null_Render {
 
 int main(int argc, char** argv) try {
     QGuiApplication app(argc, argv);
-    if (argc != 2) throw std::runtime_error("Pass an original installation or archive");
+    const bool vulkan = argc == 3 && std::string_view(argv[2]) == "--vulkan";
+    if (argc != 2 && !vulkan) throw std::runtime_error("Pass an original installation or archive [--vulkan]");
     QTemporaryDir temporary;
     require(temporary.isValid(), "Cannot create a private test directory");
     auto root = fs::canonical(argv[1]);
@@ -433,17 +558,20 @@ int main(int argc, char** argv) try {
     const Installation game(root);
 
     VideoSession video;
-    constexpr auto backend = render::Backend::OpenGL;
+    const auto backend = vulkan ? render::Backend::Vulkan : render::Backend::OpenGL;
     render::InitOptions options;
     options.vsync = false;
     render::prepareWindowHints(backend, options);
     const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-        SDL_CreateWindow("Ride menu test", 128, 128, render::requiredWindowFlags(backend) | SDL_WINDOW_HIDDEN),
+        SDL_CreateWindow("Ride menu test", render_size, render_size,
+                         render::requiredWindowFlags(backend) | SDL_WINDOW_HIDDEN),
         SDL_DestroyWindow);
     if (!window) throw std::runtime_error(SDL_GetError());
     std::string error;
     const auto renderer = render::createRenderer(backend, window.get(), options, error);
     if (!renderer) throw std::runtime_error(error);
+
+    texture_row_updates(*renderer);
 
     TextureLibrary textures(game, *renderer);
     const HeightField grid{};
@@ -451,6 +579,7 @@ int main(int argc, char** argv) try {
     RideMenu menu(source, "ARCADE", false, false, true);
     confirmations(menu);
     pointer_pages(menu);
+    high_dpi_finish_pointer(menu);
     arcade_music_commands(source);
     network_commands(source);
     career_commands(source);

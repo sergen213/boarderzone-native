@@ -64,7 +64,8 @@ struct Postmix {
 
     // Simulated time advances between captures. Only the mixer runs in real
     // time; dispatch and inspection both happen with the device paused.
-    void check(DownhillSound& sound, std::span<const float> expected, std::size_t quiet, unsigned tick) {
+    void check(DownhillSound& sound, std::span<const float> expected, std::size_t quiet, unsigned tick,
+               std::array<float, 2> gain = {1, 1}) {
         const auto total = expected.size() + quiet;
         used = 0;
         sound.pause(false);
@@ -72,7 +73,7 @@ struct Postmix {
         sound.pause(true);
         if (used < total) throw std::runtime_error("SDL dummy gate postmix timed out at tick " + std::to_string(tick));
         for (std::size_t i = 0; i < total; ++i) {
-            const float target = i < expected.size() ? expected[i] : 0;
+            const float target = i < expected.size() ? expected[i] * gain[i % 2] : 0;
             if (!(std::abs(samples[i] - target) <= 0.0001f))
                 throw std::runtime_error("Gate postmix mismatch at tick " + std::to_string(tick) + ", stereo frame " +
                                          std::to_string(i / 2) + (i % 2 ? " right" : " left") + ": expected " +
@@ -172,11 +173,26 @@ nlohmann::json check_gate_audio(const Installation& game, std::span<const GateCr
     if (!crossings.empty()) throw std::runtime_error("Village Easy gate crossings are not in tick order");
     if (voices != starts.size()) throw std::runtime_error("Village Easy did not play all four timed gate beeps");
     if (last_tick > starts.back()) mix.check(sound, {}, quiet, last_tick);
+    // Independent listening checks, not additional crossings of the solo
+    // rider. At six units the first update uses floor(64 / 2.8) gain steps.
+    // The next spatial dispatch drops distance loss but still follows pan.
+    constexpr std::array<float, 2> initial{0, 22.f / 64}, turned{1, 0};
+    sound.update_listener({{}, {0, 0, 1}, {}}, true);
+    race_ms += 2000;
+    if (!sound.gate(0, {6, 0, 0})) throw std::runtime_error("Cannot play the positioned gate");
+    mix.check(sound, reference, quiet, race_ms / 10, initial);
+    race_ms += 2000;
+    if (!sound.gate(0, {6, 0, 0})) throw std::runtime_error("Cannot replay the positioned gate");
+    sound.update_listener({{}, {0, 0, -1}, {}}, true);
+    sound.finish_spatial_dispatch();
+    mix.check(sound, reference, quiet, race_ms / 10, turned);
     const auto suppressed = requested.size() - voices;
     return {{"status", "PASS"}, {"driver", driver}, {"crossings", std::move(requested)}, {"start_ticks", starts},
             {"suppressed_crossings", suppressed}, {"source_hz", au.rate}, {"source_frames", pcm.size()},
             {"postmix_hz", device.freq}, {"channels", device.channels},
             {"stereo_frames_per_beep", reference.size() / 2}, {"unity_pcm_matches", voices},
-            {"silent_frames_per_window", quiet / 2}, {"finish_survived_stop_motion", true}};
+            {"silent_frames_per_window", quiet / 2}, {"finish_survived_stop_motion", true},
+            {"spatial", {{"initial_stereo_gain", initial}, {"turned_stereo_gain", turned},
+                         {"stereo_frames_compared", reference.size()}}}};
 }
 } // namespace boarder

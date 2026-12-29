@@ -1,6 +1,10 @@
 #include "ride_animation.hpp"
 #include "downhill.hpp"
+#include "installation.hpp"
+#include "rider_config.hpp"
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -43,6 +47,57 @@ struct Rider {
     }
 };
 
+void configured_response_curves() {
+    struct Fixture {
+        std::filesystem::path root;
+        Fixture() {
+            auto pattern = (std::filesystem::temp_directory_path() / "boarder-ride-animation-XXXXXX").string();
+            if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create animation fixture");
+            root = pattern;
+        }
+        ~Fixture() { std::error_code error; std::filesystem::remove_all(root, error); }
+        void save(const char* key, std::string_view settings) const {
+            std::ofstream file(root / key);
+            file.exceptions(std::ios::failbit | std::ios::badbit);
+            file << settings;
+        }
+    } fixture;
+    std::filesystem::create_directories(fixture.root / "data/characters");
+    fixture.save("data/characters/player_types.txt",
+                 R"(player { player_config_file="rider.txt"; bone_config_file="bones.txt"; };)");
+    fixture.save("rider.txt", "mass=50;");
+    fixture.save("bones.txt", "sequence_data {};");
+    fixture.save("data/characters/plrgencnf.txt", "canting_damp_off_speed=0;");
+    fixture.save("data/characters/morph_cnf.txt", R"(
+        turn_morphing_speed=1; down_turn_morphing_speed=1; down_trans_speed=.5;
+        fall_trans_speed=.5; fall_sub_trans_speed=.5;
+        fall_air_blend_start_height=4; fall_air_blend_end_height=2;
+    )");
+    const Installation game(fixture.root);
+    Rider r{RideAnimator(RiderConfig(game, "rider.txt"))};
+
+    // Both G editions select unit damping at equality (1008aa38–52,
+    // 1008b023–38); even stationary steering retains its full range.
+    r.input.steering = -1;
+    check(r.tick(1).pose.first.first.phase == 1, "Zero cant threshold damped stationary riding");
+    for (int i = 0; i < 4; ++i) r.tick(3);
+    check(r.tick(3).pose.first.first.phase == 1, "Zero cant threshold damped stationary crouching");
+
+    // G 10089bcf–10089bfa passes the heights in file-field order to the
+    // signed ramp (US 100d2f00 / EU 100d2e60). G 1008a2d4–1008a30b
+    // approaches the clamped value by .1 during the impact-to-roll blend.
+    r.animator.reset();
+    r.ride.motion.clearance = 3;
+    for (int i = 0; i < 4; ++i) r.tick(11);
+    const auto start = r.tick(11).pose.second;
+    check(start.first.index == 17 && start.second.index == 18 && start.second_weight == .5f,
+          "Descending fall heights did not seed the roll pair at the midpoint");
+    r.ride.motion.clearance = 5;
+    check(close(r.tick(11).pose.second.second_weight, .4f), "High clearance did not reduce the air roll weight");
+    r.ride.motion.clearance = 1;
+    check(close(r.tick(11).pose.second.second_weight, .5f), "Low clearance did not restore the air roll weight");
+}
+
 void response_curves() {
     // The tilt line stores 1/6 as a float but computes -10/6 before
     // rounding the slope. Using the stored slope for both changes the pose.
@@ -51,6 +106,31 @@ void response_curves() {
     constexpr AnimationRamp sensitivity(6, 1, 30, .25f);
     check(sensitivity(0) == 1 && sensitivity(18) == .625 && sensitivity(40) == .25,
           "Descending steering sensitivity did not clamp by output value");
+}
+
+void reset_primes_riding() {
+    Rider r;
+    for (int i = 0; i < 4; ++i) r.tick(10);
+
+    const auto check_reset = [&](bool reversed, float steering, float speed, float phase, float tilt) {
+        r.ride.motion.speed = speed;
+        r.animator.reset(reversed, r.ride, steering);
+        const auto& frame = r.animator.current();
+        check(r.animator.state() == 1 && r.animator.allows_foot_probes() && frame.flip_output_z == reversed,
+              "Placement did not replace the old animation with the new riding stance");
+        check(frame.pose.first.first.index == 0 && frame.pose.second.first.index == 1 &&
+              frame.pose.first.first.phase == phase && frame.pose.second.first.phase == phase &&
+              frame.pose.second_weight == tilt, "Placement must apply exactly one unsquatted turn and tilt update");
+    };
+
+    check_reset(false, 1, 16, .375f, .5f);
+    r.input.steering = 1;
+    const auto& continued = r.tick(1).pose;
+    check(continued.first.first.index == 1 && continued.first.first.phase == .25f,
+          "The first movement did not continue from the primed frame");
+
+    check_reset(false, -1, 16, .625f, .5f);
+    check_reset(true, .25f, 5, .5625f, 0);
 }
 
 void start_push() {
@@ -203,6 +283,39 @@ void jump() {
           change.second_weight == 1, "Changing a held trick did not preserve the endpoint phases");
 }
 
+void grab_reselection() {
+    // Alpine Medium Replay_3 samples 9288–9296 (both editions): a new
+    // request starts releasing trick0, then trick0 is requested again.
+    auto rates = tuning();
+    rates.trick = .015f;
+    rates.transition[6] = .08f;
+    rates.break_points[0] = .55f;
+    Rider r{RideAnimator(rates)};
+    r.input.trick = 1;
+    r.tick(6);
+    for (int i = 0; i < 13 + 37; ++i) r.tick(6);
+
+    r.input.trick = 2;
+    r.tick(6);
+    r.input.trick = 1;
+    for (int i = 0; i < 29; ++i) r.tick(6);
+    const auto release = r.tick(6).pose.first;
+    check(release.first.index == 28 && release.first.phase == 0x1.fffff2p-1f && release.second_weight == 0,
+          "Reselecting the grab interrupted its forward release");
+
+    const auto change = r.tick(6).pose.first;
+    check(change.first.index == 28 && change.first.phase == 1.f && change.second.index == 28 &&
+          change.second.phase == 0.f && change.second_weight == .16f,
+          "Reselecting the same grab collapsed its two endpoint poses");
+    for (int i = 0; i < 5; ++i) r.tick(6);
+    const auto endpoint = r.tick(6).pose.first;
+    check(endpoint.first.phase == 1.f && endpoint.second.phase == 0.f && endpoint.second_weight == 1.f,
+          "Reselecting the grab skipped its final blend before restarting");
+    const auto restarted = r.tick(6).pose.first;
+    check(restarted.first.index == 28 && restarted.first.phase == .015f && restarted.second_weight == 0,
+          "Reselecting the grab did not restart its hold clock");
+}
+
 void release_boundaries() {
     auto rates = tuning();
     rates.trick = .123f;
@@ -248,6 +361,87 @@ void release_boundaries() {
           "An active fall did not release the grounded landing");
 }
 
+void airborne_stance_and_finish() {
+    // Alpine Ramp Easy guide 1442–1444, both editions: still airborne,
+    // 15 at .980000317 -> 15 at 1 -> flipped riding at .508000016.
+    // G 1008a8d0/1008a8f0 gate departure, 1008d789–1008d7a4 adopts
+    // the flip before riding updates. At finish, G 100855cf–dc selects
+    // steer -1 instead of the device axis without forcing a pose label.
+    auto rates = tuning();
+    rates.stance = .035f;
+    rates.turn = .016f;
+    rates.tilt = .032f;
+    rates.transition[9] = double(.035f) * 1.45f;
+    for (float steering : {1.f, -1.f}) {
+        Rider r{RideAnimator(rates)};
+        r.ride.motion.no_contact = true;
+        r.ride.motion.speed = 16;
+        r.tick(9);
+        for (int i = 0; i < 20; ++i) r.tick(9);
+        for (int i = 0; i < 27; ++i) r.tick(9);
+        const auto before = r.tick(9);
+        check(!before.flip_output_z && before.pose.first.first.index == 15 &&
+              before.pose.first.first.phase == .9800003170967102f, "Airborne stance lost its authored clock");
+        r.input.reversed = true;
+        r.input.steering = steering;
+        const auto boundary = r.tick(1);
+        check(!boundary.flip_output_z && boundary.pose.first.first.phase == 1,
+              "Stance published the mirrored pose before the handoff");
+        const auto after = r.tick(1);
+        check(after.flip_output_z && after.pose.first.first.index == 0 && after.pose.second_weight == .032f &&
+              after.pose.first.first.phase == (steering > 0 ? .5080000162124634f : .492f),
+              "Riding did not use the new stance when applying the effective turn");
+    }
+}
+
+void crash_handoffs() {
+    auto rates = tuning();
+    rates.tumble = .013f;
+    rates.transition[1] = .035f;
+    Rider stumble{RideAnimator(rates)};
+    stumble.input.tumble = 2;
+    for (int i = 0; i < 4; ++i) stumble.tick(2);
+    for (int i = 0; i < 58; ++i) stumble.tick(1);
+    const auto start = stumble.tick(1).pose;
+    const auto next = stumble.tick(1).pose;
+    // Alpine Medium Replay_0 samples 6466–6468 (both): directional
+    // tumble freezes at 1 while riding enters at neutral .5, weights
+    // 0, .035, .07. G 10089ee0/10089f00 gate the outgoing clip.
+    check(start.first.first.index == 25 && start.first.first.phase == 1 &&
+          start.second.first.index == 0 && start.second.first.phase == .5f && start.second_weight == 0 &&
+          next.first.first.phase == 1 && next.second_weight == .035f,
+          "Stumble interrupted its final phase or skipped the neutral crossfade");
+
+    // Alpine Hard Replay_2 samples 8697–8698 and 8744–8745 (both):
+    // .974999726 impact-to-ground weight, then .015 grounded phase;
+    // later the .704999566 back pose gives way to the primed rider.
+    // G 1008a0dc–1008a109 commits above one; the grounded clock starts
+    // on that same tick at 1008a3f5–1008a40b. G 1008dc40 / 1008d670
+    // clear and prime the pose on relocation, not via a get-up clip.
+    rates.fall_switch = .065f;
+    rates.ground = .015f;
+    Rider crash{RideAnimator(rates)};
+    crash.ride.body.rotation = {0, 1, 0, -1, 0, 0, 0, 0, 1};
+    crash.ride.velocity.angular.z = .5f;
+    crash.result.response.both_corrected = true;
+    for (int i = 0; i < 4; ++i) crash.tick(11);
+    for (int i = 0; i < 25; ++i) crash.tick(11);
+    const auto impact = crash.tick(11).pose;
+    check(impact.first.first.index == 21 && impact.second.first.index == 19 &&
+          impact.second_weight == .974999725818634f, "Hard impact committed before the last blend sample");
+    const auto grounded = crash.tick(11).pose;
+    check(grounded.first.first.index == 19 && grounded.first.second.index == 20 &&
+          grounded.first.first.phase == .015f && grounded.first.second_weight == 1 && grounded.second_weight == 0,
+          "Grounded back pose did not start on the commit tick");
+    for (int i = 0; i < 46; ++i) crash.tick(11);
+    check(crash.animator.current().pose.first.first.phase == .704999566078186f, "Grounded clock lost its authored phase");
+    crash.animator.reset();
+    const auto recovered = crash.tick(1).pose;
+    check(recovered.first.first.index == 0 && recovered.first.first.phase == .5f &&
+          recovered.first.second_weight == .48000001907348633f && recovered.second_weight == 0,
+          "Recovery carried the hard-fall pose into the first riding update");
+}
+
 void tumble_and_fall() {
     Rider r;
     r.input.tumble = 3;
@@ -272,6 +466,8 @@ void tumble_and_fall() {
 
 int main() try {
     response_curves();
+    configured_response_curves();
+    reset_primes_riding();
     start_push();
     foot_probe_handoff();
     stance_handoff();
@@ -280,7 +476,10 @@ int main() try {
     phase_precision();
     ollie_release();
     jump();
+    grab_reselection();
     release_boundaries();
+    airborne_stance_and_finish();
+    crash_handoffs();
     tumble_and_fall();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

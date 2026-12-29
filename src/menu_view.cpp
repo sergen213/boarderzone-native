@@ -8,16 +8,18 @@
 #include "profile_menu.hpp"
 #include "club_menu.hpp"
 #include "club_event.hpp"
+#include "controller_name.hpp"
 #include "race_menu.hpp"
 #include "network_flow.hpp"
-#include "music.hpp"
 #include "music_session.hpp"
 #include <nlohmann/json.hpp>
 #include "sound.hpp"
 #include "sound_options.hpp"
 #include "world_config.hpp"
+#include <QApplication>
 #include <QCoreApplication>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QDialog>
 #include <QFile>
 #include <QKeyEvent>
@@ -67,7 +69,7 @@ class MenuViewer final : public QDialog {
     const Settings templates_;
     QPointF button_label_offset_;
     int prompt_focus_ = -1;
-    enum class Prompt { exit, load, save } prompt_ = Prompt::exit;
+    enum class Prompt { exit, load, save, quit_club } prompt_ = Prompt::exit;
     MenuFont font_;
     MenuPresentation presentation_ = menu_presentation();
     std::optional<IntroMovie> intro_;
@@ -76,8 +78,11 @@ class MenuViewer final : public QDialog {
     std::map<std::string, MenuBackdrop> backgrounds_;
     MenuBackdrop* background_ = nullptr;
     MenuBackdrop* incoming_ = nullptr;
+    std::optional<std::string> arcade_text_;
     std::unique_ptr<RaceMenu> selection_;
+    CareerRosterCursor roster_cursor_;
     std::unique_ptr<ProfileMenu> profiles_;
+    fs::path selected_player_path_;
     std::unique_ptr<ClubSession> session_;
     std::unique_ptr<ClubMenu> club_;
     NetworkRide& ride_;
@@ -95,9 +100,7 @@ class MenuViewer final : public QDialog {
     bool button_lowered_ = false;
     MenuSoundPlayer sounds_;
     MenuPageSounds page_sounds_;
-    std::optional<SoundPlayback> music_;
-    Clock::time_point music_started_;
-    float music_master_ = 0;
+    MenuMusic music_;
     QTimer tick_;
     QString warning_;
 
@@ -161,11 +164,12 @@ class MenuViewer final : public QDialog {
         }
         return -1;
     }
-    void play(MenuSoundAction action) {
+    void play(MenuSoundAction action, float sample_master) {
         try {
-            if (sounds_.play(action, effects_gain())) tick_.start();
+            if (sounds_.play(action, sample_master)) tick_.start();
         } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); update(); }
     }
+    void play(MenuSoundAction action) { play(action, effects_gain()); }
     void set_button_lowered(bool lowered) {
         if (std::exchange(button_lowered_, lowered) == lowered) return;
         // Main_Menu 1000cbc0/1000cc40: cue 1 belongs to lowering, not
@@ -178,21 +182,24 @@ class MenuViewer final : public QDialog {
         set_button_lowered(false);
     }
     void set_music_master(float master) {
-        music_master_ = master;
-        // A volume change, including mute, must not restart an active song.
-        if (music_ || !master) return;
-        const auto song = game_.files().find("data/music/menu.adp");
-        if (song == game_.files().end()) return;
         try {
-            music_.emplace(song->second, SoundGroup::music);
-            music_started_ = Clock::now();
-            tick_.start();
+            music_.set_master(master);
+            if (music_ && !tick_.isActive()) tick_.start();
         } catch (const std::runtime_error& error) {
             warning_ = QString::fromUtf8(error.what());
             update();
         }
     }
     void start_music() { set_music_master(music_gain()); }
+    void start_ceremony_music() {
+        // Only a dedicated leading record is consumed; diagnostic stderr
+        // and the child's final JSON report keep their existing paths.
+        constexpr qint64 size = sizeof ceremony_music_ready - 1;
+        char prefix[size];
+        if (child_.peek(prefix, size) != size || std::string_view(prefix, size) != ceremony_music_ready) return;
+        child_.skip(size);
+        start_music();
+    }
     void move_to(int index) {
         auto& focus = prompt_focus_ >= 0 ? prompt_focus_ : selected_;
         if (index < 0 || focus == index) return;
@@ -211,11 +218,14 @@ class MenuViewer final : public QDialog {
         for (const auto& overlay : overlays_) args << "--overlay" << QFile::decodeName(overlay.c_str());
         loading_ = race_loading_picture(game_, font_, loading);
         sounds_.stop();
-        music_.reset();
+        music_.stop();
         tick_.stop();
         background_->stop();
         setEnabled(false);
         update();
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(QString::fromLatin1(menu_music_host_key), QStringLiteral("1"));
+        child_.setProcessEnvironment(env);
         child_.start(QCoreApplication::applicationFilePath(),
                      QStringList{"--game-dir", QFile::decodeName(root_.c_str())} + args);
     }
@@ -248,15 +258,21 @@ class MenuViewer final : public QDialog {
         warning_ = profiles_->warning();
         leave(current_);
     }
-    void close_players() {
+    void close_players(bool to_main_menu = false) {
+        selected_player_path_ = profiles_->selected_path();
         profiles_.reset();
         selected_ = return_focus_;
         warning_.clear();
-        leave(current_);
+        leave(to_main_menu ? home : current_);
     }
     void show_club() {
         selected_ = club_->initial_focus();
         leave(current_);
+    }
+    void close_club() {
+        club_.reset();
+        session_.reset();
+        close_players(true);
     }
     std::unique_ptr<ClubMenu> club_page(const ClubSession& session) {
         return std::make_unique<ClubMenu>(game_, font_, sprites_, strings_, session.player(), session.discipline());
@@ -264,7 +280,10 @@ class MenuViewer final : public QDialog {
     void confirm(Prompt prompt) {
         cancel_press();
         prompt_ = prompt;
-        prompt_focus_ = prompt == Prompt::exit ? 0 : 1;
+        // Main_Menu 1002bc70/1002bc60 focuses the first child of this dialog
+        // (Yes); 10015ac0 plays the focus cue as the dialog gains focus.
+        prompt_focus_ = 0;
+        play(MenuSoundAction::focus);
         update();
     }
     void dismiss_prompt() {
@@ -276,18 +295,21 @@ class MenuViewer final : public QDialog {
         const bool yes = prompt_dialog_.controls[prompt_focus_].id == "ID_YES";
         dismiss_prompt();
         if (!yes) return;
-        // US/EU 405e50, 406030: Save publishes the current player, Load
-        // goes back to the corresponding Championship or Exhibition list.
-        if (prompt_ == Prompt::exit) return leave({});
-        if (prompt_ == Prompt::load) return show_players();
-        session_->save();
-        step(club_->back());
+        // B/E 405e50 returns to Disk Operations on either answer. Load Yes
+        // (406030) reopens the chooser; Quit Yes (4066d0/406960) stops the
+        // outer career sequence (433390), returning to the main menu.
+        switch (prompt_) {
+        case Prompt::exit: return leave({});
+        case Prompt::load: return show_players();
+        case Prompt::quit_club: return close_club();
+        case Prompt::save: return session_->save();
+        }
     }
     void step(ClubMenu::Action action) {
         using Action = ClubMenu::Action;
         switch (action) {
         case Action::page: return show_club();
-        case Action::back: return show_players();
+        case Action::quit: return confirm(Prompt::quit_club);
         case Action::load: return confirm(Prompt::load);
         case Action::save: return confirm(Prompt::save);
         case Action::equip:
@@ -296,8 +318,10 @@ class MenuViewer final : public QDialog {
             return step(RaceMenu::Action::page);
         case Action::skip:
             session_->skip_qualification();
+            // The saved grid is also the retry point if the race cannot launch.
             club_ = club_page(*session_);
-            return show_club();
+            selected_ = club_->initial_focus();
+            return launch_club("race");
         case Action::practice: return launch_club("practice");
         case Action::qualify_time: return launch_club("time");
         case Action::qualify_pipe: return launch_club("pipe");
@@ -309,15 +333,18 @@ class MenuViewer final : public QDialog {
     void club_returned(const QByteArray& output) {
         loading_ = {};
         setEnabled(true);
-        const auto result = finish_club_event(this, game_, session_->discipline(), output);
-        auto [menu, action] = resume_club(game_, font_, sprites_, strings_, *session_, result.next_action);
+        const auto result = finish_club_event(this, session_->discipline(), output);
+        using Target = ClubResume::Target;
+        auto [menu, target] = resume_club(game_, font_, sprites_, strings_, *session_, result.next_action);
         if (menu) club_ = std::move(menu);
-        if (action == ClubMenu::Action::race || action == ClubMenu::Action::compete) {
+        if (target == Target::race) {
             selected_ = club_->initial_focus();
-            return step(action);
+            return step(ClubMenu::Action::race);
         }
         returned({});
-        step(action);
+        if (target == Target::home) return close_club();
+        if (target == Target::players) return show_players();
+        show_club();
     }
     void choose_player() {
         switch (profiles_->choose(this, selected_)) {
@@ -329,10 +356,14 @@ class MenuViewer final : public QDialog {
         case ProfileMenu::Action::open:
             if (auto session = profiles_->open(this)) {
                 club_ = club_page(*session);
+                // Both hosts' 43a580 activate the rider, but the board stays
+                // with the career rather than replacing the solo selection.
+                detail_preferences_.setValue("originalMenu/character",
+                                             QString::fromStdString(session->player().career.human.character));
                 session_ = std::move(session);
                 return show_club();
             }
-            break;
+            [[fallthrough]];
         case ProfileMenu::Action::update:
             if (profiles_->focus_bounds(selected_).isEmpty()) selected_ = profiles_->initial_focus();
             break;
@@ -364,6 +395,8 @@ class MenuViewer final : public QDialog {
     }
     void step(NetworkFlow::Action action) {
         using Action = NetworkFlow::Action;
+        // The room refreshes while the course picker owns the focus.
+        if (selection_ && (action == Action::focus || action == Action::update)) return;
         switch (action) {
         case Action::idle: return;
         case Action::focus:
@@ -375,7 +408,10 @@ class MenuViewer final : public QDialog {
             if (network_->polling()) tick_.start();
             return update();
         case Action::select:
-            selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_, network_->sequence(), false);
+        case Action::select_course:
+            selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_, network_->sequence(),
+                                                    false, std::span<const std::string>{}, &network_->player_name_draft());
+            if (action == Action::select_course) selection_->select_network_course(network_->session().lobby().rules);
             return step(RaceMenu::Action::page);
         case Action::back:
             network_.reset();
@@ -388,10 +424,13 @@ class MenuViewer final : public QDialog {
             tick_.stop();
             background_->stop();
             sounds_.stop();
-            music_.reset();
+            music_.stop();
             setEnabled(false);
             try {
-                network_->finish(ride_(game_, network_->session()));
+                const auto report = ride_(game_, network_->session());
+                if (const auto rounds = report.find("rounds"); rounds != report.end() && !rounds->empty())
+                    remember_music_position(rounds->back());
+                action = network_->finish(report);
             } catch (const std::exception& error) {
                 setEnabled(true);
                 start_music();
@@ -400,7 +439,7 @@ class MenuViewer final : public QDialog {
             }
             setEnabled(true);
             start_music();
-            break;
+            return step(action);
         case Action::page: break;
         }
         selected_ = network_->initial_focus();
@@ -411,7 +450,8 @@ class MenuViewer final : public QDialog {
         try {
             step(poll ? network_->poll() : network_->choose(this, selected_));
         } catch (const std::exception& error) {
-            if (!network_->polling()) throw;
+            if (!network_ || !network_->polling()) throw;
+            selection_.reset();
             network_->disconnected(error);
             step(NetworkFlow::Action::page);
         }
@@ -420,7 +460,7 @@ class MenuViewer final : public QDialog {
         switch (action) {
         case RaceMenu::Action::stop:
             selection_.reset();
-            return step(NetworkFlow::Action::back);
+            return step(network_->stop());
         case RaceMenu::Action::play:
             if (network_) {
                 const auto action = network_->connect_rider(*selection_);
@@ -462,6 +502,8 @@ class MenuViewer final : public QDialog {
         tick_.start();
     }
     void activate(bool play_press_cue) {
+        // The original text field takes focus, not button presses.
+            if (selection_ && selection_->focused_name_field(selected_)) return;
         warning_.clear();
         if (play_press_cue) play(MenuSoundAction::press);
         try {
@@ -480,7 +522,8 @@ class MenuViewer final : public QDialog {
                 action == "ID_ARCADE_HALF_PIPE_SEQUENCE" || action == "ID_ARCADE_STADIUM_RAMP_SEQUENCE" ||
                 action == "ID_PRACTISE_MENU_SEQUENCE" || action == "ID_HALL_OF_FAME_SEQUENCE") {
                 return_focus_ = selected_;
-                selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_, action, !overlays_.empty());
+                selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_, action, !overlays_.empty(),
+                                                        std::span<const std::string>{}, &arcade_text_);
                 return step(RaceMenu::Action::page);
             }
             if (action == "ID_CHAMPIONSHIP_SEQUENCE" || action == "ID_OEE_HALF_PIPE" || action == "ID_OEE_STADIUM_RAMP") {
@@ -488,7 +531,8 @@ class MenuViewer final : public QDialog {
                 const auto discipline = action == "ID_CHAMPIONSHIP_SEQUENCE" ? Discipline::Downhill :
                                         action == "ID_OEE_HALF_PIPE" ? Discipline::Halfpipe : Discipline::BigAir;
                 return_focus_ = selected_;
-                profiles_ = std::make_unique<ProfileMenu>(game_, root_, font_, sprites_, strings_, discipline);
+                profiles_ = std::make_unique<ProfileMenu>(game_, root_, font_, sprites_, strings_, discipline,
+                                                          selected_player_path_, &roster_cursor_);
                 return show_players();
             }
             if (action == "ID_MULTIPLAYER_NETWORK_RACE_JOIN_GAME_SEQUENCE" ||
@@ -511,7 +555,7 @@ class MenuViewer final : public QDialog {
             }
             if (action == "ID_OPTIONS_SOUND")
                 return show_sound_options(this, game_, *background_, background_->transition().still_frame(),
-                                          [this](MenuSoundAction cue) { play(cue); },
+                                          [this](MenuSoundAction cue, float sample_master) { play(cue, sample_master); },
                                           [this](float master) { set_music_master(master); });
             throw std::runtime_error("Unsupported menu action: " + action);
         } catch (const std::exception& error) {
@@ -537,14 +581,18 @@ class MenuViewer final : public QDialog {
             return begin_menu();
         }
         if (music_) {
-            const auto seconds = std::chrono::duration<double>(Clock::now() - music_started_).count();
             try {
-                music_->update(menu_music_gain(seconds, music_master_), true);
+                music_.update();
             } catch (const std::runtime_error& error) {
                 warning_ = QString::fromUtf8(error.what());
-                music_.reset();
+                music_.stop();
                 update();
             }
+        }
+        // Only pump music while a ceremony is open over the loading page.
+        if (child_.state() != QProcess::NotRunning) {
+            if (!music_) tick_.stop();
+            return;
         }
         bool sounds_playing = true;
         try {
@@ -560,8 +608,10 @@ class MenuViewer final : public QDialog {
         const auto now = Clock::now();
         if (transition.advance(std::chrono::duration<float>(now - std::exchange(animation_tick_, now)).count())) update();
         if (ready) {
-            if (!presentation_.reduce_motion && (selection_ ? selection_->animated() : club_ && club_->animated())) update();
-            else if (network_ && network_->polling()) {
+            const bool animated = !presentation_.reduce_motion &&
+                                  (selection_ ? selection_->animated() : club_ && club_->animated());
+            if (animated) update();
+            if (network_ && network_->polling()) {
                 try {
                     network_input(true);
                 } catch (const std::exception& error) {
@@ -571,7 +621,7 @@ class MenuViewer final : public QDialog {
                     warning_ = QString::fromUtf8(error.what());
                     update();
                 }
-            } else if (!sounds_playing && !music_) tick_.stop();
+            } else if (!animated && !sounds_playing && !music_) tick_.stop();
         }
     }
     void finish_leave() {
@@ -621,12 +671,35 @@ class MenuViewer final : public QDialog {
         } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); update(); }
     }
     bool event(QEvent* event) override {
+        if (event->type() == controller_name_request()) {
+            event->ignore();
+            if (intro_ || !isVisible() || !isEnabled() || !page_ready() || prompt_focus_ >= 0 ||
+                pressed_ >= 0 || !selection_) return false;
+            const auto* modal = QApplication::activeModalWidget();
+            if (modal && modal != this) return false;
+            try {
+                const auto action = selection_->edit_controller_focused_name(this, selected_);
+                if (action == RaceMenu::KeyAction::pass) return false;
+                if (action == RaceMenu::KeyAction::typed) play(MenuSoundAction::type);
+            } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); }
+            event->accept();
+            update();
+            return true;
+        }
         // Intro_Video 40132b: consume the skip itself, including Tab and
         // mouse buttons. Motion alone must not focus a menu item or skip.
         if (intro_ && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::KeyPress)) {
             if (event->type() != QEvent::KeyPress || !static_cast<QKeyEvent*>(event)->isAutoRepeat())
                 begin_menu();
             return true;
+        }
+        if (event->type() == QEvent::KeyPress && page_ready() && selection_ && selection_->focused_name_field(selected_)) {
+            auto* key = static_cast<QKeyEvent*>(event);
+            // Let the text field see the press before Qt tries widget traversal.
+            if (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab) {
+                keyPressEvent(key);
+                return true;
+            }
         }
         if (button_capture()) {
             switch (event->type()) {
@@ -644,10 +717,10 @@ class MenuViewer final : public QDialog {
         if (!page_ready()) return;
         if (selection_) {
             try {
-                const auto action = selection_->edit(*key);
-                // B/E Main_Menu 1000fa00: text-field edits use cue 2, not the button press.
-                if (action == RaceMenu::KeyAction::typed) play(MenuSoundAction::type);
-                if (action != RaceMenu::KeyAction::pass) return update();
+                using KeyAction = RaceMenu::KeyAction;
+                const auto action = selection_->edit(*key, selected_);
+                if (action == KeyAction::typed || action == KeyAction::typed_and_pass) play(MenuSoundAction::type);
+                if (action == KeyAction::typed || action == KeyAction::update) return update();
             } catch (const std::exception& error) { warning_ = QString::fromUtf8(error.what()); return update(); }
         }
         if (menu_back_key(key->key())) {
@@ -796,12 +869,14 @@ public:
         : game_(game), root_(root), overlays_(overlays), strings_(menu_captions(game)),
           pages_(load_pages(game, strings_)), prompt_dialog_(menu_selection_page(game, strings_, "ID_ARE_YOU_SURE_DIALOG")),
           templates_(read_settings(game.require("data/main_menu/templates/page_list.txt"))),
-          font_(game, pages_), ride_(ride), sounds_(game), page_sounds_(game, templates_) {
+          font_(game, pages_), ride_(ride), sounds_(game), page_sounds_(game, templates_), music_(game) {
         setWindowTitle("Boarder Zone — Game menus");
+        connect(&child_, &QProcess::readyReadStandardOutput, this, &MenuViewer::start_ceremony_music);
         connect(&child_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
             if (error == QProcess::FailedToStart) returned(child_.errorString());
         });
         connect(&child_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+            start_ceremony_music();
             const auto error = QString::fromUtf8(child_.readAllStandardError()).trimmed();
             const auto output = child_.readAllStandardOutput();
             if (code || status != QProcess::NormalExit)
@@ -830,7 +905,7 @@ public:
         for (const auto& [id, page] : pages_) for (const auto& button : page.buttons) load_button(button.mesh);
         const auto& choices = prompt_dialog_.controls;
         if (choices.size() != 2 || choices[0].id != "ID_YES" || choices[1].id != "ID_NO")
-            throw std::runtime_error("Invalid quit confirmation buttons");
+            throw std::runtime_error("Invalid confirmation buttons");
         load_menu_sprites(sprites_, game, prompt_dialog_.mesh, {}, prompt_dialog_.mesh);
         const auto offsets = read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"));
         button_label_offset_ = point(vector3(offsets, "button_label_offset"));

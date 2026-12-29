@@ -1,8 +1,12 @@
 #pragma once
 #include "menu_results.hpp"
+#include "race_link.hpp"
+#include <array>
 #include <optional>
 
 namespace boarder {
+struct LobbyState;
+
 // No round index selects the totals, in the order supplied by run_network_game.
 struct NetworkStandings {
     NetworkStandings(const MenuStrings& strings, const nlohmann::json& report, unsigned local_lane,
@@ -10,6 +14,11 @@ struct NetworkStandings {
     std::string subtitle;
     std::vector<std::vector<std::string>> rows;
     std::size_t human_row = 0;
+
+private:
+    friend class NetworkSummary;
+    std::array<unsigned, max_race_players> lanes_{}; // Data rows only, in starting-lane coordinates.
+    bool retain_lanes(unsigned visible, bool detail);
 };
 
 class NetworkSummary {
@@ -24,6 +33,7 @@ public:
     void draw(QPainter& painter, int focus, double seconds, bool reduce_motion) const;
     bool choose(int index);
     bool back();
+    bool refresh_roster(const LobbyState& lobby);
 
 private:
     struct Panel {
@@ -31,13 +41,14 @@ private:
         int ok = -1, back = -1;
     } round_, total_;
     struct Sheet {
-        std::string subtitle;
+        NetworkStandings standings;
         MenuResults table;
     };
-    const MenuFont& font_;
+    MenuFont& font_;
     const MenuSprites& sprites_;
     MenuSelectionControl table_;
     std::string review_label_;
+    std::optional<std::array<std::string, max_race_players>> live_names_; // Names indexed by starting lane.
     std::vector<Sheet> sheets_; // Chronological races followed by totals.
     std::size_t current_ = 0;
     bool totals() const { return current_ + 1 == sheets_.size(); }

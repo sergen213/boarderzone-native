@@ -13,7 +13,7 @@ constexpr std::string_view base_file = "height_base.bin";
 constexpr std::string_view delta_file = "height_delta.bin";
 constexpr std::string_view map_file = "material_map.bin";
 constexpr std::string_view palette_file = "land_materials.txt";
-constexpr int material_scale = 4;
+// One material sample per world unit, independent of the spline spacing.
 constexpr int tile_size = 16;
 
 void append_word(std::string& out, std::uint32_t value) {
@@ -28,11 +28,9 @@ std::string grid(int columns, int rows) {
     return out;
 }
 
-std::string base_controls(const DownhillDesign& design) {
-    constexpr auto columns = DownhillDesign::columns;
-    constexpr auto spacing = DownhillDesign::spacing;
-    constexpr int planar_half_width = 48 + 2 * spacing;
-    std::array<float, columns> bank;
+std::string base_controls(const DownhillDesign& design, int columns, int rows, int spacing) {
+    constexpr int planar_half_width = 48 + 2 * DownhillDesign::spacing;
+    std::array<float, DownhillDesign::columns * DownhillDesign::spacing> bank;
     for (int column = 0; column < columns; ++column) {
         // The collision spline is centered one control behind world/spacing.
         // The planar controls include its support on both sides of the run.
@@ -40,13 +38,15 @@ std::string base_controls(const DownhillDesign& design) {
         const int beyond = std::max(0, std::abs(x - DownhillDesign::center) - planar_half_width);
         bank[column] = 0.0015f * beyond * beyond;
     }
-    const int rows = design.rows();
     auto out = grid(columns, rows);
     out.reserve(out.size() + columns * rows * sizeof(float));
     for (int row = 0; row < rows; ++row) {
-        const float y = design.height((row + 1) * spacing);
-        for (float rise : bank)
-            append_word(out, std::bit_cast<std::uint32_t>((y - rise) / spacing));
+        const float z = static_cast<float>((row + 1) * spacing);
+        for (int column = 0; column < columns; ++column) {
+            const float x = static_cast<float>((column + 1) * spacing);
+            const float y = design.height(x, z) - bank[column];
+            append_word(out, std::bit_cast<std::uint32_t>(y / spacing));
+        }
     }
     return out;
 }
@@ -75,8 +75,13 @@ std::string material_palette() {
 } // namespace
 
 void add_downhill_terrain(DownhillFiles& files, const DownhillDesign& design, std::string_view directory) {
-    const auto columns = DownhillDesign::columns;
-    const auto rows = design.rows();
+    // Four spline taps at downhill spacing would round the entire pipe lip
+    // away. Keep the same world bounds and paint density on the finer grid.
+    const int spacing = design.mode == CourseMode::Halfpipe ? 1 : DownhillDesign::spacing;
+    const int refinement = DownhillDesign::spacing / spacing;
+    const int columns = DownhillDesign::columns * refinement;
+    const int rows = design.rows() * refinement;
+    const int material_scale = spacing;
     auto delta = grid(columns, rows);
     delta.append(columns * rows * sizeof(float), '\0');
     const int tile_columns = columns * material_scale / tile_size;
@@ -85,7 +90,7 @@ void add_downhill_terrain(DownhillFiles& files, const DownhillDesign& design, st
     // Each tag-zero tile is solid palette entry zero (Snow). The base map
     // serves every LOD so later Material Brush edits never leave stale mips.
     map.append(tile_columns * tile_rows * sizeof(std::uint32_t), '\0');
-    files.push_back({std::string(base_file), base_controls(design)});
+    files.push_back({std::string(base_file), base_controls(design, columns, rows, spacing)});
     files.push_back({std::string(delta_file), std::move(delta)});
     files.push_back({std::string(map_file), std::move(map)});
     files.push_back({std::string(palette_file), material_palette()});
@@ -103,7 +108,7 @@ void add_downhill_terrain(DownhillFiles& files, const DownhillDesign& design, st
     path("material_binary_map", map_file);
     path("materials_file", palette_file);
     const auto scale = std::to_string(material_scale);
-    config += "height_map_pixel_size = " + std::to_string(DownhillDesign::spacing) + ";\n";
+    config += "height_map_pixel_size = " + std::to_string(spacing) + ";\n";
     config += "binary_map_scale = 1;\nmaterial_map_scale = {" + scale + ',' + scale + ",0};\n";
     files.push_back({"resource_config.txt", std::move(config)});
 }

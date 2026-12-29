@@ -163,6 +163,11 @@ void exercise() {
     rejected(sheet, target, "cancelled", [](std::string_view phase, auto) { return phase != "Decoding raw CD sectors"; });
     std::ofstream(sheet) << "FILE \"../private\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n";
     rejected(sheet, target, "Unsafe CUE filename");
+    std::ofstream(sheet) << "FILE \"disque été.BIN\" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n";
+    rejected(sheet, target, "Sound and music");
+    std::ofstream(sheet) << "FILE \"disque été.BIN\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n"
+                            "FILE \"absent.bin\" BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n";
+    rejected(sheet, target, "sector header"); // Game import never opens a separate soundtrack BIN.
     fs::remove(sheet);
     rejected(track, target, "matching CUE");
     std::string text;

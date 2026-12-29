@@ -37,17 +37,25 @@ void check_resource_failure(const fs::path& root) {
     fs::create_directories(config.parent_path());
     std::ofstream(config) << "terrain = 1;\n";
 
-    const auto result = self_test(root, {.loopback = true});
+    const auto result = self_test(root, {.loopback = true, .gameplay = true, .motion_trace = root / "trace.jsonl"});
     require(result.at("status") == "FAIL" && result.at("resources").at("status") == "FAIL",
             "Malformed resource did not fail the scan");
     require(std::ranges::any_of(result.at("failed_tests"), [&](const auto& entry) {
                 return entry.is_object() && entry.contains("path") && entry.at("path") == course;
             }), "Malformed resource was not identified by path");
     const auto& native = result.at("native_checks");
-    require(native.at("big_air").at("status") == "BLOCKED" &&
+    require(native.at("arcade").at("status") == "BLOCKED" && native.at("big_air").at("status") == "BLOCKED" &&
                 native.at("loopback_race").at("status") == "BLOCKED" &&
                 native.at("gate_audio").at("status") == "NOT TESTED",
             "Failed resource scan lost the dependent probe statuses");
+    require(result.at("characters").at("selection") == "BLOCKED" &&
+                result.at("boards").at("selection") == "BLOCKED" &&
+                result.at("physics").at("collision_response") == "BLOCKED" &&
+                result.at("physics").at("original_motion_trace") == "BLOCKED",
+            "A broken installation cannot satisfy the requested equipment, impact or reference checks");
+    for (const auto* check : {"equipment", "impact", "practice", "halfpipe", "championship", "motion"})
+        require(native.at(check).at("status") == "BLOCKED",
+                "Unavailable game data must block requested gameplay checks");
 }
 } // namespace
 

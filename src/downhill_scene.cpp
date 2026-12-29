@@ -11,7 +11,7 @@ constexpr int boundary_begin = DownhillDesign::grid - 48;
 constexpr int knot_spacing = 32;
 
 void position(std::ostream& out, const DownhillDesign& design, float x, float z) {
-    out << '{' << x << ',' << design.height(z) << ',' << z << '}';
+    out << '{' << x << ',' << design.height(x, z) << ',' << z << '}';
 }
 
 void place(std::ostream& out, const DownhillDesign& design, std::string_view type,
@@ -40,12 +40,19 @@ void fence(std::ostream& out, const DownhillDesign& design, std::string_view nam
     }
     out << "\n    };\n};\n";
 }
-} // namespace
 
-void add_downhill_scene(DownhillFiles& files, const DownhillDesign& design) {
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
+void landmark(std::ostream& out, const DownhillDesign& design, float z) {
+    // Keep collidable props outside the fences, not on a gate or trick line.
+    for (const int side : {-1, 1})
+        place(out, design, "Tree_Fir_1", DownhillDesign::center + side * (run_half_width + 10), z, 1.15f);
+}
 
+void gate(std::ostream& out, const DownhillDesign& design, std::string_view type, float z) {
+    place(out, design, type, DownhillDesign::center, z);
+    landmark(out, design, z);
+}
+
+void downhill_layout(std::ostream& out, const DownhillDesign& design) {
     // Network uses all eight markers; solo uses the first, and arcade advances
     // past it before assigning the first of its six racers.
     for (int lane = 0; lane < 8; ++lane)
@@ -54,18 +61,47 @@ void add_downhill_scene(DownhillFiles& files, const DownhillDesign& design) {
     constexpr std::string_view gate_types[]{"Start_Point", "Check_Point_1", "Check_Point_2", "Finish_Point"};
     for (int stage = 0; stage < 4; ++stage) {
         const float z = DownhillDesign::start + static_cast<float>(stage * design.length) / 3;
-        place(out, design, gate_types[stage], DownhillDesign::center, z);
-        // A pair of firs outside the fences marks each timing plane visually.
-        for (const int side : {-1, 1})
-            place(out, design, "Tree_Fir_1", DownhillDesign::center + side * (run_half_width + 10), z, 1.15f);
+        gate(out, design, gate_types[stage], z);
     }
+}
+
+void trick_layout(std::ostream& out, const DownhillDesign& design) {
+    constexpr int center = DownhillDesign::center;
+    place(out, design, "Player_Start_Location", center, DownhillDesign::grid);
+    gate(out, design, "Start_Point", DownhillDesign::start);
+    if (design.mode == CourseMode::Halfpipe) {
+        constexpr int half_width = DownhillDesign::pipe_half_width;
+        constexpr int begin = DownhillDesign::start + DownhillDesign::pipe_lead_in;
+        const int end = design.finish() - DownhillDesign::pipe_runout;
+        // The game takes successive pairs, with (end - begin) × world down.
+        // As on the original +Z pipes, the resulting normals point inward.
+        place(out, design, "Fixplane_Point", center - half_width, end);
+        place(out, design, "Fixplane_Point", center - half_width, begin);
+        place(out, design, "Fixplane_Point", center + half_width, begin);
+        place(out, design, "Fixplane_Point", center + half_width, end);
+        landmark(out, design, begin);
+        landmark(out, design, end);
+    } else {
+        landmark(out, design, DownhillDesign::ramp_lip);
+    }
+    gate(out, design, "Finish_Point", design.finish());
+}
+} // namespace
+
+void add_downhill_scene(DownhillFiles& files, const DownhillDesign& design) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+
+    const bool downhill = design.mode == CourseMode::Downhill;
+    if (downhill) downhill_layout(out, design);
+    else trick_layout(out, design);
 
     const int finish = design.finish();
     fence(out, design, "Left boundary", DownhillDesign::center - run_half_width, finish + 96, false);
     fence(out, design, "Right boundary", DownhillDesign::center + run_half_width, finish + 96, false);
     // Recovery projects onto the centerline and restarts in the direction of
     // its knots, facing downhill even after a fall near either fence.
-    fence(out, design, "Downhill recovery", DownhillDesign::center, finish + 160, true);
+    fence(out, design, downhill ? "Downhill recovery" : "Course recovery", DownhillDesign::center, finish + 160, true);
 
     int side = 1;
     for (int z = DownhillDesign::grid; z <= finish + 96; z += 56) {

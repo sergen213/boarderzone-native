@@ -1,5 +1,7 @@
 #include "replay_director.hpp"
+#include "course_view.hpp"
 #include "live_ride.hpp"
+#include "replay_clock.hpp"
 #include "review_actor.hpp"
 #include "review_clock.hpp"
 #include "workspace.hpp"
@@ -196,8 +198,11 @@ void check_installed_switch(const char* root) {
     const auto start = camera.pose.eye;
     const auto position = ride.frame().display_position();
     Trajectory track;
-    track.points.push_back({position.x, position.y, position.z});
-    PoseSampler sampler(game, ride.sampler().player_config(), std::vector{ride.foot_animation()});
+    track.points.assign(3, {position.x, position.y, position.z});
+    ReplayAnimation prone{};
+    prone.pose.first.first = {19, .5f}; // fall_ground_face
+    const auto riding = ride.foot_animation();
+    PoseSampler sampler(game, ride.sampler().player_config(), std::vector{riding, prone, riding});
     ReviewFrame recorded{.path = track, .origin = position, .basis = ride.camera_rotation(),
                          .airborne = ride.frame().airborne, .helpers_before = {}};
     LiveCamera automatic(game, ride, directory, std::nullopt);
@@ -256,6 +261,32 @@ void check_installed_switch(const char* root) {
     fallback.start_review(recorded, sampler);
     check(!fallback.shot && fallback.pose.eye == start && !fallback.toggle_review_view(recorded, sampler),
           "Replay without course shots did not fall back to the authored rider view");
+
+    check(bool(std::ofstream(overlay.root / directory / "object_data.txt")
+               << "Camera { loc={" << position.x - 20 << ",0," << position.z << R"(};
+                   offset={0,-10,0}; camera_type=2; camera_target={12.5,0,0}; time=0.125;
+                   view_distance={0,0,0}; camera_speed={75,100,0.125}; };)"),
+          "Could not create the moving replay shot fixture");
+    LiveCamera rail(shotless, ride, directory, 1);
+    rail.start_review(recorded, sampler);
+    rail.follow_review(recorded, sampler);
+    const auto first_rail_eye = rail.pose.eye;
+    rail.follow_review(recorded, sampler);
+    check(rail.toggle_review_view(recorded, sampler) && !rail.shot,
+          "Could not leave the moving course shot");
+    rail.follow_review(recorded, sampler);
+    rail.follow_review(recorded, sampler);
+    check(rail.toggle_review_view(recorded, sampler) && rail.shot == CourseShot::Spectator &&
+          rail.pose.eye.x == first_rail_eye.x + 2 && std::abs(rail.director.speed() - .79f) < 1e-6f,
+          "Course shot preview restarted or advanced its rail while the rider view was active");
+    const auto resumed_eye = rail.pose.eye;
+    rail.follow_review(recorded, sampler);
+    check(rail.pose.eye == resumed_eye && std::abs(rail.director.speed() - .81f) < 1e-6f,
+          "Resuming the course shot skipped or repeated a rail step");
+    rail.rewind_review(recorded, sampler);
+    check(rail.pose.eye == first_rail_eye && std::abs(rail.director.speed() - .77f) < 1e-6f,
+          "A replay wrap did not reset the resumed rail to its first step");
+
     camera.change_view(2);
     camera.refresh(ride);
     const auto step = glm::distance(camera.pose.eye, start);
@@ -328,19 +359,72 @@ void check_installed_switch(const char* root) {
           "First camera step after reset used the previous run's samples");
 
     ride.restart();
-    shared.start_review(recorded, sampler);
-    check(shared.toggle_review_view(recorded, sampler) && shared.first_person(),
-          "The live countdown shot intercepted the recorded head view");
-    history.reset();
+    LiveCamera pre_run(game, ride, directory, 1);
+    const auto first_rail_step = pre_run.pose;
+    pre_run.follow(ride);
+    pre_run.follow(ride);
+    check(pre_run.pose.eye != first_rail_step.eye, "Countdown fixture did not advance its rail");
+    pre_run.reset_observer();
+    check(!pre_run.shot && pre_run.pose.eye == glm::vec3(0) &&
+          pre_run.pose.forward == glm::vec3(0, 0, 1) && pre_run.pose.roll == 0,
+          "Simulation reset published a rail or retained the previous view before any actor pass");
+    pre_run.follow(ride);
+    check(pre_run.shot == CourseShot::Countdown && pre_run.pose.eye == first_rail_step.eye &&
+          pre_run.pose.forward == first_rail_step.forward,
+          "Simulation reset skipped the first rail step");
+
+    CameraVelocity previous_run(read_observer_settings(game));
+    for (int i = 0; i < 10; ++i) previous_run.update({-20,0,0});
+    LiveCamera restarted(game, ride, directory, 1);
+    restarted.reset_observer(previous_run.history());
+    restarted.reset_observer();
+    LiveCamera restored(game, ride, directory, 1);
+    restored.reset(ride, restarted.observer_history());
+    restarted.follow(ride);
+    restored.follow(ride);
+    for (int i = 0; i < 400 && pre_run.shot == CourseShot::Countdown; ++i) {
+        check(pre_run.pose.eye == restarted.pose.eye && pre_run.pose.forward == restarted.pose.forward,
+              "Old chase velocities changed the authored start shot");
+        ride.step({});
+        pre_run.follow(ride);
+        restarted.follow(ride);
+        restored.follow(ride);
+    }
+    check(!restarted.shot && glm::distance(restarted.pose.eye, pre_run.pose.eye) > .01f &&
+          restarted.pose.eye == restored.pose.eye && restarted.pose.forward == restored.pose.forward,
+          "Same-course restart or recorded history lost its influence on the first chase frame");
+
+    ride.restart();
+    recorded.pair = {1, 2, .5f};
+    recorded.rig = {1, 2};
+    recorded.helpers = 1;
     recorded.velocity = {20, 0, 0};
+    shared.reset_observer(previous_run.history());
+    history.restore(previous_run.history());
+    shared.start_review(recorded, sampler);
+    shared.follow_review(recorded, sampler);
+    shared.rewind_review(recorded, sampler);
+    check(shared.shot == CourseShot::Spectator && shared.toggle_review_view(recorded, sampler) &&
+          shared.first_person() && shared.observer_history() == history.history(),
+          "Starting, following, or rewinding spectator review changed the live velocity window");
     FirstPersonCamera attached(settings.entries.at(head_view).children);
     for (int i = 0; i < 4; ++i) {
+        // A rewind resets the information skin without replacing the board's
+        // cached rig. The camera must see this even mid-phase.
+        if (i == 2) recorded.helpers.reset();
         shared.follow_review(recorded, sampler);
         mean = history.update(recorded.velocity);
-        attached.update_markers([&] { return sampler.recorded_head_markers(recorded.pair.next); });
+        attached.set_markers(sampler.head_markers(sampler.helper_animation(recorded.helpers)));
         const auto head_pose = attached.step(recorded.origin, recorded.basis, mean, recorded.airborne, ride.terrain());
-        check(shared.pose.eye == head_pose.eye && shared.pose.forward == head_pose.forward,
-              "Recorded head view did not follow ghost geometry and segment velocity");
+        check(shared.pose.eye == head_pose.eye && shared.pose.forward == head_pose.forward && shared.pose.roll == head_pose.roll,
+              "Recorded head view lost the actor's published markers, geometry, or segment velocity");
+        if (i == 0) {
+            auto endpoint = FirstPersonCamera(settings.entries.at(head_view).children);
+            endpoint.set_markers(sampler.recorded_head_markers(recorded.pair.next));
+            const auto wrong = endpoint.step(recorded.origin, recorded.basis, mean, recorded.airborne, ride.terrain());
+            check(glm::distance(head_pose.eye, wrong.eye) > .01f,
+                  "Held helper and destination clips did not discriminate the head view");
+        }
     }
 
     // Rewind reselects the initial view and clears its filter, but not the
@@ -412,6 +496,200 @@ void check_review_rate() {
           "Trackside rate did not multiply the signed requested speed");
     clock.finish_cycle();
     check(clock.rate() == -.4444f, "Leaving the rail retained its multiplier in rider view");
+
+    ReviewClock keyboard;
+    for (int i = 0; i < 6; ++i) keyboard.adjust_speed(true, false);
+    keyboard.finish_cycle();
+    check(keyboard.rate() == 11.390625f, "The forward limit must be checked before multiplying");
+    keyboard.adjust_speed(true, true);
+    check(keyboard.rate() == 11.390625f, "The keyboard poll changed the rate during the actor pass");
+    keyboard.finish_cycle();
+    check(keyboard.rate() == 7.59375f, "Both speed keys did not process capped Faster before Slower");
+
+    keyboard.stop();
+    keyboard.adjust_speed(false, true);
+    keyboard.finish_cycle();
+    check(keyboard.rate() == -.1f, "Slower did not start reversing from zero");
+    keyboard.adjust_speed(true, true);
+    keyboard.finish_cycle(&director);
+    check(keyboard.rate() == .05f, "The reverse speed chord lost the starting sign before applying the rail");
+
+    keyboard.stop();
+    keyboard.adjust_speed(false, true);
+    keyboard.adjust_speed(true, false);
+    keyboard.finish_cycle();
+    check(keyboard.rate() == 0 && std::signbit(keyboard.rate()), "Faster from slow reverse did not publish negative zero");
+    keyboard.adjust_speed(false, false);
+    keyboard.finish_cycle();
+    check(keyboard.rate() == 0 && !std::signbit(keyboard.rate()), "The next keyboard poll retained a reverse zero");
+}
+
+bool same_pose(ChasePose a, ChasePose b) {
+    return a.eye == b.eye && a.forward == b.forward && a.roll == b.roll;
+}
+
+void check_recorded_director() {
+    const auto shots = parse_settings("recorded rails", R"(
+        Camera { loc={2,0,1}; offset={0,-5,0}; camera_type=2; camera_target={50,0,0}; time=2;
+                 view_distance={25,25,0}; view_roll={0,200,2}; camera_speed={50,50,0}; };
+        Camera { loc={22,0,1}; offset={0,-5,0}; camera_type=2; camera_target={-100,0,0}; time=2;
+                 view_distance={25,25,0}; view_roll={0,-200,2}; };
+    )");
+    Trajectory path;
+    path.points.assign(150, {6,-5,9});
+    for (const auto tick : {2, 63, 64, 66, 67, 68, 127, 128, 129}) path.points[tick].x = 18;
+
+    RecordedDirector sequential(flat, shots, path, false);
+    check(sequential.available(), "Recorded spectator rails were not available");
+    const auto first = sequential.sample(0);
+    check(first.eye == glm::vec3(3.1875f,-5,3) && std::abs(first.roll + .0174533f) < 1e-6f,
+          "Recorded sample zero did not advance the first rail tick");
+    const auto early = sequential.sample(1.25);
+    const auto cut = sequential.sample(1.75);
+    check(early.eye == glm::vec3(4.3125f,-5,3) && cut.eye == glm::vec3(19.875f,-5,3) && cut.roll > 0 &&
+          glm::distance(cut.forward, glm::normalize(glm::vec3(15,-5,9) - cut.eye)) < 1e-5f,
+          "Fractional recorded shot did not score, zoom, and aim at the interpolated ghost");
+    check(same_pose(sequential.sample(1.75), cut) && sequential.sample(2).eye.x == 20.625f &&
+          same_pose(sequential.sample(3), first),
+          "Repeated or fractional cut consumed a recorded rail tick");
+
+    ReplayDirector observer(flat, shots);
+    std::vector<ChasePose> whole, fractional;
+    const auto position = [&](std::size_t i) { return glm::vec3(path.points[i].x, -5, 9); };
+    for (std::size_t i = 0; i < path.points.size(); ++i) {
+        whole.push_back(observer.step_review(position(i)));
+        check(same_pose(sequential.sample(double(i)), whole.back()), "Sequential recording discarded a whole tick or cut");
+        if (i + 1 == path.points.size()) break;
+        fractional.push_back(observer.preview_review(glm::mix(position(i), position(i + 1), .75f)));
+        check(same_pose(sequential.sample(i + .75), fractional.back()) &&
+              same_pose(sequential.sample(double(i)), whole.back()), "Fractional preview mutated the whole record");
+    }
+
+    RecordedDirector direct(flat, shots, path, false);
+    check(same_pose(direct.sample(130.75), fractional[130]) && same_pose(direct.sample(130), whole[130]),
+          "Direct fractional seek skipped intervening cuts");
+    for (const auto i : {149, 125, 65, 64, 63, 1, 0, 64, 128, 129, 130}) {
+        check(same_pose(direct.sample(double(i)), whole[i]), "Seek across checkpoint blocks changed the spectator pose");
+        if (i < 149)
+            check(same_pose(direct.sample(i + .75), fractional[i]), "Reverse or skipped fractional seek changed its cut");
+    }
+}
+
+void check_timed_recorded_shots() {
+    using namespace std::chrono_literals;
+    const auto shots = parse_settings("timed recording", R"(
+        Camera { loc={2,0,1}; offset={0,-5,0}; camera_type=2; camera_target={12.5,0,0}; time=0.125;
+                 view_distance={0,0,0}; camera_speed={25,87.5,0.05}; };
+        Camera { loc={24,0,1}; offset={0,-5,0}; view_distance={0,0,0}; };
+    )");
+    Trajectory path;
+    path.points.assign(40, {2,-5,9});
+    for (auto i = 6u; i < path.points.size(); ++i) path.points[i].x = 24;
+
+    RecordedDirector direct(flat, shots, path, false), timed(flat, shots, path, false);
+    check(timed.has_rate_cues(), "A timed spectator shot did not enable course rate cues");
+    ReplayPlayback single(0, false, 1), split(0, false, 1);
+    timed.advance_playback(single, 35ms, 39);
+    direct.advance_playback(split, 13ms, 39);
+    direct.playback_pose(split.sample);
+    direct.advance_playback(split, 22ms, 39);
+    check(single.sample == 2.1875 && split.sample == single.sample && timed.playback_speed(single.speed) == .625 &&
+          timed.playback_pose(single.sample).eye.x == 5,
+          "Camera rate and travel did not follow completed observer ticks after advancing the cursor");
+
+    single.change_speed(true);
+    timed.advance_playback(single, 10ms, 39);
+    check(single.speed == 1.5 && single.sample == 3.125 && timed.playback_speed(single.speed) == 1.125,
+          "Manual speed replaced the camera cue or adjusted the effective rather than requested rate");
+    single.toggle_pause(39);
+    timed.advance_playback(single, 200ms, 39);
+    check(single.sample == 3.125 && timed.playback_pose(single.sample).eye.x == 6,
+          "Pause advanced the rider or the course rail");
+    single.toggle_pause(39);
+
+    timed.advance_playback(single, 4ms, 39);
+    timed.suspend_playback(single);
+    single.advance(10ms, 39);
+    check(std::abs(single.sample - 5.075) < 1e-6 && timed.playback_speed(single.speed) == 1.5,
+          "Rider view changed the displayed cursor or retained a spectator rate cue");
+    timed.advance_playback(single, 10ms, 39);
+    check(std::abs(single.sample - 6.575) < 1e-6 && timed.playback_pose(single.sample).eye.x == 24 &&
+          timed.playback_speed(single.speed) == 1.5, "The next course shot inherited the previous shot's rate or rail");
+
+    single.seek(1.5);
+    timed.reset_playback();
+    check(same_pose(timed.playback_pose(single.sample), timed.sample(single.sample)), "Direct seek reused the timed rail");
+    single.speed = -1;
+    timed.advance_playback(single, 10ms, 39);
+    timed.advance_playback(single, 10ms, 39);
+    check(single.sample == .125 && timed.playback_speed(single.speed) == -.5, "The cue lost the requested reverse sign");
+    timed.advance_playback(single, 10ms, 39);
+    check(single.sample == 0 && single.speed == 0, "The cue let rewind wrap at the start");
+    const auto stopped_eye = timed.playback_pose(0).eye.x;
+    timed.advance_playback(single, 24ms, 39);
+    check(single.sample == 0 && timed.playback_pose(0).eye.x == stopped_eye + 2,
+          "Manual stop froze the independently timed course rail");
+    single.toggle_pause(39);
+    timed.advance_playback(single, 6ms, 39);
+    check(single.speed == 1 && std::abs(single.sample - .525) < 1e-6 && timed.playback_pose(single.sample).eye.x == stopped_eye + 2,
+          "Resuming from a manual stop counted time elapsed before Space");
+}
+
+void check_cut_aware_recorded_rails() {
+    const auto shots = parse_settings("cut-aware rails", R"(
+        Camera { loc={2,0,1}; offset={0,-5,0}; camera_type=2; camera_target={50,0,0}; time=2;
+                 view_distance={0,100,2}; view_roll={0,200,2}; };
+        Camera { loc={36,0,1}; offset={0,-5,0}; camera_type=2; camera_target={-50,0,0}; time=2;
+                 view_distance={50,0,2}; view_roll={0,-200,2}; };
+    )");
+    Trajectory path;
+    path.points.assign(140, {6,-5,9});
+    // Jump onto the second rail at an even tick and back at an odd tick.
+    for (std::size_t tick = 64; tick <= 128; ++tick) path.points[tick].x = 38;
+    RecordedDirector recorded(flat, shots, path, true);
+    const auto check_pose = [&](double tick, bool second, float elapsed) {
+        const auto pose = recorded.sample(smooth_chase_sample(path.points, tick));
+        const glm::vec3 rider{second ? 38.f : 6.f, -5, 9};
+        const glm::vec3 rail{second ? 36.f - .25f * elapsed : 2.f + .25f * elapsed, -5, 1};
+        const float zoom = second ? .5f - .0025f * elapsed : .005f * elapsed;
+        const auto eye = glm::mix(rail, rider, zoom);
+        check(glm::distance(pose.eye, eye) < 1e-5f &&
+              std::abs(pose.roll - glm::radians(second ? elapsed : -elapsed)) < 1e-6f,
+              "A cut-aware seek changed the rail's selection, travel, zoom or roll progress");
+        check(glm::dot(pose.forward, glm::normalize(rider - pose.eye)) > .995f,
+              "A cut-aware rail aimed between the two recorded positions");
+    };
+
+    check_pose(128.5, true, 65); // Cold seek across two checkpoint blocks.
+    check_pose(63.5, false, 64);
+    check_pose(64, true, 1);
+    check_pose(64.5, true, 2);   // An ordinary fractional preview still advances a copy.
+    check_pose(63.5, false, 64);
+    check_pose(64, true, 1);
+    check_pose(129, false, 1);
+    check_pose(128.5, true, 65);
+    check_pose(std::nextafter(129.0, 128.0), false, 1);
+    check_pose(130, false, 2);
+}
+
+void check_recorded_availability() {
+    Trajectory path;
+    path.points.push_back({12,-5,1});
+    check(!RecordedDirector(flat, {}, path, false).available(), "No-camera course exposed a spectator view");
+    const auto live_only = parse_settings("live only", R"(
+        Camera { loc={12,0,1}; camera_type=4; view_distance={0,0,0}; camera_speed={50,50,0}; };
+        Camera { loc={12,0,1}; camera_type=5; view_distance={0,0,0}; camera_speed={75,75,0}; };
+    )");
+    check(!RecordedDirector(flat, live_only, path, false).available(), "Live start or finish enabled a recorded spectator view");
+
+    auto mixed = live_only;
+    auto spectator = parse_settings("out of range spectator", R"(
+        Camera { loc={1,0,1}; camera_range_start=2; view_distance={0,0,0}; camera_speed={1,1,0}; };
+    )");
+    mixed.push_back(std::move(spectator.front()));
+    RecordedDirector recorded(flat, mixed, path, false);
+    check(recorded.available() && !recorded.has_rate_cues() && recorded.sample(0).eye == glm::vec3(1,-.5f,1),
+          "Out-of-range spectator inherited a live override's shot or speed, or lost terrain eye clearance");
 }
 
 void check_rider_at_zoomed_eye() {
@@ -461,6 +739,13 @@ void check_obstructed_rail() {
     const auto recovered = enhanced.step(clear);
     check(recovered.eye == next.eye && recovered.forward == next.forward && recovered.roll == next.roll,
           "Terrain lift leaked into the next clear rail sample");
+
+    Trajectory path;
+    path.points = {{17,-1,2}, {1,-1,8}};
+    RecordedDirector recorded(ridge, shots, path, false), raised(ridge, shots, path, true);
+    check(same_pose(recorded.sample(0), original) && same_pose(raised.sample(0), lifted) &&
+          same_pose(raised.sample(1), recovered),
+          "Recorded course clearance changed the rail or persisted after clearing the ridge");
 }
 
 void check_zoom() {
@@ -504,6 +789,7 @@ int main(int argc, char** argv) {
         check_selection(); check_initial_view(); check_sparse_placement(); check_course_shots(); check_transition();
         check_interrupted_switch();
         check_rail(); check_review_rate(); check_zoom(); check_obstructed_rail();
+        check_recorded_director(); check_timed_recorded_shots(); check_cut_aware_recorded_rails(); check_recorded_availability();
         for (int i = 1; i < argc; ++i) check_installed_switch(argv[i]);
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

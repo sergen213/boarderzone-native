@@ -5,6 +5,8 @@
 class QSettings;
 
 namespace boarder {
+struct CourseQuality;
+
 class DetailMenu {
 public:
     DetailMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
@@ -31,6 +33,7 @@ private:
         std::optional<TextureResolution> resolution;
         std::optional<TextureDepth> depth;
         std::optional<bool> OriginalGraphics::*toggle = nullptr;
+        bool CourseQuality::*quality_toggle = nullptr;
     };
     struct Panel {
         MenuSelectionPage layout;
@@ -39,7 +42,9 @@ private:
         int index(std::string_view id) const;
     };
     const Panel& panel() const { return advanced_ ? custom_ : basic_; }
+    void refresh_custom();
     void save_settings();
+    const Installation& game_;
     const MenuFont& font_;
     QSettings& preferences_;
     OriginalGraphics settings_;

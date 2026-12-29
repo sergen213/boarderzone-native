@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,10 +24,15 @@ class Installation {
 public:
     explicit Installation(const fs::path& root);
     Installation(const fs::path& root, const std::vector<fs::path>& overlays);
+    const fs::path& base_root() const { return base_root_; }
     const fs::path& require(std::string_view name) const;
     const std::map<std::string, fs::path>& files() const { return resources_; }
+    // The key is normalized; an empty key denotes the installation root.
+    bool contains_directory(std::string_view key) const;
 private:
+    fs::path base_root_;
     std::map<std::string, fs::path> resources_;
+    std::set<std::string, std::less<>> empty_directories_;
 };
 
 using TextureFile = std::map<std::string, fs::path>::value_type;
@@ -39,6 +46,8 @@ struct Catalog {
 };
 enum class CatalogChecks { References, ActiveConfigs };
 std::string game_edition(const Installation& installation);
+// Bounded first line, retaining raw bytes for consumers that validate the token.
+std::optional<std::string> saved_language_line(const Installation& installation);
 Catalog inspect_installation(const Installation& installation, CatalogChecks checks = CatalogChecks::References);
 void verify_installation(const Installation& installation);
 fs::path default_installation();
@@ -57,5 +66,5 @@ struct HeightField {
 HeightField read_terrain_base(const Installation& installation, std::string_view resource_config);
 HeightField read_terrain(const Installation& installation, std::string_view resource_config);
 
-int show_launcher(const fs::path& destination, int argc, char** argv);
+int show_launcher(const fs::path& destination, int argc, char** argv, bool desktop_integration = false);
 } // namespace boarder

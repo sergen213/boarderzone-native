@@ -10,7 +10,6 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
-#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -37,6 +36,12 @@ Integer parse_mask(std::string_view value, const char* name) {
     const auto [next, error] = std::from_chars(value.data(), end, mask);
     if (error != std::errc{} || next != end) throw std::runtime_error("Invalid " + std::string(name) + " mask");
     return mask;
+}
+
+// Both Windows hosts register masks as signed 32-bit Defaults.txt fields.
+auto parse_windows_mask(std::string_view value, const char* name) {
+    if (value.size() > 1 && value.front() == '+' && value[1] >= '0' && value[1] <= '9') value.remove_prefix(1);
+    return static_cast<std::uint32_t>(parse_mask<std::int32_t>(value, name));
 }
 
 const fs::path* saved_file(const Installation& game, const char* key, const fs::path& companion) {
@@ -256,11 +261,8 @@ CourseDefaults read_course_defaults(const Installation& game) {
     item("default_character", defaults.character);
     item("default_board", defaults.board);
     // B 402bf0 reads a signed int; 448c56 unpacks just the five numbered slots.
-    if (const auto* players = default_field(settings, "attack_players")) {
-        std::string_view value = players->value;
-        if (value.size() > 1 && value.front() == '+' && value[1] >= '0' && value[1] <= '9') value.remove_prefix(1);
-        defaults.ghosts = static_cast<unsigned>(parse_mask<std::int32_t>(value, "attack_players")) & 31u;
-    }
+    if (const auto* players = default_field(settings, "attack_players"))
+        defaults.ghosts = parse_windows_mask(players->value, "attack_players") & 31u;
     defaults.lock_ghosts = default_flag(settings, "attack_plrs_locked");
     defaults.guide = default_flag(settings, "guide");
     if (const auto* hall = default_field(settings, "default_hall_of_fame_track")) {
@@ -291,11 +293,8 @@ Unlocks read_availability(const Installation& game, const CompanionFiles& files)
     if (const auto* levels = saved_file(game, "saved_data/available_levels.txt", files.levels))
         unlocks.levels = load_levels(*levels);
     const auto settings = read_defaults(game, files.defaults);
-    if (const auto* tracks_field = default_field(settings, "available_tracks")) {
-        unlocks.track_mask = parse_mask<unsigned>(tracks_field->value, "available_tracks");
-        if (unlocks.track_mask > std::numeric_limits<int>::max())
-            throw std::runtime_error("Overflow in available_tracks");
-    }
+    if (const auto* tracks_field = default_field(settings, "available_tracks"))
+        unlocks.track_mask = parse_windows_mask(tracks_field->value, "available_tracks");
     return unlocks;
 }
 
@@ -312,34 +311,36 @@ Unlocks read_unlocks(const Installation& game) {
 
 CareerCompanions import_career_companions(const Installation& game, const fs::path& slot, int club) {
     const auto parent = fs::absolute(slot).parent_path();
-    if (fs::exists(fs::symlink_status(parent / mask_file))) return {load_unlocks(parent), {}};
-
+    bool native_unlocks = false;
     CompanionFiles files;
     fs::path index;
     // Data/Boards also contains an Available_Boards.txt in a different
     // format. Never interpret arbitrary files beside a loose .sav.
     if (same_filename(parent.filename().native(), "saved_data")) {
         require_directory(parent);
+        native_unlocks = fs::exists(fs::symlink_status(parent / mask_file));
         for (const auto& entry : fs::directory_iterator(parent)) {
             const auto name = entry.path().filename();
             fs::path* file;
-            if (same_filename(name.native(), "available_boards.txt")) file = &files.boards;
+            // The index identifies the player regardless of the unlock format.
+            if (same_filename(name.native(), "saved_players.txt")) file = &index;
+            else if (native_unlocks) continue;
+            else if (same_filename(name.native(), "available_boards.txt")) file = &files.boards;
             else if (same_filename(name.native(), "available_levels.txt")) file = &files.levels;
             else if (same_filename(name.native(), "defaults.txt")) file = &files.defaults;
-            else if (same_filename(name.native(), "saved_players.txt")) file = &index;
             else continue;
             if (!file->empty()) throw std::runtime_error("Ambiguous save companions: " + file->string() +
                                                         " and " + entry.path().string());
             *file = entry.path();
         }
     }
-    CareerCompanions result{read_availability(game, files), {}};
+    CareerCompanions result{native_unlocks ? load_unlocks(parent) : read_availability(game, files), {}};
     if (!index.empty()) {
         require_file(index);
         result.indexed_name = indexed_player_name(index, slot);
     }
     // B 41c280 selects the current level, not every past promotion.
-    result.unlocks.levels.at(club - 1) = true;
+    if (!native_unlocks) result.unlocks.levels.at(club - 1) = true;
     return result;
 }
 
@@ -365,10 +366,10 @@ void write_availability(const fs::path& saved_data, const Unlocks& unlocks) {
 // B 449fcc..44a585 registers initial values before reading assignments.
 // Leave unrelated device and graphics choices to the frontend.
 std::string windows_defaults(unsigned track_mask, const CourseDefaults& defaults) {
-    if (track_mask > std::numeric_limits<int>::max() || defaults.ghosts > 31 || defaults.hall_track >= 5)
+    if (defaults.ghosts > 31 || defaults.hall_track >= 5)
         throw std::runtime_error("Invalid Windows menu flags or track selection");
     std::string out;
-    auto number = [&](std::string_view name, unsigned value) {
+    auto number = [&](std::string_view name, auto value) {
         out += name;
         out += "\t= ";
         out += std::to_string(value);
@@ -390,7 +391,7 @@ std::string windows_defaults(unsigned track_mask, const CourseDefaults& defaults
     number("guide", defaults.guide);
     number("attack_players", defaults.ghosts);
     number("attack_plrs_locked", defaults.lock_ghosts);
-    number("available_tracks", track_mask);
+    number("available_tracks", static_cast<std::int32_t>(track_mask));
     button("default_environment", environments, defaults.environment);
     button("default_level", tracks, defaults.difficulty);
     button("default_daytime", daytimes, defaults.weather);

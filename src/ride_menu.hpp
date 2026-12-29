@@ -20,7 +20,7 @@ public:
     bool open_for_shortcut(SDL_Keycode shortcut, RideMenuState state, bool can_restart);
     bool visible() const { return visible_; }
     bool command_visible() const { return visible_ && !saving_ghost_; }
-    std::string_view input(const SDL_Event& event, int width, int height);
+    std::string_view input(const SDL_Event& event, glm::ivec2 window_size, glm::ivec2 drawable_size);
     void draw(render::IRenderer&, int width, int height, bool shared_pause) const;
 
 private:

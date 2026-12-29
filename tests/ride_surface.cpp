@@ -1,7 +1,10 @@
 #include "ride_surface.hpp"
+#include <chrono>
 #include "downhill.hpp"
+#include "material_profile.hpp"
 #include "ride_dispatch.hpp"
 #include "ride_forces.hpp"
+#include "ride_recovery.hpp"
 #include "motion_trace.hpp"
 
 #include <bit>
@@ -41,12 +44,13 @@ struct Fixture {
     }
     ~Fixture() { std::error_code ec; fs::remove_all(root, ec); }
 
-    void map(unsigned second_id, unsigned second_weight) const {
+    void map(unsigned second_id, unsigned second_weight, unsigned first_id = 1, unsigned first_weight = 64) const {
         std::ofstream out(root / "Tiles.bin", std::ios::binary);
         word(out, 2); word(out, 1);
         word(out, 2); out.put(0); out.put(1);
         for (int k = 0; k < 256; ++k) out.put(char(k));
-        word(out, 1); out.put(64); out.put(char(second_weight)); out.put(1); out.put(char(second_id));
+        word(out, 1); out.put(char(first_weight)); out.put(char(second_weight));
+        out.put(char(first_id)); out.put(char(second_id));
     }
 
     void populate(bool flat = false) const {
@@ -78,6 +82,61 @@ struct Fixture {
         map(0, 32);
     }
 };
+
+void placement_sweep(const RideSurface& surface, const DownhillSettings& settings) {
+    constexpr RideBasis identity{1,0,0, 0,1,0, 0,0,1};
+    constexpr RideSpawn spawn{{6, 0, 6}, {0, 0, 1}}, warp{{7, 0, 6}, {0, 0, 1}};
+    constexpr RideStartTuning tuning{50, 10, 3};
+    const auto place = [&](RideSpawn marker) {
+        return start_downhill(surface.terrain(), start_body(surface.terrain(), marker, tuning));
+    };
+    auto rider = place(spawn);
+    // Only the leading right board corner can cross this face. The body
+    // moves .10 m in a tick; the corner starts .05 m in front of the face.
+    const RideTriangle face{{{.08f, -.4f, 0}, {.14f, .4f, 0}, {.20f, -.4f, 0}}};
+    RideObject wall{{}, .5f, {}, identity, 1, {&face, 1}, {"corner.au"}};
+    RideSceneQuery scene{};
+    scene.objects = {&wall, 1};
+    RideIntersections intersections{};
+    intersections.scene = &scene;
+    RideAnimation pose{};
+    pose.state = pose.entry_state = 1;
+    pose.pending_state = 12;
+    pose.heights = {1, 1, 1};
+    const auto set_face = [&](float distance) {
+        wall.center = wall.origin = rider.body.position + glm::vec3(0, 0, distance);
+        scene.board = {rider.body.position, rider.body.rotation};
+        scene.previous_shape = ride_hull(rider.body, scene.board);
+    };
+    const auto check_rebound = [&](const char* reason) {
+        set_face(.60f);
+        const auto hit = step_downhill(rider, settings, surface, {}, pose, intersections);
+        check(hit.collision_sound.file == "corner.au" && rider.motion.published_velocity.z < 0, reason);
+    };
+    check_rebound("The first placement sweep missed the leading corner");
+    RideRecovery recovery(spawn);
+    const std::array paths{RecoveryPath({{6, 0, 2}, {6, 0, 4}, {6, 0, 6}, {6, 0, 8}, {6, 0, 10}}, 2)};
+    recovery.observe(paths, rider.body.position);
+    recovery.queue(RecoveryCause::manual);
+    recovery.apply(rider, surface.terrain(), tuning, false);
+    check_rebound("Manual recovery did not rearm the placement sweep");
+    rider = place(warp);
+    check_rebound("A rival warp did not rearm the placement sweep");
+
+    const RideIntersections without_scene{};
+    for (bool with_scene : {true, false}) {
+        rider = place(spawn);
+        set_face(.70f);
+        const auto first = step_downhill(rider, settings, surface, {}, pose,
+                                         with_scene ? intersections : without_scene);
+        check(!first.impact && rider.motion.published_velocity.z > 9, "First step reached the farther face");
+        // The current board has followed the body. On an ordinary step
+        // its world-space corners, unlike the body, do not advance again.
+        scene.board.position = rider.body.position;
+        const auto second = step_downhill(rider, settings, surface, {}, pose, intersections);
+        check(!second.impact && rider.motion.published_velocity.z > 9, "Placement sweep persisted into an ordinary tick");
+    }
+}
 
 void contact_reactions() {
     Fixture fixture;
@@ -144,7 +203,9 @@ void contact_reactions() {
     const auto release = step_downhill(rider, settings, surface, {}, pose, {{walls, 1}, {}, {}, {}});
     check(release.collision_sound.file.empty() && !release.reaction && release.falling,
           "A receding wall must release without replacing the fall");
+    placement_sweep(surface, settings);
 }
+
 void trace_roundtrip() {
     using nlohmann::json;
     Fixture fixture;
@@ -238,6 +299,46 @@ void material_defaults() {
     reject([&] { RideSurface(game, "course.txt"); }, "Expected a quoted value: material_name");
 }
 
+void material_texture_defaults() {
+    const auto authored = material_texture_profile(parse_settings("texture_profile.txt", R"(
+        texture_file = "old.tga"; texture_file = "new.tga"; Texture_File = ignored;
+        texture_u = 5; texture_u = 0; Texture_U = 7;
+        texture_v = 2;
+        texture_u_offset = -1; texture_u_offset = 0; texture_v_offset = 3;
+        texture_u_offset_delta = 4; texture_v_offset_delta = 5; texture_v_offset_delta = 0;
+        texture_width = 32; texture_height = 64;
+    )"));
+    check(authored.file == "new.tga" && authored.scale == glm::vec2(0, 2) &&
+          authored.offset == glm::vec2(0, 3) && authored.velocity == glm::vec2(4, 0) &&
+          authored.extent == std::array<int, 2>{0, 0} && authored.mipmaps,
+          "Ground texture did not honor the exact ordered settings or source extents");
+    const auto fresh = material_texture_profile(parse_settings("next_profile.txt", R"(
+        texture_file = "next.tga"; Texture_V = 2;
+    )"));
+    check(fresh.file == "next.tga" && fresh.scale == glm::vec2(.1f) &&
+          fresh.offset == glm::vec2(0) && fresh.velocity == glm::vec2(0),
+          "Ground texture defaults must start fresh for every profile");
+    check(material_texture_profile(parse_settings("preview_profile.txt", R"(Texture_File = "ignored.tga";)")).file.empty(),
+          "A wrong-case texture key must not satisfy a required ground texture");
+    reject([&] {
+        material_texture_profile(parse_settings("bad_profile.txt", R"(
+            texture_file = unquoted; texture_file = "new.tga";
+        )"));
+    }, "Expected a quoted value: texture_file");
+}
+
+void independent_contact_weights() {
+    Fixture fixture;
+    fixture.populate();
+    fixture.map(1, 17, 0, 53);
+    const Installation game(fixture.root);
+    const auto contact = RideSurface(game, "course.txt").sample(8, 8);
+    check(contact.packed_word() == 0x01001135 &&
+          std::abs(contact.blended.friction_factor - (53. + 4. * 17.) / 255.) < 1e-7 &&
+          std::abs(contact.blended.direction_friction_factor - (3. * 53. + 8. * 17.) / 255.) < 1e-7,
+          "Rider contact must use both authored weights, not the complement used for shading");
+}
+
 void synthetic() {
     // A ridge along X isolates the first downhill derivative weight. The
     // combined board probe and the normal-only reprojection differ by one ULP.
@@ -309,6 +410,41 @@ void synthetic() {
     reject([&] { RideSurface(game, "course.txt").sample(9, 0); }, "Unknown ground material ID");
 }
 
+// US Software2, G 100bd839 and 100bd83e. Newer 32x32 TGA layers over
+// unmasked snow force the image path without touching the installed files.
+void village_masks(const fs::path& root, const Installation& stock) {
+    using namespace std::chrono_literals;
+    Fixture fixture;
+    const std::string base = "data/levels/village/tracks/easy/";
+    fs::create_directories(fixture.root / base);
+    const auto modified = fs::last_write_time(stock.require(base + "Material_Map.bin")) + 2s;
+    const auto mask = [&](const char* leaf, unsigned blue) {
+        const auto file = fixture.root / base / leaf;
+        std::ofstream out(file, std::ios::binary);
+        const char header[18]{0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 32, 0, 24, 0};
+        out.write(header, sizeof header);
+        for (unsigned i = 0; i < 32 * 32; ++i) out.put(char(blue)).put(23).put(char(231));
+        out.close();
+        fs::last_write_time(file, modified);
+    };
+    mask("Rock00_Map.tga", 64);
+    mask("Ice00_Map.tga", 120);
+    mask("Powder00_Map.tga", 0);
+    mask("Asphalt00_Map.tga", 0);
+    mask("void_material_Map.tga", 0);
+    const Installation edited(root, {fixture.root});
+    const RideSurface surface(edited, base + "resource_config.txt");
+    const auto& map = surface.material_map();
+    check(map.columns() == 896 && map.rows() == 3072 && surface.sample(0, 0).packed_word() == 0x02007887,
+          "Village authoring masks did not yield the observed snow/ice pair");
+    for (unsigned level = 1; level <= 3; ++level) {
+        const auto* mip = map.generated_level(level);
+        check(mip && mip->columns() == (896u >> level) && mip->rows() == (3072u >> level) &&
+              mip->tile(0) == std::string_view("\1\0\0\0\x87\x78\0\2", 8),
+              "Village coarse mask tile differs from the original uniform sample");
+    }
+}
+
 void installed(const fs::path& root) {
     const Installation game(root);
     const RideSurface village(game, "data/levels/village/tracks/easy/resource_config.txt");
@@ -318,6 +454,7 @@ void installed(const fs::path& root) {
     const auto rock = village.sample(384, 192);
     check(rock.packed_word() == 0x00017887 && std::abs(rock.blended.player_fall - 135. / 255) < 1e-6,
           "Village rock sample disagrees");
+    village_masks(root, game);
 }
 } // namespace
 
@@ -325,6 +462,8 @@ int main(int argc, char** argv) {
     try {
         synthetic();
         material_defaults();
+        material_texture_defaults();
+        independent_contact_weights();
         material_scale_defaults();
         contact_reactions();
         trace_roundtrip();

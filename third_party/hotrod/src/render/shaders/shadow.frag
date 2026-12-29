@@ -17,6 +17,8 @@ layout(std140, BIND(1, 0, 1)) uniform DrawUBO {
     vec4 params2;
     vec2 baseOffset;
     float atInfinity;
+    float snowPowder;
+    vec4 snowEffects;
 } draw;
 
 layout(BIND(1, 1, 0)) uniform sampler2D baseTex;

@@ -1,4 +1,8 @@
 #include "ride_announcer.hpp"
+#include "review_actor.hpp"
+#include "ride_audio.hpp"
+#include "rider_sounds.hpp"
+#include "rival_pilot.hpp"
 #include "simulation_clock.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -12,6 +16,9 @@
 namespace {
 using namespace boarder;
 using namespace std::string_literals;
+
+constexpr auto akiko_config = "data/characters/akiko/plrcnf.txt";
+constexpr auto ulrika_config = "data/characters/ulrika/plrcnf.txt";
 
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
@@ -28,6 +35,7 @@ welcome_to { "intro.au" EVENT_NAME };
 next_up { "next.au" CHARACTER_NAME };
 big_air { "air.au" };
 akiko { "rider.au" };
+ulrika { "ulrika.au" };
 landing { "absent.au" TRICK_NAME };
 method { "grab.au" };
 EVENT_NAME { big_air };
@@ -35,27 +43,175 @@ CHARACTER_NAME { akiko };
 TRICK_NAME { "intro.au" };
 jumping { TRICK_NAME };
 falling { TRICK_NAME };
+fall_variant { 2 "grab.au"
+               6 "air.au"
+               1 "air.au" CHARACTER_NAME };
 echo { "air.au" };
 silent { 1 };
 verdict { 1 "next.au"
           1 "air.au"
           1 "rider.au" };
+big_air_success { "next.au" "air.au" "air.au" CHARACTER_NAME };
+pipe_success { "grab.au" CHARACTER_NAME };
 )";
         const auto sample = ".snd\0\0\0\x18\0\0\0\x08\0\0\0\x01\0\0\x56\x22\0\0\0\x01"
                             "\xff\x7f\xfe\x7e\xd5\x55\x90\x10"s;
-        for (const char* name : {"intro", "next", "air", "rider", "grab"})
+        for (const char* name : {"intro", "next", "air", "rider", "ulrika", "grab"})
             std::ofstream(folder / (name + ".au"s), std::ios::binary) << sample;
     }
     ~SpeechData() { std::error_code error; fs::remove_all(root, error); }
 };
+
+void review_commentary(const Installation& game) {
+    using namespace std::chrono_literals;
+    std::uint32_t seed = 1;
+    RideAnnouncer speaker(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config, "big_air", .5f, seed);
+    constexpr unsigned finish_tick = 2193;
+    const auto verdict = score_speech(TrickJudge{}, {{9, 0, 0, 10}, 19});
+    speaker.submit({&verdict, 1}, finish_tick);
+    speaker.update();
+    check(speaker.report().at("last_clip") == "data/snd/arena/next.au" &&
+          speaker.report().at("queued") == 3, "Finish verdict did not start in live runout");
+    const auto finish_seed = seed;
+
+    Trajectory record;
+    record.points = {{0, 0, 0}, {0, 0, 1}, {0, 0, 2}, {0, 0, 3}};
+    record.orientations.resize(4, glm::mat3(1.f));
+    record.cant_angles.resize(4);
+    record.no_contact.resize(4);
+    ReviewActor review(record);
+    const RecoveryView observer{};
+    review.step(2.f, observer, false, true);
+
+    const auto cycle = [&](float rate) {
+        // The level speaker runs before the ghost actors, even at replay rate zero.
+        speaker.update();
+        if (review.step(rate, observer, false, true) == ReviewStep::rewind) {
+            review.reset();
+            review.step(0.f, observer, false, true);
+        }
+        return speaker.report();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto listen = [&](float rate, unsigned word, std::string_view clip) {
+        auto state = cycle(rate);
+        while (state.at("clips_started") < word && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            state = cycle(rate);
+        }
+        check(state.at("clips_started") == word && state.at("last_clip").get_ref<const std::string&>() == clip &&
+              state.at("request_tick") == finish_tick && state.at("last_rule") == "big_air_success" &&
+              state.at("interruptions") == 0 && seed == finish_seed,
+              "Review interrupted or retriggered the live finish verdict");
+    };
+
+    listen(0.f, 2, "data/snd/arena/air.au");
+    check(review.frame().cursor == 2.f, "Stopped playback did not keep its position");
+    listen(-1.f, 3, "data/snd/arena/air.au");
+    check(review.frame().cursor < 2.f, "The repeated word was not tested during reverse playback");
+    review.reset(); // Rewind the same captured run without registering another finish.
+    listen(4.f, 4, "data/snd/arena/rider.au");
+    auto state = cycle(4.f);
+    while (state.at("playing").get<bool>() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        state = cycle(4.f);
+    }
+    check(!state.at("playing").get<bool>() && state.at("queued") == 0 && state.at("clips_started") == 4 &&
+          state.at("request_tick") == finish_tick && state.at("last_rule") == "big_air_success" &&
+          state.at("interruptions") == 0 && seed == finish_seed,
+          "Repeating the review registered or started another finish call");
+}
+
+void finish_interrupts(const Installation& game) {
+    // Both G 100ac863 paths preserve earlier speech for a neutral Pipe score,
+    // but both 100acb81 paths clear it for a neutral Big Air score.
+    std::uint32_t seed = 1;
+    RideAnnouncer speaker(game, "data/snd/arena/rules.txt", "data/snd/arena", ulrika_config, "half_pipe", .5f, seed);
+    speaker.introduce(RideAnnouncer::Introduction::rider_only);
+    speaker.update();
+    auto judge = TrickJudge{};
+    judge.halfpipe = true;
+    const auto neutral_pipe = score_speech(judge, {{9, 4, 4, 5}, 22});
+    speaker.submit({&neutral_pipe, 1}, 16);
+    check(speaker.report().at("queued") == 1 && speaker.report().at("interruptions") == 0,
+          "A neutral Halfpipe score removed the rider's pending name");
+
+    const auto success = score_speech(judge, {{8, 8, 8, 8}, 32});
+    speaker.submit({&success, 1}, 17);
+    speaker.update();
+    check(speaker.report().at("last_clip") == "data/snd/arena/grab.au" &&
+          speaker.report().at("queued") == 1 && speaker.report().at("interruptions") == 1,
+          "Halfpipe praise was queued behind an earlier rider introduction");
+
+    judge.halfpipe = false;
+    const auto neutral_air = score_speech(judge, {{8, 0, 0, 7}, 15});
+    const auto finish_seed = seed;
+    speaker.submit({&neutral_air, 1}, 18);
+    speaker.update();
+    check(speaker.report().at("clips_started") == 2 && speaker.report().at("queued") == 0 &&
+          !speaker.report().at("playing").get<bool>() && seed == finish_seed,
+          "A neutral Big Air score left a stale congratulation or drew a replacement");
+}
+
+void installed_speech(const fs::path& root) {
+    const Installation game(root);
+    constexpr auto phrases = "data/snd/announcer/lines.txt";
+    constexpr auto samples = "data/snd/announcer";
+    struct RiderCue { const char* config; const char* clip; };
+    // Both editions bind the parent of player_config_file (G 10093c40 /
+    // 10092a92), including riders whose player_name has an uppercase initial.
+    constexpr RiderCue riders[]{
+        {"data/characters/vincent/plrcnf.txt", "data/snd/announcer/05cn01a.au"},
+        {ulrika_config, "data/snd/announcer/05cn02a.au"},
+        {"data/characters/keith/plrcnf.txt", "data/snd/announcer/05cn03a.au"},
+        {"data/characters/karl/plrcnf.txt", "data/snd/announcer/05cn04a.au"},
+        {akiko_config, "data/snd/announcer/05cn05a.au"},
+        {"data/characters/mike/plrcnf.txt", "data/snd/announcer/05cn06a.au"},
+    };
+    for (const auto& [config, clip] : riders) {
+        game.require(config);
+        std::uint32_t seed = 5;
+        RideAnnouncer speaker(game, phrases, samples, config, "big_air", .5f, seed);
+        // Seed 5 chooses CHARACTER_NAME judgement_verb_praise. This checks
+        // that the actual name clip starts before the second word.
+        const auto success = score_speech(TrickJudge{}, {{9, 0, 0, 10}, 19});
+        speaker.submit({&success, 1}, 1);
+        speaker.update();
+        const auto report = speaker.report();
+        if (report.at("last_clip") != clip || report.at("clips_started") != 1 || report.at("queued") != 1)
+            throw std::runtime_error("Wrong installed Big Air congratulation for "s + config);
+    }
+}
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     check(setenv("SDL_AUDIO_DRIVER", "dummy", 1) == 0, "Cannot select silent device");
     SpeechData data;
     const Installation game(data.root);
-    RideAnnouncer speaker(game, "data/snd/arena/rules.txt", "data/snd/arena", "akiko", "big_air", .5f);
-    speaker.introduce();
+
+    // A medium jump rolls before its speech cooldown. Even when it cannot
+    // play a rider line, the retail fall weights can now also say the rider's name.
+    {
+        std::uint32_t alone_random = 1;
+        std::uint32_t reaction_random = 1;
+        RideAnnouncer alone(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config, "big_air", .5f,
+                            alone_random);
+        RideAnnouncer after_reaction(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config, "big_air", .5f,
+                                     reaction_random);
+        RiderSounds rider(game, "data/characters/akiko/player.txt", reaction_random);
+        RideAudioUpdate takeoff{};
+        takeoff.edge = RideAudioEdge::jump;
+        check(rider.material(takeoff, 1, true).file.empty(), "A medium jump spoke during the rider cooldown");
+        const TrickSpeech fall{"fall_variant", {}, true};
+        alone.submit({&fall, 1}, 1);
+        after_reaction.submit({&fall, 1}, 1);
+        check(alone.report().at("queued") == 1 && after_reaction.report().at("queued") == 2,
+              "A preceding rider variant draw did not add the rider's name to the fall line");
+    }
+
+    std::uint32_t speaker_random = 1;
+    RideAnnouncer speaker(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config, "big_air", .5f, speaker_random);
+    speaker.introduce(RideAnnouncer::Introduction::event_and_rider);
     speaker.pause(true);
     speaker.update();
     check(speaker.report().at("queued") == 4 && speaker.report().at("clips_started") == 0,
@@ -68,7 +224,7 @@ int main() try {
     speaker.submit({&offer, 1}, 1);
     const auto intro = speaker.report();
     check(intro.at("queued") == 3 && intro.at("last_clip") == "data/snd/arena/intro.au" &&
-          !intro.at("playing").get<bool>() && intro.at("gain") == .4f,
+          !intro.at("playing").get<bool>() && intro.at("gain") == 25.f / 64,
           "Busy speaker accepted a second introduction or played out of order");
     speaker.pause(false);
     const TrickSpeech landing{.rule = "landing", .trick = {"method"}, .clear = true};
@@ -97,7 +253,7 @@ int main() try {
     check(resumed.at("queued") == 2 && resumed.at("request_tick") == 427 && resumed.at("skipped") == 1 &&
           !resumed.at("playing").get<bool>(), "Finished word blocked an idle-only request");
     speaker.update();
-    speaker.introduce();
+    speaker.introduce(RideAnnouncer::Introduction::event_and_rider);
     const auto replaced = speaker.report();
     check(replaced.at("queued") == 4 && !replaced.at("playing").get<bool>() && replaced.at("interruptions") == 2,
           "Mode introduction did not replace the current and queued words");
@@ -106,7 +262,14 @@ int main() try {
     check(speaker.report().at("queued") == 0 && !speaker.report().at("playing").get<bool>(),
           "A word survived restart");
 
-    RideAnnouncer calls(game, "data/snd/arena/rules.txt", "data/snd/arena", "akiko", "big_air", .5f);
+    speaker.introduce(RideAnnouncer::Introduction::rider_only);
+    speaker.update();
+    const auto rider_intro = speaker.report();
+    check(rider_intro.at("last_clip") == "data/snd/arena/next.au" && rider_intro.at("queued") == 1,
+          "A rider-only introduction announced the venue before the rider");
+
+    std::uint32_t calls_random = 1;
+    RideAnnouncer calls(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config, "big_air", .5f, calls_random);
     const TrickSpeech jump{"jumping", {}, false, true};
     calls.submit({&jump, 1}, 1);
     calls.submit({&jump, 1}, 2);
@@ -164,9 +327,10 @@ int main() try {
 
     // A frame can run two course cycles in succession. The word requested
     // by the first cycle must start before the second cycle interrupts it.
-    RideAnnouncer batched(game, "data/snd/arena/rules.txt", "data/snd/arena", "akiko", "big_air", .5f);
+    std::uint32_t batched_random = 1;
+    RideAnnouncer batched(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config, "big_air", .5f, batched_random);
     SimulationClock clock;
-    batched.introduce();
+    batched.introduce(RideAnnouncer::Introduction::event_and_rider);
     for (int left = clock.advance(5ms).dispatches; left > 0; --left) batched.update();
     check(batched.report().at("clips_started") == 0, "A paint without a course cycle started commentary");
     const TrickSpeech transitions[]{{"echo", {}, true}, {"falling", {}, true}};
@@ -180,6 +344,9 @@ int main() try {
     check(interrupted.at("clips_started") == 2 && interrupted.at("last_clip") == "data/snd/arena/air.au" &&
           interrupted.at("queued") == 1 && !interrupted.at("playing").get<bool>(),
           "The second course cycle cleared the first cycle's commentary before it could start");
+    review_commentary(game);
+    finish_interrupts(game);
+    for (int i = 1; i < argc; ++i) installed_speech(argv[i]);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

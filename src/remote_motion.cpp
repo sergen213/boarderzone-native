@@ -22,18 +22,19 @@ glm::vec3 estimate_velocity(glm::vec3 displacement, unsigned ticks) {
 } // namespace
 
 RemoteMotion::Delivery RemoteMotion::receive(unsigned tick, glm::vec3 position, unsigned generation) {
-    // G 10083227 rejects older ticks before copying any pose or checking
-    // the recovery counter. Native peers also ignore zero-interval repeats.
+    // G 10083227 rejects older ticks before checking the recovery counter.
     generation &= 3;
     if (generation_) {
-        if (tick <= newer_.tick) return Delivery::ignored;
-        // G 10083359 -> 10082be0: keep the delivered pose, but neither
-        // timestamp counts towards the next pair. Both velocities reset.
+        if (tick < newer_.tick) return Delivery::ignored;
+        // G 10083359 -> 10082be0 also resets on a same-tick recovery.
+        // Keep the delivered pose, but discard both timestamps and velocities.
         if (*generation_ != generation) {
             *this = {};
             position_ = position;
             return Delivery::reset;
         }
+        // A repeat within the same generation cannot supply a velocity interval.
+        if (tick == newer_.tick) return Delivery::ignored;
         older_ = newer_;
         if (!ready()) clock_ = float(older_.tick);
         estimate_ = estimate_velocity(position - older_.position, tick - older_.tick);

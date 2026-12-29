@@ -11,13 +11,22 @@ build/boarderzone-native --game-dir "$GAME" --studio "$COURSE" "$PROJECT"
 
 From the launcher, select a track, then **Tools → Edit selected course**. Choose an existing, separate folder for your project. Save pending scene changes before opening **[Landscape](landscape.md)**, **Materials** or **[AI routes](route-editor.md)**. Each map has its own save and undo history.
  
-## Create a downhill track
+## Create a course
 
 ### Start from scratch
 
-Open any course in a separate project, save pending edits and close the preview. Choose **New downhill…** and enter an unused level ID (1–32 letters, digits, underscores or hyphens). Choose a horizontal run of 384, 640 or 1,024 world units and a grade of 25–45%. A 35% grade drops 35 units per 100 horizontal units; it is not a 35° angle. Select **Create** to open the new track. For example, `iris` opens `data/levels/iris/tracks/easy/resource_config.txt`.
+Open any course in a separate project, save pending edits and close the preview. Choose **From scratch…** and enter an unused level ID (1–32 letters, digits, underscores or hyphens). Pick an event and select **Create**. Studio opens the new course without copying the one you were editing.
 
-The starter run is straight, with raised banks, two fences, a recovery path, eight grid positions, a start, two checkpoints and a finish. It has its own base terrain, editable height and material maps, eight AI routes, minimap and four weather settings. Studio does not copy the open course. Choose **Landscape** to sculpt the slope or **Materials** to paint it. If you move a gate or change the run, adjust the routes and check the minimap separately; Studio does not redraw them. Use **Check track** and **Play course** before sharing.
+**Downhill** lets you choose a horizontal run of 384, 640 or 1,024 world units and a grade of 25–45%. A 35% grade drops 35 units per 100 horizontal units; it is not a 35° angle. For example, `iris` opens `data/levels/iris/tracks/easy/resource_config.txt`.
+
+The starter run is straight, with raised banks, two fences, a recovery path, eight grid positions, a start, two checkpoints and a finish. It includes eight AI routes.
+
+**Big Air** and **Halfpipe** start with a 384-unit run at a 30% grade, one rider, a start and finish, and their own judging settings. They have no race checkpoints or AI routes. Choose **Play course** (F5) to ride and see your score at the finish. Playtesting does not enter a score in the original Hall of Fame.
+
+- **Big Air**: build speed down the middle, hold Jump on the approach and release just before the lip. The course key ends in `ramp/resource_config.txt`.
+- **Halfpipe**: steer across the slope and release Jump as you reach a wall. If you reshape the pipe in **Landscape**, keep the two pairs of `Fixplane_Point` markers aligned with the lips. The course key ends in `halfpipe/resource_config.txt`.
+
+Every new course has its own base terrain, editable height and material maps, minimap and four weather settings. Choose **Landscape** to sculpt the slope or **Materials** to paint it. If you move a gate or change the run, adjust any routes and check the minimap separately; Studio does not redraw them. Use **Check track** and **Play course** before sharing.
 
 The renderer generates ground shadows and reads the editable material map at each detail level. Messages about absent baked shadows or `.bin1`–`.bin3` paint levels are expected for a new course. Riders still need their own installed game for skies, textures, object classes, sounds and other shared assets. Share only the new level folder under `data/levels/` in a clean mod folder, not the game installation or recovery files.
 
@@ -51,11 +60,15 @@ build/boarderzone-native --game-dir "$GAME" --overlay "$PROJECT" --view-course "
 
 **Assets & collisions** shows fitted collision wireframes or unplaced HX models. Filter by name, number or path. Drag to orbit, right-drag to pan, wheel to zoom, **Fit** to reset. **Select in scene** jumps to a placed object. **Check track** reports saved terrain bounds, gates, grid and recovery positions, collision bodies and route issues. It distinguishes missing optional ghosts from errors. This does not prove that a rider can clear a gate or that every route finishes.
 
+For Big Air and Halfpipe, **Check track** and **Play course** also check the judging file and weather settings. Halfpipe needs wall assistance in each weather and two pairs of wall markers. Set `halfpipe = 1` in each `Variable` block and place each marker pair along one lip. A marker pair facing away from the pipe triggers a warning; reverse its endpoints. A fifth marker is ignored. No AI route or guide is required.
+
 Omit `--overlay` to view the unmodified game. Keep a backup before sharing or manually editing a project. Overlays contain whole game-derived resource files, not just your changes; do not redistribute copyrighted data.
 
 **Play course** (F5) opens a solo ride on the saved project using the selected weather. Press Esc to open the ride menu and quit the ride to return to Studio. This uses the same overlay and weather as View 3D, replacing `--view-course` with `--play-course`. Preview-only courses cannot be ridden. Save before launching; changes made during a preview require reopening it.
 
 ## Paint snow and other materials
+
+The solid brush edits binary maps only. If a course is using [source masks](terrain.md#authoring-masks-and-cache-choice) instead, Studio refuses to open or save an outdated binary map. Edit the masks in your project overlay instead.
 
 In **Materials**, choose a surface from the course palette. Hover to see the sample and its blend. Wheel to zoom, middle-drag to pan, and left-drag to paint a solid swath. A radius of 1 paints one sample. Each stroke is one undo step. **Save to project** writes the existing binary material map, not new textures or material definitions. Changing the surface can change friction and handling in the playtest. Check which other courses share the map before saving.
 
@@ -85,7 +98,7 @@ The selected `Resource_Config.txt` is never edited. Studio targets `Object_Data.
 
 Avoid symlinks, parent traversal, case aliases and directories nested inside one another. Studio refuses conflicting changes on disk instead of silently replacing another editor's work. If that happens, record your unsaved values before reloading. Each changed file is published by rename; a set of files is not a single crash-proof transaction.
 
-Studio does not replace every [original editor command](https://sites.google.com/site/supremesnowboarding/tracks/tutorials/text-tutorial). It cannot edit class definitions or create new trick events. See the [original-editor research](research.md#the-original-in-game-editor) and [scenery limits](scenery.md).
+Studio does not replace every [original editor command](https://sites.google.com/site/supremesnowboarding/tracks/tutorials/text-tutorial). It cannot edit class definitions or add a new event to a Championship schedule. See the [original-editor research](research.md#the-original-in-game-editor) and [scenery limits](scenery.md).
 
 ## Original format evidence
 

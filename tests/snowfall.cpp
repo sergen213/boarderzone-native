@@ -58,7 +58,7 @@ public:
     void setScene(const render::SceneParams&) override { unexpected(); }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
     void sprite(const render::Sprite&) override { unexpected(); }
-    void endFrame() override { unexpected(); }
+    void endFrame(hr::render::FrameSync) override { unexpected(); }
     bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
     void resize(int, int) override { unexpected(); }
     void setVsync(bool) override { unexpected(); }

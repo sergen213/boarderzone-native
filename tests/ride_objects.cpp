@@ -1,8 +1,10 @@
 #include "ride_objects.hpp"
+#include "career.hpp"
 #include "fence_layout.hpp"
 #include "installation.hpp"
 #include "model_axes.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -152,6 +154,8 @@ void static_tree() {
         Sign_Avalanche_Class { collision_sound_file="sign.au"; }
         Sign_Avalanche_Mesh { trimesh_file="data/tree.txt"; }
         Avalanche_Barrier_Class { trimesh_file="data/tree.txt"; collision_sound_file="barrier.au"; }
+        Flame_2d_Mesh { trimesh_file="data/sign.txt"; texture_animation_file_list="flame.jpg"; }
+        Fence_Mesh { idx=7; material_file="data/tree.txt"; trimesh_file="data/tree.txt"; }
     )";
     std::ofstream(data / "general/day/object_classes.txt") << "// no overrides";
     std::ofstream(data / "object_data.txt") << R"(
@@ -225,6 +229,49 @@ void static_tree() {
     const auto fitted = sweep_ride_objects(start, {}, end, {}, {0,1,0}, trees.last(1));
     check(rigid && fitted && close(rigid->fraction, .75f) && close(fitted->fraction, .25f),
           "Only the class part that permits terrain fitting can move its collision face to the ground");
+
+    std::ofstream(data / "object_data.txt") << R"(
+        Fence { safety_spline=1; trimesh_idx_list="7"; control_points={{2,0,2},{4,0,2}}; }
+        Fence { trimesh_idx_list="7"; control_points={{2,0,2}}; }
+        Fence { trimesh_idx_list="99"; control_points={{2,0,2},{4,0,2}}; }
+        Flame {}
+        Flame {}
+        Fence { width=0; trimesh_idx_list="7"; control_points={{2,0,2},{4,0,2}}; }
+        Fence { width=8; trimesh_idx_list="7"; control_points={{2,0,2},{4,0,2}}; }
+    )";
+    constexpr std::uint32_t incoming = 0x6b33ae70u;
+    const RideObjects fences(Installation(fixture.root), flat, "data/resource_config.txt", "day", incoming);
+    check(fences.objects().size() == 1 && fences.objects().front().placement == 7,
+          "Safety, incomplete, missing-model or non-advancing fences must not produce a collision body");
+    auto expected = incoming;
+    // Two collisionless texture players, one rejected non-advancing panel
+    // and one placed panel. The first three fences cannot reach deformation.
+    for (int i = 0; i < 2 + 3 + 3; ++i) career_random(expected);
+    check(fences.seed_after_placement() == expected,
+          "Only initialized texture players and attempted panel deformations advance placement RNG");
+}
+
+void installed_canyon(const fs::path& root) {
+    const Installation game(root);
+    if (game_edition(game) != "Boarder Zone") return;
+    constexpr auto course = "data/levels/alpine/tracks/easy/resource_config.txt";
+    constexpr std::uint32_t cold_seed = 0x6b33ae70u;
+    const auto terrain = read_terrain(game, course);
+    const RideObjects cold(game, terrain, course, "day", cold_seed);
+    // US Canyon Run Day: G+125D5D seeds the CRT; the first music
+    // shuffle observes this word after the last fence draw.
+    check(cold.seed_after_placement() == 0xd7a3903au, "Canyon Day diverged before the music shuffle");
+
+    const auto same_geometry = [](const RideObjects& a, const RideObjects& b) {
+        return std::ranges::equal(a.objects(), b.objects(), [](const RideObject& left, const RideObject& right) {
+            return left.placement == right.placement && left.origin == right.origin &&
+                   std::ranges::equal(left.triangles, right.triangles);
+        });
+    };
+    const RideObjects replay(game, terrain, course, "day", cold_seed);
+    check(same_geometry(cold, replay), "Repeating the Canyon cold seed changed the physical panels");
+    const RideObjects defaults(game, terrain, course, "day");
+    check(!same_geometry(cold, defaults), "Canyon cold seed did not change physical placement");
 }
 
 void radial_depth() {
@@ -343,6 +390,30 @@ void separation_projection() {
     check(separate_ride_objects(body, previous, hull, objects, flat) &&
           body.position.y < -4 && body.position.x == 0 && previous == body.position,
           "outside projection must fall back to finite edges and vertices");
+}
+
+void separation_at_snowline() {
+    const HeightField flat{8, 8, 1, std::vector<float>(64, 0)};
+    const glm::vec3 origin{4, 0, 4};
+    constexpr float edge = 0x1p-36f, diagonal = .70710678f;
+    const RideTriangle face{{{edge, 1, 1}, {edge, -1, -1}, {edge, -2, 2}}};
+    const auto separate = [&](float tilt) {
+        const RideBasis rotation{1, diagonal * tilt, -diagonal * tilt,
+                                 tilt, -diagonal, diagonal, 0, -diagonal, -diagonal};
+        const std::array objects{RideObject{origin, 3, origin, rotation, 1, {&face, 1}}};
+        RideBody body{};
+        body.position = origin;
+        body.rotation = identity;
+        auto previous = origin;
+        check(separate_ride_objects(body, previous, {}, objects, flat) && previous == body.position,
+              "snowline face must overlap before separation");
+        return body.position;
+    };
+    // The first two vertices have cancelling Z and Y terms. Adding X
+    // first loses the negative tilt, so the buried-face test rejects both.
+    check(separate(-edge).x < origin.x - .01f, "a grazing face above the snow must push the rider left");
+    check(separate(0) == origin && separate(edge) == origin,
+          "a flush or buried face must not push the rider along its normal");
 }
 
 void nearly_opposing_normals() {
@@ -556,7 +627,7 @@ void transforms_and_selection() {
 }
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     model_space();
     model_placement();
     static_tree();
@@ -566,6 +637,7 @@ int main() try {
     endpoint_depth();
     block_activation();
     separation_projection();
+    separation_at_snowline();
     nearly_opposing_normals();
     sweep_sound();
     fence_models();
@@ -576,6 +648,7 @@ int main() try {
     cached_candidates();
     spatial_deduplication();
     transforms_and_selection();
+    if (argc == 2) installed_canyon(argv[1]);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

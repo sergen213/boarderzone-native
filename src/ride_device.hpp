@@ -1,15 +1,24 @@
 #pragma once
 #include "movement.hpp"
 #include <cstdint>
+#include <optional>
 
 union SDL_Event;
 struct SDL_Window;
 
 namespace boarder {
 class Installation;
-enum class ControlDevice { keyboard, joystick, mouse };
+enum class ControlDevice { keyboard, joystick, mouse, automatic };
 ControlDevice selected_control_device(const Installation& game);
 void select_control_device(ControlDevice device);
+
+class AutomaticRideInput {
+public:
+    // A connected pad supplies raw stick axes even at rest.
+    RideActions sample(RideActions keys, const std::optional<RideActions>& pad);
+private:
+    bool pad_active_ = false;
+};
 
 // DI_Coordinate_Axis retains its position between polls, including on reset.
 class MouseCounters {

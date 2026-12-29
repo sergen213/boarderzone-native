@@ -5,6 +5,7 @@
 
 namespace {
 using boarder::TimeAttackRecord;
+using boarder::shifted_ghost_selection;
 using boarder::shifted_ghost_slot;
 using boarder::time_attack_gap;
 using boarder::time_attack_placement;
@@ -73,22 +74,19 @@ void merged_runs() {
         throw std::runtime_error("A tied score without a replay counts towards position but not the slot");
 }
 
-unsigned locked_selection(unsigned mask, unsigned inserted) {
-    unsigned selected = 0;
-    for (unsigned current = 0; current < 5; ++current) {
-        if (!(mask & (1u << current))) continue;
-        if (const auto next = shifted_ghost_slot(current, inserted, true)) selected |= 1u << *next;
-    }
-    return selected;
-}
-
 void locked_ghosts() {
-    if (locked_selection(0b10101, 0) != 0b01010 || locked_selection(0b11101, 2) != 0b11001 ||
-        locked_selection(0b11111, 3) != 0b10111 || locked_selection(0, 1) != 0 ||
-        locked_selection(0b11111, 5) != 0b11111)
+    if (shifted_ghost_selection(0b10101, 0, true) != 0b01010 ||
+        shifted_ghost_selection(0b11101, 2, true) != 0b11001 ||
+        shifted_ghost_selection(0b11111, 3, true) != 0b10111 ||
+        shifted_ghost_selection(0, 1, true) != 0 ||
+        shifted_ghost_selection(0b11111, 5, true) != 0b11111)
         throw std::runtime_error("Locked ghosts must follow shifted replays without selecting the vacated slot");
-    if (locked_selection(0b11111, 4) != 0b11111 || locked_selection(0b00101, 4) != 0b00101)
+    if (shifted_ghost_selection(0b11111, 4, true) != 0b11111 ||
+        shifted_ghost_selection(0b00101, 4, true) != 0b00101)
         throw std::runtime_error("Replacing only the last replay must preserve its locked selection");
+    if (shifted_ghost_selection(0b00001, 0, false) != 0b00001 ||
+        shifted_ghost_selection(0b00001, 0, true) != 0b00010)
+        throw std::runtime_error("Recording into a selected empty slot must honor the race's lock option");
     if (shifted_ghost_slot(4, 4, true) != 4 || shifted_ghost_slot(4, 3, true) ||
         shifted_ghost_slot(3, 3, true) != 4 || shifted_ghost_slot(4, 3, false) != 4 ||
         shifted_ghost_slot(3, 3, false) != 3)

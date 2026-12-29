@@ -13,6 +13,7 @@
 #include "scenery_motion.hpp"
 #include "scenery_detail.hpp"
 #include "texture_color.hpp"
+#include <cstdint>
 #include <optional>
 #include "render/renderer.h"
 
@@ -31,11 +32,12 @@ struct ReflectionPass {
     render::TextureHandle texture = 0;
     render::TextureCoordinates coordinates = render::TextureCoordinates::EyeSphere;
 
-    void submit(render::IRenderer& renderer, const render::DrawItem& base) const;
+    void submit(render::IRenderer& renderer, const render::DrawItem& base, float opacity_scale = 1.f) const;
 };
 
 struct BoardEffectStats {
     unsigned particles = 0, stream_triangles = 0, stream_shadow_triangles = 0, trail_segments = 0;
+    unsigned powder_clumps = 0, powder_mist = 0;
 };
 
 struct ScenePart {
@@ -87,6 +89,9 @@ private:
     float distance_ = 0;
 };
 
+class GroundDraw;
+class SnowInteraction;
+
 struct CourseScene {
     GroundSurface ground_surface;
     GroundDetail ground_detail;
@@ -108,7 +113,17 @@ struct CourseScene {
     render::SceneParams lighting;
     float projection_pixels = 0;
     glm::vec3 background{};
-    bool snow_bounce = false;
+    bool snow_bounce = false, wobble_snow = false, sunlit_crystals = false;
+    const GroundDraw* display_ground = nullptr; // Borrowed for live board clearance at draw time.
+    render::TextureHandle crystals = 0, clods = 0, drifts = 0;
+    render::TextureHandle snow_field = 0;
+    bool powder_shadows = false;
+    render::TextureHandle powder_light = 0; // Borrowed from the visible plume for this frame only.
+    glm::vec4 snow_bounds{0.f};
+    float snow_refill = 0; // Metres of new cover per second.
+    const SnowInteraction* snow_contacts = nullptr;
+    const GroundDraw* snow_ground = nullptr; // Displaced surface, independent of deck clearance.
+    float snow_rise(glm::vec2 xz) const;
     bool lamps_enabled = true, player_lit = true, enable_texturing = true;
     bool volumetric_shadows = true;
     const HeightField* shadow_grid = nullptr;
@@ -199,13 +214,16 @@ struct CourseSource {
     GroundShadows ground_shadows{};
     ShadowBake* shadow_bake = nullptr; // Active only while placing objects for a missing map.
     const CourseLight light = course_light(level);
+    std::uint32_t placement_seed = 1;
 };
 
 glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,
                        const glm::vec3& ambient, const GroundShadows& shadows);
 glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,
                        const glm::vec3& ambient, float sun_visibility);
+void prepare_snow_surface(CourseScene& scene, render::IRenderer& renderer);
 void build_ground(CourseSource& source, CourseScene& scene, bool occlusion);
-void build_scenery(const CourseSource& source, CourseScene& scene);
+// The recording viewer also needs the camera entries in the same Object_Data.
+Settings build_scenery(const CourseSource& source, CourseScene& scene);
 void build_sky(const CourseSource& source, CourseScene& scene);
 } // namespace boarder

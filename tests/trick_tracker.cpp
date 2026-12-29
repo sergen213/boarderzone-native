@@ -13,15 +13,14 @@ void check(bool condition, const char* reason) {
 }
 
 void ticks(TrickTracker& tracker, int count, float spin = 0) {
-    for (int i = 0; i < count; ++i) tracker.air(0, upright, false, {0, spin, 0});
+    for (int i = 0; i < count; ++i) tracker.air(0, upright, {0, spin, 0});
 }
 
 void announcements() {
     TrickTracker tracker;
     TrickJudge judge;
     judge.halfpipe = true;
-    judge.height_offset = 1;
-    judge.max_height = 10;
+    judge.pipe_amplitude = {.max_height = 10, .height_offset = 1};
     tracker.begin_tick(judge, 0, true);
     tracker.takeoff(1, true, upright, 0, 1, {});
     tracker.takeoff(1, true, upright, 0, 1, {});
@@ -33,7 +32,7 @@ void announcements() {
     for (int i = 0; i < 61; ++i) {
         const int gesture = i == 0 || i == 41 ? 1 : i == 20 ? 8 : 0;
         tracker.begin_tick(judge, gesture, true);
-        tracker.air(7.5f, upright, gesture != 0, {});
+        tracker.air(7.5f, upright, {});
     }
     check(tracker.speech().empty(), "begin_tick discards prior speech");
     tracker.landing(-1);
@@ -60,11 +59,11 @@ void announcements() {
 void silent_finish() {
     TrickTracker tracker;
     TrickJudge judge;
-    judge.max_height = 10;
+    judge.bigair_amplitude.max_height = 10;
     judge.bigair.landing = 5;
     tracker.begin_tick(judge, 0, false);
     tracker.takeoff(0, false, upright, 0, 1, {});
-    tracker.air(10, upright, false, {});
+    tracker.air(10, upright, {});
     ticks(tracker, 50);
     tracker.landing(1);
     check(!tracker.caption().empty(), "missing caption before the neutral Big Air finish");
@@ -80,7 +79,7 @@ void grab_tie() {
     tracker.takeoff(0, true, upright, 0, 1, {});
     for (int i = 0; i < 170; ++i) {
         tracker.begin_tick(judge, i < 85 ? 6 : 1, true);
-        tracker.air(0, upright, true, {});
+        tracker.air(0, upright, {});
     }
     tracker.begin_tick(judge, 0, false);
     tracker.landing(1);
@@ -98,7 +97,7 @@ void retained_grab() {
     for (int i = 0; i < 170; ++i) {
         const int gesture = i == 0 || i == 40 ? 1 : i == 85 ? 8 : 0;
         tracker.begin_tick(judge, gesture, false);
-        tracker.air(0, upright, false, {});
+        tracker.air(0, upright, {});
     }
     tracker.landing(1);
     check(tracker.hits().back().grab_ratio == 170.f / 171 &&
@@ -131,20 +130,20 @@ void lifecycle() {
     ticks(tracker, 2);
     tracker.takeoff(0, false, upright, 0, 1, {});
     ticks(tracker, 49);
-    tracker.air(8, upright, true, {});
+    tracker.air(8, upright, {});
     tracker.landing(-.5f); // Fifty float additions still leave the clock below .5.
     tracker.takeoff(1, false, upright, 0, 1, {});
     check(tracker.hits().size() == 1 && tracker.hits()[0].samples == 51 &&
           tracker.hits()[0].landing == 0 && tracker.hits()[0].height == 8,
           "short landing and duplicate takeoff cannot close the current hit");
-    tracker.air(2, upright, false, {});
+    tracker.air(2, upright, {});
     tracker.landing(.75f);
-    tracker.air(20, inverted, true, {0, 10, 0});
+    tracker.air(20, inverted, {0, 10, 0});
     tracker.landing(-1);
     const auto& hit = tracker.hits()[0];
-    check(hit.samples == 52 && hit.grab_ratio == 2.f / 52 && hit.height == 8 &&
+    check(hit.samples == 52 && hit.grab_ratio == 0 && hit.height == 8 &&
           hit.landing == .75f && !hit.fakie && !hit.fell,
-          "takeoff sample, retained grab and first accepted landing");
+          "unnamed flight scores no grab and only the first accepted contact closes the hit");
     tracker.takeoff(2, false, upright, 0, 1, {});
     tracker.fall();
     ticks(tracker, 51);
@@ -156,7 +155,7 @@ void lifecycle() {
     tracker.takeoff(0, false, upright, 0, 1, {});
     check(tracker.hits().size() == 1 && !tracker.hits()[0].fell && tracker.hits()[0].height == 0,
           "clearing removes the old run and its fall");
-    tracker.air(4, upright, true, {});
+    tracker.air(4, upright, {});
     tracker.clear();
     ticks(tracker, 60);
     tracker.landing(1);
@@ -167,11 +166,11 @@ void lifecycle() {
 int flips(float impulse, bool reversed) {
     TrickTracker tracker;
     tracker.takeoff(0, reversed, inverted, impulse, 1, {});
-    tracker.air(1, inverted, false, {});
+    tracker.air(1, inverted, {});
     for (int i = 0; i < 2; ++i) {
-        tracker.air(1, upright, false, {});
-        tracker.air(1, inverted, false, {});
-        tracker.air(1, inverted, false, {});
+        tracker.air(1, upright, {});
+        tracker.air(1, inverted, {});
+        tracker.air(1, inverted, {});
     }
     ticks(tracker, 50);
     tracker.landing(1);
@@ -184,7 +183,7 @@ void rotations() {
     TrickTracker tracker;
     const RideBasis sideways{0, 1, 0, -1, 0, 0, 0, 0, 1};
     tracker.takeoff(0, false, upright, 0, 1, {});
-    for (int i = 0; i < 60; ++i) tracker.air(1, sideways, false, {8, 0, 0});
+    for (int i = 0; i < 60; ++i) tracker.air(1, sideways, {8, 0, 0});
     tracker.landing(1);
     check(tracker.hits()[0].half_turns == -2, "integrate about the moving board down axis");
     tracker.takeoff(0, true, upright, 0, 1, {});
@@ -229,15 +228,17 @@ void spin_boundaries() {
 
 void ramp_score() {
     TrickJudge judge;
-    judge.max_height = judge.height_max_points = 8;
+    judge.bigair_amplitude = {.max_height = 8, .height_max_points = 8};
     judge.bigair = {.p180 = 1, .flip = 2, .grab = 2, .landing = 2};
     judge.fall_factor = .25f;
     for (bool crash : {false, true}) {
         TrickTracker tracker;
         tracker.takeoff(0, false, upright, 0, 1, {});
-        tracker.air(4, inverted, false, {});
+        tracker.air(4, inverted, {});
         ticks(tracker, 30, 8);
-        for (int i = 0; i < 19; ++i) tracker.air(2, upright, true, {0, 8, 0});
+        tracker.begin_tick(judge, 8, false);
+        for (int i = 0; i < 19; ++i) tracker.air(2, upright, {0, 8, 0});
+        tracker.begin_tick(judge, 0, false); // Break input leaves the held name retained.
         tracker.landing(-1);
         const auto early = judge_tricks(judge, tracker.hits());
         check(early.components[3] == 0 && early.total == 4,
@@ -283,7 +284,7 @@ void caption_lifetime() {
     TrickJudge judge;
     tracker.begin_tick(judge, 8, false);
     tracker.takeoff(0, false, upright, 0, 1, {});
-    for (int i = 0; i < 60; ++i) tracker.air(1, upright, true, {});
+    for (int i = 0; i < 60; ++i) tracker.air(1, upright, {});
     tracker.landing(1);
     tracker.begin_tick(judge, 0, false);
     check(tracker.caption() == "Indy " && tracker.speech().empty(), "caption disappeared with speech");

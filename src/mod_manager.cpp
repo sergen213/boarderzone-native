@@ -1,4 +1,5 @@
 #include "mod_manager.hpp"
+#include "launcher_workspace.hpp"
 #include "mod_profiles.hpp"
 
 #include <QCheckBox>
@@ -117,7 +118,8 @@ public:
         setWindowTitle("Mod profiles[*]");
         resize(840, 560);
         worker_.setMaxThreadCount(1);
-        auto* layout = new QVBoxLayout(this);
+        auto* layout = tool_.layout();
+        tool_.load(root_);
         auto* files = new QHBoxLayout;
         files->addWidget(new QLabel("Profile name"));
         files->addWidget(name_, 1);
@@ -355,6 +357,7 @@ private:
     }
 
     const fs::path root_;
+    LauncherTool tool_{this};
     fs::path file_;
     ModProfile profile_;
     QThreadPool worker_;

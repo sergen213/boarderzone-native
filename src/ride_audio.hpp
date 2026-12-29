@@ -10,6 +10,9 @@ namespace boarder {
 class RideAudioClock {
 public:
     static constexpr unsigned calls_per_dispatch = 6;
+    RideAudioClock() = default;
+    explicit RideAudioClock(unsigned phase);
+    unsigned phase() const { return enabled_calls_; }
     bool advance(bool sound_enabled);
 private:
     unsigned enabled_calls_ = 0;
@@ -31,6 +34,9 @@ struct RideAudioMaterial {
 };
 
 struct RideAudioTuning {
+    static constexpr char config_file[] = "data/characters/plrsndcnf.txt";
+    static RideAudioTuning read(const fs::path& path);
+
     float riding_speed, riding_cant, riding_response;
     float landing_threshold, landing_scale, landing_minimum, landing_maximum;
     float canting_scale, canting_maximum, canting_response;
@@ -68,6 +74,22 @@ enum class RideAudioEdge {
     landing, crunch, unknown_previous_velocity
 };
 
+// An edge spans successive selected observations, not movement ticks.
+class RideAudioContact {
+public:
+    enum class Transition { steady, takeoff, landing };
+    Transition transition(bool airborne) const;
+    Transition observe(bool airborne);
+
+    static RideAudioEdge takeoff(const HeightField* terrain, glm::vec3 position,
+                                 glm::vec3 velocity, float clearance);
+    static std::optional<bool> hard_landing(const HeightField* terrain, glm::vec3 position,
+                                            glm::vec3 velocity, const glm::vec3* board_axis,
+                                            float threshold);
+private:
+    bool grounded_ = false;
+};
+
 struct RideAudioUpdate {
     unsigned material;
     RideAudioVoice riding, canting, impact, full_stop;
@@ -83,7 +105,9 @@ public:
     explicit RideAudioState(const RideAudioBank& bank) : bank_(bank) {}
     RideAudioState(RideAudioBank&&) = delete;
     // Only this transition needs a projected board axis.
-    bool entering_contact(bool airborne) const { return !airborne && !grounded_; }
+    bool entering_contact(bool airborne) const {
+        return contact_.transition(airborne) == RideAudioContact::Transition::landing;
+    }
     RideAudioUpdate update(const RideAudioInput& input, const HeightField* terrain);
     // Stop this rider's mixer voices separately when leaving the observer list.
     // A stopped loop keeps its sample key and cannot restart until the key changes.
@@ -97,7 +121,7 @@ private:
     const RideAudioBank& bank_;
     Loop riding_, canting_;
     const RideAudioCue *jump_ = nullptr, *landing_ = nullptr;
-    bool grounded_ = false;
+    RideAudioContact contact_;
     std::optional<float> previous_vertical_velocity_;
 };
 

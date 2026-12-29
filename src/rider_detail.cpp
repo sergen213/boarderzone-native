@@ -28,9 +28,10 @@ void RiderDetail::add(const surrender::Mesh& mesh, float uniform_scale, float pi
     levels[count++] = {scenery_radius(positions, bounds.center()) * uniform_scale, pixels};
 }
 
-std::optional<unsigned> RiderDetail::select(float projection_pixels, glm::vec3 from_camera) const {
-    // G 1008de5e rounds the squared norm before taking the square root.
-    const glm::dvec3 v(from_camera);
+std::optional<unsigned> RiderDetail::select(float projection_pixels, glm::vec3 rider, glm::vec3 eye) const {
+    // HTL 100054a0 keeps the differences wide. G 1008de8f rounds
+    // the squared norm before taking the square root.
+    const auto v = glm::dvec3(rider) - glm::dvec3(eye);
     const float squared = float(v.z * v.z + v.y * v.y + v.x * v.x);
     const float distance = float(std::sqrt(double(squared)));
 

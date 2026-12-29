@@ -1,6 +1,7 @@
 #include "installation.hpp"
 #include "board_config.hpp"
 #include "config.hpp"
+#include "course_materials.hpp"
 #include "media.hpp"
 #include "surrender/hx.hpp"
 
@@ -115,23 +116,43 @@ static bool studio_metadata(std::string_view path) {
 
 Installation::Installation(const fs::path& root) {
     if (!fs::is_directory(root)) throw std::runtime_error("Select an installed game folder: " + root.string());
-    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    base_root_ = fs::canonical(root);
+    struct PendingDirectory {
+        int depth;
+        std::string key;
+    };
+    std::vector<PendingDirectory> pending;
+    const auto leave = [&](int depth) {
+        while (!pending.empty() && pending.back().depth >= depth) {
+            empty_directories_.insert(std::move(pending.back().key));
+            pending.pop_back();
+        }
+    };
+    for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
+        leave(it.depth());
+        const auto& entry = *it;
         const auto status = entry.symlink_status();
-        if (fs::is_directory(status)) continue;
-        if (!fs::is_regular_file(status)) throw std::runtime_error("Not a regular game file: " + entry.path().string());
         const auto relative = entry.path().lexically_relative(root);
+        if (fs::is_directory(status)) {
+            pending.push_back({it.depth(), resource_key(relative.native())});
+            continue;
+        }
+        if (!fs::is_regular_file(status)) throw std::runtime_error("Not a regular game file: " + entry.path().string());
         if (studio_metadata(relative.native())) continue;
         auto key = resource_key(relative.native());
         if (!resources_.emplace(std::move(key), entry.path()).second)
             throw std::runtime_error("Ambiguous game paths differing only by case: " + entry.path().string());
+        // This indexed file proves the existence of all open ancestors.
+        pending.clear();
     }
+    leave(0);
 }
 
 Installation::Installation(const fs::path& root, const std::vector<fs::path>& overlays)
     : Installation(root) {
     if (overlays.empty()) return;
     if (overlays.size() > 128) throw std::runtime_error("At most 128 asset overlays can be active");
-    std::vector<fs::path> roots{fs::canonical(root)};
+    std::vector<fs::path> roots{base_root_};
     constexpr std::string_view allowed_roots[] = {"data/", "testdata/", "images/", "editor_data/",
                                                   "menu_editor_data/", "supreme/"};
     constexpr std::string_view allowed_types[] = {".jpg", ".jpeg", ".txt", ".hx", ".au", ".dat",
@@ -157,9 +178,7 @@ Installation::Installation(const fs::path& root, const std::vector<fs::path>& ov
             for (auto slash = key.find('/'); slash != std::string::npos; slash = key.find('/', slash + 1))
                 if (resources_.contains(key.substr(0, slash)))
                     throw std::runtime_error("Overlay directory shadows a file: " + key);
-            const auto directory = key + "/";
-            const auto next = resources_.lower_bound(directory);
-            if (next != resources_.end() && next->first.starts_with(directory))
+            if (contains_directory(key))
                 throw std::runtime_error("Overlay file shadows a directory: " + key);
         }
         // Move map nodes, retaining the overlay's spelling and never copying the underlying data.
@@ -169,6 +188,14 @@ Installation::Installation(const fs::path& root, const std::vector<fs::path>& ov
             resources_.insert(std::move(asset));
         }
     }
+}
+
+bool Installation::contains_directory(std::string_view key) const {
+    if (key.empty() || empty_directories_.contains(key)) return true;
+    auto prefix = std::string(key);
+    prefix += '/';
+    const auto next = resources_.lower_bound(prefix);
+    return next != resources_.end() && next->first.starts_with(prefix);
 }
 
 const fs::path& Installation::require(std::string_view name) const {
@@ -208,6 +235,17 @@ std::string game_edition(const Installation& installation) {
     return "Unknown";
 }
 
+std::optional<std::string> saved_language_line(const Installation& installation) {
+    const auto& files = installation.files();
+    const auto file = files.find("saved_data/language.txt");
+    if (file == files.end()) return std::nullopt;
+    std::ifstream input(file->second, std::ios::binary);
+    char name[128];
+    if (!input.getline(name, sizeof(name))) return std::nullopt;
+    // getline counts the delimiter only if it consumed one before EOF.
+    return std::string(name, input.gcount() - !input.eof());
+}
+
 namespace {
 template<class Visitor>
 void visit_settings(const std::vector<Setting>& entries, const Visitor& visit) {
@@ -224,13 +262,10 @@ Catalog inspect_installation(const Installation& installation, CatalogChecks che
     catalog.edition = game_edition(installation);
     const auto& files = installation.files();
     catalog.language = "Unknown";
-    if (files.contains("saved_data/language.txt")) {
-        std::ifstream input(installation.require("saved_data/language.txt"));
-        char name[128]{};
-        if (input.getline(name, sizeof(name))) {
-            const std::string line(name);
-            catalog.language = line.substr(0, line.find_first_of("\r\n"));
-        }
+    if (const auto saved = saved_language_line(installation)) {
+        // Keep the reported disc selection's spelling and original line semantics.
+        const std::string_view line(saved->c_str());
+        catalog.language = line.substr(0, line.find('\r'));
     }
     for (const std::string track : {"booty", "check", "fast", "grind", "hell", "imontv", "mynd", "reality", "technik"}) {
         const auto name = "data/music/" + track + ".adp";
@@ -300,9 +335,12 @@ Catalog inspect_installation(const Installation& installation, CatalogChecks che
             if (!checked_triangles.insert(file->first).second) return;
             inspect_config(file->first, [&] {
                 const auto settings = read_settings(file->second);
-                const auto mesh = reference(text(settings, "hx_file", ""), "hx_file");
+                const auto mesh = reference(board_triangle_hx_file(settings), "hx_file");
                 if (!mesh.empty()) exists(mesh);
-                if (check_configs) first_board_mesh(settings);
+                if (check_configs) {
+                    first_board_mesh(settings);
+                    board_triangle_scale(settings);
+                }
             });
         });
     }
@@ -313,10 +351,25 @@ Catalog inspect_installation(const Installation& installation, CatalogChecks che
             if (!exists(config)) continue;
             inspect_config(config, [&] {
                 // Only interpret quoted paths in the stock resource indexes.
-                visit_settings(read_settings(files.at(config)), [&](const Setting& entry) {
-                    if ((entry.name.ends_with("_file") || entry.name == "material_binary_map") &&
-                        entry.value.size() > 2 && entry.value.front() == '"' && entry.value.back() == '"')
-                        exists(resource_key(text(entry)));
+                const auto settings = read_settings(files.at(config));
+                visit_settings(settings, [&](const Setting& entry) {
+                    if (entry.value.size() <= 2 || entry.value.front() != '"' || entry.value.back() != '"') return;
+                    if (entry.name.ends_with("_file")) exists(resource_key(text(entry)));
+                    if (entry.name != "material_binary_map") return;
+                    const auto key = resource_key(text(entry));
+                    if (files.contains(key)) return;
+                    const auto list = text(settings, "materials_file", "");
+                    if (!list.empty() && files.contains(resource_key(list))) {
+                        const CourseMaterials palette(installation, settings);
+                        bool named = false;
+                        for (const auto& mask : palette.masks)
+                            if (!mask.empty()) {
+                                named = true;
+                                exists(resource_key(mask));
+                            }
+                        if (named) return;
+                    }
+                    catalog.missing.push_back(key);
                 });
             });
             exists(directory + "object_data.txt");

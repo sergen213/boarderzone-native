@@ -3,7 +3,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 namespace boarder {
-struct Setting;
+struct CourseMaterials;
 
 // The original combined and normal-only queries round different polynomial
 // intermediates. Contact response uses both, not the render mesh normals.
@@ -51,7 +51,7 @@ public:
     const RideMaterial& material(unsigned id) const;
 
 private:
-    RideSurface(const Installation& game, std::string_view course_config, const std::vector<Setting>& settings);
+    RideSurface(const Installation& game, std::string_view course_config, const CourseMaterials& palette);
     HeightField grid_;
     MaterialMap map_;
     float inverse_width_, inverse_depth_;

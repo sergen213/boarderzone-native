@@ -2,6 +2,7 @@
 
 #include <array>
 #include <stdexcept>
+#include <utility>
 
 namespace boarder {
 namespace {
@@ -63,22 +64,53 @@ unsigned frame_number(std::string_view time) {
     if (seconds >= 60 || frames >= 75) throw std::runtime_error("Invalid CUE time");
     return (minutes * 60 + seconds) * 75 + frames;
 }
-} // namespace
 
-CueTrack parse_cue_sheet(std::string_view text) {
+enum class CueUse { import, playback };
+enum class TrackMode { audio, mode1_cooked, mode1_raw, mode2_raw };
+
+TrackMode track_mode(std::string_view mode) {
+    if (same(mode, "AUDIO")) return TrackMode::audio;
+    if (same(mode, "MODE1/2048")) return TrackMode::mode1_cooked;
+    if (same(mode, "MODE1/2352")) return TrackMode::mode1_raw;
+    if (same(mode, "MODE2/2352")) return TrackMode::mode2_raw;
+    throw std::runtime_error("Unsupported CUE data track mode");
+}
+
+std::size_t frame_width(TrackMode mode) {
+    return mode == TrackMode::mode1_cooked ? payload_size : raw_size;
+}
+
+struct FileLayout {
+    std::string_view name;
+    std::optional<unsigned> last_index;
+};
+
+struct TrackLayout {
+    std::size_t file;
+    TrackMode mode;
+    unsigned first_frame;
+    std::optional<unsigned> end_frame;
+};
+
+struct CueLayout {
+    std::array<FileLayout, 99> files{};
+    std::array<TrackLayout, 99> tracks{};
+    std::size_t track_count = 0;
+    std::optional<std::size_t> data_track;
+};
+
+CueLayout parse_layout(std::string_view text, CueUse use) {
     if (text.size() > cue_sheet_limit) throw std::runtime_error("CUE sheet exceeds size limit");
     if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
     for (unsigned char c : text)
         if ((c < 32 && c != '\t' && c != '\n' && c != '\r') || c == 127)
             throw std::runtime_error("Invalid control character in CUE sheet");
 
-    CueTrack data;
-    std::array<std::string_view, 99> files;
-    std::size_t file_count = 0, data_file = 0, file_frame_size = 0;
-    std::optional<unsigned> previous_frame;
-    enum class Track { none, audio, data } track = Track::none;
+    CueLayout layout;
+    std::size_t file_count = 0, file_frame_size = 0;
+    TrackLayout* track = nullptr;
     enum class Gap { none, pre, post } gap = Gap::none;
-    int track_number = 0, index = -1;
+    int index = -1;
     while (!text.empty()) {
         auto line = text.substr(0, text.find_first_of("\r\n"));
         text.remove_prefix(line.size());
@@ -87,44 +119,48 @@ CueTrack parse_cue_sheet(std::string_view text) {
         auto command = word(line);
         if (command.empty() || same(command, "REM") || same(command, "TITLE") ||
             same(command, "PERFORMER") || same(command, "SONGWRITER") || same(command, "CATALOG") ||
-            same(command, "ISRC") || same(command, "FLAGS")) continue;
+            same(command, "ISRC")) continue;
 
-        if (same(command, "FILE")) {
+        if (same(command, "FLAGS")) {
+            if (use == CueUse::import) continue;
+            if (!track || line.empty()) throw std::runtime_error("Misplaced or empty CUE flags");
+            if (track->mode != TrackMode::audio) continue;
+            while (!line.empty()) {
+                auto flag = word(line);
+                if (!same(flag, "DCP") && !same(flag, "SCMS") && !same(flag, "2CH"))
+                    throw std::runtime_error("Unsupported CUE audio flag: " + std::string(flag));
+            }
+        } else if (same(command, "FILE")) {
             if (file_count && index < 1) throw std::runtime_error("Incomplete CUE file or track");
             auto name = binary_name(line);
-            if (file_count == files.size()) throw std::runtime_error("Too many CUE files");
+            if (file_count == layout.files.size()) throw std::runtime_error("Too many CUE files");
             for (std::size_t i = 0; i < file_count; ++i)
-                if (same(files[i], name)) throw std::runtime_error("Repeated CUE filename");
-            files[file_count++] = name;
+                if (same(layout.files[i].name, name)) throw std::runtime_error("Repeated CUE filename");
+            layout.files[file_count++].name = name;
             file_frame_size = 0;
-            previous_frame.reset();
-            track = Track::none;
+            track = nullptr;
             index = -1;
         } else if (same(command, "TRACK")) {
-            if (!file_count || (track != Track::none && index < 1) ||
-                two_digits(word(line)) != track_number + 1)
+            if (!file_count || (track && index < 1) ||
+                two_digits(word(line)) != static_cast<int>(layout.track_count + 1))
                 throw std::runtime_error("Missing or out-of-order CUE track");
-            ++track_number;
-            auto mode = word(line);
-            track = same(mode, "AUDIO") ? Track::audio : Track::data;
-            auto width = same(mode, "MODE1/2048") ? payload_size : raw_size;
+            const auto mode = track_mode(word(line));
+            const auto width = frame_width(mode);
             if (file_frame_size && file_frame_size != width)
                 throw std::runtime_error("Mixed frame sizes in one CUE file");
             file_frame_size = width;
-            if (track == Track::data) {
-                if (!same(mode, "MODE1/2048") && !same(mode, "MODE1/2352") && !same(mode, "MODE2/2352"))
-                    throw std::runtime_error("Unsupported CUE data track mode");
-                if (data_file) throw std::runtime_error("Multiple CUE data tracks");
-                data_file = file_count;
-                data.filename = files[file_count - 1];
-                data.frame_size = width;
-                data.mode_ = same(mode, "MODE2/2352") ? std::byte{2} : std::byte{1};
+            if (mode != TrackMode::audio) {
+                if (layout.data_track) throw std::runtime_error("Multiple CUE data tracks");
+                layout.data_track = layout.track_count;
             }
+            track = &layout.tracks[layout.track_count++];
+            track->file = file_count - 1;
+            track->mode = mode;
             index = -1;
             gap = Gap::none;
         } else if (same(command, "PREGAP")) {
             // Explicit gaps are synthetic and don't change stored frame offsets.
-            if (track == Track::none || gap != Gap::none || index >= 0)
+            if (!track || gap != Gap::none || index >= 0)
                 throw std::runtime_error("Misplaced CUE pregap");
             frame_number(word(line));
             gap = Gap::pre;
@@ -136,31 +172,81 @@ CueTrack parse_cue_sheet(std::string_view text) {
         } else if (same(command, "INDEX")) {
             int next = two_digits(word(line));
             auto frame = frame_number(word(line));
-            if (track == Track::none || gap == Gap::post || (index < 0 ? next > 1 : next != index + 1) ||
-                (gap == Gap::pre && next == 0) || (previous_frame && frame <= *previous_frame))
+            if (!track || gap == Gap::post || (index < 0 ? next > 1 : next != index + 1) ||
+                (gap == Gap::pre && next == 0))
                 throw std::runtime_error("Invalid or out-of-order CUE index");
-            index = next;
-            previous_frame = frame;
-            if (file_count == data_file) {
-                data.last_index_ = frame;
-                if (track == Track::data && index == 1) data.first_frame_ = frame;
-                if (track == Track::audio && !data.end_frame_) data.end_frame_ = frame;
+            auto& last_index = layout.files[track->file].last_index;
+            if (last_index && frame <= *last_index)
+                throw std::runtime_error("Invalid or out-of-order CUE index");
+            if (index < 0 && last_index) {
+                // A new track ends the preceding track at its first stored index (00 or 01).
+                layout.tracks[layout.track_count - 2].end_frame = frame;
             }
+            index = next;
+            last_index = frame;
+            if (index == 1) track->first_frame = frame;
         } else {
             throw std::runtime_error("Unsupported CUE directive");
         }
         if (!line.empty()) throw std::runtime_error("Unexpected trailing CUE fields");
     }
-    if (index < 1 || !data_file) throw std::runtime_error("Incomplete CUE sheet or missing data track");
+    if (index < 1) throw std::runtime_error("Incomplete CUE sheet");
+    return layout;
+}
+
+CueRange frame_range(std::uint64_t file_size, std::size_t frame_size, std::size_t logical_frame_size,
+                     std::uint64_t first_frame, std::optional<std::uint64_t> end_frame, std::uint64_t last_index) {
+    const auto count = file_size / frame_size;
+    if (file_size % frame_size || count <= last_index)
+        throw std::runtime_error("Partial BIN frame or CUE index outside the file");
+    const auto frames = end_frame.value_or(count) - first_frame;
+    return {first_frame * frame_size, frames * frame_size, frames * logical_frame_size};
+}
+} // namespace
+
+CueTrack parse_cue_sheet(std::string_view text) {
+    const auto layout = parse_layout(text, CueUse::import);
+    if (!layout.data_track)
+        throw std::runtime_error("CUE sheet: missing data track. To play its audio, use Tools > Sound and music > Choose CUE.");
+    const auto& track = layout.tracks[*layout.data_track];
+    const auto& file = layout.files[track.file];
+    CueTrack data;
+    data.filename = file.name;
+    data.frame_size = frame_width(track.mode);
+    data.mode_ = track.mode == TrackMode::mode2_raw ? std::byte{2} : std::byte{1};
+    data.first_frame_ = track.first_frame;
+    data.end_frame_ = track.end_frame;
+    data.last_index_ = *file.last_index;
     return data;
 }
 
+std::vector<CueAudioTrack> parse_audio_cue_sheet(std::string_view text) {
+    const auto layout = parse_layout(text, CueUse::playback);
+    const auto audio_count = layout.track_count - (layout.data_track ? 1 : 0);
+    if (!audio_count) throw std::runtime_error("No audio tracks in CUE sheet");
+    std::vector<CueAudioTrack> tracks;
+    tracks.reserve(audio_count);
+    for (std::size_t i = 0; i < layout.track_count; ++i) {
+        const auto& track = layout.tracks[i];
+        if (track.mode != TrackMode::audio) continue;
+        const auto& file = layout.files[track.file];
+        CueAudioTrack audio;
+        audio.number = static_cast<unsigned>(i + 1);
+        audio.filename = file.name;
+        audio.first_frame_ = track.first_frame;
+        audio.end_frame_ = track.end_frame;
+        audio.last_index_ = *file.last_index;
+        tracks.push_back(std::move(audio));
+    }
+    return tracks;
+}
+
 CueRange CueTrack::range(std::uint64_t file_size) const {
-    const auto count = file_size / frame_size;
-    if (file_size % frame_size || count <= last_index_)
-        throw std::runtime_error("Partial BIN frame or CUE index outside the file");
-    const auto frames = end_frame_.value_or(count) - first_frame_;
-    return {first_frame_ * frame_size, frames * frame_size, frames * payload_size};
+    return frame_range(file_size, frame_size, payload_size, first_frame_, end_frame_, last_index_);
+}
+
+CueRange CueAudioTrack::range(std::uint64_t file_size) const {
+    return frame_range(file_size, raw_size, raw_size, first_frame_, end_frame_, last_index_);
 }
 
 std::size_t CueTrack::payload_offset(std::span<const std::byte> frame) const {

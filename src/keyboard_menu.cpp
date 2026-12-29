@@ -1,11 +1,12 @@
 #include "keyboard_menu.hpp"
-#include "gamepad.hpp"
+#include "gamepad_navigation.hpp"
 #include "graphics_menu.hpp"
 #include "keyboard_bindings.hpp"
 #include "ride_device.hpp"
 #include "menu_art.hpp"
 #include "menu_keys.hpp"
 #include <QDialog>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -23,6 +24,14 @@ constexpr auto captions = std::to_array({"TEXT_ID_BUTTON_JUMP", "TEXT_ID_BUTTON_
                                          "TEXT_ID_BUTTON_BACKWARD", "TEXT_ID_BUTTON_MENU"});
 static_assert(captions.size() == KeyboardBindings::count);
 QPointF point(glm::vec2 pos) { return {pos.x, pos.y}; }
+
+unsigned xkb_scan_code(const QKeyEvent& key) {
+    const auto platform = QGuiApplication::platformName();
+    // Qt's XCB and Wayland backends report XKB keycodes, not SDL
+    // scancodes or the raw Wayland key values.
+    return platform == u"xcb" || platform == u"wayland" || platform == u"wayland-egl"
+               ? key.nativeScanCode() : 0;
+}
 
 struct Plane {
     const MenuSprite *normal, *focus;
@@ -46,9 +55,9 @@ class KeyboardMenu final : public QDialog {
     } devices_, keyboard_;
     QPointF title_, subtitle_;
     float title_scale_, subtitle_scale_;
-    enum DeviceItem { keyboard_radio, joystick_radio, mouse_radio, configure_keyboard, devices_back };
+    enum DeviceItem { keyboard_radio, joystick_radio, mouse_radio, auto_radio, configure_keyboard, devices_back };
     struct Radio { Plane normal, checked; std::string label; ControlDevice device; };
-    std::array<Radio, 3> radios_;
+    std::array<Radio, configure_keyboard> radios_;
     ControlDevice device_;
     Plane configure_;
     std::string configure_label_;
@@ -73,13 +82,21 @@ class KeyboardMenu final : public QDialog {
         transform.translate((width() - 1024 * scale) / 2, (height() - 768 * scale) / 2);
         return transform.scale(scale, scale);
     }
+    QRectF radio_bounds(int index) const {
+        auto bounds = radios_[index].normal.bounds();
+        // The stock icons include transparent margins. Stop the focus
+        // rectangle at the new row so Down doesn't skip over Auto.
+        if (index == keyboard_radio || index == joystick_radio)
+            bounds.setBottom(std::min(bounds.bottom(), radios_[auto_radio].normal.bounds().top()));
+        return bounds;
+    }
     int hit(QPointF cursor) const {
         const auto pos = canvas().inverted().map(cursor);
         if (!QRectF(0, 0, 1024, 768).contains(pos)) return -1;
         if (page().back.bounds().contains(pos)) return back_index();
         if (!editing_) {
-            for (int i = 0; i < int(radios_.size()); ++i)
-                if (radios_[i].normal.bounds().contains(pos)) return i;
+            for (int i = int(radios_.size()); i-- > 0;)
+                if (radio_bounds(i).contains(pos)) return i;
             return configure_.bounds().contains(pos) ? configure_keyboard : -1;
         }
         for (int i = 0; i < int(rows_.size()); ++i)
@@ -99,7 +116,7 @@ class KeyboardMenu final : public QDialog {
                                        back_index() + 1, [&](int index) {
             if (index == back_index()) return page().back.bounds();
             if (editing_) return rows_[index].name.bounds().united(rows_[index].code.bounds());
-            return index == configure_keyboard ? configure_.bounds() : radios_[index].normal.bounds();
+            return index == configure_keyboard ? configure_.bounds() : radio_bounds(index);
         });
         if (next != selected_) {
             clear_press();
@@ -107,7 +124,7 @@ class KeyboardMenu final : public QDialog {
         }
     }
     bool is_radio(int index) const {
-        return !editing_ && index >= keyboard_radio && index <= mouse_radio;
+        return !editing_ && index >= keyboard_radio && index < configure_keyboard;
     }
     void clear_press() {
         pressed_ = -1;
@@ -192,21 +209,19 @@ class KeyboardMenu final : public QDialog {
         if (capturing_ && event->type() == QEvent::KeyPress) {
             const auto* key = static_cast<QKeyEvent*>(event);
             if (key->isAutoRepeat()) return true;
-            if (key->key() == Qt::Key_Escape) back();
-            else {
-                try {
-                    if (bindings_.assign(selected_, key->key(), key->modifiers().testFlag(Qt::KeypadModifier))) {
-                        if (key->key() == Qt::Key_Backspace) back();
-                        else {
-                            capture(false);
-                            update();
-                        }
-                    }
-                } catch (const std::exception& error) {
+            try {
+                // Main_Menu 10015fa0: Escape cancels only this capture;
+                // every accepted key finishes capture on the same row.
+                if (key->key() == Qt::Key_Escape ||
+                    bindings_.assign(selected_, key->key(), key->modifiers().testFlag(Qt::KeypadModifier),
+                                     xkb_scan_code(*key))) {
                     capture(false);
                     update();
-                    QMessageBox::warning(this, windowTitle(), QString::fromUtf8(error.what()));
                 }
+            } catch (const std::exception& error) {
+                capture(false);
+                update();
+                QMessageBox::warning(this, windowTitle(), QString::fromUtf8(error.what()));
             }
             return true;
         }
@@ -235,7 +250,10 @@ class KeyboardMenu final : public QDialog {
         if (capturing_ || event->button() != Qt::LeftButton || radio_press_) return;
         const auto target = hit(event->position());
         select(target);
-        if (!is_radio(target)) {
+        if (editing_ && target >= 0 && target < back_index()) {
+            // Main_Menu 10015f30 captures the row on pointer-down.
+            activate();
+        } else if (!is_radio(target)) {
             pressed_ = target;
         } else if (radios_[target].device != device_) {
             // UIT 10017640, Main_Menu 1000e520: lower the new radio now,
@@ -293,8 +311,7 @@ class KeyboardMenu final : public QDialog {
             configure_.draw(painter, selected_ == configure_keyboard);
             label(configure_, configure_label_, button_offset_);
             if (highlight_ && selected_ != back_index())
-                draw_menu_focus(painter, selected_ == configure_keyboard ? configure_.bounds() :
-                                radios_[selected_].normal.bounds());
+                draw_menu_focus(painter, selected_ == configure_keyboard ? configure_.bounds() : radio_bounds(selected_));
             return;
         }
         for (int i = 0; i < int(rows_.size()); ++i) {
@@ -360,6 +377,10 @@ public:
             radios_[mouse_radio] = {plane(game, "radio", mouse_position), plane(game, "radio_selected", mouse_position),
                                     mouse, ControlDevice::mouse};
         }
+        const QPointF auto_position(380, 496);
+        font_.include("Auto");
+        radios_[auto_radio] = {plane(game, "radio", auto_position), plane(game, "radio_selected", auto_position),
+                               "Auto", ControlDevice::automatic};
         const auto& configure = find(devices, "ID_OPTIONS_CONTROLS_KBD");
         configure_ = button(configure);
         font_.include(configure_label_ = configure.label);

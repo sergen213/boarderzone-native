@@ -1,4 +1,5 @@
 #include "ground_paint.hpp"
+#include "ground_strip.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -128,19 +129,15 @@ void malformed() {
     rejects(load, "dimensions");
     write(level, word(1) + word(1) + word(3));
     rejects(load, "Truncated");
-    write(level, solid(1, 254, 3, 1));
+    write(level, solid(1, 53, 3, 17));
     rejects(load, "material ID");
     write(level, solid(3, 0, 1, 255));
     rejects(load, "material ID");
-    write(level, solid(2, 123, 1, 133));
-    rejects(load, "weights");
     write(level, solid(2));
     write(file, solid(3));
     rejects(load, "material ID");
     write(file, solid(3, 0, 1, 255));
     rejects(load, "material ID");
-    write(file, solid(1, 250));
-    rejects(load, "weights");
 }
 
 void overlays() {
@@ -179,8 +176,31 @@ void overlays() {
     expect(raw.first == 2 && raw.first_weight == 0 && raw.second == 3 &&
            zero_first.used_materials() == 14,
            "A zero-weight first ID still supplies a transition base material");
-    write(level, solid(2, 0));
-    rejects([&] { GroundPaint invalid(game, path, base, 8, 8, 2, 5, warnings); }, "weights");
+}
+
+void independent_weights() {
+    Scratch scratch;
+    const auto root = scratch.path / "game", overlay = scratch.path / "edited";
+    write(root / key, solid(1));
+    write(overlay / key, solid(0, 53, 1, 17));
+    // Exercise independent weights in both authored base and coarse maps.
+    // A zero secondary weight still means a solid corner with an unused ID.
+    write(overlay / (key + "1"), solid(0, 0, 0xff, 0));
+    const Installation game(root, {overlay});
+    const MaterialMap base(game.require(path));
+    std::set<std::string> warnings;
+    const GroundPaint fine(game, path, base, 16, 16, 1, 2, warnings);
+    const auto raw = fine.sample(0, 0);
+    expect(raw.first == 0 && raw.second == 1 && raw.first_weight == 53 && raw.second_weight == 17 &&
+           fine.used_materials() == 3, "The edited base map lost one of its independent weights");
+    const auto pair = GroundPair::choose(raw, raw, raw, raw);
+    expect(pair.base == 0 && pair.overlay == 1 && pair.weights(raw) == std::array<unsigned, 2>{53, 202},
+           "Mixed shading must use the base weight and its complement, not the raw contact weights");
+    const GroundPaint coarse(game, path, base, 8, 8, 2, 2, warnings);
+    const auto solid = coarse.sample_seam(0, 0);
+    expect(solid.first == 0 && solid.second == 0xff && solid.first_weight == 0 && solid.second_weight == 0 &&
+           GroundPair::choose(solid, solid, solid, solid).weights(solid) == std::array<unsigned, 2>{256, 0} &&
+           warnings.empty(), "A coarse solid corner must keep its raw weights and ignore the unused ID");
 }
 } // namespace
 
@@ -188,6 +208,7 @@ int main() try {
     levels();
     malformed();
     overlays();
+    independent_weights();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

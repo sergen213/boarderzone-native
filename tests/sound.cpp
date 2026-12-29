@@ -1,4 +1,5 @@
 #include "music.hpp"
+#include "music_session.hpp"
 #include "ride_music.hpp"
 #include "sound.hpp"
 #include "wave_track.hpp"
@@ -9,12 +10,74 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
+#include <span>
+#include <sstream>
 #include <stdexcept>
+
+namespace {
+constexpr float faded_menu_level = .5f * (12.f / 64);
+
+struct PostmixProbe;
+thread_local const PostmixProbe* postmix_probe = nullptr;
+
+struct PostmixProbe {
+    SDL_AudioPostmixCallback record;
+    void* target;
+
+    PostmixProbe(SDL_AudioPostmixCallback callback, void* data) : record(callback), target(data) { postmix_probe = this; }
+    ~PostmixProbe() { postmix_probe = nullptr; }
+};
+
+struct MenuPcm {
+    std::atomic<double> seconds{0};
+    double first_audible = -1;
+    bool heard_body = false;
+    bool looped = false;
+
+    static void SDLCALL record(void* target, const SDL_AudioSpec* spec, float* buffer, int bytes) {
+        auto& pcm = *static_cast<MenuPcm*>(target);
+        // Postmix runs at the output device's rate, not the ADP source rate.
+        const auto count = static_cast<std::size_t>(bytes) / sizeof(float);
+        const double start = pcm.seconds.load(std::memory_order_relaxed);
+        const double duration = double(count) / (spec->channels * spec->freq);
+        if (pcm.first_audible < 0 && std::ranges::any_of(std::span(buffer, count), [](float value) { return value != 0; }))
+            pcm.first_audible = start;
+        // Inspect whole buffers away from resampled transitions. The tolerance
+        // is much less than one mixer gain step, even at half amplitude.
+        const auto plateau = [&](float level) {
+            return std::ranges::all_of(std::span(buffer, count), [level](float v) { return std::abs(v - level) < .001f; });
+        };
+        if (start > 2.3 && start < 2.8 && plateau(faded_menu_level)) pcm.heard_body = true;
+        if (start > 3 && start < 3.45 && plateau(-faded_menu_level)) pcm.looped = true;
+        pcm.seconds.store(start + duration, std::memory_order_release);
+    }
+};
+} // namespace
+
+extern "C" SDL_AudioStream* SDLCALL __real_SDL_OpenAudioDeviceStream(
+    SDL_AudioDeviceID device, const SDL_AudioSpec* spec, SDL_AudioStreamCallback callback, void* userdata);
+
+// Observe the real logical device's PCM without changing its source, gain,
+// or timing, and without requiring SDL's optional disk backend.
+extern "C" SDL_AudioStream* SDLCALL __wrap_SDL_OpenAudioDeviceStream(
+    SDL_AudioDeviceID device, const SDL_AudioSpec* spec, SDL_AudioStreamCallback callback, void* userdata) {
+    auto* stream = __real_SDL_OpenAudioDeviceStream(device, spec, callback, userdata);
+    if (stream && postmix_probe && !SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(stream),
+                                                              postmix_probe->record, postmix_probe->target)) {
+        SDL_DestroyAudioStream(stream);
+        return nullptr;
+    }
+    return stream;
+}
 
 namespace {
 using namespace boarder;
@@ -84,6 +147,97 @@ struct Fixture {
 };
 
 const auto song = "\x17\x42\x00\x04\x62\x06\x9c\xff\x00\x64\x00\x00\x79\x4b"s;
+const auto mono_song = "\x17\x42\x00\x04\x60\x03\x00\x00\x00\x79"s;
+
+void menu_music_availability(const Fixture& fixture) {
+    constexpr auto config = "Data/Sound/Config.txt";
+    constexpr auto track = "data/music/menu.adp";
+    check(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "no-such-audio-driver", SDL_HINT_OVERRIDE),
+          "Cannot suppress test audio output");
+
+    const Installation missing(fixture.root);
+    MenuMusic missing_music(missing);
+    reject([&] { missing_music.set_master(0); }, "Missing game file: data/music/menu.adp");
+
+    fixture.write(config, "enable_sound_system = 0;");
+    const Installation disabled(fixture.root);
+    MenuMusic disabled_music(disabled);
+    disabled_music.set_master(1);
+    check(!disabled_music, "Explicitly disabled menu music tried to start");
+
+    fixture.write(config, "enable_sound_system = 1; enable_music = 0;");
+    fixture.write(track, song);
+    const Installation no_device(fixture.root);
+    MenuMusic unavailable(no_device);
+    reject([&] { unavailable.set_master(0); }, "Cannot initialize SDL audio");
+}
+
+void menu_music_muted_start(const Fixture& fixture) {
+    constexpr auto track = "data/music/menu.adp";
+    const auto block = [](unsigned char predictor_high) {
+        std::string bytes = "\x17\x42\x00\x04\x00\x06\x00\x00\x00\x00\x00\x00"s;
+        bytes[7] = bytes[10] = static_cast<char>(predictor_high);
+        unsigned char checksum = 0;
+        for (unsigned char byte : bytes) checksum += byte;
+        bytes[4] = static_cast<char>(checksum);
+        bytes.resize(1024, '\0');
+        return bytes;
+    };
+    // 64 blocks of 1012 stereo frames, about 2.94 seconds. The first 12
+    // have a negative predictor, the rest positive; code 0 at step 0
+    // keeps the predictor constant. The loop boundary is audible in PCM.
+    const auto intro = block(0xc0), body = block(0x40);
+    std::string bytes;
+    bytes.reserve(64 * intro.size());
+    for (int i = 0; i < 64; ++i) bytes += i < 12 ? intro : body;
+    fixture.write(track, bytes);
+
+    check(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512", SDL_HINT_OVERRIDE),
+          "Cannot set the menu PCM buffer size");
+
+    const Installation game(fixture.root);
+    MenuPcm pcm, restarted;
+    MenuMusic music(game);
+    {
+        const PostmixProbe observe(MenuPcm::record, &pcm);
+        music.set_master(0);
+    }
+    check(bool(music), "Menu music did not start while muted");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    const auto pump_until = [&](double seconds) {
+        while (pcm.seconds.load(std::memory_order_acquire) < seconds) {
+            check(std::chrono::steady_clock::now() < deadline, "Menu music stopped producing output");
+            music.update();
+            SDL_Delay(5);
+        }
+    };
+    pump_until(2.25);
+    const auto muted_seconds = pcm.seconds.load(std::memory_order_acquire);
+    music.set_master(1);
+    pump_until(3.5);
+    music.stop(); // Closes the device before reading the callback's observations.
+
+    check(pcm.first_audible >= 0, "Menu music stayed silent after unmuting");
+    check(pcm.first_audible >= muted_seconds, "Muted menu music leaked samples");
+    // Unmuting reveals the positive body at the fully faded gain (12/64).
+    // Returning to the negative intro afterwards proves the stream looped.
+    check(pcm.heard_body, "Unmuting restarted the menu song or its fade");
+    check(pcm.looped, "Menu music did not loop at its end");
+
+    // Entering the menu after stopping for a ride starts a fresh, silent
+    // fade immediately, without waiting for the first menu timer update.
+    {
+        const PostmixProbe observe(MenuPcm::record, &restarted);
+        music.set_master(1);
+    }
+    const auto restart_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (restarted.seconds.load(std::memory_order_acquire) < .025) {
+        check(std::chrono::steady_clock::now() < restart_deadline, "Returning to the menu did not start playback");
+        SDL_Delay(5);
+    }
+    music.stop();
+    check(restarted.first_audible < 0, "Returning to the menu reused the completed fade");
+}
 
 void menu_sample_mix() {
     // Pull stereo frames synchronously from SDL without opening a device,
@@ -338,6 +492,99 @@ void custom_music(const Fixture& fixture) {
     reject([&] { folder.require(songs[2].key); }, "replaced");
 }
 
+struct LoopPcm {
+    std::atomic<unsigned> buffers{0};
+    unsigned wav = 0, adp = 0, gaps = 0;
+    bool audible = false;
+
+    static void SDLCALL record(void* target, const SDL_AudioSpec* spec, float* buffer, int bytes) {
+        auto& pcm = *static_cast<LoopPcm*>(target);
+        const auto samples = std::span(buffer, static_cast<std::size_t>(bytes) / sizeof(float));
+        pcm.audible |= std::ranges::any_of(samples, [](float value) { return std::abs(value) > .005f; });
+        const auto plateau = [&](float left) {
+            if (spec->channels != 2 || samples.empty()) return false;
+            for (std::size_t i = 0; i < samples.size(); i += 2)
+                if (std::abs(samples[i] - left) >= .001f || std::abs(samples[i + 1] + left) >= .001f) return false;
+            return true;
+        };
+        // Ignore the first buffer's resampler startup. All subsequent
+        // output must remain at the selected song's level in both channels.
+        if (pcm.buffers.load(std::memory_order_relaxed)) {
+            constexpr float gain = 14.f / 64; // 0.3 * 0.75, quantized.
+            if (plateau(.5f * gain)) ++pcm.wav;
+            else if (plateau(-.25f * gain)) ++pcm.adp;
+            else ++pcm.gaps;
+        }
+        pcm.buffers.fetch_add(1, std::memory_order_release);
+    }
+};
+
+void short_music_loops(const Fixture& fixture) {
+    constexpr auto wav = "tiny.wav";
+    constexpr auto adp = "tiny.adp";
+    const auto frame = "\x00\x40\x00\xc0"s;
+    fixture.write(wav, pcm_wave(2, 16, 44100, frame + frame + frame));
+    // One stereo frame with code zero leaves both predictors unchanged.
+    fixture.write(adp, "\x17\x42\x00\x04\x63\x06\x00\xe0\x00\x00\x20\x00\x00"s);
+    QSettings settings("boarderzone-native", "viewer");
+    settings.setValue(ride_music_directory_key, QString::fromStdString(fixture.root.string()));
+    const Installation game(fixture.root);
+    RideMusicCounters counters;
+    LoopPcm first, next, previous;
+    std::optional<RideMusic> ride;
+    {
+        const PostmixProbe observe(LoopPcm::record, &first);
+        ride.emplace(game, false, .75f, counters);
+    }
+    settings.remove(ride_music_directory_key);
+    const auto first_song = ride->song();
+    check(first_song == wav || first_song == adp, "Short custom ride music did not start");
+    const auto pump = [&](const LoopPcm& pcm) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (pcm.buffers.load(std::memory_order_acquire) < 7) {
+            check(std::chrono::steady_clock::now() < deadline, "Short ride music stopped feeding its output");
+            SDL_Delay(35);
+            ride->update();
+        }
+    };
+    // A paused ride still feeds its stream, without advancing the playlist.
+    pump(first);
+    check(ride->song() == first_song, "A short loop advanced the playlist while pumping music");
+    {
+        const PostmixProbe observe(LoopPcm::record, &next);
+        ride->change(1);
+    }
+    const auto next_song = ride->song();
+    check((next_song == wav || next_song == adp) && next_song != first_song, "Next did not switch short songs");
+    pump(next);
+    {
+        const PostmixProbe observe(LoopPcm::record, &previous);
+        ride->change(-1);
+    }
+    check(ride->song() == first_song, "Previous did not restore the first short song");
+    pump(previous);
+    const bool wav_first = first_song == wav;
+    ride.reset();
+
+    const auto steady = [](const LoopPcm& pcm, bool is_wav) {
+        return pcm.gaps == 0 && (is_wav ? pcm.wav >= 6 && pcm.adp == 0 : pcm.adp >= 6 && pcm.wav == 0);
+    };
+    check(steady(first, wav_first) && steady(next, !wav_first) && steady(previous, wav_first),
+          "Short custom song had PCM gaps or incorrect stereo samples at the loop boundary");
+
+    LoopPcm one_shot;
+    {
+        const PostmixProbe observe(LoopPcm::record, &one_shot);
+        SoundPlayback playback(fixture.root / wav, SoundGroup::music);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (playback.update(1, false)) {
+            check(std::chrono::steady_clock::now() < deadline, "Short one-shot music did not finish");
+            SDL_Delay(5);
+        }
+    }
+    check(one_shot.audible, "Short one-shot completed without playing");
+}
+
 void library(const Fixture& fixture) {
     fixture.write("data/Music/first.adp", song);
     fixture.write("data/Music/last.adp", song);
@@ -410,10 +657,26 @@ void library(const Fixture& fixture) {
           browser.size() == 4 && browser[1].key == race[2].key && browser[1].volume == .065f &&
           browser[1].music_rate == 44100 && browser[3].music_rate == 16000,
           "Configured menu song, missing slots, repeated file or stream defaults lost");
-    const RideMusicOrder pipe(race, true, 1), slope(race, false, 1);
-    check(std::ranges::equal(pipe.pipes, std::array{&race[1], &race[3], &race[0], &race[2]}) &&
-          std::ranges::equal(pipe.tracks, std::array{&race[5], &race[1], &race[2], &race[3], &race[4]}) &&
-          slope.tracks == pipe.tracks, "Ride shuffle changed membership, draw order or stable removal");
+    RideMusicOrder order;
+    order.reshuffle(race, 1);
+    check(std::ranges::equal(order.pipes, std::array<std::size_t, 4>{1, 3, 0, 2}) &&
+          std::ranges::equal(order.tracks, std::array<std::size_t, 5>{5, 1, 2, 3, 4}),
+          "Ride shuffle changed membership, draw order or stable removal");
+
+    auto retained = order;
+    retained.reshuffle(race, 1);
+    std::uint32_t retained_pipe = 1, retained_track = 1;
+    check(select_ride_song(race, retained.pipes, retained_pipe, 1, true) == &race[2] &&
+          select_ride_song(race, retained.tracks, retained_track, 1, true) == &race[5] &&
+          select_ride_song(race, retained.tracks, retained_track, -1, true) == &race[4],
+          "Same-level relaunch reshuffled config order rather than the prior lists");
+
+    RideMusicOrder invalid{{0, 1, 2, race.size()}, {1, 2, 3, 4, 4}};
+    invalid.reshuffle(race, 1);
+    std::uint32_t invalid_pipe = 1, invalid_track = 1;
+    check(select_ride_song(race, invalid.pipes, invalid_pipe, 1, true) == &race[3] &&
+          select_ride_song(race, invalid.tracks, invalid_track, 1, true) == &race[1],
+          "A transferred order with out-of-range or duplicate entries changed song selection");
 
     RideMusicCounters next;
     check(ride_music_enabled(game), "Missing game sound configuration disabled ride music");
@@ -421,18 +684,18 @@ void library(const Fixture& fixture) {
     fixture.write(config, "enable_sound_system = 1; enable_music = 0;");
     const Installation configured(fixture.root);
     const bool enabled = ride_music_enabled(configured);
-    check(!enabled && !select_ride_song(pipe.pipes, next.halfpipe, 1, enabled) &&
-          !select_ride_song(pipe.tracks, next.tracks, 1, enabled) && next.halfpipe == 1 && next.tracks == 1,
+    check(!enabled && !select_ride_song(race, order.pipes, next.halfpipe, 1, enabled) &&
+          !select_ride_song(race, order.tracks, next.tracks, 1, enabled) && next.halfpipe == 1 && next.tracks == 1,
           "Disabled music started a song or froze the independent playlist positions");
     fixture.write(config, "enable_sound_system = 0; mix_rate = 11025;");
     check(ride_music_enabled(configured), "Mixer options replaced the omitted music switch");
     // UINT32_MAX % 5 is zero, not the last slot of the slope list.
-    check(select_ride_song(slope.tracks, next.tracks, -1, true) == &race[5] && next.tracks == 0 &&
-          select_ride_song(slope.tracks, next.tracks, -1, true) == &race[4] &&
-          select_ride_song(slope.tracks, next.tracks, 1, true) == &race[5] && next.tracks == 0,
+    check(select_ride_song(race, order.tracks, next.tracks, -1, true) == &race[5] && next.tracks == 0 &&
+          select_ride_song(race, order.tracks, next.tracks, -1, true) == &race[4] &&
+          select_ride_song(race, order.tracks, next.tracks, 1, true) == &race[5] && next.tracks == 0,
           "Previous song wrapped by playlist length instead of the unsigned cursor");
-    check(!select_ride_song(slope.pipes, next.halfpipe, -1, true) && next.halfpipe == 1 &&
-          select_ride_song(pipe.pipes, next.halfpipe, 1, true) == &race[3] && next.halfpipe == 2,
+    check(!select_ride_song(race, {}, next.halfpipe, -1, true) && next.halfpipe == 1 &&
+          select_ride_song(race, order.pipes, next.halfpipe, 1, true) == &race[3] && next.halfpipe == 2,
           "An empty playlist moved the cursor or an unresolved slot was skipped");
     fixture.write(config, "enable_music = 2;");
     reject([&] { ride_music_enabled(configured); }, "Invalid music flag");
@@ -448,6 +711,41 @@ void library(const Fixture& fixture) {
     fixture.write(music, R"(Music { filename = "data/music/first.adp"; rate = 0; };)");
     reject([&] { sound_catalog(game); }, "sample rate");
 }
+void configured_mono_music(const Fixture& fixture) {
+    constexpr auto mono_key = "data/music/mono.adp";
+    constexpr auto stereo_key = "data/music/stereo.adp";
+    auto mono = mono_song;
+    mono.resize(1024, '\0');
+    fixture.write(mono_key, mono);
+    auto stereo = song;
+    stereo.resize(1024, '\0');
+    fixture.write(stereo_key, stereo);
+    fixture.write("data/music/music_config.txt", R"(
+        Music { filename = "data/music/mono.adp"; stereo = 0; rate = 32000; };
+        Music { filename = "data/music/stereo.adp"; halfpipe = 0; };
+    )");
+    const Installation game(fixture.root);
+    const auto catalog = sound_catalog(game);
+    const auto preview = std::ranges::find(catalog, std::string_view{mono_key}, &SoundEntry::key);
+    check(preview != catalog.end(), "Configured mono music is missing from the sound browser");
+    {
+        SoundPlayback clip(game.require(preview->key), *preview);
+        check(clip.channels() == 1 && clip.rate() == 32000, "Preview ignored the mono song's layout or rate");
+    }
+
+    RideMusicCounters counters;
+    RideMusic ride(game, true, .75f, counters);
+    check(ride.song() == mono_key, "Halfpipe did not play the configured mono song");
+    ride.change(1);
+    const auto first = ride.song();
+    ride.change(1);
+    const auto second = ride.song();
+    check((first == mono_key && second == stereo_key) || (first == stereo_key && second == mono_key),
+          "Next did not play both songs in the mixed-layout slope list");
+    ride.change(-1);
+    check(ride.song() == first, "Prev did not reopen the previous mixed-layout song");
+}
+
 void ride_music(const Fixture& fixture) {
     constexpr auto config = "data/music/music_config.txt";
     constexpr auto fallback = "data/snd/error_music.adp";
@@ -459,14 +757,28 @@ void ride_music(const Fixture& fixture) {
         Music { filename = "data/music/pipe.adp"; tracks = 0; };
     )");
     {
+        struct MissingWarnings {
+            std::ostringstream output;
+            std::streambuf* previous = std::cerr.rdbuf(output.rdbuf());
+            ~MissingWarnings() { std::cerr.rdbuf(previous); }
+        } warnings;
         const Installation game(fixture.root);
         RideMusicCounters counters;
         RideMusic ride(game, false, .75f, counters);
         check(ride.can_change() && ride.song().empty() && counters.tracks == 1,
               "All-missing downhill slots hid the controls or started a song");
+        const auto first = warnings.output.str();
         ride.change(1);
         check(ride.song().empty() && counters.tracks == 2,
               "Next did not consume the silent selection");
+        const auto second = warnings.output.str().substr(first.size());
+        constexpr auto slope = "data/music/slope.adp";
+        constexpr auto missing = "data/music/missing.adp";
+        check(first.contains("data/snd/error_music.adp is also missing") &&
+              second.contains("data/snd/error_music.adp is also missing") &&
+              ((first.contains(slope) && !first.contains(missing) && second.contains(missing) && !second.contains(slope)) ||
+               (first.contains(missing) && !first.contains(slope) && second.contains(slope) && !second.contains(missing))),
+              "Warnings did not identify each selected missing song and absent fallback");
         ride.change(-1);
         check(ride.song().empty() && counters.tracks == 1,
               "Previous did not consume the silent selection");
@@ -494,7 +806,7 @@ void ride_music(const Fixture& fixture) {
         check(ride.song() == first, "The downhill loop did not return to its first slot");
     };
     gapped("");
-    auto mono = "\x17\x42\x00\x04\x60\x03\x00\x00\x00\x79"s;
+    auto mono = mono_song;
     mono.resize(1024, '\0');
     fixture.write(fallback, mono);
     gapped(fallback);
@@ -519,8 +831,18 @@ void ride_music(const Fixture& fixture) {
     fixture.write("custom/second.adp", padded_song);
     QSettings settings("boarderzone-native", "viewer");
     settings.setValue(ride_music_directory_key, QString::fromStdString((fixture.root / "custom").string()));
+    RideMusicCounters original{7, 11, {{2}, {1, 0}}};
+    {
+        const Installation game(fixture.root);
+        RideMusic muted(game, false, .75f, original);
+        check(muted.can_change() && muted.song().empty(), "Custom music bypassed the installed music switch");
+        muted.change(1);
+        check(muted.song().empty(), "Next started custom music while music was disabled");
+        muted.change(-1);
+        check(muted.song().empty(), "Previous started custom music while music was disabled");
+    }
+    fixture.write("data/sound_config.txt", "enable_music = 1;");
     const Installation game(fixture.root);
-    RideMusicCounters original{7, 11};
     RideMusic custom(game, false, .75f, original);
     const auto first = custom.song();
     custom.change(1);
@@ -528,8 +850,112 @@ void ride_music(const Fixture& fixture) {
     check((first == "first.adp" && second == "second.adp") || (first == "second.adp" && second == "first.adp"),
           "Custom Next selected original music instead of the other custom song");
     custom.change(-1);
-    check(custom.song() == first && original.tracks == 7 && original.halfpipe == 11,
-          "Custom playback changed an original playlist cursor");
+    check(custom.song() == first && original.tracks == 7 && original.halfpipe == 11 &&
+          std::ranges::equal(original.order.pipes, std::array<std::size_t, 1>{2}) &&
+          std::ranges::equal(original.order.tracks, std::array<std::size_t, 2>{1, 0}),
+          "Custom playback changed the original playlist order or cursor");
+}
+
+void cd_ride_music(const Fixture& fixture) {
+    constexpr std::size_t sector = 2352;
+    const auto sheet = fixture.root / "disc/ride music.cue";
+    const auto bin = fixture.root / "disc/ride image.bin";
+    auto image = std::string(8 * sector, '\x11');
+    std::fill_n(image.begin() + 2 * sector, 2 * sector, '\x22');
+    std::fill_n(image.begin() + 5 * sector, 3 * sector, '\x33');
+    fixture.write("disc/ride image.bin", image);
+    fixture.write("disc/ride music.cue", R"(FILE "ride image.bin" BINARY
+  TRACK 01 MODE1/2352
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    INDEX 01 00:00:02
+  TRACK 03 AUDIO
+    INDEX 00 00:00:04
+    INDEX 01 00:00:05
+)");
+    fixture.write("disc/empty track.cue", R"(FILE "ride image.bin" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:08
+)");
+    fixture.write("disc/neighbor.adp", song);
+    reject([&] { MusicDirectory invalid(fixture.root / "disc/empty track.cue"); }, "");
+
+    const MusicDirectory disc(sheet);
+    const auto tracks = disc.playlist();
+    check(tracks.size() == 2 && tracks[0].key == "Track 02" && tracks[1].key == "Track 03",
+          "Mixed disc exposed a data track or neighboring ADP, or renumbered its audio");
+    reject([&] { disc.require("Track 01"); }, "missing");
+    const auto canonical_bin = fs::canonical(bin);
+    constexpr std::array offsets{2 * sector, 5 * sector};
+    constexpr std::array sizes{2 * sector, 3 * sector};
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        const auto& track = tracks[i];
+        check(track.group == SoundGroup::music && track.tracks && track.halfpipe &&
+              track.volume == .3f && track.music_rate == 44100 && track.music_stereo &&
+              track.label.starts_with("CD audio"),
+              "CD audio lost its format, ride membership, gain or label");
+        check(track.cd_audio.offset == offsets[i] && track.cd_audio.size == sizes[i],
+              "CD audio range included data or a pregap, or cut off PCM");
+        const auto& file = disc.require(track.key);
+        check(file == canonical_bin, "CD tracks did not resolve to the selected disc's BIN");
+        SoundPlayback playback(file, track);
+        check(playback.rate() == 44100 && playback.channels() == 2 && playback.update(.3f, true),
+              "CD audio did not loop as stereo PCM on the dummy device");
+    }
+
+    constexpr auto stock = "data/music/stock.adp";
+    constexpr auto fallback = "data/snd/error_music.adp";
+    auto adp = mono_song;
+    adp.resize(1024, '\0');
+    fixture.write(fs::path("game") / stock, adp);
+    fixture.write(fs::path("game") / fallback, adp);
+    fixture.write("game/data/music/music_config.txt", R"(
+        Music { filename = "data/music/stock.adp"; track = "Stock"; stereo = 0; rate = 32000; };
+    )");
+    const Installation game(fixture.root / "game");
+    QSettings settings("boarderzone-native", "viewer");
+    settings.setValue(ride_music_directory_key, QString::fromStdString(sheet.string()));
+
+    const auto previews = sound_catalog(game);
+    check(previews.size() == 2 && previews.front().key == stock && previews.front().label == "Stock" &&
+          previews.back().key == fallback, "Selecting CD audio changed the installed sound browser");
+    {
+        SoundPlayback preview(game.require(previews.front().key), previews.front());
+        check(preview.rate() == 32000 && preview.channels() == 1 && preview.update(.3f, false),
+              "Selecting CD audio changed the original mono ADP preview");
+    }
+
+    const RideMusicCounters original{7, 11, {{2}, {1, 0}}};
+    auto counters = original;
+    const auto is_cd = [&](std::string_view key) { return std::ranges::find(tracks, key, &SoundEntry::key) != tracks.end(); };
+    const auto moved = fixture.root / "disc/moved.bin";
+    for (const bool halfpipe : {false, true}) {
+        RideMusic ride(game, halfpipe, .75f, counters);
+        check(ride.can_change() && is_cd(ride.song()), "Ride did not start CD audio instead of installed ADP");
+        // Pause commands cycle the slope order even in Halfpipe, whose starting order can differ.
+        ride.change(1);
+        const auto first = ride.song();
+        ride.change(1);
+        check(is_cd(first) && is_cd(ride.song()) && ride.song() != first, "Next did not cycle both CD tracks");
+        ride.change(-1);
+        check(ride.song() == first, "Previous did not reopen the first CD track");
+        if (halfpipe) {
+            fs::rename(bin, moved);
+            fs::create_symlink(moved, bin);
+            ride.change(1);
+            check(ride.song().empty(), "Replaced CD audio was played or fell back to installed ADP");
+        }
+        check(counters.tracks == original.tracks && counters.halfpipe == original.halfpipe &&
+              counters.order.tracks == original.order.tracks && counters.order.pipes == original.order.pipes,
+              "CD music changed the original playlist order or cursor");
+    }
+    reject([&] { disc.require(tracks.front().key); }, "replaced");
+    fs::remove(bin);
+    fs::rename(moved, bin);
+    fs::resize_file(bin, sector);
+    reject([&] { SoundPlayback invalid(disc.require(tracks.front().key), tracks.front()); },
+           "CD audio sector range exceeds image");
+    settings.remove(ride_music_directory_key);
 }
 } // namespace
 
@@ -540,13 +966,19 @@ int main(int argc, char** argv) {
         const auto path = QString::fromStdString(settings.root.string());
         QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, path);
         QSettings::setPath(QSettings::NativeFormat, QSettings::SystemScope, path);
-        check(setenv("SDL_AUDIO_DRIVER", "dummy", 1) == 0, "Cannot select silent test device");
+        menu_music_availability(Fixture{});
+        check(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE),
+              "Cannot select silent test device");
+        menu_music_muted_start(Fixture{});
         pcm();
         library(Fixture{});
         menu_sample_mix();
         menu_sounds(Fixture{});
         wave_streams(Fixture{});
         custom_music(Fixture{});
+        short_music_loops(Fixture{});
+        configured_mono_music(Fixture{});
+        cd_ride_music(Fixture{});
         ride_music(Fixture{});
         return 0;
     } catch (const std::exception& error) {

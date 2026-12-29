@@ -31,8 +31,8 @@ void save_original_graphics(QSettings& settings, const OriginalGraphics& graphic
     OriginalGraphics selection;
     selection.preset = graphics.preset;
     settings.setValue(preset_key, QString::fromStdString(detail_argument(selection)));
-    // A preset-only change leaves the saved draft intact. Saving bare Custom
-    // explicitly resets all overrides to the installed values.
+    // A preset-only launcher change need not replace the Custom settings.
+    // The original menu supplies a new base when it switches to Custom.
     if (graphics.preset == GameDetail::custom || graphics != selection) {
         auto draft = graphics;
         draft.preset = GameDetail::custom;

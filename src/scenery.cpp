@@ -69,6 +69,17 @@ struct Model {
     std::size_t ordered_draws = 0;
     bool fit = false;
     std::optional<std::size_t> animation;
+
+    void keep_live_faces(const surrender::Mesh& mesh, const MeshCorners& corners, std::size_t surviving) {
+        caster = &mesh;
+        // G 1004b4c4 reads converted polygons. A repeated-corner face
+        // can still cast along its surviving edge if passed in raw.
+        if (surviving == mesh.triangles.size()) return;
+        live_faces.reserve(surviving);
+        for (std::size_t i = 0; i < mesh.triangles.size(); ++i)
+            if (corners.indices[3 * i] != MeshCorners::discarded)
+                live_faces.push_back(mesh.triangles[i]);
+    }
 };
 
 struct Prototype {
@@ -76,6 +87,7 @@ struct Prototype {
     std::vector<CourseLamp> lamps;
     std::optional<std::size_t> banner;
     unsigned missing_animations = 0;
+    bool shadow_only = false;
 };
 
 struct Panel {
@@ -306,18 +318,8 @@ class Scenery {
             // uses the first face for the model shader even with per-face
             // overrides. Ordinary transparency and alpha tests still cast.
             const auto& surface = batches[*first_slot].surface;
-            if (surface.base.blend != render::BlendMode::Sum && !surface.reflection.texture) {
-                live_caster->caster = &mesh;
-                // G 1004b4c4 reads converted polygons. A repeated-corner
-                // face can still cast along its surviving edge if passed in raw.
-                if (surviving_faces != mesh.triangles.size()) {
-                    auto& faces = live_caster->live_faces;
-                    faces.reserve(surviving_faces);
-                    for (std::size_t i = 0; i < mesh.triangles.size(); ++i)
-                        if (corners.indices[3 * i] != MeshCorners::discarded)
-                            faces.push_back(mesh.triangles[i]);
-                }
-            }
+            if (surface.base.blend != render::BlendMode::Sum && !surface.reflection.texture)
+                live_caster->keep_live_faces(mesh, corners, surviving_faces);
         }
         if (patches && batches.size() > 1) {
             std::array<PatchSurface, BakedPatch::material_limit + 1> surfaces;
@@ -534,6 +536,51 @@ class Scenery {
             append_shadow_triangle(*out, world(i), world(i + 1), world(i + 2));
     }
 
+    Prototype load_shadow_marker(const std::string& name) {
+        Prototype object;
+        object.shadow_only = true;
+        const auto definition = classes_.find(name + "_class");
+        if (definition == classes_.end()) return object;
+        const auto& spec = *definition->second.back();
+        const bool camera = name == "camera";
+        const auto trimesh = text(spec, camera ? "editor_trimesh_file" : "trimesh_file", "");
+        const auto material_file = text(spec, camera ? "editor_material_file" : "material_file", "");
+        if (trimesh.empty() || material_file.empty()) return object;
+
+        // G 1004cdb0 and 10021650 attach a live editor mesh for starts and
+        // cameras. Play hides it (1004d3e0 / 10021db0); the bake still uses LOD0.
+        const auto config = read(trimesh);
+        const auto materials = read(material_file);
+        const auto& db = database(text(config, "hx_file"));
+        const TrimeshSlots marker_meshes(config);
+        const auto& mesh = named_mesh(db, folded(marker_meshes.models[marker_meshes.first_visual()]));
+        if (mesh.triangles.empty() || mesh.texture_coordinates.size() != mesh.triangles.size() ||
+            mesh.material_ids.size() != mesh.triangles.size())
+            throw std::runtime_error("Incomplete render mesh: " + mesh.name);
+
+        const MeshMaterials bindings(db, mesh, materials, BakedPatch::material_limit);
+        std::vector<std::uint32_t> face_materials;
+        face_materials.reserve(mesh.material_ids.size());
+        for (const auto id : mesh.material_ids) face_materials.push_back(bindings.material_by_id.at(id));
+        const auto corners = mesh_corners(mesh, face_materials);
+        const Settings* material = nullptr;
+        std::size_t surviving = 0;
+        for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
+            if (corners.indices[3 * i] == MeshCorners::discarded) continue;
+            if (surviving++ == 0) material = bindings.entries[face_materials[i]];
+        }
+        if (!surviving) return object;
+        if (material) {
+            // Apply the live caster's shader test without loading any pixels.
+            const auto type = folded(text(*material, "material_type", "normal"));
+            if (type == "additive" || (type == "normal" && !environment_texture(*material).empty())) return object;
+        }
+        auto& model = object.models.emplace_back();
+        model.keep_live_faces(mesh, corners, surviving);
+        append_positions(model.live_vertices, mesh, vector3(config, "scale", vec3(.01f)));
+        return object;
+    }
+
     Prototype load_object(const std::string& name) {
         Prototype object;
         for (const auto suffix : {"_class", "_mesh", "_2d_mesh", "_animated_mesh", "_light"}) {
@@ -584,20 +631,22 @@ class Scenery {
         std::size_t first_lamp = 0, fence = 0;
     };
 
-    void collect(std::vector<Placement>& placements, const std::string& name, const Settings& placement) {
+    void collect(std::vector<Placement>& placements, const std::string& name, const Settings& placement,
+                 bool shadow_marker) {
         if (name == "fence") {
             if (number(placement, "safety_spline", 0) == 0) placements.push_back({nullptr, placement});
             return;
         }
         auto [it, inserted] = prototypes_.try_emplace(name);
-        if (inserted) it->second = load_object(name);
+        if (inserted) it->second = shadow_marker ? load_shadow_marker(name) : load_object(name);
         auto& object = it->second;
         if (object.models.empty() && object.lamps.empty() && !object.banner && !object.missing_animations) return;
         // G 100d38c0 / EU 100d3820 samples terrain at the shifted location.
         auto p = vector3(placement, "loc") + object_offset_;
         p.y = float(ride_surface_height(source_.grid, p.x, p.z));
         p += vector3(placement, "offset", vec3(0));
-        const auto orientation = placement_basis(placement);
+        // G 10021678 initializes the camera marker's parent with identity.
+        const auto orientation = name == "camera" ? glm::mat3(1) : placement_basis(placement);
         const float scale = number(placement, "uniform_scale", 1);
         if (scale <= 0) throw std::runtime_error("Invalid uniform scale for " + name);
         placements.push_back({&object, placement, p, orientation, scale});
@@ -745,7 +794,7 @@ class Scenery {
                             std::vector<float>& texture_phases) {
         // Walk the object stream once for placement randomness. Lighting, the
         // optional shadow bake, and drawing all consume the same panel poses.
-        std::uint32_t random = 1;
+        std::uint32_t random = source_.placement_seed;
         for (auto& item : placements) {
             if (const auto* object = item.object) {
                 item.first_lamp = scene_.lamps.size();
@@ -880,7 +929,7 @@ class Scenery {
                                                mesh.offset, item.scale, mesh.fit ? height : 0);
                 const auto world = [&](vec3 p) { return transform.world(p); };
                 SceneryBounds bounds;
-                if (scene_.details[mesh.detail].baked) {
+                if (mesh.live_vertices.empty()) {
                     // G 1004b0ce: polygon models use space faces only.
                     const auto all = std::span(mesh.bounds_vertices);
                     const auto count = mesh.caster->positions.size();
@@ -904,7 +953,7 @@ class Scenery {
 public:
     Scenery(const CourseSource& source, CourseScene& scene) : source_(source), scene_(scene) {}
 
-    void build() {
+    Settings build() {
         const auto shared = read("data/general/object_classes.txt");
         const auto weather = read("data/general/" + source_.weather + "/object_classes.txt");
         index(shared);
@@ -913,12 +962,14 @@ public:
         mask.configure(shared);
         mask.configure(weather);
         mask.configure(source_.level);
-        const auto objects = read(source_.directory + "object_data.txt");
+        auto objects = read(source_.directory + "object_data.txt");
         std::vector<Placement> placements;
         for (const auto& entry : objects) {
             const auto name = folded(entry.name);
             try {
-                if (mask.includes(name, entry.children)) collect(placements, name, entry.children);
+                const bool shadow_marker = name == "player_start_location" || name == "camera";
+                if (shadow_marker ? source_.shadow_bake != nullptr : mask.includes(name, entry.children))
+                    collect(placements, name, entry.children, shadow_marker);
             } catch (const std::runtime_error& error) {
                 scene_.warnings.insert(entry.name + ": " + error.what());
             }
@@ -939,15 +990,16 @@ public:
         if (source_.shadow_bake) bake_objects(placements, fences);
         std::span<const float> phases(texture_phases);
         for (const auto& item : placements) {
-            if (item.object) place(item, phases);
-            else fence(fences[item.fence]);
+            if (!item.object) fence(fences[item.fence]);
+            else if (!item.object->shadow_only) place(item, phases);
         }
         flush();
+        return objects;
     }
 };
 } // namespace
 
-void build_scenery(const CourseSource& source, CourseScene& scene) {
-    Scenery(source, scene).build();
+Settings build_scenery(const CourseSource& source, CourseScene& scene) {
+    return Scenery(source, scene).build();
 }
 } // namespace boarder

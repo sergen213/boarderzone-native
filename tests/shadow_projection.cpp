@@ -1,5 +1,6 @@
 #include "shadow_projection.hpp"
 #include "installation.hpp"
+#include "live_ride.hpp"
 #include "pose.hpp"
 #include "recorded_rig.hpp"
 #include "remote_rider.hpp"
@@ -232,7 +233,7 @@ public:
     void setScene(const render::SceneParams&) override { unexpected(); }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
     void sprite(const render::Sprite&) override { unexpected(); }
-    void endFrame() override { unexpected(); }
+    void endFrame(hr::render::FrameSync) override { unexpected(); }
     bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
     void resize(int, int) override { unexpected(); }
     void setVsync(bool) override { unexpected(); }
@@ -332,6 +333,66 @@ void remote_caster() {
     check(!remote.visible_for_presentation(), "The fixture unexpectedly restored the opaque caster");
     paint(4, "The hidden model must leave both the projected sun fallback and lamp quads after a reset");
     check(renderer.vertices.front().color == 0xffffffffu, "The fallback did not submit the authored sun first");
+}
+
+void rival_warp_caster() {
+    const Workspace assets(fs::temp_directory_path() / "boarderzone-rival-shadow");
+    make_shadow_rig(assets.root);
+    const Installation game(assets.root);
+    ReplayAnimation pose{};
+    PoseSampler rig(game, "rider.txt", pose);
+    ShadowPictures renderer;
+    TextureLibrary textures(game, renderer);
+    const CourseSource source{game, flat, {}, {}, "day",
+        parse_settings("course.txt", "Light_Class { sun_shadow_color={1,1,1}; };"), textures, renderer};
+    CourseScene scene;
+    scene.enable_texturing = false;
+    scene.lighting.shadows = true;
+    scene.lighting.sun.direction = {0, 1, 0};
+    RiderShadow shadow;
+    shadow.load(source, scene, rig, {.25f, .5f});
+
+    const glm::vec3 eye{16, 3, 0};
+    const auto paint = [&](float latest_x, float prior_x, glm::mat3 basis = glm::mat3(1)) {
+        const glm::vec3 origin{latest_x, 3, 16};
+        const LiveFrame frame{.position = origin, .rotation = basis, .display_y = origin.y};
+        const BoardFrame deck{origin + glm::vec3(1, 0, 0), {1,0,0, 0,1,0, 0,0,1}};
+        shadow.prepare_rival(scene, eye, rig, pose, frame, {prior_x, 3, 16}, deck);
+        renderer.draws = renderer.submitted = 0;
+        shadow.draw();
+    };
+    shadow.observe_rival_visibility(false, 0);
+    paint(14, 14);
+    check(renderer.uploads == 0 && renderer.draws == 0, "Hidden AI must not project its shadow");
+
+    shadow.observe_rival_visibility(false, 1);
+    const glm::mat3 turn{{0,0,1}, {0,1,0}, {-1,0,0}};
+    paint(20, 18, turn);
+    check(renderer.uploads == 1 && renderer.draws == 1 && renderer.submitted == 12,
+          "Hidden AI warp did not submit projected sunlight with no model caster");
+    const std::array point_ids{rig.info_point("point_lfoot"), rig.info_point("point_rfoot")};
+    std::array<glm::vec3, 2> held;
+    rig.info_points(point_ids, held, pose);
+    const auto foot = turn * held[0];
+    position(renderer.vertices.at(0).position, {18 + foot.x, -.15f, 16 + foot.z});
+    // The t=1 reference is x=20; the published corner is x=20.75.
+    // That offset belongs at the t=0 origin x=18, not at the board.
+    position(renderer.vertices.at(4).position, {18.75f, -.15f, 16.5f});
+
+    shadow.observe_rival_visibility(false, 1);
+    paint(21, 20);
+    check(renderer.uploads == 1 && renderer.draws == 0, "The next hidden AI dispatch retained the warp shadow");
+
+    shadow.observe_rival_visibility(false, 2);
+    shadow.observe_rival_visibility(false, 2);
+    paint(22, 21);
+    check(renderer.uploads == 1 && renderer.draws == 0, "An earlier warp in the update batch reached Paint");
+
+    scene.lighting.shadows = false;
+    shadow.observe_rival_visibility(true, 2);
+    paint(12, 12);
+    check(renderer.draws == 1 && renderer.submitted == 12, "Coincident live origins must still cast a shadow");
+    position(renderer.vertices.at(4).position, {12.75f, -.15f, 16.5f});
 }
 
 void strips() {
@@ -450,6 +511,7 @@ int main() try {
     recorded_placement();
     recorded_caster_cadence();
     remote_caster();
+    rival_warp_caster();
     strips();
     secondary_strip_rounding();
     terrain();

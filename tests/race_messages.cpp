@@ -23,6 +23,11 @@ std::string raw(unsigned kind, std::initializer_list<unsigned> payload = {}) {
 std::string sized(std::string_view text) {
     return static_cast<char>(text.size()) + std::string(text);
 }
+std::string seat_bytes(const LobbySeat& seat) {
+    const auto& racer = seat.rider;
+    return sized(racer.name) + sized(racer.player) + sized(racer.board) +
+           static_cast<char>(racer.goofy) + static_cast<char>(seat.ready);
+}
 
 const Racer rider{"Zoë", "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt"};
 const RaceRules rules{"Boarder Zone", "data/levels/village/tracks/easy/resource_config.txt", "night", 2, 20, 120000};
@@ -37,8 +42,9 @@ void control_messages() {
     check(encode_message(JoinRace{rules.edition, rider}) == join, "Incorrect UTF-8 join lengths or field order");
     const auto joined = std::get<JoinRace>(decode_message(join));
     check(joined.edition == rules.edition && joined.rider == rider, "Lost join settings");
-    check(encode_message(SetReady{true}) == raw(3, {1}) && !std::get<SetReady>(decode_message(raw(3, {0}))).ready,
-          "Wrong ready flag");
+    const auto ready = std::get<SetReady>(decode_message(raw(3, {0})));
+    check(encode_message(SetReady{true}) == raw(3, {1}) && !ready.ready && ready.revision == 0,
+          "Wrong scheduled ready flag or revision");
     check(encode_message(LoadRace{}) == raw(4) && std::holds_alternative<LoadRace>(decode_message(raw(4))),
           "Incorrect load command");
     const auto loaded = raw(5, {0x80, 0, 0xff, 1});
@@ -83,15 +89,20 @@ void pause_messages() {
             reject([&] { decode_message(bytes.substr(0, length)); });
         reject([&] { decode_message(packet + '\0'); });
     }
-    for (const auto& packet : {raw(12, {0, 0, 0, 20, 1}), raw(13, {0, 0, 1, 0, 0, 0, 0, 0, 1}),
-                               raw(14, {255, 255, 255, 255}), raw(12, {0, 0, 0, 0, 2}),
-                               raw(13, {0, 0, 0, 0, 0, 0, 0, 0, 255}),
+    const auto later_vote = raw(12, {0, 0, 0, 20, 1});
+    check(std::get<PauseVote>(decode_message(later_vote)).round == 20 &&
+          encode_message(PauseVote{20, true}) == later_vote, "Pause vote rejected a live rematch round");
+    const auto later_state = raw(13, {0, 0, 1, 0, 0, 0, 0, 0, 1});
+    check(std::get<PauseState>(decode_message(later_state)).round == 256 &&
+          encode_message(PauseState{256, 0, true}) == later_state, "Pause state truncated the live round");
+    const auto later_heartbeat = raw(14, {255, 255, 255, 255});
+    check(std::get<PauseHeartbeat>(decode_message(later_heartbeat)).round == 0xffffffff &&
+          encode_message(PauseHeartbeat{0xffffffff}) == later_heartbeat, "Pause heartbeat truncated the live round");
+
+    for (const auto& packet : {raw(12, {0, 0, 0, 0, 2}), raw(13, {0, 0, 0, 0, 0, 0, 0, 0, 255}),
                                raw(13, {0, 0, 0, 0, 0, 1, 0xd4, 0xc1, 1})})
         reject([&] { decode_message(packet); });
-    reject([] { encode_message(PauseVote{20, true}); });
-    reject([] { encode_message(PauseState{20, 0, true}); });
     reject([] { encode_message(PauseState{0, 120001, true}); });
-    reject([] { encode_message(PauseHeartbeat{20}); });
 }
 
 void human_inputs() {
@@ -209,6 +220,75 @@ void lobby_messages() {
     }
 }
 
+void live_lobby_messages() {
+    LobbyState lobby{rules, {{rider, false, 0x0102}}, max_race_players - 1, 302, 300};
+    lobby.rules.capacity = max_race_players;
+    lobby.rules.rounds = 1;
+    for (unsigned i = 1; i < max_race_players; ++i) {
+        auto other = rider;
+        other.name = "Rider " + std::to_string(i);
+        other.goofy = true;
+        lobby.seats.push_back({other, i % 2 != 0});
+    }
+    lobby.seats.back().points = 0x0907;
+
+    const auto header = raw(15) + sized(rules.edition) + sized(rules.course) + sized(rules.weather);
+    std::string bytes = header + std::string{8, 1, 0, 1, '\xd4', '\xc0', 8, 7, 0, 0, 1, 0x2e, 0, 0, 1, 0x2c};
+    for (unsigned i = 0; i < max_race_players; ++i) {
+        bytes += seat_bytes(lobby.seats[i]);
+        if (i == 0) bytes += std::string{0, 0, 1, 2};
+        else if (i == lobby.local_lane) bytes += std::string{0, 0, 9, 7};
+        else bytes.append(4, '\0');
+    }
+    check(encode_message(lobby) == bytes, "Incorrect live lobby fields or score byte order");
+    const auto decoded = std::get<LobbyState>(decode_message(bytes));
+    check(decoded.rules == lobby.rules && decoded.seats == lobby.seats && decoded.local_lane == lobby.local_lane &&
+          decoded.revision == lobby.revision && decoded.completed_rounds == lobby.completed_rounds,
+          "Live lobby lost a revision, completed round, seat, or score");
+
+    for (std::size_t size = 0; size < bytes.size(); ++size)
+        reject([&] { decode_message(std::string_view(bytes).substr(0, size)); });
+    reject([&] { decode_message(bytes + '\0'); });
+    auto packet = bytes;
+    packet.replace(header.size() + 8, 4, 4, '\0');
+    reject([&] { decode_message(packet); }); // A live revision cannot be zero.
+    packet = bytes;
+    packet.at(header.size() + 15) = 0x2e;
+    reject([&] { decode_message(packet); }); // Completed rounds cannot catch up to the revision.
+    packet = bytes;
+    packet.replace(header.size() + 12, 4, 4, '\0');
+    reject([&] { decode_message(packet); }); // Points must come from completed races.
+    packet = bytes;
+    packet.at(header.size() + 1) = 2;
+    reject([&] { decode_message(packet); }); // Live rooms run one race at a time.
+    packet = bytes;
+    packet.at(packet.size() - 5) = 2;
+    reject([&] { decode_message(packet); });
+
+    auto invalid = lobby;
+    invalid.completed_rounds = invalid.revision;
+    reject([&] { encode_message(invalid); });
+    invalid.completed_rounds = 0;
+    reject([&] { encode_message(invalid); });
+    invalid = lobby;
+    invalid.rules.rounds = 2;
+    reject([&] { encode_message(invalid); });
+}
+
+void live_ready_messages() {
+    for (bool ready : {false, true}) {
+        const auto bytes = raw(16, {ready, 0x80, 0, 0x12, 0x34});
+        const auto decoded = std::get<SetReady>(decode_message(bytes));
+        check(decoded.ready == ready && decoded.revision == 0x80001234 && encode_message(decoded) == bytes,
+              "Live ready lost its flag or revision");
+        for (std::size_t size = 0; size < bytes.size(); ++size)
+            reject([&] { decode_message(std::string_view(bytes).substr(0, size)); });
+        reject([&] { decode_message(bytes + '\0'); });
+    }
+    reject([] { decode_message(raw(16, {1, 0, 0, 0, 0})); });
+    reject([] { decode_message(raw(16, {2, 0, 0, 0, 1})); });
+}
+
 void invalid_riders() {
     auto invalid = [](const JoinRace& join) {
         reject([&] { encode_message(join); });
@@ -252,7 +332,17 @@ void invalid_lobby() {
     const LobbyState pair{rules, {{rider, false}, {other, true}}, 1};
     const auto bytes = encode_message(pair);
     const auto header = raw(2) + sized(rules.edition) + sized(rules.course) + sized(rules.weather);
-    check(bytes.starts_with(header), "Incorrect lobby header");
+    check(bytes == header + std::string{2, 20, 0, 1, '\xd4', '\xc0', 2, 1} +
+                   seat_bytes(pair.seats[0]) + seat_bytes(pair.seats[1]), "Scheduled lobby wire layout changed");
+    const auto decoded = std::get<LobbyState>(decode_message(bytes));
+    check(decoded.revision == 0 && decoded.completed_rounds == 0 && decoded.seats == pair.seats,
+          "Scheduled lobby acquired live state");
+    auto scored = pair;
+    scored.seats[0].points = 1;
+    reject([&] { encode_message(scored); });
+    scored = pair;
+    scored.completed_rounds = 1;
+    reject([&] { encode_message(scored); });
     auto invalid = [&](auto change, std::size_t offset, unsigned byte) {
         auto lobby = pair;
         change(lobby);
@@ -342,7 +432,9 @@ void malformed() {
     reject([&] { decode_message(version); });
     version[0] = 18; // Different obstacle placement and contact order.
     reject([&] { decode_message(version); });
-    for (const auto& packet : {raw(0), raw(15), raw(255), raw(3, {2}), raw(4, {0}),
+    version[0] = 19; // No live lobby messages; different board contacts.
+    reject([&] { decode_message(version); });
+    for (const auto& packet : {raw(0), raw(17), raw(255), raw(3, {2}), raw(4, {0}),
                                raw(7, {0, 1, 0xd4, 0xc1, 0, 0}),
                                raw(7, {0, 0, 0, 0, 3, 0, 0, 0, 0, 0}), raw(7, {0, 0, 0, 0, 255, 0}),
                                raw(7, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
@@ -365,6 +457,8 @@ int main() try {
     mouse_limits();
     mixed_field();
     lobby_messages();
+    live_lobby_messages();
+    live_ready_messages();
     invalid_riders();
     invalid_lobby();
     oversized_lobby();

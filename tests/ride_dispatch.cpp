@@ -41,8 +41,7 @@ void rider_contact() {
     control.hit_by_rider(state, rider.settings, {0, 0, 100});
     check(state.body.momentum == glm::vec3(50, 0, 100) && !control.falling && control.direction == 1,
           "Second contact lost momentum or overwrote the first tumble");
-    control.reset();
-    control.reversed = true;
+    control.reset(true);
     control.hit_by_rider(state, rider.settings, {51, 0, 0});
     check(control.falling && control.direction == 0 && control.recovery_state == 11 && rider.step(1).state == 2,
           "Reversed rider hit failed to start a fall on the next dispatch");
@@ -205,6 +204,17 @@ void fall_and_reset() {
     check(rider.step(1).state == 11, "Upper-body fall did not replace queued minor tumble");
 }
 
+void rival_warp_stance() {
+    Rider rider;
+    rider.control.reversed = true;
+    rider.keys.longitudinal = 1;
+    check(rider.step(1).pitch == -1, "Warp fixture did not begin in reversed stance");
+    rider.control.reset(false);
+    rider.downhill.motion.no_contact = true;
+    const auto first = rider.step(1);
+    check(!first.reversed && first.pitch == 1, "Rival warp reversed or discarded the held pilot pitch");
+}
+
 void charge_limits() {
     Rider rider;
     rider.keys.jump = true;
@@ -220,7 +230,7 @@ void charge_limits() {
     frame = rider.step(3);
     check(frame.first_offset == 1 - .011f && frame.second_offset == 0,
           "Reversal snapped or the inclusive neutral threshold kept charging");
-    rider.control.reset();
+    rider.control.reset(rider.control.reversed);
     check(rider.control.first_offset == frame.first_offset && !rider.step(3).first_offset,
           "Recovery should retain the charge until entry to riding, even before animation sync");
 }
@@ -311,7 +321,8 @@ void flight() {
 int main() {
     try {
         push(); jump(); tap_landing(); trick_priority(); charge_over_drop();
-        stance_and_tumble(); fall_and_reset(); charge_limits(); joystick_charge(); mouse_charge(); flight(); rider_contact();
+        stance_and_tumble(); fall_and_reset(); rival_warp_stance(); charge_limits();
+        joystick_charge(); mouse_charge(); flight(); rider_contact();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

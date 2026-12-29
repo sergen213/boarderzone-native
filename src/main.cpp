@@ -1,8 +1,10 @@
 #include "diagnostics.hpp"
+#include "desktop_entry.hpp"
 #include "detail_arguments.hpp"
 #include "gamepad_navigation.hpp"
 #include "course_view.hpp"
 #include "course_project.hpp"
+#include "launcher_payload.hpp"
 #include "record_book.hpp"
 #include "championship.hpp"
 #include "championship_menu.hpp"
@@ -15,6 +17,7 @@
 #include "mod_manager.hpp"
 #include "mod_profiles.hpp"
 #include "network_game.hpp"
+#include "network_trace.hpp"
 #include "race_messages.hpp"
 #include "path_report.hpp"
 #include "replay_metrics.hpp"
@@ -37,7 +40,6 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
 #include <optional>
 #include <ctime>
 
@@ -61,6 +63,8 @@ Usage: boarderzone-native [--game-dir PATH] [command]
   --self-test | --self-test-json   Scan assets, test a Village replay and race, round-trip a temporary championship
     [--test-audio]                 Check race gate sounds on an isolated dummy output
     [--test-loopback]              Run a two-rider TCP race on 127.0.0.1 without discovery
+    [--test-gameplay]              Check equipment, impact, Practice, Halfpipe and a Championship season
+    [--test-motion TRACE.jsonl]    Compare a full US Village Easy night keyboard observation
     [--renderer=opengl|vulkan]     Also benchmark four hidden Village replay frames (display needed)
   --terrain RESOURCE_CONFIG        Inspect a game-relative terrain configuration
   --inspect FILE                   Inspect a standalone model, media, config or recording
@@ -74,7 +78,11 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     Host or join: --name uses 1..19 printable Latin-1 characters
     [--port N]                     Default 27999; host may use 0 to request a free port
     [--rider PLAYER_CONFIG BOARD_CONFIG] [--ride-script FILE.jsonl] [--record-ride NEW.jsonl]
+    [--record-network NEW.bzrace]  Save all lanes and per-tick checksums, one file per round
     Course display settings apply. Use --headless for simulation or --headless --dump-frame NEW.png
+  --verify-network FILE.bzrace     Replay a network round offline with the installed game data
+  --compare-network A.bzrace B.bzrace
+                                   Locate the first difference between two peers' traces
   --championship                   Open championship profiles, qualifying and racing (test)
   --new-career NEW_DIR NAME        Create a player, optionally with --rider PLAYER BOARD
   --equip-board DIR BOARD_ID       Select an unlocked board before qualifying
@@ -132,6 +140,10 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--smooth-camera]              Frame the rider and clear sampled terrain crests without roll
     [--original-tracks | --tracks | --no-tracks] Short trail, persistent tracks or none
     [--powder | --no-powder]       Override contact spray and landing powder
+    [--fine-powder | --no-fine-powder]  More detailed powder at higher CPU cost (on in Cinematic);
+                                       requires Wobble FX snow and board spray
+    [--[no-]contact-shadows]      Soft ambient shading beneath the board
+    [--[no-]powder-shadows]       Board spray casts shadows on Wobble FX snow in direct sunlight
     [--ride-script FILE.jsonl] [--record-ride NEW.jsonl] [--sample TICKS] [--headless] [--dump-frame NEW.png]
     Arrows: steer/tuck/brake. Shift: sharpen. Ctrl: charge/release. Space: pause.
     F1/F2: nearer/farther. C: cycle cameras. Backspace: return to track. R: restart. Esc: exit.
@@ -140,18 +152,22 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--recording GAME_RELATIVE_DAT | --local-replay FILE]  Select an installed or local v5 recording
     [--compare GAME_RELATIVE_DAT | --compare-local FILE]  Up to five comparisons, all installed or all local
     Choose the matching course for local files; v5 recordings do not identify the course.
-    [--camera 1|2|3|4] [--distance SCALE] [--speed RATE] [--original-tracks | --tracks] [--wind SPEED]
+    [--camera 1|2|3|4 | --course-cameras] [--distance SCALE] [--speed RATE] [--original-tracks | --tracks] [--wind SPEED]
+    --course-cameras uses authored spectator shots and requires a recording.
+    J toggles course cameras; C/F1/F2 select a rider camera.
     [--smooth-camera] [--snow-density original|PERCENT] [--haze PERCENT] [--powder]
     [--rider PLAYER_CONFIG BOARD_CONFIG]  Animate this rig on the recording and comparisons
     [--hud] [--hud-scale SCALE]      Show recorded time and speed (0.5–2×)
     [--renderer=opengl|vulkan] [--width N] [--height N] [--fov original|DEGREES]
     Original vertical FOV is 73.74 degrees. Manual range: 20–120.
-    [--classic|--enhanced|--preset classic|classic-plus|low|medium|high|ultra|cinematic]
+    [--classic|--enhanced|--preset classic|classic-plus|enhanced|low|medium|high|ultra|cinematic]
     [--game-detail installed|low|standard|high|very-high|custom] Original detail, independent of --preset
     [--visibility-width original|N]  Scenery visibility cube width (100–1200); set after preset
     [--anisotropy 1|2|4|8|16] [--msaa 1|2|4] [--no-snow] [--no-lamps] [--sunlight PERCENT] [--paused]
     [--[no-]light-snow] [--[no-]replay-clearance] [--[no-]smooth-rider] [--[no-]shadows] [--[no-]smooth-camera]
-    [--[no-]terrain-occlusion] [--[no-]lamp-halos] [--[no-]snow-bounce]
+    [--[no-]terrain-occlusion] [--[no-]lamp-halos] [--[no-]snow-bounce] [--[no-]snow-glints]
+    [--[no-]contact-shadows] [--[no-]powder-shadows] [--[no-]wobble-snow] [--[no-]fine-powder]
+    [--[no-]deck-clearance] [--[no-]fade-ghosts]
     [--[no-]drifting-snow] [--[no-]clouds] [--[no-]mountain-fog]
     [--[no-]course-fog]           Override installed enable_fog, independent of additional haze
     Drifting snow needs nonzero --wind. --no-snow disables falling flakes only.
@@ -167,6 +183,12 @@ Course captures require an OpenGL or Vulkan capable display, which may be privat
 
 void print_json(const nlohmann::json& value) {
     std::cout << value.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
+}
+
+bool confirm_career_ceremony(const Installation& game, const nlohmann::json& round,
+                             bool exhibition, int next_club) {
+    install_gamepad_navigation();
+    return show_club_ceremony(nullptr, game, round, exhibition, next_club);
 }
 
 template<class Number>
@@ -193,15 +215,7 @@ fs::path portable_storage_root() {
     std::error_code error;
     if (const auto* runtime_dir = std::getenv("APPDIR");
         runtime_dir && *runtime_dir && fs::equivalent(runtime_dir, appdir, error)) {
-        const auto* image = std::getenv("APPIMAGE");
-        if (image && *image == '/' && fs::is_regular_file(image, error)) {
-            char header[11];
-            if (std::ifstream(image, std::ios::binary).read(header, sizeof(header))) {
-                const std::string_view signature(header, sizeof(header));
-                if (signature.starts_with("\x7f" "ELF") && signature.substr(8) == "AI\x02")
-                    return fs::path(image).parent_path() / "BoarderZoneData";
-            }
-        }
+        if (const auto image = running_appimage()) return image->parent_path() / "BoarderZoneData";
         throw std::runtime_error("Cannot locate the running AppImage for portable storage");
     }
 
@@ -316,7 +330,7 @@ int run(int argc, char** argv) {
     bool host_option = false, port_selected = false, playback_option = false;
     bool join_tab = false;
     std::optional<std::uint32_t> career_seed;
-    fs::path destination, capture, motion_trace, input_output;
+    fs::path destination, capture, motion_trace, input_output, peer_trace;
     double surface_x = 0, surface_z = 0, ride_speed = 0;
     unsigned held_ticks = 0;
     bool headless = false, view_option = false, course_option = false, safe_mode = false, rider_time = false;
@@ -342,6 +356,11 @@ int run(int argc, char** argv) {
         else if (option == "--headless") headless = true;
         else if (option == "--test-audio") probes.audio = true;
         else if (option == "--test-loopback") probes.loopback = true;
+        else if (option == "--test-gameplay") probes.gameplay = true;
+        else if (option == "--test-motion") {
+            if (!probes.motion_trace.empty()) throw std::runtime_error("Supply only one --test-motion recording");
+            probes.motion_trace = argument();
+        }
         else if (option == "--name") network.rider.name = argument();
         else if (option == "--port") {
             port_selected = true;
@@ -365,6 +384,10 @@ int run(int argc, char** argv) {
         else if (option == "--record-input") input_output = argument();
         else if (option == "--ride-script") view.ride_script = argument();
         else if (option == "--record-ride") view.record_ride = argument();
+        else if (option == "--record-network") {
+            if (!view.record_network.empty()) throw std::runtime_error("Specify only one --record-network file");
+            view.record_network = argument();
+        }
         else if (option == "--record-replay") view.record_replay = argument();
         else if (option == "--record-ai-path") ai_path_project = argument();
         else if (option == "--arcade") {
@@ -375,7 +398,10 @@ int run(int argc, char** argv) {
         else if (option == "--record-book") view.record_book = argument();
         else if (option == "--keep-ghost") view.keep_ghost = true;
         else if (option == "--guide") view.guide = true;
+        else if (option == "--menu-guide") view.menu_guide = true;
+        else if (option == "--menu-ghosts") view.menu_ghosts = numeric(argument(), 0, 31);
         else if (option == "--goofy") view.goofy = true;
+        else if (option == "--course-cameras") view.course_cameras = true;
         else if (option == "--overlay") overlays.emplace_back(argument());
         else if (option == "--profile") profile = argument();
         else if (option == "--safe-mode" || option == "--no-mods") safe_mode = true;
@@ -432,14 +458,21 @@ int run(int argc, char** argv) {
                    option == "--wind" || option == "--tracks" || option == "--original-tracks" || option == "--benchmark" ||
                    option == "--snow-density" || option == "--powder" || option == "--smooth-camera" || option == "--haze" ||
                    option == "--no-tracks" || option == "--no-powder" ||
+                   option == "--fine-powder" || option == "--no-fine-powder" ||
                    option == "--no-snow" || option == "--no-lamps" || option == "--shadows" || option == "--rider" ||
                    option == "--no-shadows" || option == "--no-smooth-camera" ||
+                   option == "--contact-shadows" || option == "--no-contact-shadows" ||
+                   option == "--powder-shadows" || option == "--no-powder-shadows" ||
                    option == "--light-snow" || option == "--no-light-snow" ||
                    option == "--visibility-width" ||
                    option == "--terrain-occlusion" || option == "--no-terrain-occlusion" ||
                    option == "--lamp-halos" || option == "--no-lamp-halos" ||
                    option == "--ray-shadows" || option == "--no-ray-shadows" ||
                    option == "--snow-bounce" || option == "--no-snow-bounce" ||
+                   option == "--snow-glints" || option == "--no-snow-glints" ||
+                   option == "--wobble-snow" || option == "--no-wobble-snow" ||
+                   option == "--deck-clearance" || option == "--no-deck-clearance" ||
+                   option == "--fade-ghosts" || option == "--no-fade-ghosts" ||
                    option == "--drifting-snow" || option == "--no-drifting-snow" ||
                    option == "--clouds" || option == "--no-clouds" ||
                    option == "--mountain-fog" || option == "--no-mountain-fog" ||
@@ -475,6 +508,12 @@ int run(int argc, char** argv) {
                 if (option == "--hud-scale") view.hud_scale = numeric(argument(), 0.5f, 2.f);
             }
             else if (option == "--powder" || option == "--no-powder") view.powder = option == "--powder";
+            else if (option == "--fine-powder" || option == "--no-fine-powder")
+                view.quality.fine_powder = option == "--fine-powder";
+            else if (option == "--contact-shadows" || option == "--no-contact-shadows")
+                view.quality.contact_shadows = option == "--contact-shadows";
+            else if (option == "--powder-shadows" || option == "--no-powder-shadows")
+                view.quality.powder_shadows = option == "--powder-shadows";
             else if (option == "--smooth-camera" || option == "--no-smooth-camera")
                 view.quality.smooth_camera = option == "--smooth-camera";
             else if (option == "--light-snow" || option == "--no-light-snow")
@@ -492,6 +531,14 @@ int run(int argc, char** argv) {
                 view.quality.ray_shadows = option == "--ray-shadows";
             else if (option == "--snow-bounce" || option == "--no-snow-bounce")
                 view.quality.snow_bounce = option == "--snow-bounce";
+            else if (option == "--snow-glints" || option == "--no-snow-glints")
+                view.quality.snow_glints = option == "--snow-glints";
+            else if (option == "--wobble-snow" || option == "--no-wobble-snow")
+                view.quality.wobble_snow = option == "--wobble-snow";
+            else if (option == "--deck-clearance" || option == "--no-deck-clearance")
+                view.quality.deck_clearance = option == "--deck-clearance";
+            else if (option == "--fade-ghosts" || option == "--no-fade-ghosts")
+                view.quality.fade_ghosts = option == "--fade-ghosts";
             else if (option == "--drifting-snow" || option == "--no-drifting-snow")
                 view.quality.drifting_snow = option == "--drifting-snow";
             else if (option == "--clouds" || option == "--no-clouds")
@@ -524,6 +571,8 @@ int run(int argc, char** argv) {
             command = join_tab ? "--network-menu" : option;
             if (option == "--career" || option == "--records") parameter = argument();
             if (option == "--host-race" || option == "--join-race" || option == "--find-races") parameter = argument();
+            if (option == "--verify-network" || option == "--compare-network") parameter = argument();
+            if (option == "--compare-network") peer_trace = argument();
             if (option == "--career-run" || option == "--new-career" || option == "--import-career" ||
                 option == "--export-career" || option == "--equip-board") {
                 parameter = argument();
@@ -573,6 +622,12 @@ int run(int argc, char** argv) {
             }
         }
     }
+    if (view.course_cameras) {
+        if (command != "--view-course")
+            throw std::runtime_error("--course-cameras requires --view-course");
+        if (view.camera)
+            throw std::runtime_error("Select either --camera or --course-cameras, not both");
+    }
     if (!view.local_replay.empty() && (command != "--view-course" || !view.recording.empty()))
         throw std::runtime_error("--local-replay requires --view-course without --recording");
     if (!view.local_comparisons.empty()) {
@@ -594,11 +649,14 @@ int run(int argc, char** argv) {
             throw std::runtime_error("--record-book requires an unmodified course, without --record-ai-path");
     }
     const bool self_check = command == "--self-test" || command == "--self-test-json";
-    if ((probes.audio || probes.loopback) && !self_check)
-        throw std::runtime_error("--test-audio and --test-loopback require --self-test or --self-test-json");
+    if (!self_check && (probes.audio || probes.loopback || probes.gameplay || !probes.motion_trace.empty()))
+        throw std::runtime_error("--test-audio, --test-loopback, --test-gameplay and --test-motion require --self-test or --self-test-json");
     if (portable) use_portable_storage();
     if (!self_check)
         set_audio_output(QSettings("boarderzone-native", "viewer").value(audio_output_key).toString().toStdString());
+    if ((view.menu_guide || view.menu_ghosts) && (command != "--play-course" || view.guide || view.arcade_seed ||
+            !view.comparisons.empty() || !view.local_comparisons.empty() || (view.menu_ghosts && !view.time_attack)))
+        throw std::runtime_error("Menu ghost choices require a solo ride without explicit recordings and numbered slots require Time Attack");
     if (command == "--play-course" && (!view.comparisons.empty() || !view.local_comparisons.empty()))
         view.time_attack = true;
     if (!view.video.empty()) {
@@ -621,7 +679,22 @@ int run(int argc, char** argv) {
             throw std::runtime_error("--name requires a ride or network race and 1..19 printable Latin-1 characters");
         view.player_name = std::move(network.rider.name);
     }
-    if ((network_race || discovery || command == "--network-menu") &&
+    if (!view.record_network.empty()) {
+        if (!network_race) throw std::runtime_error("--record-network requires --host-race or --join-race");
+        if (destination.empty()) destination = default_installation();
+        const auto output = fs::absolute(view.record_network);
+        if (!output.has_filename() || fs::exists(fs::symlink_status(output)) || !fs::is_directory(output.parent_path()))
+            throw std::runtime_error("Choose a new network recording in an existing folder: " + output.string());
+        view.record_network = fs::weakly_canonical(output);
+        const auto relative = view.record_network.lexically_relative(fs::canonical(destination));
+        if (relative.empty() || *relative.begin() != "..")
+            throw std::runtime_error("Choose a network recording outside the game installation");
+        for (const auto* other : {&capture, &view.record_ride})
+            if (!other->empty() && view.record_network == fs::weakly_canonical(fs::absolute(*other)))
+                throw std::runtime_error("Choose separate network recording, input log and capture files");
+    }
+    if ((network_race || discovery || command == "--network-menu" ||
+         command == "--verify-network" || command == "--compare-network") &&
         (safe_mode || !overlays.empty() || !profile.empty()))
         throw std::runtime_error("Network commands use unmodified game data without mod options");
     if (network_race) {
@@ -643,13 +716,14 @@ int run(int argc, char** argv) {
     if (view.arcade_seed && (command != "--play-course" || view.time_attack || view.guide))
         throw std::runtime_error("Arcade requires --play-course without a time trial, ghost or guide");
     const bool career_run = command == "--career-run";
+    const bool scoring_career = career_run &&
+        (career_argument == "race" || career_argument == "air-event" || career_argument == "pipe-event");
     if (view.goofy && command != "--play-course" && command != "--verify-ride" && !career_run && !network_race)
         throw std::runtime_error("--goofy requires a ride, network race or --verify-ride");
     const bool create = command == "--new-career" || command == "--import-career";
     if (career_seed && !create) throw std::runtime_error("Use --career-seed with --new-career or --import-career");
     if (!view.record_book.empty()) {
-        if (command != "--play-course" && command != "--records" && !(career_run &&
-            (career_argument == "race" || career_argument == "air-event" || career_argument == "pipe-event")))
+        if (command != "--play-course" && command != "--records" && !scoring_career)
             throw std::runtime_error("Use --record-book for records, races and scored events only");
         if (!overlays.empty() || !profile.empty())
             throw std::runtime_error("Use unmodified course data with local records");
@@ -682,7 +756,7 @@ int run(int argc, char** argv) {
             if (export_save) {
                 if (!view.player.empty()) throw std::runtime_error("The saved player supplies the rider and board");
                 const auto folder = fs::absolute(career_argument);
-                export_championship(game, root, fs::absolute(parameter), folder);
+                export_championship(game, root, fs::absolute(parameter), folder, menu_promotions(root));
                 print_json({{"saved_data", (folder / "Saved_Data").string()}, {"version", "005"},
                             {"slot", 0}, {"qualifying_grid_exported", false}});
                 return 0;
@@ -691,7 +765,7 @@ int run(int argc, char** argv) {
                 if (!view.player.empty()) throw std::runtime_error("Use a board ID, not --rider");
                 auto session = load_championship(parameter);
                 session.recover_unlocks(game);
-                apply_promotions(*session.unlocks, root);
+                menu_promotions(root).apply(*session.unlocks);
                 session.equip(game, career_argument);
                 save_championship(parameter, session);
                 print_json({{"championship", session.summary()}});
@@ -708,6 +782,7 @@ int run(int argc, char** argv) {
             auto session = command == "--new-career"
                 ? new_championship(game, root, seed, career_argument, view.player, view.board)
                 : import_championship(game, root, seed, career_argument);
+            session.fixed_clock = career_seed;
             save_championship(parameter, session);
             print_json({{"championship", session.summary()}});
             return 0;
@@ -771,9 +846,13 @@ int run(int argc, char** argv) {
         view.capture = capture;
         view.course = parameter;
         if (destination.empty()) destination = default_installation();
-        // QImageReader resolves the packaged JPEG plugin relative to qt.conf
-        // only after Qt knows the executable directory. SDL owns the window.
-        QCoreApplication application(argc, argv);
+        // QImageReader needs the executable directory to resolve the packaged JPEG plugin.
+        // Only a live scored ride can need a Qt window after SDL has closed.
+        const bool interactive_scoring = scoring_career && !view.simulate_only && view.capture.empty();
+        std::optional<QApplication> gui_application;
+        std::optional<QCoreApplication> core_application;
+        if (interactive_scoring) gui_application.emplace(argc, argv);
+        else core_application.emplace(argc, argv);
         std::optional<CourseProject> route_project;
         if (!ai_path_project.empty()) {
             if (!fs::is_directory(fs::symlink_status(ai_path_project)))
@@ -791,7 +870,8 @@ int run(int argc, char** argv) {
         }
         else if (career_run) {
             if (!weather_selected) view.weather.clear();
-            const auto report = run_career(game, parameter, career_argument, view);
+            const auto report = run_career(game, parameter, career_argument, view,
+                                           interactive_scoring ? &confirm_career_ceremony : nullptr);
             // Only publish after the new profile generation has committed.
             if (career_argument == "race" && report.contains("round")) {
                 const auto club = report.at("championship").at("club").get<int>();
@@ -857,6 +937,12 @@ int run(int argc, char** argv) {
         print_json(inspect_pose(Installation(destination, overlays), parameter, view.animation, view.seconds));
         return 0;
     }
+    if (command == "--verify-network" || command == "--compare-network") {
+        const auto result = command == "--compare-network" ? compare_network_traces(parameter, peer_trace) :
+            verify_network_trace(Installation(destination.empty() ? default_installation() : destination), parameter);
+        print_json(result);
+        return result.at("status") == "PASS" ? 0 : 1;
+    }
     if (command == "--inspect-archive") {
         print_json(inspect_archive(parameter, disc_language));
         return 0;
@@ -870,7 +956,7 @@ int run(int argc, char** argv) {
     }
     if (command.empty()) {
         if (headless) throw std::runtime_error("Select a headless command; see --help");
-        return show_launcher(destination, argc, argv);
+        return show_launcher(destination, argc, argv, !portable);
     }
     if (destination.empty() && !self_check) destination = default_installation();
     if (command == "--network-menu") {
@@ -951,11 +1037,24 @@ int run(int argc, char** argv) {
     if (command == "--import") {
         import_game(parameter, destination, {}, disc_language);
         std::cout << "Imported or already verified: " << destination << '\n';
+        if (!portable) {
+            try {
+                install_desktop_entry(destination);
+            } catch (const std::exception& error) {
+                std::cerr << "Warning: could not install the application shortcut: " << error.what()
+                          << "\nTo retry, open Storage > Install application shortcut in the launcher.\n";
+            }
+        }
         return 0;
     }
     if (self_check) {
         auto report = self_test(destination, probes);
-        if (!renderer.empty()) check_renderer(report, destination, renderer);
+        if (!renderer.empty()) {
+            // As in the course viewer, let Qt resolve image plugins relative
+            // to the packaged executable. SDL still owns the display.
+            QCoreApplication application(argc, argv);
+            check_renderer(report, destination, renderer);
+        }
         auto skipped = nlohmann::json::array();
         const auto collect = [&](this const auto& self, const nlohmann::json& fields, const std::string& prefix) -> void {
             for (const auto& [name, value] : fields.items()) {

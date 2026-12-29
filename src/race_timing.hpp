@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <span>
 #include "time_attack.hpp"
 #include <vector>
@@ -94,6 +95,11 @@ struct GhostTiming {
 
 // Requires a complete single-rider v5 run whose markers match the course gates.
 GhostTiming ghost_timing(std::span<const CourseGate> gates, RaceCountdown countdown, const Trajectory& replay);
+
+// Numbered slots measure gate times over playable samples, independent of the marker count for this course.
+// A valid recording without a timed finish has no comparison clock.
+std::optional<GhostTiming> numbered_ghost_timing(std::span<const CourseGate> gates, RaceCountdown countdown,
+                                                const Trajectory& replay);
 
 nlohmann::json inspect_race_timing(const Installation& game, std::string_view course_config,
                                    std::string_view recording);

@@ -277,15 +277,16 @@ local rider's speed and steering. This is vibration, not force steering.
 For multiplayer use Tools > Network Race on a trusted LAN with matching
 native builds and game editions. Any player can pause the race by opening
 the menu, and it resumes when everyone has closed theirs. Update all peers
-to protocol 19 together. Scenery collisions have changed. Record new inputs
+to protocol 20 together. Recovery and collisions have changed. Record new inputs
 for all modes. Saved standings and original DAT replays are unaffected.
 Windows clients cannot join.
 
 Studio can create downhill variants in separate projects. Keep game-derived
 files private. Self-tests check a Village replay and solo finish plus a
 temporary championship save. Add --test-audio to --self-test-json for silent
-gate playback, or --test-loopback for a two-rider local TCP race.
-These are not parity tests.
+gate playback, --test-loopback for a two-rider local TCP race, or
+--test-gameplay for equipment selection, a collision, Practice and Halfpipe.
+These checks use the installed courses and do not establish game-wide parity.
 Full original-game parity, live LAN play, physical controller and Steam Deck
 testing, and hardware performance remain unverified.
 Install ffmpeg on PATH for the disc opening movie and replay export.
@@ -294,6 +295,11 @@ No original game files, Wine or Windows executable are included.
 
 Mark $name.AppImage executable to launch it. For systems without FUSE,
 extract $name.tar.zst and open $name/AppRun instead.
+After import, choose Boarder Zone Native in the Applications menu.
+The installed AppImage no longer needs the download. If you extracted the
+archive instead, keep its folder in place. For an existing installation use
+Game data > Storage > Install application shortcut. Pass --portable to keep
+data beside the app and skip the shortcut.
 ELF version needs (highest numeric versions and any named ABI requirements):
   Shared payload (launcher, libraries and Qt plugins): $payload_abi
   AppImage runtime (not used by the portable archive): $runtime_abi

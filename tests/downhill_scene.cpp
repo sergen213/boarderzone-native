@@ -1,8 +1,12 @@
+#include "halfpipe.hpp"
 #include "new_downhill.hpp"
 #include "path_report.hpp"
 #include "race_timing.hpp"
 #include "ride_recovery.hpp"
+#include "ride_surface.hpp"
+#include "world_config.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <fstream>
@@ -99,6 +103,95 @@ void test_scene(const DownhillDesign& design) {
               "Returning near the fence should put the rider back on the slope, facing downhill");
     }
 }
+void test_trick_scene(CourseMode mode, std::string_view root) {
+    Fixture fixture;
+    fixture.write("data/general/object_classes.txt", "Safety_Spline_Class { scale = 150; };\n");
+    fixture.write("data/characters/plrgencnf.txt", "hjf_p_factor = -1; hjf_d_factor = -1;\n");
+    const DownhillDesign design{DownhillDesign::trick_length, DownhillDesign::trick_grade, mode};
+    const std::string config = std::string(root) + "resource_config.txt";
+    for (const auto& file : make_downhill(design, root))
+        fixture.write(std::string(root) + file.leaf, file.contents);
+
+    constexpr float center = DownhillDesign::center;
+    const Installation game(fixture.root);
+    const auto terrain = read_terrain(game, config);
+    const auto directory = course_content_directory(config);
+    const auto& object_file = game.require(directory + "object_data.txt");
+    const auto objects = read_settings(object_file);
+    const auto solo = read_solo_spawn(game, config);
+    check(std::ranges::count(objects, std::string_view("Player_Start_Location"), &Setting::name) == 1 &&
+              solo.position.x == center && solo.position.z == DownhillDesign::grid &&
+              solo.direction == glm::vec3(0, 0, 1),
+          "A trick course must have one centered, downhill-facing rider start");
+
+    const auto gates = read_course_gates(object_file, terrain);
+    check(gates.size() == 2 && gates[0].stage == std::size_t(RaceGate::start) &&
+              gates[1].stage == std::size_t(RaceGate::finish) &&
+              gates[0].center.z == DownhillDesign::start && gates[1].center.z == design.finish(),
+          "Trick timing needs only a start before takeoff and a finish beyond the runout");
+    RaceTiming timer({0, 0, 0, 0, -1}, 0);
+    for (const auto& gate : gates) {
+        const auto rider = [&](float z) {
+            return glm::dvec3(center, ride_surface_height(terrain, center, z) - tuning.height, z);
+        };
+        check(crosses_race_gate(gate, rider(gate.center.z - 1), rider(gate.center.z + 1)),
+              "A centerline descent missed a trick course gate");
+        const auto stage = static_cast<RaceGate>(gate.stage);
+        timer.step({&stage, 1});
+    }
+    check(timer.phase() == RacePhase::finished && timer.results().front() > 0,
+          "Trick timing did not finish without downhill checkpoints");
+
+    std::array<bool, 2> fences{}, trees{};
+    for (const auto& object : objects) {
+        if (object.name == "Fence" && number(object.children, "safety_spline", 0) == 0) {
+            const auto points = vector3_array(object.children, "control_points");
+            check(points.size() >= 2 && points.front().z < solo.position.z && points.back().z > design.finish(),
+                  "A trick course fence must cover the approach and runout");
+            const bool right = points.front().x > center;
+            for (const auto& point : points)
+                check((right ? point.x - center : center - point.x) >= 40,
+                      "A trick course fence cuts across the riding area");
+            fences[right] = true;
+        }
+        if (object.name == "Tree_Fir_1") {
+            const auto point = vector3(object.children, "loc");
+            check(std::abs(point.x - center) > 48, "A trick course landmark obstructs the run");
+            trees[point.x > center] = true;
+        }
+    }
+    check(fences[0] && fences[1] && trees[0] && trees[1], "A trick course flank has no fence or trees");
+
+    auto ride = start_downhill(terrain, start_body(terrain, solo, tuning));
+    RideRecovery recovery(solo);
+    const float z = design.finish() + 64;
+    recovery.observe(read_recovery_paths(game, config), {center + 40, design.height(z), z});
+    recovery.queue(RecoveryCause::manual);
+    check(recovery.apply(ride, terrain, tuning, false) && std::abs(ride.body.position.x - center) < .005f &&
+              std::abs(ride.body.position.z - z) < 3 && ride.velocity.linear.z > 2,
+          "Trick course recovery returned to the grid or outside the centerline");
+
+    const auto markers = std::ranges::count(objects, std::string_view("Fixplane_Point"), &Setting::name);
+    if (mode == CourseMode::BigAir) {
+        check(markers == 0, "Big Air must not install pipe wall markers");
+    } else {
+        check(markers == 4, "A Halfpipe needs exactly two complete wall pairs");
+        HalfpipeRide pipe(game, directory, terrain, tuning.mass);
+        constexpr float width = DownhillDesign::pipe_half_width;
+        constexpr float begin = DownhillDesign::start + DownhillDesign::pipe_lead_in;
+        const float end = design.finish() - DownhillDesign::pipe_runout;
+        for (const float wall_z : {begin, end}) {
+            const auto left = pipe.takeoff({center - width, 0, wall_z});
+            const auto right = pipe.takeoff({center + width, 0, wall_z});
+            check(left.side == 1 && left.normal.x > .99f && right.side == 2 && right.normal.x < -.99f,
+                  "Halfpipe marker order must produce one inward normal at each usable lip");
+        }
+        check(pipe.takeoff({center, 0, (begin + end) * .5f}).side == 0 &&
+                  pipe.takeoff({center - width, 0, float(DownhillDesign::grid)}).side == 0 &&
+                  pipe.takeoff({center + width, 0, float(design.finish())}).side == 0,
+              "Wall assistance must not treat the center, approach or runout as a lip");
+    }
+}
 } // namespace
 
 int main() {
@@ -106,6 +199,8 @@ int main() {
         test_scene({384, 25});
         test_scene({640, 35});
         test_scene({1024, 45});
+        test_trick_scene(CourseMode::BigAir, "data/levels/first_jump/ramp/");
+        test_trick_scene(CourseMode::Halfpipe, "data/levels/first_pipe/halfpipe/");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

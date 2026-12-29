@@ -2,14 +2,12 @@
 #include "menu_keys.hpp"
 #include "player_info.hpp"
 #include "race_menu.hpp"
-#include "save_data.hpp"
 #include "world_config.hpp"
 #include <QFile>
 #include <QMessageBox>
 #include <QSettings>
 #include <algorithm>
 #include <ctime>
-#include <nlohmann/json.hpp>
 #include <stdexcept>
 
 namespace boarder {
@@ -19,6 +17,8 @@ constexpr auto delete_id = "ID_DELETE_PLAYER";
 constexpr auto forward_id = "ID_OK";
 constexpr auto back_id = "ID_BACK";
 QPointF position(const MenuSelectionControl& c) { return {c.position.x, c.position.y}; }
+
+std::string windows_slot_name(int slot) { return "savegame_" + std::to_string(slot) + ".sav"; }
 
 MenuSelectionPage chooser(const Installation& game, const MenuStrings& strings, Discipline discipline) {
     const bool downhill = discipline == Discipline::Downhill;
@@ -39,9 +39,10 @@ bool confirm(QWidget* parent, const QString& text) {
 } // namespace
 
 ProfileMenu::ProfileMenu(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
-                         const MenuStrings& strings, Discipline discipline)
+                         const MenuStrings& strings, Discipline discipline, const fs::path& selected,
+                         CareerRosterCursor* roster_cursor)
     : game_(game), root_(root), font_(font), sprites_(sprites), strings_(strings), discipline_(discipline),
-      page_(chooser(game, strings, discipline)), profiles_(game, root) {
+      page_(chooser(game, strings, discipline)), profiles_(game, root), roster_cursor_(roster_cursor) {
     font_.include(page_.title);
     font_.include(page_.subtitle);
     font_.include(strings.at("TEXT_ID_NO_PLAYER"));
@@ -66,70 +67,78 @@ ProfileMenu::ProfileMenu(const Installation& game, const fs::path& root, MenuFon
     }
     if (!list_) throw std::runtime_error("Missing player list");
     for (const auto* id : {back_id, new_player_id, delete_id, forward_id}) button(id);
-    reload();
+    load_entries(selected);
+}
+
+fs::path ProfileMenu::selected_path() const {
+    const int current = list_->selected();
+    return current < 0 ? fs::path{} : entries_[current].path;
 }
 
 void ProfileMenu::reload() {
     // The original reselects the active player after rebuilding the index.
     // Native folders and Windows slots can share a name, so keep the path.
     const int current = list_->selected();
-    load_entries(current < 0 ? fs::path{} : std::move(entries_[current].path));
+    if (current < 0) return load_entries({});
+    const auto selected = std::move(entries_[current]);
+    load_entries(selected.path, selected.indexed_name);
 }
 
-void ProfileMenu::load_entries(const fs::path& selected) {
+void ProfileMenu::load_entries(const fs::path& selected, std::string_view selected_indexed_name) {
     entries_.clear();
     labels_.clear();
     names_.clear();
     warning_.clear();
     int active = 0;
-    const auto add = [&](fs::path path, const Championship& profile, bool installed) {
+    const auto add = [&](fs::path path, const Championship& profile, Source source, int slot = -1) {
         auto info = player_info(strings_, profile, discipline_);
         for (const auto& control : page_.controls)
             if (control.kind == "Text_Shower") font_.include(info.at(control.id));
         const auto& name = profile.career.human.name;
         auto label = QString::fromStdString(name).toLatin1().toStdString();
-        if (installed) label += " (005)";
+        if (source != Source::native) label += " (005) " + std::to_string(slot);
         font_.include(label);
         labels_.push_back(std::move(label));
         names_.push_back(name);
-        if (path == selected) active = int(entries_.size());
-        entries_.push_back({std::move(path), installed, std::move(info)});
+        if (path == selected && (selected_indexed_name.empty() || selected_indexed_name == name))
+            active = int(entries_.size());
+        entries_.push_back({std::move(path), source, slot, source == Source::native ? std::string{} : name, std::move(info)});
     };
     for (const auto& path : profiles_.folders()) {
         const fs::path folder(QFile::encodeName(path).toStdString());
         try {
-            add(folder, profiles_.read(folder), false);
+            add(folder, profiles_.read(folder), Source::native);
         } catch (const std::exception& error) {
             if (warning_.isEmpty()) warning_ = "Cannot open " + path + ": " + QString::fromUtf8(error.what());
         }
     }
-    // Read slot numbers only from the index. Never treat display names as paths.
-    const auto saved = game_.files().find("saved_data/saved_players.txt");
-    if (saved != game_.files().end()) {
-        try {
-            const auto index = inspect_save_data(saved->second);
-            for (const auto& row : index.at("players")) {
-                const auto key = "saved_data/savegame_" + std::to_string(row.at("slot").get<int>()) + ".sav";
-                const auto& name = row.at("name").get_ref<const std::string&>();
-                try {
-                    // The index supplies the name. Read companions (including
-                    // unlocks) only on import, not once per row on every visit.
-                    Championship preview;
-                    const auto& file = game_.require(key);
+    try {
+        // The chooser reloads the mutable index and slots, not the asset catalog
+        // captured at startup. A folded slot path stays selected across case changes.
+        const auto index = read_windows_player_index(game_);
+        const WindowsSaveSlots save_files(index.players.empty() ? fs::path{} : index.directory);
+        for (const auto& row : index.players) {
+            try {
+                const auto filename = windows_slot_name(row.slot);
+                const auto file = save_files.find(filename);
+                Championship preview;
+                if (!file.empty()) {
                     preview.career = read_career(file);
-                    preview.career.human.name = name;
-                    add(file, preview, true);
-                } catch (const std::exception& error) {
-                    // An unavailable slot still reserves its name in the index.
-                    names_.push_back(name);
-                    if (warning_.isEmpty()) warning_ = QString::fromUtf8(error.what());
+                    require_career_items(game_, preview.career);
                 }
+                preview.career.human.name = row.name;
+                add(root_ / "saved_data" / filename, preview,
+                    file.empty() ? Source::windows_index : Source::windows_save, row.slot);
+            } catch (const std::exception& error) {
+                // An unavailable slot still reserves its name in the index.
+                names_.push_back(row.name);
+                if (warning_.isEmpty()) warning_ = QString::fromUtf8(error.what());
             }
-        } catch (const std::runtime_error& error) {
-            // B 44c9f5 / E 44c9e5: an invalid version registers no Windows rows.
-            // Native folders remain available even if the Windows index cannot be read.
-            if (warning_.isEmpty()) warning_ = QString::fromUtf8(error.what());
         }
+    } catch (const std::runtime_error& error) {
+        // B 44c9f5 / E 44c9e5: an invalid version registers no Windows rows.
+        // Native folders remain available even if the Windows index cannot be read.
+        if (warning_.isEmpty()) warning_ = QString::fromUtf8(error.what());
     }
     list_->replace(active, int(entries_.size()));
 }
@@ -147,7 +156,7 @@ bool ProfileMenu::enabled(int index) const {
     if (index < 0 || index >= row_start()) return false;
     const auto& c = page_.controls[index];
     if (c.id == forward_id) return !entries_.empty();
-    if (c.id == delete_id) return !entries_.empty() && !entries_[list_->selected()].installed;
+    if (c.id == delete_id) return !entries_.empty() && entries_[list_->selected()].source == Source::native;
     if (c.kind == "Prev_Next_Button") return entries_.size() > 1;
     if (index == list_index_) return !entries_.empty();
     return c.id == back_id || c.id == new_player_id;
@@ -216,8 +225,11 @@ void ProfileMenu::draw(QPainter& painter, int focus) const {
 
 void ProfileMenu::create(const NewPlayer& player) {
     if (std::ranges::contains(names_, player.name)) throw std::runtime_error("Player name is already saved");
-    auto profile = new_championship(game_, root_, std::uint32_t(std::time(nullptr)), player.name, player.character, player.board);
+    auto cursor = roster_cursor_ ? *roster_cursor_ : CareerRosterCursor{};
+    auto profile = new_championship(game_, root_, std::uint32_t(std::time(nullptr)), player.name, player.character, player.board,
+                                    &cursor);
     const auto folder = profiles_.publish(profile);
+    if (roster_cursor_) *roster_cursor_ = cursor;
     QSettings("boarderzone-native", "viewer").setValue("originalMenu/goofy", player.goofy);
     load_entries(folder);
 }
@@ -251,13 +263,41 @@ ProfileMenu::Action ProfileMenu::choose(QWidget* parent, int index) {
 
 std::unique_ptr<ClubSession> ProfileMenu::open(QWidget* parent) {
     const auto& selected = entries_[list_->selected()];
-    auto folder = selected.path;
-    if (selected.installed) {
-        if (!confirm(parent, "Import a native copy of this Windows player? The original save will not change.")) return {};
-        auto copy = import_championship(game_, root_, std::uint32_t(std::time(nullptr)), folder);
-        folder = profiles_.publish(copy);
-        load_entries(folder);
+    if (selected.source == Source::native)
+        return std::make_unique<ClubSession>(game_, root_, profiles_, selected.path, discipline_);
+
+    const bool first_save = selected.source == Source::windows_index;
+    const QString question = first_save
+        ? "No Windows save was found for %1 (slot %2). Start a native season without changing the original player list?"
+        : "Import a native copy of %1 (Windows slot %2)? The original save will not change.";
+    if (!confirm(parent, question.arg(QString::fromStdString(selected.indexed_name), QString::number(selected.slot))))
+        return {};
+
+    auto cursor = roster_cursor_ ? *roster_cursor_ : CareerRosterCursor{};
+    Championship copy;
+    try {
+        // A newly created save or a changed index invalidates the description
+        // the player confirmed. Never open a different person or silently reset progress.
+        const auto index = read_windows_player_index(game_);
+        const auto row = std::ranges::find(index.players, selected.slot, &WindowsPlayerSlot::slot);
+        const auto filename = windows_slot_name(selected.slot);
+        const auto file = WindowsSaveSlots(index.directory).find(filename);
+        constexpr auto changed = "The Windows player or save changed. Check the selection and try again.";
+        if (row == index.players.end() || row->name != selected.indexed_name || first_save != file.empty())
+            throw std::runtime_error(changed);
+        const auto seed = std::uint32_t(std::time(nullptr));
+        copy = first_save ? start_indexed_championship(game_, root_, seed, index.directory / filename, &cursor)
+                          : import_championship(game_, root_, seed, file);
+        if (copy.career.human.name != selected.indexed_name) throw std::runtime_error(changed);
+    } catch (const std::runtime_error& error) {
+        reload();
+        warning_ = QString::fromUtf8(error.what());
+        return {};
     }
+    if (first_save && discipline_ == Discipline::Downhill) copy.enable_current_level();
+    auto folder = profiles_.publish(copy);
+    if (first_save && roster_cursor_) *roster_cursor_ = cursor;
+    load_entries(folder);
     return std::make_unique<ClubSession>(game_, root_, profiles_, std::move(folder), discipline_);
 }
 } // namespace boarder

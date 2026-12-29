@@ -32,8 +32,9 @@ struct HudTricks {
     float x, y, alpha;
 };
 
-// G 100aaf97 and 100ac587 send the landing name and FALL! to the same
-// line. The tracker owns expiry; LiveRide clears the line at finish.
+// G 100aaf97 and 100ac58e write the landing name and FALL! to the same
+// line. The finish verdict blanks it (100aa24f) without detaching the
+// tracker, so a pending hit can still publish a caption during runout.
 constexpr HudTricks hud_tricks(std::string_view caption) {
     // G 10043502, 10044569: unit-scale proportional text, left anchored.
     // SR_UIT 1000e139..1000e23a: default style zero, white at 80% opacity.

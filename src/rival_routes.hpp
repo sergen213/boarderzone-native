@@ -19,8 +19,14 @@ struct RivalRoute {
     }
 };
 
+struct RivalRouteHistory {
+    unsigned last_unranked = 0;
+};
+
 // One rating per CPU entry, in starting grid order. The seed controls route draws only.
+// Reuse history when rebuilding a grid on the same course. Buckets are always rebuilt.
 // An empty route pool leaves every CPU entry unspawned and consumes no draws.
 std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view downhill_config,
-                                     std::span<const float> ratings, std::uint32_t& seed);
+                                     std::span<const float> ratings, std::uint32_t& seed,
+                                     RivalRouteHistory* history = nullptr);
 } // namespace boarder

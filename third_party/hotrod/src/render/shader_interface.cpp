@@ -51,6 +51,8 @@ FrameUBO makeFrameUBO(const SceneParams& p, bool shadowMapValid)
     f.sunColor = glm::vec4(p.sun.color, shadowMapValid ? 1.0f : 0.0f);
     f.fogColor = glm::vec4(p.fogColor, p.fogLevel);
     f.haze = p.haze;
+    f.snowWindow = p.snowWindow;
+    f.powderOrigin = p.powderOrigin;
     f.fogParams = glm::vec4(p.fogStart, p.fogEnd, p.fogEnd > p.fogStart ? 1.0f : 0.0f, float(p.mountainFog));
     // Shadow bias is computed in the shader in world units from the texel size and the light angle (scene.frag
     // sunShadow); y converts world units to the map's depth (range 4r).
@@ -58,7 +60,8 @@ FrameUBO makeFrameUBO(const SceneParams& p, bool shadowMapValid)
     f.shadowParams = glm::vec4(1.0f / kShadowMapSize, 1.0f / (4.0f * r), 2.0f * r / kShadowMapSize, 0.0f);
     const int n = std::min<int>(int(p.points.size()), kMaxPointLights);
     const int ns = std::min<int>(int(p.spots.size()), kMaxSpotLights);
-    f.counts = glm::ivec4(n, ns, 0, 0);
+    const unsigned nd = std::min(p.deckCount, kMaxDeckOccluders);
+    f.counts = glm::ivec4(n, ns, int(nd), 0);
     for (int i = 0; i < n; ++i) {
         f.pointPos[i] = glm::vec4(p.points[i].position, p.points[i].range);
         f.pointColor[i] = glm::vec4(p.points[i].color, 0.0f);
@@ -70,6 +73,8 @@ FrameUBO makeFrameUBO(const SceneParams& p, bool shadowMapValid)
         f.spotDir[i] = glm::vec4(glm::normalize(s.direction), s.cosOuter);
         f.spotColor[i] = glm::vec4(s.color, s.cosInner);
     }
+    for (unsigned i = 0; i < nd; ++i)
+        f.decks[i] = p.decks[i];
     return f;
 }
 
@@ -88,8 +93,13 @@ DrawUBO makeDrawUBO(const DrawItem& item)
     const auto shading = m.blend == BlendMode::SumCoverage ? BlendMode::Sum : m.blend;
     d.flags0 = glm::ivec4(alphaTest, m.lit, int(m.fog), int(shading));
     // Receivers of sun shadows and spot lights: lit draws and every depth-writing (opaque / alpha-tested) one.
-    const int second = m.secondTexture ? (m.decalBlend ? 2 : 1) : 0;
-    const int env = m.envTexture ? (m.envMapping == EnvMapping::ReflectionLerp ? 2 : 1) : 0;
+    d.snowPowder = m.snowPowder;
+    const bool coated = m.snowField && m.snowCoatHalfExtent.x > 0.f;
+    const auto snowFieldParams = coated ? -m.snowCoatHalfExtent
+                                       : glm::vec2(float(m.contactReceiver), float(m.snowField != 0));
+    d.snowEffects = glm::vec4(m.powderCloud ? -1.f : float(m.snowRibbon), m.snowClock, snowFieldParams);
+    const int second = m.secondTexture && !m.snowPowder && !m.powderCloud ? (m.decalBlend ? 2 : 1) : 0;
+    const int env = m.envTexture && !m.snowPowder ? (m.envMapping == EnvMapping::ReflectionLerp ? 2 : 1) : 0;
     d.flags1 = glm::ivec4(second, int(m.coordinates), env, m.lit || castsShadow(m));
     d.params2 = glm::vec4(m.mipBias, m.minMipLevel, float(int(m.mipFilter)), float(m.vertexColorLit));
     if (m.coordinates == TextureCoordinates::Mesh) d.baseOffset = m.baseOffset;

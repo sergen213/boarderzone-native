@@ -54,6 +54,11 @@ void close_grid(const char* directory, const Catalog& catalog) {
     NetworkField field(game, lobby, trailing);
     const auto& leading = field.rider(1);
     const auto launch = trailing.frame().velocity;
+    field.step({field.tick()});
+    require(field.rank() == 1, "Undelivered remote start marker affected the live place");
+    field.step({field.tick()});
+    require(!field.snapshot(1).ready() && field.rank() == 2,
+            "First delivered remote position did not affect the live place");
     const auto countdown = [&](bool present) {
         while (!trailing.frame().released && !field.finished()) {
             require(trailing.frame().velocity == launch, "Remote touched a rider held at the start");
@@ -191,25 +196,25 @@ void checkpoint_and_tied_outcomes(const char* directory, const Catalog& catalog)
     Workspace overlay(std::filesystem::temp_directory_path() / "network-tied-outcomes");
     const auto folder = overlay.root / "data/levels/village/tracks/easy";
     std::filesystem::create_directories(folder);
-    // Lane zero misses the checkpoint. Lanes one and two tie. A fourth
-    // rider is still descending when all three enter the finish turn.
+    // Lane zero misses the checkpoint. Lanes one and two tie. The fourth
+    // rider starts past the finish plane and is still racing at their finish.
     std::ofstream(folder / "object_data.txt") <<
         "Player_Start_Location { loc={741,0,225}; };"
         "Player_Start_Location { loc={731,0,224}; };"
         "Player_Start_Location { loc={731,0,224}; };"
-        "Player_Start_Location { loc={735,0,205}; };"
+        "Player_Start_Location { loc={735,0,248}; };"
         "Start_Point { loc={731,0,224.1}; }; Check_Point_1 { loc={731,0,224.6}; };"
         "Finish_Point { loc={731,0,226.3}; };";
     const Installation game(directory, {overlay.root});
     LobbyState lobby{{catalog.edition, "data/levels/village/tracks/easy/resource_config.txt", "night", 4, 1, 500}, {}, 2};
-    for (const auto* name : {"Missed gate", "First lane", "Second lane", "Trailing"})
+    for (const auto* name : {"Missed gate", "First lane", "Second lane", "Past finish"})
         lobby.seats.push_back({{name, "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt"}, true});
+    constexpr unsigned racing = 3;
     auto other_lobby = lobby;
-    other_lobby.local_lane = 0;
+    other_lobby.local_lane = racing;
     auto local = local_ride(game, lobby);
     auto other = local_ride(game, other_lobby);
     NetworkField field(game, lobby, local), peer(game, other_lobby, other);
-    constexpr unsigned trailing = 3;
     while (!field.finished() &&
            !(field.rider(0).frame().crossed_finish() && field.rider(1).frame().crossed_finish() &&
              local.frame().crossed_finish())) {
@@ -217,8 +222,12 @@ void checkpoint_and_tied_outcomes(const char* directory, const Catalog& catalog)
         field.step(input);
         peer.step(input);
     }
-    require(!field.finished() && !field.rider(trailing).frame().terminal() &&
+    require(!field.finished() && !other.frame().terminal() &&
             field.checksum() == peer.checksum(), "Early results closed the field or diverged across peers");
+    for (unsigned lane = 0; lane < racing; ++lane)
+        require(peer.snapshot(lane).ready() && peer.snapshot(lane).body().position.z < other.frame().position.z,
+                "A finished rider's predicted position was not behind the still-racing local rider");
+    require(peer.rank() == 1, "Finish outcomes overtook the local rider in the live place");
     const auto posted = field.report();
     const auto& rows = posted.at("riders");
     const auto& first = rows.at(0);
@@ -232,26 +241,26 @@ void checkpoint_and_tied_outcomes(const char* directory, const Catalog& catalog)
             missed.at("status") == "dnf" && missed.at("place").is_null() && missed.at("points") == 0 &&
             missed.at("disconnected") == false, "A missed checkpoint was treated as a finish or a disconnect");
 
-    std::array<glm::vec3, trailing> crossing{}, previous_sample{};
-    for (unsigned lane = 0; lane < trailing; ++lane) crossing[lane] = field.rider(lane).frame().position;
+    std::array<glm::vec3, racing> crossing{}, previous_sample{};
+    for (unsigned lane = 0; lane < racing; ++lane) crossing[lane] = field.rider(lane).frame().position;
     bool sampled = false;
     for (unsigned tick = 0; tick < 16; ++tick) {
-        require(!field.finished() && !peer.finished(), "Trailing rider did not leave time to coast");
-        const FieldTick input{field.tick()};
+        require(!field.finished() && !peer.finished(), "Active rider did not leave time to coast");
+        FieldTick input{field.tick()};
+        for (unsigned lane = 0; lane < racing; ++lane)
+            input.inputs[lane].keys = {.left = true, .backward = true, .jump = true};
         const bool deliver = input.tick % 7 == 1;
-        std::array<glm::vec3, trailing> sample{};
+        std::array<glm::vec3, racing> sample{};
         if (deliver) {
-            for (unsigned lane = 0; lane < trailing; ++lane)
+            for (unsigned lane = 0; lane < racing; ++lane)
                 sample[lane] = field.rider(lane).frame().display_position();
         }
         field.step(input);
-        auto late = input;
-        for (unsigned lane = 0; lane < trailing; ++lane)
-            late.inputs[lane] = {{.left = true, .backward = true, .jump = true}, true};
-        peer.step(late);
-        require(field.checksum() == peer.checksum(), "A local perspective or buffered finish input changed the field");
+        for (unsigned lane = 0; lane < racing; ++lane) input.inputs[lane].recover = true;
+        peer.step(input);
+        require(field.checksum() == peer.checksum(), "A local perspective or finish return changed the field");
         if (deliver && sampled) {
-            for (unsigned lane = 0; lane < trailing; ++lane) {
+            for (unsigned lane = 0; lane < racing; ++lane) {
                 const auto& snapshot = field.snapshot(lane);
                 const auto velocity = (sample[lane] - previous_sample[lane]) / .07f;
                 require(snapshot.ready() && glm::length(snapshot.estimated_velocity() - velocity) < .001f,
@@ -264,11 +273,18 @@ void checkpoint_and_tied_outcomes(const char* directory, const Catalog& catalog)
         }
     }
     const auto coasting = field.report();
-    for (unsigned lane = 0; lane < trailing; ++lane) {
+    const auto& after = coasting.at("riders");
+    // The two riders from the shared start continue to overlap during
+    // runout. Each must still hit the other's predicted pose.
+    for (unsigned place : {0u, 1u})
+        require(after.at(place).at("rider_contacts").get<unsigned>() >
+                    rows.at(place).at("rider_contacts").get<unsigned>(),
+                "A connected finisher stopped colliding with another finisher");
+    for (unsigned lane = 0; lane < racing; ++lane) {
         require(field.rider(lane).frame().position != crossing[lane],
                 "A connected local or remote rider froze after crossing");
         for (const char* key : {"tick", "elapsed", "results", "gate_ticks", "place", "points", "phase"})
-            require(coasting.at("riders").at(lane).at(key) == rows.at(lane).at(key),
+            require(after.at(lane).at(key) == rows.at(lane).at(key),
                     "Ride-out changed a posted time, outcome or award");
     }
 
@@ -280,7 +296,7 @@ void checkpoint_and_tied_outcomes(const char* directory, const Catalog& catalog)
     require(!field.finished() && field.checksum() == peer.checksum() &&
             field.rider(1).frame().position == dropped_position && field.snapshot(1).body().position == dropped_sample,
             "A dropped finisher kept moving or ended the round");
-    const FieldTick close{field.tick(), (1u << 1) | (1u << trailing)};
+    const FieldTick close{field.tick(), (1u << 1) | (1u << racing)};
     field.step(close);
     peer.step(close);
     const auto done = field.report();
@@ -290,6 +306,45 @@ void checkpoint_and_tied_outcomes(const char* directory, const Catalog& catalog)
     const auto checksum = field.checksum();
     field.step({field.tick(), close.disconnected});
     require(field.checksum() == checksum && field.report() == done, "Ride-out continued beyond the last admitted step");
+}
+
+void runout_controls(const char* directory, const Catalog& catalog) {
+    Workspace overlay(std::filesystem::temp_directory_path() / "network-runout-controls");
+    const auto folder = overlay.root / "data/levels/village/tracks/easy";
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "object_data.txt") <<
+        "Player_Start_Location { loc={731,0,224}; };"
+        "Player_Start_Location { loc={735,0,248}; };"
+        "Start_Point { loc={731,0,224.1}; }; Finish_Point { loc={731,0,229}; };";
+    const Installation game(directory, {overlay.root});
+    LobbyState lobby{{catalog.edition, "data/levels/village/tracks/easy/resource_config.txt", "night", 2, 1, 600}, {}, 0};
+    for (const auto* name : {"Charging", "Past finish"})
+        lobby.seats.push_back({{name, "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt"}, true});
+    auto local = local_ride(game, lobby);
+    NetworkField field(game, lobby, local);
+    while (!field.finished() && !local.frame().terminal()) {
+        FieldTick input{field.tick()};
+        input.inputs[0].keys.jump = true;
+        field.step(input);
+    }
+    const auto crossing = local.frame();
+    require(crossing.phase == RacePhase::finished && crossing.control_state == 3 && crossing.animation_state == 3 &&
+                crossing.jump_load > 0 && !field.finished(),
+            "Finisher did not cross while charging a jump");
+
+    // Keep Jump held, but change the raw axes/device after crossing.
+    // Finish forces release, with the joystick's charge rate and both raw
+    // axes still selecting the takeoff offsets.
+    FieldTick input{field.tick()};
+    input.inputs[0] = {{.jump = true, .stick = StickAxes{-32768, 32767}}, true};
+    const auto recoveries = local.recovery_count();
+    field.step(input);
+    const auto& runout = local.frame();
+    require(runout.control_state == 5 && runout.spin_load == -.011f &&
+                runout.flip_load == (crossing.reversed ? -.011f : .011f),
+            "Finish did not release the charge with the current joystick axes");
+    require(runout.tick == crossing.tick && runout.results == crossing.results && local.recovery_count() == recoveries,
+            "Runout controls moved the posted finish or returned the finisher to the start");
 }
 
 void play(const Installation& game, const Catalog& catalog, unsigned count) {
@@ -443,6 +498,7 @@ int main(int argc, char** argv) {
         network_handicap(argv[i], catalog);
         finish_awards(argv[i], catalog);
         checkpoint_and_tied_outcomes(argv[i], catalog);
+        runout_controls(argv[i], catalog);
         play(game, catalog, 2);
         play(game, catalog, 8);
     }

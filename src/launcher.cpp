@@ -1,4 +1,11 @@
 #include "installation.hpp"
+#include "menu_data.hpp"
+#include "launcher_home.hpp"
+#include "desktop_entry.hpp"
+#include "launcher_controls.hpp"
+#include "launcher_gallery.hpp"
+#include "launcher_sections.hpp"
+#include "launcher_workspace.hpp"
 #include "diagnostics.hpp"
 #include "graphics_menu.hpp"
 #include "gamepad_navigation.hpp"
@@ -12,10 +19,12 @@
 #include "world_config.hpp"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QComboBox>
 #include <QCheckBox>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QSettings>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -63,6 +72,17 @@
 
 namespace boarder {
 namespace {
+
+constexpr char menu_language_variable[] = "BZ_MENU_LANGUAGE";
+struct GameLanguage {
+    const char* token;
+    const char* label;
+};
+constexpr std::array game_languages{
+    GameLanguage{"english", "English"}, GameLanguage{"finnish", "Finnish"},
+    GameLanguage{"french", "French"}, GameLanguage{"german", "German"},
+};
+using GameLanguageCatalogs = std::array<QString, game_languages.size()>;
 
 QString file_size(std::uintmax_t bytes) {
     return QLocale().formattedDataSize(static_cast<qint64>(bytes));
@@ -237,15 +257,25 @@ private:
 
 struct Inspection {
     Catalog catalog;
+    LauncherArt art;
+    LauncherSectionArt section_art;
+    QString shortcut_warning;
     CourseDefaults defaults;
     Unlocks unlocks;
     QString revision;
     std::map<std::string, std::string> skeletons;
     QStringList files;
+    QString menu_language_key;
+    GameLanguageCatalogs menu_language_catalogs;
     QString error;
     bool present = false;
 
     bool complete() const { return present && error.isEmpty() && catalog.missing.empty(); }
+    QString failure() const {
+        if (!error.isEmpty()) return error;
+        if (catalog.missing.empty()) return "No game data found.";
+        return "Missing required game file: " + QString::fromStdString(catalog.missing.front());
+    }
 };
 
 class Launcher final : public QWidget {
@@ -260,51 +290,45 @@ class Launcher final : public QWidget {
     };
 
 public:
-    explicit Launcher(const fs::path& destination)
-        : destination_(destination.empty() ? default_installation() : fs::absolute(destination)) {
+    Launcher(const fs::path& destination, bool desktop_integration)
+        : destination_(destination.empty() ? default_installation() : fs::absolute(destination)),
+          desktop_integration_(desktop_integration) {
         setWindowTitle("Boarder Zone  /  Supreme Snowboarding");
         setAcceptDrops(true);
         setObjectName("launcher");
-        setStyleSheet(R"(
-            #launcher, #coursePanel, #graphicsPanel, QDialog, QStackedWidget, QTabWidget::pane {
-                background: #102437; color: #e5f5ff;
-            }
-            QLabel, QCheckBox { color: #d5e8f4; }
-            QCheckBox:disabled { color: #88a2b5; }
-            QLabel#title { color: #70e4df; font-weight: bold; font-style: italic; }
-            QLineEdit, QListView, QPlainTextEdit {
-                background: #091826; color: #e5f5ff; border: 1px solid #36536b;
-                selection-background-color: #166579; selection-color: white; padding: 5px;
-            }
-            QLineEdit { border-radius: 4px; placeholder-text-color: #a0bbcf; }
-            QListView::item { padding: 4px; }
-            QListView::item:selected { background: #166579; color: white; }
-            QPushButton, QTabBar::tab {
-                background: #203e56; color: #e5f5ff; padding: 6px 11px; border: 1px solid #36536b;
-            }
-            QPushButton { border-radius: 4px; }
-            QPushButton:hover, QTabBar::tab:hover { background: #29536d; }
-            QPushButton#import:enabled, QTabBar::tab:selected { background: #70e4df; color: #091826; }
-            QPushButton:disabled { color: #88a2b5; }
-            QPushButton:focus, QLineEdit:focus, QListView:focus { border-color: #ffa956; }
-            QTabWidget::pane { border: 1px solid #36536b; }
-            QProgressBar { background: #203e56; border: none; }
-            QProgressBar::chunk { background: #70e4df; }
-        )");
-        auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(18, 16, 18, 16);
-        layout->setSpacing(10);
+        setStyleSheet(launcher_stylesheet());
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->addWidget(screens_);
+        screens_->addWidget(workspace_);
+        screens_->addWidget(home_);
+        connect(home_->play, &QPushButton::clicked, this, [this] { run_tool({"--menu"}); });
+        connect(home_->mods, &QPushButton::clicked, this, [this] { run_tool({"--mods"}); });
+        connect(home_->courses, &QPushButton::clicked, this, [this] {
+            screens_->setCurrentWidget(workspace_);
+            tabs_->setCurrentIndex(0);
+            tracks_->setFocus();
+        });
+        connect(home_->settings, &QPushButton::clicked, this, [this] {
+            screens_->setCurrentWidget(workspace_);
+            tabs_->setCurrentWidget(graphics_page_);
+            tabs_->setFocus();
+        });
+        connect(home_->data, &QPushButton::clicked, this, [this] {
+            screens_->setCurrentWidget(workspace_);
+            source_->setFocus();
+        });
+        connect(home_button_, &QPushButton::clicked, this, &Launcher::show_home);
+        auto* layout = new QVBoxLayout(workspace_);
+        layout->setContentsMargins(14, 8, 14, 12);
+        layout->setSpacing(6);
         auto* heading = new QHBoxLayout;
-        auto* title = new QLabel("BOARDER ZONE");
-        title->setObjectName("title");
-        QFont title_font = font();
-        title_font.setPointSizeF(title_font.pointSizeF() * 1.5);
-        title->setFont(title_font);
-        heading->addWidget(title);
-        heading->addWidget(new QLabel("  /  Supreme Snowboarding"));
-        heading->addStretch();
+        home_button_->setObjectName("launcherHomeButton");
+        heading->addWidget(home_button_);
+        heading->addWidget(workspace_->masthead(), 1);
         auto* tools = new QMenu(tools_);
         tools->addAction("Original game menus…", this, [this] { run_tool({"--menu"}); });
+        add_game_language_menu(*tools);
         tools->addAction("Championship (test)…", this, [this] { run_tool({"--championship"}); });
         tools->addAction("Network Race…", this, [this] { run_tool({"--network-menu"}); });
         tools->addAction("Sound and music…", this, [this] { run_tool({"--sounds"}); });
@@ -339,6 +363,10 @@ public:
         storage_menu->addAction("Use default location", this, [this] {
             change_location(default_installation(), Location::Default);
         });
+        if (desktop_integration_) {
+            storage_menu->addSeparator();
+            shortcut_ = storage_menu->addAction("Install application shortcut", this, &Launcher::install_shortcut);
+        }
         storage_->setMenu(storage_menu);
         location->addWidget(storage_);
         layout->addLayout(location);
@@ -375,14 +403,7 @@ public:
         errors_->setFixedHeight(fontMetrics().lineSpacing() * 3 + 18);
         layout->addWidget(errors_);
 
-        auto* welcome = new QLabel(
-            "<h2>Add your copy of the game</h2>"
-            "<p>Choose an installed game folder, a Windows prefix or an extracted disc.<br>"
-            "Or select Setup.exe, data1.cab, an offline installer, ISO, CUE, ZIP or 7z file.</p>"
-            "<p>Press <b>Import</b> to copy and check the files. Your source stays untouched.</p>");
-        welcome->setAlignment(Qt::AlignCenter);
-        welcome->setWordWrap(true);
-        pages_->addWidget(welcome);
+        pages_->addWidget(workspace_->welcome());
         pages_->addWidget(tabs_);
         build_catalog();
         layout->addWidget(pages_, 1);
@@ -436,6 +457,12 @@ public:
     }
 
 private:
+    void show_home() {
+        pause_replay();
+        screens_->setCurrentWidget(home_);
+        home_->play->setFocus();
+    }
+
     void build_catalog() {
         auto* split = new QSplitter;
         split->setChildrenCollapsible(false);
@@ -444,6 +471,10 @@ private:
         auto* preview = new QWidget;
         preview->setObjectName("coursePanel");
         auto* panel = new QVBoxLayout(preview);
+        // Showing replay controls must increase the scrollable extent, not
+        // squeeze the rows over the terrain view.
+        panel->setSizeConstraint(QLayout::SetMinimumSize);
+        panel->setSpacing(4);
         preview_title_->setTextFormat(Qt::PlainText);
         preview_title_->setWordWrap(true);
         panel->addWidget(preview_title_);
@@ -493,6 +524,10 @@ private:
         actors->addWidget(course_rider_);
         actors->addWidget(comparison_, 1);
         panel->addLayout(actors);
+        course_cameras_->setToolTip("Use authored spectator shots for this recording. "
+                                    "J toggles course cameras; C/F1/F2 select a rider camera.");
+        panel->addWidget(course_cameras_);
+        course_cameras_->hide();
         course_note_->setTextFormat(Qt::PlainText);
         course_note_->setWordWrap(true);
         course_note_->hide();
@@ -624,10 +659,10 @@ private:
         scroll->setWidget(preview);
         split->addWidget(scroll);
         split->setStretchFactor(1, 1);
-        tabs_->addTab(split, "Tracks");
+        tabs_->addTab(sections_.panel(split, "Tracks"), "Tracks");
         auto* riders = new QWidget;
         auto* rider_panel = new QVBoxLayout(riders);
-        rider_panel->addWidget(characters_, 1);
+        rider_panel->addWidget(rider_gallery_, 1);
         auto* rider_bar = new QHBoxLayout;
         clips_->setAccessibleName("Animation clip");
         rider_boards_->setAccessibleName("Animation board");
@@ -636,7 +671,7 @@ private:
         rider_bar->addWidget(show_rider_);
         rider_panel->addLayout(rider_bar);
         auto* animation_help = new QLabel("Drag to rotate, scroll to zoom. Space pauses. Left / Right step by 10 ms. "
-                                          "Replay blends show authored motion before leg or stance corrections.");
+                                          "Replay blends show recorded leg adjustments and stance in place.");
         animation_help->setWordWrap(true);
         rider_panel->addWidget(animation_help);
         connect(characters_, &QListWidget::currentRowChanged, this, [this] {
@@ -657,7 +692,7 @@ private:
             run_tool(options);
         });
         tabs_->addTab(riders, "Characters");
-        tabs_->addTab(boards_, "Boards");
+        tabs_->addTab(board_gallery_, "Boards");
         connect(tracks_, &QListWidget::currentRowChanged, this, [this] { preview_course(); });
 
         auto* resources = new QWidget;
@@ -678,9 +713,26 @@ private:
         connect(files_, &QStringListModel::modelReset, filter, &QLineEdit::clear);
         list->addWidget(filter);
         list->addWidget(paths);
-        tabs_->addTab(resources, "Resources");
-        tabs_->addTab(missing_, "Missing");
-        tabs_->addTab(graphics_, "3D settings");
+        tabs_->addTab(sections_.panel(resources, "Resources"), "Resources");
+        tabs_->addTab(sections_.panel(missing_, "Missing"), "Missing");
+        graphics_page_ = sections_.panel(graphics_, "3D settings");
+        tabs_->addTab(graphics_page_, "3D settings");
+        connect(tabs_, &QTabWidget::currentChanged, this, [this, riders](int index) {
+            const auto* page = tabs_->widget(index);
+            if (!gallery_source_ || (page != riders && page != board_gallery_)) return;
+            // Don't render sixteen menu models on the path to Play. The same
+            // serial queue handles imports and previews, in installation order.
+            rider_gallery_->set_loading();
+            board_gallery_->set_loading();
+            worker_.start([this, source = std::move(*gallery_source_)] {
+                auto art = load_gallery_art(*installation_, source);
+                QMetaObject::invokeMethod(this, [this, art = std::move(art)] {
+                    rider_gallery_->set_art(art);
+                    board_gallery_->set_art(art);
+                });
+            });
+            gallery_source_.reset();
+        });
     }
 
     void viewer_closed(const QString& messages, bool success = false) {
@@ -707,6 +759,9 @@ private:
         if (!messages.isEmpty()) {
             errors_->setPlainText(messages);
             errors_->show();
+            screens_->setCurrentWidget(workspace_);
+        } else if (screens_->currentWidget() == home_) {
+            home_->play->setFocus();
         }
     }
 
@@ -837,6 +892,70 @@ private:
         show_rider_->setEnabled(ready_ && clips_->count() && rider_boards_->count());
     }
 
+    void add_game_language_menu(QMenu& tools) {
+        auto* menu = tools.addMenu("&Game language");
+        auto* choices = new QActionGroup(menu);
+        const auto add = [menu, choices](const char* title, const char* token) {
+            auto* action = menu->addAction(QString::fromLatin1(title));
+            action->setCheckable(true);
+            action->setData(QString::fromLatin1(token));
+            choices->addAction(action);
+            return action;
+        };
+        installed_language_ = add("Installed default", "");
+        for (std::size_t index = 0; index < game_languages.size(); ++index) {
+            const auto& language = game_languages[index];
+            game_language_actions_[index] = add(language.label, language.token);
+        }
+        unavailable_language_ = menu->addAction("Saved choice unavailable");
+        unavailable_language_->setEnabled(false);
+        refresh_game_language_menu();
+        connect(menu, &QMenu::aboutToShow, this, [this] { refresh_game_language_menu(); });
+        connect(choices, &QActionGroup::triggered, this, &Launcher::save_game_language);
+    }
+
+    QAction* refresh_game_language_menu() {
+        auto* selected = installed_language_;
+        for (std::size_t index = 0; index < game_languages.size(); ++index) {
+            auto* action = game_language_actions_[index];
+            const auto& catalog = game_language_catalogs_[index];
+            const bool available = !catalog.isEmpty() && QFileInfo(catalog).isFile();
+            action->setVisible(available);
+            if (available && action->data().toString() == menu_language_override_) selected = action;
+        }
+        selected->setChecked(true);
+        unavailable_language_->setVisible(selected == installed_language_ && !menu_language_override_.isEmpty());
+        return selected;
+    }
+
+    void save_game_language(QAction* choice) {
+        refresh_game_language_menu();
+        if (busy_ || !ready_ || pending_location_) return;
+        if (!choice->isVisible()) {
+            QMessageBox::warning(this, "Game language", "That language catalog is no longer installed.");
+            return;
+        }
+        const auto language = choice->data().toString();
+        if (language == menu_language_override_) return;
+        QSettings settings("boarderzone-native", "viewer");
+        settings.sync();
+        if (settings.status() == QSettings::NoError) {
+            const auto previous = settings.value(menu_language_key_);
+            if (language.isEmpty()) settings.remove(menu_language_key_);
+            else settings.setValue(menu_language_key_, language);
+            settings.sync();
+            if (settings.status() == QSettings::NoError) {
+                menu_language_override_ = language;
+                refresh_game_language_menu();
+                return;
+            }
+            // QSettings shares pending changes between instances; keep the previous value on a write failure.
+            if (previous.isValid()) settings.setValue(menu_language_key_, previous);
+            else settings.remove(menu_language_key_);
+        }
+        QMessageBox::warning(this, "Game language", "Could not save the game language. Your previous choice is unchanged.");
+    }
+
     void run_tool(QStringList arguments) {
         if (busy_ || !ready_ || pending_location_) return;
         if (arguments.contains("--menu")) {
@@ -857,6 +976,17 @@ private:
             recording_error_->setText("Exporting a lossless video with FFmpeg…");
             recording_error_->show();
         }
+        auto environment = QProcessEnvironment::systemEnvironment();
+        const auto language = refresh_game_language_menu()->data().toString();
+        if (language.isEmpty()) {
+            environment.remove(menu_language_variable);
+            if (!menu_language_override_.isEmpty())
+                QMessageBox::warning(this, "Game language",
+                    "The saved language catalog is not available. Using the installed default.");
+        } else {
+            environment.insert(menu_language_variable, language);
+        }
+        viewer_.setProcessEnvironment(environment);
         viewer_.setStandardOutputFile(QProcess::nullDevice());
         viewer_.start(QCoreApplication::applicationFilePath(), arguments);
     }
@@ -875,7 +1005,48 @@ private:
             auto* layout = new QVBoxLayout(&window);
             layout->addWidget(new QLabel(report.at("revision") == 0 ? "Installed records" : "Local standings"));
             auto* list = new QListWidget;
-            layout->addWidget(list);
+            layout->addWidget(sections_.panel(list, "Records"), 1);
+            auto* actions = new QHBoxLayout;
+            auto* open = new QPushButton("Open replay");
+            auto* export_dat = new QPushButton("Export replay DAT…");
+            actions->addWidget(open);
+            actions->addWidget(export_dat);
+            actions->addStretch();
+            layout->addLayout(actions);
+            open->setEnabled(false);
+            export_dat->setEnabled(false);
+            connect(list, &QListWidget::currentItemChanged, &window, [this, open, export_dat](QListWidgetItem* item) {
+                const bool has_replay = item && item->data(Qt::UserRole).isValid();
+                open->setEnabled(has_replay && recordings_->isVisible());
+                export_dat->setEnabled(has_replay);
+            });
+            connect(open, &QPushButton::clicked, &window, &QDialog::accept);
+            connect(export_dat, &QPushButton::clicked, &window, [this, &window, &book, list] {
+                const auto slot = list->currentItem()->data(Qt::UserRole).toUInt();
+                auto file = QFileDialog::getSaveFileName(&window, "Export replay to a new DAT file", {},
+                    "Boarder Zone replay (*.dat)", nullptr,
+                    QFileDialog::DontResolveSymlinks | QFileDialog::DontConfirmOverwrite);
+                if (file.isEmpty()) return;
+                if (!file.endsWith(".dat", Qt::CaseInsensitive)) file += ".dat";
+                try {
+                    const auto output = fs::path(QFile::encodeName(file).constData());
+                    const auto parent = fs::canonical(output.parent_path());
+                    const auto outside = [&](const fs::path& root) {
+                        const auto relative = parent.lexically_relative(fs::weakly_canonical(root));
+                        return !relative.empty() && *relative.begin() == "..";
+                    };
+                    if (!outside(destination_) || !outside(record_folder()))
+                        throw std::runtime_error("Choose a folder outside the game installation and record book.");
+                    if (fs::exists(fs::symlink_status(output)))
+                        throw std::runtime_error("Choose a new .dat file. Existing files cannot be replaced.");
+                    const auto source = book.ghost(*installation_, slot);
+                    read_replay_motion(source);
+                    QFile replay(QFile::decodeName(source.c_str()));
+                    if (!replay.copy(file)) throw std::runtime_error(replay.errorString().toStdString());
+                } catch (const std::exception& error) {
+                    QMessageBox::warning(&window, "Export replay DAT", QString::fromUtf8(error.what()));
+                }
+            });
             for (const auto& row : report.at("records")) {
                 const auto value = row.contains("times") ?
                     QString::number(row.at("times")[2].get<float>(), 'f', 2) + " s" :
@@ -885,11 +1056,33 @@ private:
                 };
                 QString line = QString("%1.   ").arg(list->count() + 1) + field("rider") +
                                "   " + value + "   " + field("light") + "   " + field("date");
-                if (row.contains("slot")) line += QString("   Ghost %1").arg(row.at("slot").get<int>());
-                list->addItem(line);
+                auto* item = new QListWidgetItem(line, list);
+                if (row.contains("slot")) {
+                    const auto slot = row.at("slot").get<unsigned>();
+                    const bool has_replay = book.has_ghost(*installation_, slot);
+                    item->setText(line + (has_replay ? "   Replay saved" : "   Replay unavailable"));
+                    if (has_replay) {
+                        item->setData(Qt::UserRole, slot);
+                        item->setData(Qt::UserRole + 1, "Record: " + field("rider") + "   /   " + value);
+                    }
+                }
             }
             if (!list->count()) list->addItem("No recorded finishes yet");
-            window.exec();
+            list->setCurrentRow(0);
+            if (window.exec() != QDialog::Accepted) return;
+            const auto* item = list->currentItem();
+            const auto source = book.ghost(*installation_, item->data(Qt::UserRole).toUInt());
+            const auto relative = source.lexically_relative(destination_);
+            int index = -1;
+            if (!relative.empty() && *relative.begin() != "..")
+                index = recordings_->findData(QString::fromStdString(resource_key(relative.native())));
+            if (index < 0) {
+                const auto path = QFile::decodeName(source.c_str());
+                append_local(path, item->data(Qt::UserRole + 1).toString());
+                index = recordings_->findData(path);
+            }
+            if (index == recordings_->currentIndex()) choose_recording();
+            else recordings_->setCurrentIndex(index);
         } catch (const std::exception& error) {
             errors_->setPlainText(QString::fromUtf8(error.what()));
             errors_->show();
@@ -917,8 +1110,12 @@ private:
                          "--weather", weather_->currentText().toLower()};
         const auto recording = recordings_->currentData().toString();
         const bool replay = !live && replay_file(recording);
+        using CourseLaunch = GraphicsEditor::CourseLaunch;
+        auto mode = CourseLaunch::Terrain;
+        if (live) mode = CourseLaunch::Ride;
+        else if (replay) mode = course_cameras_->isChecked() ? CourseLaunch::CourseCameras : CourseLaunch::Replay;
         graphics_->save();
-        graphics_->append_course_arguments(args, live, replay);
+        graphics_->append_course_arguments(args, mode);
         if (live && graphics_->record_ride()) {
             const auto path = QFileDialog::getSaveFileName(this, "Save completed ride to a new replay file", {},
                                                             "Boarder Zone replay (*.dat)", nullptr,
@@ -990,6 +1187,8 @@ private:
         remove_replay_->setEnabled(false);
         play_->hide();
         speed_->hide();
+        course_cameras_->setChecked(false);
+        course_cameras_->hide();
         scrubber_->hide();
         sample_number_->hide();
         recording_error_->hide();
@@ -1002,12 +1201,43 @@ private:
         else preferences_.setValue("gameFolder", destination_path_->text());
     }
 
+    static QString shortcut_warning(const fs::path& path) {
+        try {
+            install_desktop_entry(path);
+            return {};
+        } catch (const std::exception& error) {
+            return "Your game is installed, but the Applications menu shortcut could not be created.\n" +
+                   QString::fromUtf8(error.what()) + "\nRetry with Storage → Install application shortcut.";
+        }
+    }
+
+    void install_shortcut() {
+        set_busy(true);
+        status_->setText("Installing application shortcut…");
+        errors_->hide();
+        worker_.start([this, path = destination_] {
+            const auto warning = shortcut_warning(path);
+            QMetaObject::invokeMethod(this, [this, warning] {
+                set_busy(false);
+                status_->setText(warning.isEmpty() ? "Boarder Zone Native is in your Applications menu."
+                                                   : "Could not install the application shortcut.");
+                if (!warning.isEmpty()) {
+                    errors_->setPlainText(warning);
+                    errors_->show();
+                }
+            });
+        });
+    }
+
     void change_location(const fs::path& path, Location action) {
         const auto next = fs::absolute(path);
         std::error_code equivalent_error;
         if (next == destination_ || fs::equivalent(next, destination_, equivalent_error)) {
             if (action == Location::Restore) inspect();
-            else if (action == Location::Default && ready_) remember_location(true);
+            else if (ready_) {
+                if (action == Location::Default) remember_location(true);
+                if (desktop_integration_ && action != Location::Migrate) install_shortcut();
+            }
             return;
         }
         set_busy(true);
@@ -1027,26 +1257,28 @@ private:
             } catch (const std::exception& exception) {
                 result.error = QString::fromUtf8(exception.what());
             }
-            if (result.complete()) installation_ = std::move(candidate);
-            QMetaObject::invokeMethod(this, [this, next, action, prepare, result = std::move(result)] {
+            if (result.complete()) {
+                installation_ = std::move(candidate);
+                if (desktop_integration_ && action != Location::Restore)
+                    result.shortcut_warning = shortcut_warning(next);
+            }
+            QMetaObject::invokeMethod(this, [this, next, action, prepare, result = std::move(result)]() mutable {
                 if (prepare) {
                     prepare_location(next, action);
                 } else if (result.complete()) {
                     set_location(next);
                     if (action != Location::Restore) remember_location(action == Location::Default);
-                    show_inspection(result, false, true);
+                    show_inspection(result, false, true, action == Location::Restore);
                 } else if (action == Location::Restore) {
                     // An unplugged drive must not become a new installation on the underlying filesystem.
                     default_after_restore_failure_ = true;
-                    inspect();
+                    inspect({}, false, "Could not open the saved game folder: " + QFile::decodeName(next.c_str()) +
+                        '\n' + result.failure() +
+                        "\nReconnect its drive, or use Storage → Open existing game folder to locate it.");
                 } else {
                     set_busy(false);
                     status_->setText("Could not open the selected game data folder.");
-                    auto reason = result.error;
-                    if (reason.isEmpty())
-                        reason = result.catalog.missing.empty() ? QString("No game data found.")
-                            : "Missing required game file: " + QString::fromStdString(result.catalog.missing.front());
-                    errors_->setPlainText(QFile::decodeName(next.c_str()) + '\n' + reason);
+                    errors_->setPlainText(QFile::decodeName(next.c_str()) + '\n' + result.failure());
                     errors_->show();
                 }
             });
@@ -1115,6 +1347,7 @@ private:
     void dropEvent(QDropEvent* event) override {
         const auto path = dropped_path(event);
         if (busy_ || path.isEmpty()) return;
+        screens_->setCurrentWidget(workspace_);
         select_source(path);
         event->setDropAction(Qt::CopyAction);
         event->accept();
@@ -1127,9 +1360,13 @@ private:
         file_->setEnabled(!busy);
         folder_->setEnabled(!busy);
         storage_->setEnabled(!busy && !pending_location_);
+        if (shortcut_) shortcut_->setEnabled(ready_ && storage_->isEnabled());
         disc_language_->setEnabled(!busy);
         verify_->setEnabled(!busy && !pending_location_);
         tools_->setEnabled(!busy && ready_ && !pending_location_);
+        home_button_->setVisible(ready_);
+        home_button_->setEnabled(tools_->isEnabled());
+        home_->setEnabled(tools_->isEnabled());
         tabs_->setEnabled(!busy && !pending_location_);
         progress_->setVisible(busy);
         const bool can_cancel = importing || (!busy && pending_location_);
@@ -1139,7 +1376,7 @@ private:
         update_import_button();
     }
 
-    void inspect(fs::path source = {}, bool verify = false) {
+    void inspect(fs::path source = {}, bool verify = false, QString restore_failure = {}) {
         const bool importing = !source.empty();
         const bool switching = pending_location_.has_value();
         const auto target = switching ? pending_location_->path : destination_;
@@ -1150,7 +1387,8 @@ private:
         set_busy(true, importing);
         errors_->hide();
         status_->setText(importing ? "Preparing import…" : "Checking game data…");
-        worker_.start([this, source = std::move(source), target, verify, language, switching, migration_source]() mutable {
+        worker_.start([this, source = std::move(source), target, verify, language, switching, migration_source,
+                       restore_failure = std::move(restore_failure)]() mutable {
             QString saved_source;
             if (!source.empty()) {
                 bool stopped = false;
@@ -1177,9 +1415,12 @@ private:
             }
             std::unique_ptr<Installation> candidate;
             auto result = read_inspection(target, verify, candidate);
+            if (desktop_integration_ && !source.empty() && result.complete())
+                result.shortcut_warning = shortcut_warning(target);
             if (!switching || result.complete()) installation_ = std::move(candidate);
             QMetaObject::invokeMethod(this, [this, result = std::move(result), target, imported = !source.empty(),
-                                             verify, saved_source = std::move(saved_source)] {
+                                             verify, switching, saved_source = std::move(saved_source),
+                                             restore_failure = std::move(restore_failure)]() mutable {
                 if (pending_location_) {
                     const bool use_default = pending_location_->use_default;
                     close_pending_location();
@@ -1199,7 +1440,12 @@ private:
                         source_->setText(saved_source);
                     }
                 }
-                show_inspection(result, imported, verify);
+                show_inspection(result, imported, verify, !switching && !verify && !ready_ && restore_failure.isEmpty());
+                if (!restore_failure.isEmpty()) {
+                    errors_->setPlainText(errors_->isVisible() ? restore_failure + "\n\n" + errors_->toPlainText()
+                                                               : restore_failure);
+                    errors_->show();
+                }
             });
         });
     }
@@ -1216,7 +1462,17 @@ private:
                 if (verify) verify_installation(*installation);
                 result.defaults = read_course_defaults(*installation);
                 result.unlocks = menu_unlocks(*installation, path);
+                // A single settings key per canonical folder, including paths containing separators.
+                result.menu_language_key = "menuLanguage/" + QString::fromLatin1(
+                    QByteArray::fromStdString(installation->base_root().string()).toHex());
+                for (std::size_t index = 0; index < game_languages.size(); ++index) {
+                    if (const auto* catalog = menu_language_catalog(*installation, game_languages[index].token))
+                        result.menu_language_catalogs[index] = QFile::decodeName(catalog->c_str());
+                }
             }
+            result.art = load_launcher_art(*installation);
+            result.section_art = load_section_art(*installation);
+            result.section_art.ice = result.art.ice;
             const auto roster = "data/characters/player_types.txt";
             if (installation->files().contains(roster)) {
                 std::map<std::string, std::string> skeleton_by_rig;
@@ -1282,15 +1538,32 @@ private:
         }
     }
 
-    void show_inspection(const Inspection& result, bool imported, bool verified) {
+    void show_inspection(Inspection& result, bool imported, bool verified, bool open_home) {
         ++preview_request_;
         present_ = result.present;
         ready_ = result.complete();
+        menu_language_key_ = std::move(result.menu_language_key);
+        game_language_catalogs_ = std::move(result.menu_language_catalogs);
+        menu_language_override_ = ready_ ? preferences_.value(menu_language_key_).toString() : QString{};
+        refresh_game_language_menu();
         set_busy(false);
         const auto& catalog = result.catalog;
+        const bool european = catalog.edition == "Supreme Snowboarding";
+        const auto title = ready_ ? QString::fromStdString(catalog.edition)
+                                  : QStringLiteral("Boarder Zone  /  Supreme Snowboarding");
+        QApplication::setApplicationDisplayName(title);
+        setWindowTitle(title);
+        home_->set_art(result.art, european);
+        workspace_->set_art(result.art, european);
+        workspace_controls_.set_art(result.art.buttons);
+        sections_.set_art(result.section_art);
+        gallery_source_.reset();
+        rider_gallery_->set_art({});
+        board_gallery_->set_art({});
         files_->setStringList(result.files);
         populate_assets(characters_, catalog.characters);
         populate_assets(boards_, catalog.boards);
+        boards_->setCurrentRow(0);
         rider_boards_->clear();
         for (const auto& entry : catalog.boards) {
             const auto path = QString::fromStdString(entry);
@@ -1352,18 +1625,35 @@ private:
             else if (verified) prefix = "Verified   /   ";
             status_->setText(prefix + QString::fromStdString(catalog.edition) + "   /   " + result.revision
                              + "   /   " + QString::fromStdString(catalog.language) + "   /   " + file_size(catalog.bytes));
+            if (!result.art.warning.isEmpty()) {
+                errors_->setPlainText("Launcher artwork:\n" + result.art.warning);
+                errors_->show();
+            }
+        }
+        if (ready_) {
+            gallery_source_ = std::move(result.catalog);
+            if (!result.shortcut_warning.isEmpty()) {
+                if (!errors_->isHidden()) errors_->appendPlainText(result.shortcut_warning);
+                else errors_->setPlainText(result.shortcut_warning);
+                errors_->show();
+            } else if (open_home) {
+                show_home();
+            }
         }
     }
-
     QString local_replays_key() const {
         return "localReplays/" + tracks_->currentItem()->data(Qt::UserRole).toString();
+    }
+
+    bool external_replay(const QString& path) const {
+        return local_file(path) && !recordings_->itemData(recordings_->findData(path), record_replay_role).toBool();
     }
 
     void save_local_list() {
         QStringList paths;
         for (int row = 1; row < recordings_->count(); ++row) {
             const auto path = recordings_->itemData(row).toString();
-            if (local_file(path)) paths.append(path);
+            if (external_replay(path)) paths.append(path);
         }
         preferences_.setValue(local_replays_key(), paths);
         preferences_.sync();
@@ -1371,12 +1661,14 @@ private:
             QMessageBox::warning(this, "Local replays", "Could not save the list of replay files for this course.");
     }
 
-    void append_local(const QString& path) {
+    void append_local(const QString& path, const QString& record_label = {}) {
         if (!local_file(path) || recordings_->findData(path) >= 0) return;
         const QFileInfo file(path);
-        const auto label = "Local: " + file.fileName() + "   /   " + file.absolutePath();
-        recordings_->addItem(label, path);
-        recordings_->setItemData(recordings_->count() - 1, path.toHtmlEscaped(), Qt::ToolTipRole);
+        recordings_->addItem(record_label.isEmpty() ? "Local: " + file.fileName() + "   /   " + file.absolutePath()
+                                                  : record_label, path);
+        const int row = recordings_->count() - 1;
+        recordings_->setItemData(row, path.toHtmlEscaped(), Qt::ToolTipRole);
+        if (!record_label.isEmpty()) recordings_->setItemData(row, true, record_replay_role);
     }
 
     void remove_replay() {
@@ -1438,7 +1730,9 @@ private:
         const auto request = ++preview_request_;
         relief_->show_map({});
         const auto* item = tracks_->currentItem();
-        const auto path = item ? item->data(Qt::UserRole).toString().toStdString() : std::string{};
+        const auto config = item ? item->data(Qt::UserRole).toString() : QString{};
+        sections_.set_course(config);
+        const auto path = config.toStdString();
         course_mode_ = course_mode(path);
         arcade_->setChecked(false);
         arcade_->setVisible(course_mode_ == CourseMode::Downhill);
@@ -1496,9 +1790,9 @@ private:
         const auto other = comparison_->currentData().toString();
         recordings_->setToolTip(primary.toHtmlEscaped());
         comparison_->setToolTip(other.toHtmlEscaped());
-        const bool local = local_file(primary) || local_file(other);
-        course_note_->setVisible(local);
-        if (local)
+        const bool external = external_replay(primary) || external_replay(other);
+        course_note_->setVisible(external);
+        if (external)
             course_note_->setText("Local DATs have no course ID. Check the selected course: " +
                                   tracks_->currentItem()->text());
     }
@@ -1516,7 +1810,7 @@ private:
         open_viewer_->setEnabled(ready_ && recordings_->currentIndex() == 0);
         const auto file = recordings_->currentData().toString();
         if (file.isEmpty()) return;
-        remove_replay_->setEnabled(local_file(file));
+        remove_replay_->setEnabled(external_replay(file));
         if (!preview.route.empty()) {
             show_recording(std::move(preview));
             return;
@@ -1541,7 +1835,7 @@ private:
                 if (request != preview_request_) return;
                 recordings_->setItemData(recordings_->currentIndex(), !error.isEmpty(), unavailable_role);
                 if (!error.isEmpty()) {
-                    recording_error_->setText(local_file(recordings_->currentData().toString()) ?
+                    recording_error_->setText(external_replay(recordings_->currentData().toString()) ?
                         error + "\nRemove this entry and add a valid v5 .dat replay." : error);
                     recording_error_->show();
                     return;
@@ -1575,6 +1869,7 @@ private:
             comparison_->setItemData(comparison_->count() - 1, other.toHtmlEscaped(), Qt::ToolTipRole);
         }
         course_rider_->show();
+        course_cameras_->show();
         configure_time_trial(recordings_->currentData().toString());
         comparison_->setVisible(comparison_->count() > 1);
         open_viewer_->setEnabled(ready_);
@@ -1582,12 +1877,27 @@ private:
     }
 
     fs::path destination_;
+    const bool desktop_integration_;
+    QAction* shortcut_ = nullptr;
+    QStackedWidget* screens_ = new QStackedWidget;
+    LauncherWorkspace* workspace_ = new LauncherWorkspace;
+    LauncherControls workspace_controls_{workspace_};
+    LauncherSections sections_;
+    QWidget* graphics_page_ = nullptr;
+    std::optional<Catalog> gallery_source_;
+    LauncherHome* home_ = new LauncherHome;
+    QPushButton* home_button_ = new QPushButton("&Home");
     std::optional<PendingLocation> pending_location_;
     QLineEdit* destination_path_ = new QLineEdit;
     QPushButton* storage_ = new QPushButton("&Storage");
     QComboBox* disc_language_ = new QComboBox;
     QProcess viewer_;
     QSettings preferences_{"boarderzone-native", "viewer"};
+    QString menu_language_key_, menu_language_override_;
+    GameLanguageCatalogs game_language_catalogs_;
+    std::array<QAction*, game_languages.size()> game_language_actions_{};
+    QAction* installed_language_ = nullptr;
+    QAction* unavailable_language_ = nullptr;
     QPushButton* open_viewer_ = new QPushButton("View course in 3D");
     QPushButton* race_ = new QPushButton("Ride solo (test)");
     QComboBox* weather_ = new QComboBox;
@@ -1618,7 +1928,7 @@ private:
     QLabel* status_ = new QLabel;
     QPlainTextEdit* errors_ = new QPlainTextEdit;
     QStackedWidget* pages_ = new QStackedWidget;
-    QTabWidget* tabs_ = new QTabWidget;
+    QTabWidget* tabs_ = workspace_controls_.tabs();
     QListWidget* tracks_ = new QListWidget;
     QLabel* preview_title_ = new QLabel;
     QString terrain_caption_;
@@ -1627,10 +1937,12 @@ private:
     QPushButton* remove_replay_ = new QPushButton("Re&move");
     QPushButton* export_video_ = new QPushButton("&Export video…");
     static constexpr int unavailable_role = Qt::UserRole + 1;
+    static constexpr int record_replay_role = Qt::UserRole + 2;
     ReliefView* relief_ = new ReliefView;
     double spacing_ = 0;
     QComboBox* recordings_ = new QComboBox;
     QCheckBox* course_rider_ = new QCheckBox;
+    QCheckBox* course_cameras_ = new QCheckBox("Course cameras");
     CourseMode course_mode_ = CourseMode::Preview;
     bool has_guide_ = false;
     QCheckBox* guide_ = new QCheckBox("Guide rider");
@@ -1657,18 +1969,21 @@ private:
     QLabel* recording_error_ = new QLabel;
     QListWidget* characters_ = new QListWidget;
     QListWidget* boards_ = new QListWidget;
+    LauncherGallery* rider_gallery_ = new LauncherGallery(characters_, false);
+    LauncherGallery* board_gallery_ = new LauncherGallery(boards_, true);
     QListWidget* missing_ = new QListWidget;
     QStringListModel* files_ = new QStringListModel(this);
 };
 
 } // namespace
 
-int show_launcher(const fs::path& destination, int argc, char** argv) {
+int show_launcher(const fs::path& destination, int argc, char** argv, bool desktop_integration) {
     QApplication application(argc, argv);
+    QApplication::setDesktopFileName("io.github.sergen213.BoarderZoneNative");
     QApplication::setApplicationName("boarderzone-native");
     QApplication::setApplicationDisplayName("Boarder Zone");
     install_gamepad_navigation();
-    Launcher launcher(destination);
+    Launcher launcher(destination, desktop_integration);
     launcher.show();
     return application.exec();
 }

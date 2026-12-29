@@ -10,6 +10,8 @@ public:
     float rate() const { return effective_; }
     float requested() const { return requested_; }
     void change_speed(bool forward);
+    // One original keyboard poll: Faster before Slower, using the starting sign.
+    void adjust_speed(bool faster, bool slower);
     void reset() { requested_ = effective_ = 1; }
     void stop() { requested_ = effective_ = 0; }
     void finish_cycle(const ReplayDirector* rail = nullptr);

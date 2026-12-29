@@ -105,7 +105,13 @@ void installed(const fs::path& root) {
         if (actual != expected) throw std::runtime_error("Wrong installed phrase: " + std::string(rule));
         return seed;
     };
+    // Set_Game_Mode: US 10141ad7 / EU 10141a37 binds Big Air; US 10141d66 /
+    // EU 10141cc6 chooses Alpine's quarter pipe or another venue's halfpipe.
     check(expect("welcome_to", 1, {"04as01a.au", "04as01b.au"}) == 0x18be873a, "event placeholder RNG");
+    rules.bind("EVENT_NAME", Keys{"quarter_pipe"});
+    expect("welcome_to", 1, {"04as01a.au", "04as01d.au"});
+    rules.bind("EVENT_NAME", Keys{"half_pipe"});
+    expect("welcome_to", 1, {"04as01a.au", "04as01c.au"});
     expect("next_up", 1, {"04as01e.au", "05cn02a.au"});
     expect("jumping", 2, {});
     check(expect("jumping", 1, {"05cn02a.au", "13dwbc2.au"}) == 0xe7847115, "named encouragement RNG");
@@ -115,7 +121,10 @@ void installed(const fs::path& root) {
     check(expect("END_high", 1, {"13dwd1.au", "071fsa2.au", "09spib1.au", "06tga3.au"}) == 0x3d6c1037,
           "nested praise and trick RNG");
     expect("END_technical", 3, {"071fsa2.au", "09spib1.au", "06tga3.au"});
+    // Both editions use the same authored order: Big Air can praise the
+    // rider after saying their name; Halfpipe has a name-last branch too.
     expect("big_air_success", 5, {"05cn02a.au", "13dwcb1.au"});
+    expect("big_air_failure", 1, {"13dwdg1.au"});
     expect("pipe_success", 2, {"13dwk1.au", "05cn02a.au"});
     expect("pipe_failure", 1, {"13dwdg1.au"});
     check(expect("END_360", 1, {}) == 1, "undefined closing phrase consumed RNG");

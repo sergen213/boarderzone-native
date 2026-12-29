@@ -138,6 +138,7 @@ public:
 
     void toggle_pause(int last) {
         if (speed == 0) {
+            seek(sample);
             speed = 1;
             paused = false;
         } else {
@@ -147,28 +148,39 @@ public:
     }
 
     void advance(std::chrono::nanoseconds elapsed, int last) {
-        if (paused || speed == 0) return;
+        if (speed != 0) advance(elapsed, last, [this] { return speed; }, [](double) {});
+    }
+
+    // Timed course shots publish the rate for the following completed
+    // update, even when the rider's cursor is stopped.
+    template<class Rate, class Observe>
+    void advance(std::chrono::nanoseconds elapsed, int last, Rate effective_speed, Observe observe) {
+        if (paused) return;
         remainder_ += elapsed;
+        auto rate = effective_speed();
         while (remainder_ >= period) {
             remainder_ -= period;
-            cursor_ += float(speed); // G 1009eb72..1009eb7b spills every update.
+            cursor_ += float(rate); // G 1009eb72..1009eb7b spills every update.
             if (cursor_ < 0) {
                 // G 1009eb8e..1009eba8 clears both the active and requested rate.
                 seek(0);
                 speed = 0;
+                observe(cursor_);
                 return;
             }
-            if (cursor_ >= last && speed > 0) {
-                // The standalone viewer holds the last frame, rather than
-                // restarting an in-race camera and its group of ghosts.
+            if (cursor_ >= last && rate > 0) {
+                // The standalone viewer holds the last frame instead of looping.
                 seek(last);
                 paused = true;
+                observe(cursor_);
                 return;
             }
+            observe(cursor_);
+            rate = effective_speed();
         }
         const double fraction = std::chrono::duration<double, std::centi>(remainder_).count();
-        sample = std::clamp(cursor_ + fraction * speed, 0.0, double(last));
-        if (speed > 0 && sample == last) paused = true;
+        sample = std::clamp(cursor_ + fraction * rate, 0.0, double(last));
+        if (rate > 0 && sample == last) paused = true;
     }
 };
 

@@ -10,6 +10,13 @@
 #include <vector>
 
 namespace boarder {
+inline bool refresh_due(auto& phase) {
+    // G 100a1570 tests phase zero before advancing modulo five.
+    const bool refresh = phase == 0;
+    if (++phase == 5) phase = 0;
+    return refresh;
+}
+
 // Only moving rider sounds: their radius-two boxes cannot cover a whole leaf.
 // Each occupied leaf has its own order, even for riders in several leaves.
 class SoundResidents {

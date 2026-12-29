@@ -72,15 +72,15 @@ void recovery_order() {
     motion.step();
     check(motion.ready() && near(motion.velocity(), {2, 0, 0}), "Only two recovery bits belong to the sample");
     const glm::vec3 warp{100, 2, 1};
-    for (unsigned tick : {44u, 45u})
-        check(motion.receive(tick, warp, 0) == RemoteMotion::Delivery::ignored && motion.ready() &&
-                  near(motion.position(), {1.2f, 0, 0}),
-              "An obsolete recovery displaced the current rider");
-    motion.receive(50, warp, 0);
+    check(motion.receive(44, warp, 0) == RemoteMotion::Delivery::ignored && motion.ready() &&
+              near(motion.position(), {1.2f, 0, 0}),
+          "An older recovery displaced the current rider");
+    check(motion.receive(45, warp, 0) == RemoteMotion::Delivery::reset,
+          "A recovery at the newest tick was treated as a same-generation repeat");
     motion.step();
-    check(!motion.ready() && motion.position() == warp && motion.velocity() == glm::vec3(0) &&
-              motion.estimated_velocity() == glm::vec3(0),
-          "Recovery should display the warp with neither contact nor movement");
+    check(!motion.has_sample() && !motion.ready() && motion.position() == warp &&
+              motion.velocity() == glm::vec3(0) && motion.estimated_velocity() == glm::vec3(0),
+          "Same-tick recovery should display the warp with neither contact nor movement");
     motion.receive(55, {5, 0, 0}, 1);
     check(!motion.ready(), "Recovery packet counted as the first fresh timestamp");
     motion.receive(60, {6, 0, 0}, 1);
@@ -179,7 +179,7 @@ void observed_stance(const char* directory) {
     next.flip_output_z = true;
     rider.receive(15, {0, 0, 1}, identity, next, 0, true, sampler);
     rider.receive(14, {5, 0, 0}, identity, first, 1, false, sampler);
-    rider.receive(15, {5, 0, 0}, identity, first, 1, false, sampler);
+    rider.receive(15, {5, 0, 0}, identity, first, 0, false, sampler);
     rider.step();
     check(rider.ready() && rider.airborne() && rider.resets() == 0 && near(rider.body().position, {0, 0, .2f}) &&
               rider.accepted_animation().flip_output_z && rider.accepted_animation().pose.first.first.index == 5 &&
@@ -236,7 +236,7 @@ void observed_stance(const char* directory) {
 
     rider.observe_for_presentation(away);
     prior = rider.presented_board();
-    rider.receive(20, {4, 1, 2}, identity, first, 1, false, sampler);
+    rider.receive(18, {4, 1, 2}, identity, first, 1, false, sampler);
     rider.observe_for_presentation({});
     const auto warped = rider.presented_board();
     const auto expected = board_frame(rider.body(), sampler.sample_feet(first), offset, false);

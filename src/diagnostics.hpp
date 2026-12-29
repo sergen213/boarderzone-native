@@ -11,7 +11,9 @@ nlohmann::json inventory(const Installation& game);
 struct SelfTestOptions {
     bool audio = false;
     bool loopback = false;
+    bool gameplay = false;
+    fs::path motion_trace{};
 };
-nlohmann::json self_test(const fs::path& root, SelfTestOptions options);
+nlohmann::json self_test(const fs::path& root, const SelfTestOptions& options);
 void preview_mesh(const fs::path& path, const std::string& renderer, const fs::path& capture);
 } // namespace boarder

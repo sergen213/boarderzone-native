@@ -30,7 +30,7 @@ public:
     explicit DownhillSound(const Installation& game, Milliseconds clock = nullptr,
                            float player_attenuation_floor = 0.04f, std::size_t riders = 1);
     ~DownhillSound();
-    // Set the effects master independently of rider speech.
+    // The next effect volume update uses this master; rider speech is independent.
     void set_effects_gain(float gain);
     // Publish the listener every tick and reposition its rider on dispatch.
     // Hits started between dispatches use the current listener immediately.
@@ -52,11 +52,16 @@ public:
     // A material reaction and its rider line share the same sample pool.
     MaterialPlayback update_material(const RideAudioUpdate& update, const RideSoundEvent& line,
                                      float voices_gain, std::size_t slot = 0);
+    // A field's captured material line starts at its pre-movement pose
+    // without updating the presentation's board sounds or dispatch clock.
+    bool material_voice(const RideSoundEvent& line, float voices_gain, std::size_t slot, glm::vec3 velocity);
     // Independent one-shots. Each placed object has its own two-second timer;
     // a new rider line replaces only the previous line.
-    bool collision(const RideSoundEvent& event);
-    bool gate(std::size_t index, glm::vec3 position);
-    bool rider_voice(const RideSoundEvent& event, float voices_gain = 1, std::size_t slot = 0);
+     bool collision(const RideSoundEvent& event);
+     bool gate(std::size_t index, glm::vec3 position);
+     // Outside the observer dispatch, a spatial line advances silently
+     // until position_rider publishes the next selected pose.
+     bool rider_voice(const RideSoundEvent& event, float voices_gain = 1, std::size_t slot = 0);
     // Once per completed simulation step. Each gate object has its own
     // zero-based crossing tick and retrigger timer. Returns voices started.
     unsigned update_race(const LiveFrame& frame, std::span<const int> gate_ticks, std::span<const CourseGate> gates);
@@ -66,7 +71,7 @@ public:
     bool has_wind() const;
     // Every enabled simulation tick, using the completed eye before camera advance.
     // Only observer mode 1 selects camera_mode. Missing wind resources return silence.
-    WindGains update_wind(glm::vec3 eye, float surface_height, bool camera_mode = false);
+    WindGains update_wind(glm::vec3 eye, double surface_height, bool camera_mode = false);
     void pause(bool paused);         // Solo pause stops the sample clock too.
     void pause_network(bool paused); // Freeze wind gains, but leave its loops running.
     void restart_round();            // Reset race voices without restarting course wind.

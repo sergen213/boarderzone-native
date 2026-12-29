@@ -1,4 +1,6 @@
 #include "surface.hpp"
+#include "material_tile.hpp"
+#include "material_mips.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -63,21 +65,6 @@ auto sample_spline(const HeightField& grid, double world_x, double world_z) {
     }
 }
 
-MaterialBlend sample_tile(unsigned tag, const unsigned char* bytes, unsigned index) {
-    switch (tag) {
-    case 0: return {0, 0, 255, 0};
-    case 1: return {bytes[2], bytes[3], bytes[0], bytes[1]};
-    case 2: {
-        const unsigned weight = bytes[index + 2];
-        if (!weight) return {bytes[1], bytes[0], 255, 0};
-        return {bytes[0], bytes[1], weight, 255 - weight};
-    }
-    default: {
-        const unsigned packed = bytes[256 + index];
-        return {packed & 15, packed >> 4, bytes[index], 255u - bytes[index]};
-    }
-    }
-}
 } // namespace
 
 double surface_height(const HeightField& grid, double world_x, double world_z) {
@@ -89,8 +76,6 @@ SurfacePoint surface_point(const HeightField& grid, double world_x, double world
 }
 
 namespace {
-constexpr unsigned max_render_tiles = 4 * 1024 * 1024 / 256;
-constexpr std::array<unsigned, 4> lengths{0, 4, 258, 512};
 
 MaterialSummary read_tiles(std::istream& input, auto&& visit) {
     auto word = [&]() {
@@ -106,14 +91,14 @@ MaterialSummary read_tiles(std::istream& input, auto&& visit) {
     std::array<unsigned char, 512> payload;
     for (unsigned tile = 0; tile < tiles; ++tile) {
         const auto tag = word();
-        if (tag >= lengths.size()) throw std::runtime_error("Unknown material map tile");
+        if (tag >= material_tile_payload_sizes.size()) throw std::runtime_error("Unknown material map tile");
         ++result.tile_counts[tag];
-        if (!input.read(reinterpret_cast<char*>(payload.data()), lengths[tag]))
+        if (!input.read(reinterpret_cast<char*>(payload.data()), material_tile_payload_sizes[tag]))
             throw std::runtime_error("Truncated material map tile");
         visit(result, tile, tag, payload.data());
         if (tile == center) {
             const auto sample = (result.rows % 2) * 128 + (result.columns % 2) * 8;
-            result.center = sample_tile(tag, payload.data(), sample);
+            result.center = decode_material_tile_sample(tag, payload.data(), sample);
         }
     }
     if (input.peek() != EOF || input.bad()) throw std::runtime_error("Invalid material map end");
@@ -128,7 +113,7 @@ MaterialSummary inspect_material_map(const fs::path& file) {
 
 MaterialTiles::MaterialTiles(const fs::path& file, unsigned palette_size) {
     const auto size = fs::file_size(file);
-    if (size > 8 + max_render_tiles * (4 + lengths.back()))
+    if (size > 8 + max_material_tiles * (4 + material_tile_payload_sizes.back()))
         throw std::runtime_error("Material map too large to edit");
     bytes_.resize(size);
     std::ifstream source(file, std::ios::binary);
@@ -155,15 +140,15 @@ void MaterialTiles::decode(unsigned palette_size) {
                                            const unsigned char* bytes) {
         if (!tile) {
             const auto count = header.columns * header.rows;
-            if (count > max_render_tiles) throw std::runtime_error("Material map too large to edit");
+            if (count > max_material_tiles) throw std::runtime_error("Material map too large to edit");
             offsets_.reserve(count);
         }
         offsets_.push_back(offset);
-        offset += 4 + lengths[tag];
+        offset += 4 + material_tile_payload_sizes[tag];
         // Both IDs feed the surface code, even with zero weight. Only tag 3
         // can vary the pair within a tile.
         for (unsigned i = 0; i < (tag == 3 ? 256u : 1u); ++i) {
-            const auto blend = sample_tile(tag, bytes, i);
+            const auto blend = decode_material_tile_sample(tag, bytes, i);
             if (blend.first >= palette_size || blend.second >= palette_size)
                 throw std::runtime_error("Material map references an unknown palette entry");
         }
@@ -174,27 +159,47 @@ void MaterialTiles::decode(unsigned palette_size) {
 
 std::string_view MaterialTiles::tile(unsigned number) const {
     const auto start = offsets_.at(number);
-    return std::string_view(bytes_).substr(start, 4 + lengths[static_cast<unsigned char>(bytes_[start])]);
+    const auto tag = static_cast<unsigned char>(bytes_[start]);
+    return std::string_view(bytes_).substr(start, 4 + material_tile_payload_sizes[tag]);
 }
 
 MaterialBlend MaterialTiles::sample(unsigned index) const {
     const auto* data = reinterpret_cast<const unsigned char*>(bytes_.data() + offsets_.at(index / 256));
-    return sample_tile(data[0], data + 4, index % 256);
+    return decode_material_tile_sample(data[0], data + 4, index % 256);
 }
 
 MaterialMap::MaterialMap(const fs::path& file) {
     std::ifstream input(file, std::ios::binary);
+    decode(input);
+}
+
+MaterialMap::MaterialMap(const MaterialTiles& tiles) {
+    std::ispanstream input{std::string_view(tiles.bytes())};
+    decode(input);
+}
+
+MaterialMap MaterialMap::from_masks(const MaterialTiles& base, unsigned palette_size) {
+    MaterialMap map(base);
+    map.generated_.emplace(build_material_mips(base, palette_size));
+    return map;
+}
+
+const MaterialTiles* MaterialMap::generated_level(unsigned level) const {
+    return generated_ ? &generated_->at(level - 1) : nullptr;
+}
+
+void MaterialMap::decode(std::istream& input) {
     read_tiles(input, [&](const MaterialSummary& map, unsigned tile, unsigned tag, const unsigned char* bytes) {
         if (!tile) {
             const auto count = map.columns * map.rows * 256;
-            if (count > max_render_tiles * 256) throw std::runtime_error("Material map too large to render");
+            if (count > max_material_tiles * 256) throw std::runtime_error("Material map too large to render");
             columns_ = map.columns * 16;
             rows_ = map.rows * 16;
             samples_.resize(count);
         }
         const unsigned x = tile % map.columns * 16, z = tile / map.columns * 16;
         for (unsigned k = 0; k < 256; ++k) {
-            const auto blend = sample_tile(tag, bytes, k);
+            const auto blend = decode_material_tile_sample(tag, bytes, k);
             samples_[(z + k / 16) * columns_ + x + k % 16] = {
                 std::uint8_t(blend.first), std::uint8_t(blend.second),
                 std::uint8_t(blend.first_weight), std::uint8_t(blend.second_weight)};

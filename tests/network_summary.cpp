@@ -65,15 +65,42 @@ int main() {
         winners_round.rows[1] != Rows::value_type{"1", "Kay", "00:59,99 (DC)", "10"})
         throw std::logic_error("Round and total results must preserve the local highlight and disconnected winner");
 
-    report["aborted"] = true;
-    auto& stopped = report["rounds"][1];
-    stopped["confirmed"] = false;
-    stopped["field"]["riders"][3]["status"] = "active";
-    report["standings"][0]["points"] = 10;
-    report["standings"][1]["points"] = 6;
-    const NetworkStandings partial(strings, report, 1), aborted(strings, report, 1, 1);
-    if (!partial.subtitle.contains("Aborted") || !aborted.subtitle.contains("Aborted") ||
-        partial.rows[2] != Rows::value_type{latin, "00:04,02", "-", "6"} || aborted.rows[1][3] != "-" ||
-        aborted.rows[4][2] == "DNF" || NetworkStandings(strings, report, 1, 0).rows != opening.rows)
-        throw std::logic_error("Unconfirmed race changed awards or marked a still-active rider DNF");
+    auto live_departures = reversed_leaders;
+    live_departures["room_round"] = 2;
+    live_departures["rounds"].erase(live_departures["rounds"].begin());
+    live_departures["standings"].back()["points"] = 4;
+    live_departures["standings"].push_back({{"lane", 4}, {"name", "Absent"}, {"points", 3}});
+    const NetworkStandings surviving_total(strings, live_departures, 0), surviving_round(strings, live_departures, 0, 0);
+    if (surviving_total.human_row != 1 || surviving_round.human_row != 1 ||
+        surviving_total.rows != Rows{{"Name", "Time", "Points", "total"},
+                                     {"Zed", "01:00,00", "6", "16"}, {"Lee", "DNF", "0", "4"}} ||
+        surviving_round.rows != Rows{{"Pos", "Name", "Time", "Points"},
+                                     {"1", "Zed", "01:00,00", "6"}, {"-", "Lee", "DNF", "0"}})
+        throw std::logic_error("Live results lost a DNF, kept an absent rider, or failed to compact the displayed places");
+    live_departures.erase("room_round");
+    const NetworkStandings archived_departures(strings, live_departures, 0);
+    if (archived_departures.rows.back() != Rows::value_type{"Absent", "-", "-", "3"})
+        throw std::logic_error("An absent historical participant lost their cumulative score or acquired a round result");
+
+    // A live summary has just the latest confirmed round but keeps the
+    // points earned in preceding rounds in its separate total column.
+    const auto live_summary = [&](const json& riders, unsigned round, unsigned zed_points, unsigned local_points) {
+        const json single{{"room_round", round},
+                          {"rounds", json::array({{{"confirmed", true}, {"field", {{"riders", riders}}}}})},
+                          {"standings", json::array({{{"lane", 0}, {"name", "Zed"}, {"points", zed_points}},
+                                                     {{"lane", 1}, {"name", local}, {"points", local_points}}})}};
+        return NetworkStandings(strings, single, 1);
+    };
+    const auto first_live = live_summary(json::array({first[0], first[1]}), 1, 10, 6);
+    auto connected_zed = last[1];
+    connected_zed["disconnected"] = false;
+    const auto second_live = live_summary(json::array({last[0], connected_zed}), 2, 16, 16);
+    if (first_live.subtitle != "Total Results - Race 1" || second_live.subtitle != "Total Results - Race 2")
+        throw std::logic_error("Live results did not show the room's actual round number");
+    if (first_live.human_row != 2 || second_live.human_row != 2 ||
+        first_live.rows != Rows{{"Name", "Time", "Points", "total"},
+                                {"Zed", "01:31,50", "10", "10"}, {latin, "01:31,50", "6", "6"}} ||
+        second_live.rows != Rows{{"Name", "Time", "Points", "total"},
+                                 {"Zed", "01:52,37", "6", "16"}, {latin, "00:04,02", "10", "16"}})
+        throw std::logic_error("Live room results confused the current round awards with cumulative totals");
 }

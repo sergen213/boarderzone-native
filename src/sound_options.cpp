@@ -49,11 +49,17 @@ class SoundOptions final : public QDialog {
     Plane back_, empty_;
     QPointF radio_offset_;
     int focused_, pressed_ = -1;
+    bool held_inside_ = false;
     const bool highlight_ = menu_presentation().highlight_focus;
 
+    static int radio_value(int index) { return index % levels * step; }
+    int live_percent(int row) const {
+        if (held_inside_ && pressed_ < back && pressed_ / levels == row) return radio_value(pressed_);
+        return percent_[row];
+    }
     int checked(int row) const {
         // The browser also accepts intermediate percentages. Only round for display.
-        return row * levels + (percent_[row] + step / 2) / step;
+        return row * levels + (live_percent(row) + step / 2) / step;
     }
     QTransform canvas() const {
         const double scale = std::min(width() / 1024., height() / 768.);
@@ -69,24 +75,58 @@ class SoundOptions final : public QDialog {
             if (radios_[i].normal.bounds().contains(pos)) return i;
         return -1;
     }
+    void play(MenuSoundAction cue) const { play_(cue, live_percent(0) / 100.f); }
     void select(int index) {
         if (index < 0 || index == focused_) return;
         focused_ = index;
-        play_(MenuSoundAction::focus);
+        play(MenuSoundAction::focus);
         update();
     }
-    void activate() {
-        if (focused_ == back) return reject();
-        const int row = focused_ / levels;
-        const int value = focused_ % levels * step;
+    bool can_press(int index) const {
+        return index == back || (index >= 0 && percent_[index / levels] != radio_value(index));
+    }
+    void set_held_inside(bool inside, bool pointer_transition) {
+        if (held_inside_ == inside) return;
+        // Main_Menu 1000e520 lowers the radio and requests the cue before
+        // selecting its gain. UIT 10017850 lowers the old radio on drag-out.
+        if (pointer_transition && (inside || pressed_ != back)) play(MenuSoundAction::press);
+        held_inside_ = inside;
+        if (pressed_ / levels == 1) set_music_master_(live_percent(1) / 100.f);
+        update();
+    }
+    void cancel_press() {
+        set_held_inside(false, false);
+        pressed_ = -1;
+    }
+    void commit(int index) {
+        if (index == back) return reject();
+        const int row = index / levels;
+        const int value = radio_value(index);
         percent_[row] = value;
         settings_.setValue(keys[row], value);
         // The original has one master for all samples, including speech.
-        // Preserve independent browser settings until Sound is actually chosen.
         if (row == 0) settings_.setValue("sound/voices", value);
-        else set_music_master_(value / 100.f);
-        play_(MenuSoundAction::press);
         update();
+    }
+    void activate() {
+        cancel_press();
+        if (!can_press(focused_)) return;
+        play(MenuSoundAction::press);
+        if (focused_ / levels == 1) set_music_master_(radio_value(focused_) / 100.f);
+        commit(focused_);
+    }
+    bool event(QEvent* event) override {
+        switch (event->type()) {
+        case QEvent::FocusOut:
+        case QEvent::Hide:
+        case QEvent::UngrabMouse:
+        case QEvent::WindowDeactivate:
+            cancel_press();
+            break;
+        default:
+            break;
+        }
+        return QDialog::event(event);
     }
     void keyPressEvent(QKeyEvent* key) override {
         if (key->isAutoRepeat()) return;
@@ -99,19 +139,31 @@ class SoundOptions final : public QDialog {
             return i == back ? back_.bounds() : radios_[i].normal.bounds();
         }));
     }
-    void mouseMoveEvent(QMouseEvent* event) override { select(hit(event->position())); }
+    void move_pointer(int target) {
+        if (target != pressed_) set_held_inside(false, true);
+        select(target);
+        if (target >= 0 && target == pressed_) set_held_inside(true, true);
+    }
+    void enterEvent(QEnterEvent* event) override {
+        if (pressed_ >= 0) move_pointer(hit(event->position()));
+    }
+    void leaveEvent(QEvent*) override { set_held_inside(false, true); }
+    void mouseMoveEvent(QMouseEvent* event) override { move_pointer(hit(event->position())); }
     void mousePressEvent(QMouseEvent* event) override {
-        if (event->button() != Qt::LeftButton) return;
-        pressed_ = hit(event->position());
-        select(pressed_);
+        if (event->button() != Qt::LeftButton || pressed_ >= 0) return;
+        const int target = hit(event->position());
+        select(target);
+        if (!can_press(target)) return;
+        pressed_ = target;
+        set_held_inside(true, true);
     }
     void mouseReleaseEvent(QMouseEvent* event) override {
         if (event->button() != Qt::LeftButton) return;
-        const int start = std::exchange(pressed_, -1);
-        if (start >= 0 && start == hit(event->position())) {
-            select(start);
-            activate();
-        }
+        if (!held_inside_ || pressed_ != hit(event->position())) return cancel_press();
+
+        // Keep the live master at the selected gain; release only saves it.
+        held_inside_ = false;
+        commit(std::exchange(pressed_, -1));
     }
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);

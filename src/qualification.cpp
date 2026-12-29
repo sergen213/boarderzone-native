@@ -83,41 +83,64 @@ void generate_times(std::span<QualifyingResult> rivals, const Settings& settings
     if (maximum < minimum) throw std::runtime_error("Invalid qualification time limits");
     const double range = static_cast<double>(maximum) - minimum;
     for (auto& row : rivals) {
-        row.seconds = static_cast<float>(minimum + range * (career_random(seed) % 10000) * 0.0001f);
+        const auto seconds = static_cast<float>(minimum + range * (career_random(seed) % 10000) * 0.0001f);
+        row.seconds = row.finish_seconds = seconds;
         row.finished = true;
     }
 }
 
-void rank(Qualification& round, Qualifier type) {
-    // As in the front end, only the challenger needs a finish flag. Equal results
-    // never displace the earlier rider. Keep the raw rows in their original slots.
+void rank(Qualification& round, Qualifier type, std::span<std::size_t> replay_order) {
+    // Extract each winner without reordering the remaining rows. Keep the
+    // raw results in their original slots for reporting.
     std::array<std::size_t, 6> slots{0, 1, 2, 3, 4, 5};
-    for (std::size_t place = 0; place < round.order.size(); ++place) {
-        auto best = place;
-        for (auto next = place + 1; next < round.order.size(); ++next) {
-            const auto& candidate = round.results[slots[next]];
-            const auto& leader = round.results[slots[best]];
-            if (type == Qualifier::Time ? candidate.finished && candidate.seconds < leader.seconds
-                                        : candidate.score > leader.score)
-                best = next;
+    const auto place_riders = [&](auto beats) {
+        for (std::size_t place = 0; place < round.order.size(); ++place) {
+            auto best = place;
+            for (auto next = place + 1; next < round.order.size(); ++next)
+                if (beats(round.results[slots[next]], round.results[slots[best]])) best = next;
+            if (best == place) continue;
+            std::rotate(slots.begin() + place, slots.begin() + best, slots.begin() + best + 1);
+            std::rotate(round.order.begin() + place, round.order.begin() + best, round.order.begin() + best + 1);
         }
-        if (best == place) continue;
-        std::rotate(slots.begin() + place, slots.begin() + best, slots.begin() + best + 1);
-        std::rotate(round.order.begin() + place, round.order.begin() + best, round.order.begin() + best + 1);
-    }
+    };
+    const auto place_by_time = [&](float QualifyingResult::*clock) {
+        place_riders([=](const QualifyingResult& candidate, const QualifyingResult& leader) {
+            return candidate.finished && candidate.*clock < leader.*clock;
+        });
+    };
+    // B/E 424e4f places replay rows by first split. After the ride, 41e723
+    // seeds the downhill grid by finish time, inheriting ties from that order.
+    if (type == Qualifier::Time) place_by_time(&QualifyingResult::seconds);
+    else place_riders([](const QualifyingResult& candidate, const QualifyingResult& leader) {
+        return candidate.score > leader.score;
+    });
+    if (!replay_order.empty()) std::ranges::copy(round.order, replay_order.begin());
+    if (type == Qualifier::Time) place_by_time(&QualifyingResult::finish_seconds);
 }
 
 Qualification judge(const Installation& game, const Career& career, Discipline discipline, Qualifier type,
-                    std::string_view downhill_config, QualifyingResult human, std::uint32_t& seed) {
+                    std::string_view downhill_config, QualifyingResult human, std::uint32_t& seed,
+                    std::span<std::size_t> replay_order = {}) {
     Qualification round;
     round.order = race_grid(career, discipline);
     round.results.resize(round.order.size());
-    if (type == Qualifier::Skip || round.order.size() == 1) {
+    const auto rivals = std::span(round.order).first(round.order.size() - 1);
+    if (type == Qualifier::Skip && human.finished) {
+        // G 100853d5 posts to the first matching name, or the last row (the
+        // player) if no rival matches. B/E 41e4fd / 41e60f seed by the posted
+        // trick totals even if Skip has bypassed the judges.
+        const auto posted = std::ranges::find(rivals, career.human.name,
+            [&](std::size_t id) -> const std::string& { return career.opponents[id].name; });
+        round.results[posted - rivals.begin()] = human;
+        rank(round, type, replay_order);
+        return round;
+    }
+    if (type == Qualifier::Skip || rivals.empty()) {
         round.results.back() = human;
+        if (!replay_order.empty()) std::ranges::copy(round.order, replay_order.begin());
         return round;
     }
 
-    const auto rivals = std::span(round.order).first(round.order.size() - 1);
     // The finish posts to the first matching name (G 100853d5), but the judges
     // keep the last match and regenerate the rest (B/E 4214e8, 421d12, 439c53).
     // With a namesake in the heat the posted result is overwritten, and the
@@ -152,7 +175,7 @@ Qualification judge(const Installation& game, const Career& career, Discipline d
     const auto marks = std::span(round.results).first(rivals.size());
     if (type == Qualifier::Time) generate_times(marks, settings, seed);
     else generate_scores(marks, settings, type, game, seed);
-    rank(round, type);
+    rank(round, type, replay_order);
     return round;
 }
 } // namespace
@@ -167,8 +190,9 @@ std::string qualifier_course(std::string_view downhill_config, Qualifier type) {
 }
 
 Qualification qualify(const Installation& game, std::string_view downhill_config, const Career& career,
-                      Qualifier type, QualifyingResult human, std::uint32_t& seed) {
-    return judge(game, career, Discipline::Downhill, type, downhill_config, human, seed);
+                      Qualifier type, QualifyingResult human, std::uint32_t& seed,
+                      std::span<std::size_t> replay_order) {
+    return judge(game, career, Discipline::Downhill, type, downhill_config, human, seed, replay_order);
 }
 
 std::string event_course(const Career& career, Discipline discipline) {

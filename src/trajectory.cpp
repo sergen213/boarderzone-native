@@ -19,6 +19,12 @@ using nlohmann::json;
 static_assert(std::endian::native == std::endian::little);
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4 && sizeof(AiRoutePoint) == 16);
 
+// G 1009ed90 allocates gate slots before capturing any samples, so a tiny
+// clip can still have all three. Larger tables remain bounded by the clip.
+std::size_t max_marker_count(std::size_t samples) {
+    return std::max(samples, std::size_t{3});
+}
+
 std::string_view ai_route_bytes(std::span<const AiRoutePoint> points) {
     if (points.empty()) return {};
     return {reinterpret_cast<const char*>(points.data()), points.size_bytes()};
@@ -88,7 +94,7 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     require(version == 5 && length >= 24 && word(20) == 4, "unsupported replay header");
     const std::size_t samples = word(4), name_count = word(8), name_width = word(12), marker_count = word(16);
     constexpr std::size_t stride = 109;
-    require(samples && samples <= length / stride && marker_count <= samples &&
+    require(samples && samples <= length / stride && marker_count <= max_marker_count(samples) &&
             name_count && name_width && name_count <= (length - 24) / name_width,
             "replay size does not match header");
     const std::size_t marker_offset = 24 + name_count * name_width;
@@ -104,11 +110,10 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
         require(std::memchr(name, 0, name_count) == name + name_count - 1, "invalid rider name");
         if (!options.animations_only) result.rider.assign(name, name_count - 1);
     }
-    result.markers.reserve(marker_count);
-    for (std::size_t index = 0; index < marker_count; ++index) {
-        const auto marker = word(marker_offset + index * 4);
-        require(marker <= samples && (index == 0 || marker >= result.markers.back()), "invalid replay marker");
-        result.markers.push_back(marker);
+    if (marker_count) {
+        result.markers.resize(marker_count);
+        std::memcpy(result.markers.data(), bytes.data() + marker_offset, marker_count * sizeof(std::uint32_t));
+        require(valid_replay_markers(result.markers, samples), "invalid replay marker");
     }
     auto no_contact = [&](std::size_t offset) {
         const auto flag = static_cast<std::uint8_t>(bytes[offset + 108]);
@@ -165,6 +170,13 @@ Trajectory load(const std::filesystem::path& file, LoadOptions options = {}) {
     return result;
 }
 } // namespace
+
+bool valid_replay_markers(std::span<const std::uint32_t> markers, std::size_t samples) {
+    // G 1009fb64..9f copies each slot in file order. A checkpoint after
+    // the finish can leave a later tick in an earlier slot.
+    return markers.size() <= max_marker_count(samples) &&
+           std::ranges::all_of(markers, [samples](std::uint32_t marker) { return marker <= samples; });
+}
 
 std::string encode_ai_route(std::span<const AiRoutePoint> points) {
     return std::string(ai_route_bytes(points));

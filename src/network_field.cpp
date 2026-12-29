@@ -112,14 +112,14 @@ void NetworkField::step(const FieldTick& input) {
         const unsigned seat = 1u << lane;
         if (!(connected & seat)) continue;
         auto& ride = rider(lane);
+        const auto& controls = input.inputs[lane];
         if (active_ & seat) {
-            const auto& controls = input.inputs[lane];
             ride.move(controls.keys, controls.recover, lane == lobby_.local_lane && leading);
             shared_start |= ride.started();
         } else {
-            // Keep physical motion separate from the frozen result and its
-            // tick. Buffered controls and returns cannot steer the ride-out.
-            ride.ride_out({});
+            // G 10084a11 still polls the device during the forced finish
+            // turn. Pass the raw axes, but do not allow a return to track.
+            ride.ride_out(controls.keys);
         }
     }
     for (unsigned lane = 0; lane < size(); ++lane) {
@@ -129,19 +129,21 @@ void NetworkField::step(const FieldTick& input) {
         if (ride.frame().terminal()) active_ &= ~(1u << lane);
     }
     // Each connected lane sees itself as the local player followed by the
-    // remote list in head-insertion order. Only racing lanes take contacts.
+    // remote list in head-insertion order. G 100949fc still collects both
+    // models after an individual finish: only release and sample readiness
+    // gate contact while the session is running.
     for (unsigned lane = 0; lane < size(); ++lane) {
         if (!(connected & (1u << lane))) continue;
         auto& observer = observers_[lane];
         const RecoveryView view{observer.pose.eye, observer.pose.forward, observer.cone_depth};
         auto& local = rider(lane);
-        const bool racing = (active_ & (1u << lane)) && local.frame().released;
+        const bool released = local.frame().released;
         for (unsigned other = size(); other-- > 0;) {
             const unsigned seat = 1u << other;
             if (lane == other || !(connected & seat)) continue;
             auto& remote = snapshots_[other];
             remote.observe(lane, view);
-            if (racing && (active_ & seat)) local.collide_with(remote, lane);
+            if (released) local.collide_with(remote, lane);
         }
         observer.follow(local);
     }
@@ -167,14 +169,16 @@ const RemoteRider& NetworkField::observe_presentation(std::size_t lane, const Re
 }
 unsigned NetworkField::rank() const {
     unsigned place = 1;
+    const bool provisional = !local_.frame().terminal() && !finished();
+    const float local_z = local_.geometry_position().z;
+    const bool local_disconnected = disconnected(lobby_.local_lane);
     for (unsigned lane = 0; lane < size(); ++lane) {
         if (lane == lobby_.local_lane) continue;
-        if (!local_.frame().terminal() && !finished()) {
+        if (provisional) {
             if (disconnected(lane)) continue;
-            const auto& remote = rider(lane).frame();
-            const auto& sample = snapshots_[lane];
-            const float z = tick_ > 1 ? sample.body().position.z : remote.position.z;
-            if (disconnected(lobby_.local_lane) || remote.terminal() || z > local_.frame().position.z) ++place;
+            // G 10094bc7..10094bf7 reads the remote Geometry even before
+            // its first sample. Network movement does not carry finish flags.
+            if (local_disconnected || snapshots_[lane].body().position.z > local_z) ++place;
         } else if (ahead(lane, lobby_.local_lane)) ++place;
     }
     return place;

@@ -24,6 +24,8 @@ struct BoardSlot {
     unsigned index;
     std::string name;
 };
+std::string board_triangle_hx_file(const Settings& triangle);
+glm::vec3 board_triangle_scale(const Settings& triangle);
 BoardSlot first_board_mesh(const Settings& triangle);
 const surrender::Mesh& rider_mesh(const surrender::Database& database, const std::string& name);
 

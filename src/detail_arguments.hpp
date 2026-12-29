@@ -5,7 +5,7 @@
 #include <string_view>
 
 namespace boarder {
-// Only Custom carries overrides on the command line. Other presets omit the draft.
+// Only Custom carries a base preset and overrides on the command line.
 std::string detail_argument(const OriginalGraphics& graphics);
 OriginalGraphics parse_detail_argument(std::string_view argument);
 } // namespace boarder

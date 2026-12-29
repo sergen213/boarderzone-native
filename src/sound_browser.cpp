@@ -1,4 +1,5 @@
 #include "sound_browser.hpp"
+#include "launcher_workspace.hpp"
 
 #include "sound.hpp"
 #include "music_session.hpp"
@@ -60,7 +61,8 @@ public:
         : QDialog(parent), game_(game), catalog_(sound_catalog(game)) {
         setWindowTitle("Sounds and music");
         resize(720, 640);
-        auto* layout = new QVBoxLayout(this);
+        auto* layout = tool_.layout();
+        tool_.load(game_);
         auto* output = new QHBoxLayout;
         output->addWidget(new QLabel("Audio output:"));
         output_->setAccessibleName("Audio output");
@@ -77,20 +79,31 @@ public:
         refresh_outputs();
         auto* source = new QHBoxLayout;
         source->addWidget(new QLabel("Ride music:"));
-        folder_->setReadOnly(true);
-        folder_->setAccessibleName("Ride music folder");
-        folder_->setPlaceholderText("Original soundtrack");
-        source->addWidget(folder_, 1);
-        auto* choose = new QPushButton("Choose folder…");
-        choose->setAutoDefault(false);
+        source_path_->setReadOnly(true);
+        source_path_->setAccessibleName("Ride music source");
+        source_path_->setPlaceholderText("Original soundtrack");
+        source->addWidget(source_path_, 1);
+        auto* choose_folder = new QPushButton("Choose folder…");
+        auto* choose_cue = new QPushButton("Choose CUE…");
+        choose_folder->setAutoDefault(false);
+        choose_cue->setAutoDefault(false);
+        choose_cue->setToolTip("Play audio tracks from a CUE and its sibling BIN files without copying them.");
         restore_->setAutoDefault(false);
-        source->addWidget(choose);
+        source->addWidget(choose_folder);
+        source->addWidget(choose_cue);
         source->addWidget(restore_);
         layout->addLayout(source);
-        folder_status_->setTextFormat(Qt::PlainText);
-        folder_status_->setWordWrap(true);
-        layout->addWidget(folder_status_);
-        connect(choose, &QPushButton::clicked, this, &SoundBrowser::choose_folder);
+        source_status_->setTextFormat(Qt::PlainText);
+        source_status_->setWordWrap(true);
+        layout->addWidget(source_status_);
+        connect(choose_folder, &QPushButton::clicked, this, [this] {
+            choose_source(QFileDialog::getExistingDirectory(this, "Choose ride music folder", source_directory()),
+                          "Cannot use music folder");
+        });
+        connect(choose_cue, &QPushButton::clicked, this, [this] {
+            choose_source(QFileDialog::getOpenFileName(this, "Choose ride music CUE", source_directory(),
+                                                      "CUE sheets (*.cue *.CUE)"), "Cannot use music CUE");
+        });
         connect(restore_, &QPushButton::clicked, this, &SoundBrowser::restore_originals);
         auto* filters = new QHBoxLayout;
         collection_->setAccessibleName("Sound collection");
@@ -142,13 +155,13 @@ public:
         connect(&timer_, &QTimer::timeout, this, &SoundBrowser::feed);
         const auto saved = settings_.value(ride_music_directory_key).toString();
         restore_->setEnabled(!saved.isEmpty());
-        folder_->setText(saved);
+        source_path_->setText(saved);
         if (!saved.isEmpty()) {
             try {
-                load_folder(saved);
+                load_source(saved);
                 return;
             } catch (const std::runtime_error& error) {
-                folder_status_->setText("Using original ride music. " + QString::fromUtf8(error.what()));
+                source_status_->setText("Using original ride music. " + QString::fromUtf8(error.what()));
             }
         } else {
             show_original_source();
@@ -204,7 +217,14 @@ private:
     }
 
     void show_original_source() {
-        folder_status_->setText("Use your own stereo ADP or 8- or 16-bit PCM WAV files for rides. Menu music stays original.");
+        source_status_->setText("Choose a folder with stereo ADP or 8- or 16-bit PCM WAV files, or a CUE with "
+                                "its audio BIN files beside it. Menu music stays original.");
+    }
+
+    QString source_directory() const {
+        const fs::path path(source_path_->text().toStdString());
+        std::error_code error;
+        return fs::is_directory(path, error) ? source_path_->text() : QString::fromStdString(path.parent_path().string());
     }
 
     void select_collection(Collection collection) {
@@ -214,36 +234,38 @@ private:
         else collection_->setCurrentIndex(index);
     }
 
-    void load_folder(const QString& folder) {
-        MusicDirectory music(folder.toStdString());
+    void load_source(const QString& path) {
+        MusicDirectory music(path.toStdString());
         stop();
         custom_ = std::move(music);
         custom_songs_ = custom_->playlist();
-        folder_->setText(folder);
+        source_path_->setText(path);
         restore_->setEnabled(true);
-        auto summary = QString("%1 custom songs for tracks and halfpipe. Menu music stays original.")
-                           .arg(custom_songs_.size());
+        const bool from_disc = !custom_songs_.empty() && custom_songs_.front().cd_audio.size;
+        auto summary = QString(from_disc ? "CD audio tracks: %1 (played directly from the BIN)."
+                                         : "Custom songs: %1.").arg(custom_songs_.size());
+        summary += " For downhill and halfpipe. Menu music stays original.";
         if (custom_->skipped()) summary += QString(" Skipped %1 invalid files.").arg(custom_->skipped());
-        folder_status_->setText(summary);
+        source_status_->setText(summary);
         select_collection(Collection::custom);
     }
 
-    void save_folder() {
-        if (custom_) settings_.setValue(ride_music_directory_key, folder_->text());
+    void save_source() {
+        if (custom_) settings_.setValue(ride_music_directory_key, source_path_->text());
         else settings_.remove(ride_music_directory_key);
         settings_.sync();
         if (settings_.status() != QSettings::NoError)
-            folder_status_->setText("Could not save the folder choice. Future rides may use the previous setting.");
+            source_status_->setText(source_status_->text() +
+                " Could not save the music choice. Future rides may use the previous setting.");
     }
 
-    void choose_folder() {
-        const auto path = QFileDialog::getExistingDirectory(this, "Choose ride music folder", folder_->text());
+    void choose_source(const QString& path, const QString& error_title) {
         if (path.isEmpty()) return;
         try {
-            load_folder(path);
-            save_folder();
+            load_source(path);
+            save_source();
         } catch (const std::runtime_error& error) {
-            QMessageBox message(QMessageBox::Warning, "Cannot use music folder", {}, QMessageBox::Close, this);
+            QMessageBox message(QMessageBox::Warning, error_title, {}, QMessageBox::Close, this);
             message.setTextFormat(Qt::PlainText);
             message.setText(QString::fromUtf8(error.what()));
             message.exec();
@@ -254,10 +276,10 @@ private:
         stop();
         custom_songs_.clear();
         custom_.reset();
-        folder_->clear();
+        source_path_->clear();
         restore_->setEnabled(false);
         show_original_source();
-        save_folder();
+        save_source();
         select_collection(Collection::music);
     }
 
@@ -313,13 +335,14 @@ private:
         const bool available = list_->currentItem() != nullptr;
         play_->setEnabled(available);
         if (!available) {
-            status_->setText(browsing_custom() && !custom_ ? "Choose a music folder to preview your songs."
+            status_->setText(browsing_custom() && !custom_ ? "Choose a music folder or CUE to preview your songs."
                                                           : "No matching audio installed.");
             return;
         }
         const auto& entry = selected();
         const auto format = browsing_custom() ? entry.label.c_str() :
-                            entry.group == SoundGroup::music ? "Stereo ADP" : "AU · μ-law";
+                            entry.group != SoundGroup::music ? "AU · μ-law" :
+                            entry.music_stereo ? "Stereo ADP" : "Mono ADP";
         status_->setText(QString("%1   ·   Clip gain %2%   ·   Press Play to listen.")
                              .arg(format).arg(entry.volume * 100, 0, 'f', 0));
     }
@@ -336,7 +359,7 @@ private:
         stop();
         try {
             const auto& file = browsing_custom() ? custom_->require(entry.key) : game_.require(entry.key);
-            playback_.emplace(file, entry.group, entry.music_rate);
+            playback_.emplace(file, entry);
             const auto warning = playback_->output_warning();
             show_output_status(QString::fromUtf8(warning.data(), static_cast<qsizetype>(warning.size())));
             status_->setText(QString("Playing  ·  %1 Hz  ·  %2")
@@ -374,14 +397,15 @@ private:
 
     const Installation& game_;
     const std::vector<SoundEntry> catalog_;
+    LauncherTool tool_{this};
     QSettings settings_{"boarderzone-native", "viewer"};
     QComboBox* output_ = new QComboBox;
     QLabel* output_status_ = new QLabel;
     bool output_save_failed_ = false;
     std::optional<MusicDirectory> custom_;
     std::vector<SoundEntry> custom_songs_;
-    QLineEdit* folder_ = new QLineEdit;
-    QLabel* folder_status_ = new QLabel;
+    QLineEdit* source_path_ = new QLineEdit;
+    QLabel* source_status_ = new QLabel;
     QPushButton* restore_ = new QPushButton("Restore original music");
     QComboBox* collection_ = new QComboBox;
     QLineEdit* search_ = new QLineEdit;

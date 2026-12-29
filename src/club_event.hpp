@@ -14,7 +14,6 @@ struct ClubEventResult {
 };
 
 QStringList club_event_arguments(const fs::path& folder, QString action, bool goofy);
-ClubEventResult finish_club_event(QWidget* parent, const Installation& game, Discipline discipline,
-                                  const QByteArray& output);
+ClubEventResult finish_club_event(QWidget* parent, Discipline discipline, const QByteArray& output);
 void show_club_warning(QWidget* parent, const QString& message);
 } // namespace boarder

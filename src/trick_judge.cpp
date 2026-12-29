@@ -110,19 +110,6 @@ void read_weights(TrickWeights& w, std::string_view body) {
     }
 }
 
-// The US judge ran with x87 control word 0x027f (53-bit significand).
-// Round the grade after the fall penalty and amplitude on adding it to the sum.
-double amplitude(const TrickJudge& judge, const TrickHit& hit) {
-    const double height = double(hit.height) + judge.height_offset;
-    // G 100ab025 and 100acb1c clamp an unordered quotient to zero.
-    // Reproduce masked x87 division by either sign of zero without dividing.
-    if (judge.max_height == 0) {
-        const bool full = std::signbit(judge.max_height) ? height < 0 : height > 0;
-        return full ? judge.height_max_points : 0.;
-    }
-    return std::clamp(height / judge.max_height, 0., 1.) * judge.height_max_points;
-}
-
 unsigned magnitude(int turns) {
     const auto bits = static_cast<unsigned>(turns);
     return turns < 0 ? 0u - bits : bits;
@@ -141,7 +128,7 @@ TrickScore big_air(const TrickJudge& judge, std::span<const TrickHit> hits) {
     // Longest flight, not the best grade. Keep the first on equal durations.
     const auto& hit = *std::ranges::max_element(hits, {}, &TrickHit::samples);
     const float penalty = hit.fell ? judge.fall_factor : 1;
-    const float height = static_cast<float>(amplitude(judge, hit) * penalty);
+    const float height = static_cast<float>(judge.bigair_amplitude.points(hit.height) * penalty);
     const float trick = static_cast<float>(grade(judge.bigair, hit, penalty));
     return {{height, 0, 0, trick}, height + trick};
 }
@@ -150,6 +137,17 @@ float mean(float sum, double count) {
     return count > 0 ? float(sum / count) : 0;
 }
 } // namespace
+
+double TrickAmplitude::points(float clearance) const {
+    const double height = double(clearance) + height_offset;
+    // G 100ab025 and 100acb1c clamp an unordered quotient to zero.
+    // Reproduce masked x87 division by either sign of zero without dividing.
+    if (max_height == 0) {
+        const bool full = std::signbit(max_height) ? height < 0 : height > 0;
+        return full ? height_max_points : 0.;
+    }
+    return std::clamp(height / max_height, 0., 1.) * height_max_points;
+}
 
 TrickJudge read_trick_judge(const Installation& game, std::string_view course_config) {
     const auto config = resource_key(course_config);
@@ -167,19 +165,19 @@ TrickJudge read_trick_judge(const Installation& game, std::string_view course_co
 
     TrickJudge judge;
     judge.halfpipe = mode == CourseMode::Halfpipe;
-    // G 100a9e50 reads all six sections before the event is scored. Keep
-    // only the active amplitude and discount; Practice uses wall amplitude.
+    // G 100a9e50 loads both amplitudes. At G 100aad91, landing commentary
+    // uses Pipe_Amplitude for a wall launch even outside a Halfpipe event.
     const bool big_air = mode == CourseMode::BigAir;
     std::string_view text = bytes;
     while (!text.empty()) {
         auto [name, body] = next_section(text);
         JudgeField field;
         if (name == "Bigair_Amplitude" || name == "Pipe_Amplitude") {
-            const bool active = (name == "Bigair_Amplitude") == big_air;
+            auto& amplitude = name == "Bigair_Amplitude" ? judge.bigair_amplitude : judge.pipe_amplitude;
             while (next_field(body, field)) {
-                if (field.name == "max_height") read_value(field, judge.max_height, active);
-                else if (field.name == "height_offset") read_value(field, judge.height_offset, active);
-                else if (field.name == "height_max_points") read_value(field, judge.height_max_points, active);
+                if (field.name == "max_height") read_value(field, amplitude.max_height);
+                else if (field.name == "height_offset") read_value(field, amplitude.height_offset);
+                else if (field.name == "height_max_points") read_value(field, amplitude.height_max_points);
             }
         } else if (name == "Misc") {
             while (next_field(body, field)) {
@@ -205,7 +203,7 @@ TrickScore judge_tricks(const TrickJudge& judge, std::span<const TrickHit> hits)
         if (!hit.side) continue;
         ++walls;
         const float penalty = hit.fell ? judge.fall_factor : 1;
-        height = static_cast<float>(height + amplitude(judge, hit) * penalty);
+        height = static_cast<float>(height + judge.pipe_amplitude.points(hit.height) * penalty);
         // G 100a95c6 compares the magnitude as signed; the grade uses it unsigned.
         const bool rotates = hit.flips || static_cast<int>(magnitude(hit.half_turns)) > 1;
         const double raw = grade(rotates ? judge.rotation : judge.non_rotation, hit, penalty);

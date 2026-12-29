@@ -235,6 +235,55 @@ void simulated_promotion() {
             "The previous leader also wins a promotion tie in a fully simulated club");
 }
 
+void successive_seasons() {
+    for (const auto discipline : {Discipline::Downhill, Discipline::BigAir, Discipline::Halfpipe}) {
+        const auto column = std::size_t(discipline);
+        auto career = field(1, 5);
+        career.human.name = "Nora";
+        career.human.standings[column].club = 2;
+        constexpr std::array clubs{3, 2, 1, 2, 1};
+        constexpr std::array ratings{0.8f, 0.1f, 0.3f, 0.6f, 0.4f};
+        for (std::size_t id = 0; id < clubs.size(); ++id) {
+            career.opponents[id].standings[column].club = clubs[id];
+            career.opponents[id].rating = ratings[id];
+        }
+        StandingOrder standings;
+        std::uint32_t seed = 1;
+        const auto human = career.opponents.size();
+        const std::array first_order{human, std::size_t{1}, std::size_t{3}};
+        const auto first = award_race(career, first_order, seed, standings, discipline);
+        require(first.place == 1 && first.points == 10 &&
+                career.opponents[0].standings[column].points == 0 &&
+                career.opponents[2].standings[column].points == 0 &&
+                career.opponents[4].standings[column].points == 2 && seed == 415139642u,
+                "A three-starter heat awards only its posted places and still draws both other clubs");
+        award_race(career, first_order, seed, standings, discipline);
+        const auto promotion = award_race(career, first_order, seed, standings, discipline);
+        require(promotion.ceremony && promotion.standing == 1 && promotion.ranking.size() == 3 &&
+                promotion.ranking.front().points == 30 &&
+                club_ranking(career, discipline, standings) == std::vector<std::size_t>{0, 1, 3, human},
+                "The new club starts in roster order with a former opponent from another club");
+
+        const std::array<std::array<std::size_t, 4>, 3> finishes{{
+            {human, 1, 0, 3}, {1, 3, 0, human}, {0, human, 3, 1}
+        }};
+        award_race(career, finishes[0], seed, standings, discipline);
+        award_race(career, finishes[1], seed, standings, discipline);
+        const auto relegation = award_race(career, finishes[2], seed, standings, discipline);
+        require(relegation.ceremony && relegation.previous_club == 3 && relegation.standing == 2 &&
+                relegation.ranking.size() == 4 && relegation.ranking[0].name == "1" &&
+                relegation.ranking[1].name == "Nora" && relegation.ranking[2].name == "0" &&
+                relegation.ranking[0].points == 18 && relegation.ranking[1].points == 18 &&
+                relegation.ranking[2].points == 18 && career.opponents[1].standings[column] == ClubStanding{0, 3},
+                "Of three riders tied for the one safe place, the previous leader stays, not the highest-rated rival");
+        require(career.human.standings[column] == ClubStanding{0, 2} &&
+                race_grid(career, discipline) == std::vector<std::size_t>{0, 3, human} && seed == 2800339366u,
+                "The next grid uses both clubs' transfers and the same stream of unplayed prizes");
+        for (std::size_t id = 0; id < ratings.size(); ++id)
+            require(career.opponents[id].rating == ratings[id], "Season transfers must preserve CPU ratings");
+    }
+}
+
 void boundaries() {
     std::uint32_t seed = 9;
     StandingOrder standings;
@@ -308,6 +357,7 @@ int main() try {
     podium_tie();
     consecutive_ties();
     simulated_promotion();
+    successive_seasons();
     boundaries();
     malformed();
 } catch (const std::exception& error) {

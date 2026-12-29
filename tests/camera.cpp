@@ -2,6 +2,7 @@
 #include "follow_camera.hpp"
 #include "world_config.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -58,6 +59,26 @@ void check_camera() {
             "Recording interpolation or ground clearance failed");
     const auto stopped = follow_recording(std::span(points).first(1), 0, grid, camera);
     require(std::isfinite(stopped.forward.z) && stopped.forward.z > 0, "No view at stationary start");
+
+    HeightField raised_knot{4, 4, 1, std::vector<float>(16, 1024)};
+    std::fill_n(raised_knot.heights.begin() + 4, 4, 1024.f + 0x1p-13f);
+    const TrackPoint at_knot{2, 1025, 2};
+    const FollowCamera close_to_ground{{0,0,0}, {0,0,1}, .00005f};
+    require(follow_recording({&at_knot, 1}, 0, raised_knot, close_to_ground).eye.y == 1024.f,
+            "Premature rounding put the camera below its ground clearance");
+
+    const std::array<TrackPoint, 3> sideways{{{0, 8, 2}, {1, 8, 2}, {2, 8, 2}}};
+    for (const bool smooth : {false, true}) {
+        auto fallback = camera;
+        fallback.smooth = smooth;
+        const auto first = follow_recording(sideways, 0, grid, fallback);
+        const auto last = follow_recording(sideways, 2, grid, fallback);
+        require(first.forward.x > .99f && last.forward.x > .99f &&
+                follow_recording(sideways, -1000, grid, fallback).eye == first.eye &&
+                follow_recording(sideways, 1000, grid, fallback).eye == last.eye,
+                "An out-of-range seek recomputed the heading beyond the endpoints");
+    }
+
     HeightField crest{8, 16, 1, std::vector<float>(128, 12)};
     // Control row 5 is centered on z=6; the cubic surface there is y=6.
     for (int column = 0; column < 8; ++column) crest.heights[8 * 5 + column] = 3;
@@ -82,6 +103,58 @@ void check_camera() {
     const auto filtered = follow_recording(across, 1, grid, steady);
     require(filtered.eye.y > 8 && filtered.eye.y < 10, "One-tick spike not filtered");
     require(follow_recording(across, 1, grid, steady).eye == filtered.eye, "Seek changed smoothed camera");
+
+    std::array<TrackPoint, 162> recovered;
+    // Stop before recovery, then leave in a different direction. Even the
+    // expanded heading window must not mistake the recovery jump for travel.
+    for (int i = 0; i < 81; ++i) recovered[i] = {3, 10, 1 + std::min(i, 60) * .25f};
+    for (int i = 0; i < 81; ++i) recovered[81 + i] = {53 + std::max(0, i - 20) * .25f, 10, 26};
+    const auto before_cut = std::span(recovered).first(81);
+    const auto after_cut = std::span(recovered).subspan(81);
+    require(smooth_chase_sample(recovered, 80.5) == 80 && smooth_chase_sample(recovered, 81) == 81 &&
+            smooth_chase_sample(recovered, 79.5) == 79.5 && smooth_chase_sample(recovered, 81.5) == 81.5,
+            "Rider blend crossed a recovery cut or held during ordinary motion");
+    require(smooth_chase_sample(recovered, 81 - 0x1p-17) == 81 &&
+            smooth_chase_sample(recovered, 81 - 0x1p-15) == 80,
+            "Recovery cut used different tick boundaries for the smooth camera and the rider");
+    for (const double at : {80.0, 81.0, 87.0, 74.0, 80.5, 93.0, 68.0}) {
+        const auto actual = follow_recording(recovered, at, grid, steady);
+        const auto local = at < 81 ? follow_recording(before_cut, std::min(at, 80.0), grid, steady)
+                                   : follow_recording(after_cut, at - 81, grid, steady);
+        require(glm::distance(actual.eye, local.eye) < 1e-5f &&
+                glm::distance(actual.forward, local.forward) < 1e-5f,
+                "Smoothed camera used the far side of a recording cut");
+    }
+
+    std::array<TrackPoint, 2> threshold{{{0, 0, 0}, {1, 0, 0}}};
+    require(smooth_chase_sample(threshold, .5) == .5, "An exact 100 m/s step became a cut");
+    threshold.back().x = std::nextafter(1.f, 2.f);
+    require(smooth_chase_sample(threshold, .5) == 0, "A jump above 100 m/s with no neighbors was blended");
+
+    std::array<TrackPoint, 4> isolated{{{-.5f, 0, 0}, {0, 0, 0}, {5, 0, 0}, {5.5f, 0, 0}}};
+    const std::span intervals(isolated);
+    require(smooth_chase_sample(intervals.first(3), 1.5) == 1 &&
+            smooth_chase_sample(intervals.last(3), .5) == 0 &&
+            smooth_chase_sample(intervals, 1.5) == 1,
+            "An isolated cut used a missing neighbor or ignored an available one");
+    isolated.front().x = -1;
+    require(smooth_chase_sample(isolated, 1.5) == 1.5, "A fivefold jump ignored the exact previous-step limit");
+    isolated.front().x = -.5f;
+    isolated.back().x = 4;
+    require(smooth_chase_sample(isolated, 1.5) == 1.5, "A fivefold jump broke interpolation through a fast turn");
+
+    HeightField narrow_ridge{8, 34, 1, std::vector<float>(8 * 34, 12)};
+    // The crest at z=17 falls exactly between the old 16 probes on a
+    // 32-unit sightline. The adjacent old probes at z=16 and z=18 are clear.
+    for (int x = 0; x < 8; ++x) narrow_ridge.heights[8 * 16 + x] = 3;
+    const std::array<TrackPoint, 3> near_ridge{{{3, 9, 11}, {3, 9, 16}, {3, 9, 21}}};
+    const FollowCamera distant{{0, 0, -16}, {0, 0, 16}, 1, true};
+    const auto over_ridge = follow_recording(near_ridge, 1, narrow_ridge, distant);
+    require(over_ridge.eye.y <= 5.01f && over_ridge.forward.z > .99f, "Long recorded sightline missed a crest");
+    const auto live_over_ridge = frame_rider({3,9,0}, {3,9,32}, narrow_ridge, baseline);
+    require(glm::mix(live_over_ridge.eye.y, 9.f, 17.f / 32) < 6,
+            "Long live sightline missed a crest");
+
     const Settings settings{{"scale", " +1.25e+1 ", {}}, {"loc", "{ +.5, -2, +3E-1 }", {}},
                             {"Control_Points", "{ {1, -2, 3},\n {4,5,+6} }", {}}, {"quat", "{+0,{0,+1,0}}", {}}};
     require(number(settings, "scale") == 12.5f, "Signed scalar or exponent misread");

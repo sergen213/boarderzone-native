@@ -30,11 +30,15 @@ struct SnowPatch {
     float height;
     glm::vec3 normal;
     glm::vec3 light; // Original vertex light, before texture modulation or packing.
-    glm::vec3 reflected; // Snow albedo times direct light only, never a previous bounce.
+    glm::vec3 reflected; // One bounce of incident light, never a previous bounce.
     float cover;
 
-    void reflect(glm::vec3 ambient, glm::vec3 albedo) {
-        reflected = albedo * glm::clamp(light - ambient, 0.f, 1.f);
+    void reflect(glm::vec3 sky, glm::vec3 albedo) {
+        const auto direct = glm::clamp(light - sky, 0.f, 1.f);
+        // Some of the donor's visible sky scatters into nearby snow. Red
+        // travels less far through snow; leave the authored lamp color alone.
+        constexpr glm::vec3 sky_scatter(.35f, .42f, .50f);
+        reflected = albedo * (direct + sky_scatter * glm::clamp(sky, 0.f, 1.f));
     }
 };
 

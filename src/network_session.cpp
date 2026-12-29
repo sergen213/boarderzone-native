@@ -95,7 +95,7 @@ struct NetworkSession::Data {
         validate(options.rider);
         if (options.host) {
             options.rules.edition = edition;
-            lobby = {options.rules, {{options.rider, false}}, 0};
+            lobby = {options.rules, {{options.rider, false}}, 0, options.live_room ? 1u : 0u};
             encode_message(lobby);
             game.require(options.rules.course);
             require(!options.advertise || options.allowlist.empty(), "A private session cannot advertise");
@@ -137,9 +137,14 @@ struct NetworkSession::Data {
         return message;
     }
 
+    void reset_readiness() {
+        lobby.seats.front().ready = false;
+        for (auto& peer : peers)
+            if (peer.seat) peer.seat->ready = false;
+    }
     void publish() {
-        // Only unassigned seats may be compacted. Once loading starts lane
-        // numbers are stable until the very last rematch, even after a drop.
+        // Compact only in the lobby. Race reports retain their starting lanes;
+        // the seat carries its score even when its lobby lane changes.
         for (;;) {
             std::erase_if(peers, [](const Peer& peer) { return !peer.link; });
             lobby.seats.resize(1);
@@ -181,7 +186,10 @@ struct NetworkSession::Data {
                     if (!packet) break;
                     const auto message = decode_message(*packet);
                     const auto ready = std::get_if<SetReady>(&message);
-                    require(ready, "Expected ready status");
+                    require(ready && bool(ready->revision) == options.live_room &&
+                            ready->revision <= lobby.revision, "Expected ready status");
+                    // Course changes and round completion can overtake Ready.
+                    if (ready->revision != lobby.revision) continue;
                     changed |= peer.seat->ready != ready->ready;
                     peer.seat->ready = ready->ready;
                 }
@@ -238,7 +246,22 @@ struct NetworkSession::Data {
         require(state && state->local_lane && state->seats.at(state->local_lane).rider == options.rider,
                 "Invalid local network seat");
         require(state->rules.edition == game_edition(game), "Network race edition mismatch");
-        if (!lobby.seats.empty()) require(state->rules == lobby.rules, "Race rules changed during setup");
+        require(bool(state->revision) == options.live_room,
+                options.live_room ? "Host is running a scheduled race; join it from the launcher or command line"
+                                  : "Host has a live network room; join it from the original game menu");
+        if (options.live_room) {
+            if (state->revision < lobby.revision) return;
+            if (lobby.revision) {
+                const auto& old = lobby.rules;
+                const auto& next = state->rules;
+                require(state->completed_rounds == lobby.completed_rounds && next.capacity == old.capacity &&
+                        next.ticks == old.ticks && next.rounds == old.rounds &&
+                        (state->revision != lobby.revision || next == old), "Unexpected live room update");
+            }
+            round = state->completed_rounds;
+        } else if (!lobby.seats.empty()) {
+            require(state->rules == lobby.rules, "Race rules changed during setup");
+        }
         game.require(state->rules.course);
         for (const auto& seat : state->seats) validate(seat.rider);
         lobby = std::move(*state);
@@ -267,17 +290,22 @@ struct NetworkSession::Data {
         for (auto& peer : peers) peer.pause_vote = false;
     }
 
+    bool has_guest() const {
+        return std::ranges::any_of(peers, [](const Peer& peer) { return peer.link.has_value(); });
+    }
+
     bool collect(Peer& peer) {
-        if (!peer.link || peer.done) return true;
+        if (!peer.link) return true;
         const bool finishing = phase == SessionPhase::finishing;
         try {
             peer.link->flush();
             for (unsigned attempt = 0; attempt < receive_budget; ++attempt) {
                 const auto packet = peer.link->receive();
                 if (!packet) {
-                    require(Clock::now() - peer.last_message < 20s, "Rider timed out");
+                    require(peer.done || Clock::now() - peer.last_message < 20s, "Rider timed out");
                     return true;
                 }
+                require(!peer.done, "Unexpected traffic after rider result");
                 const auto message = decode_message(*packet);
                 peer.last_message = Clock::now();
                 if (const auto vote = std::get_if<PauseVote>(&message)) {
@@ -296,7 +324,8 @@ struct NetworkSession::Data {
                 if (const auto result = std::get_if<RaceDone>(&message); finishing && result) {
                     require(result->tick == tick && result->checksum == checksum, "Rider result mismatch");
                     peer.done = true;
-                    return true;
+                    // A Done queued ahead of EOF does not leave a peer to acknowledge.
+                    continue;
                 }
                 const auto input = std::get_if<InputTick>(&message);
                 require(input && input->tick == peer.next && peer.next < tick + window && peer.next < lobby.rules.ticks,
@@ -313,9 +342,9 @@ struct NetworkSession::Data {
     bool update_host_pause() {
         bool changed = false;
         for (;;) {
-            const bool connected = std::ranges::any_of(peers, [](const Peer& peer) { return peer.link.has_value(); });
+            require(has_guest(), "Last network rider disconnected during the race");
             const bool voted = local_pause_vote || std::ranges::any_of(peers, &Peer::pause_vote);
-            const bool hold = connected && voted && tick < lobby.rules.ticks;
+            const bool hold = voted && tick < lobby.rules.ticks;
             if (hold == shared_paused) return changed;
             shared_paused = hold;
             if (hold) {
@@ -440,7 +469,7 @@ bool NetworkSession::poll_lobby() {
 void NetworkSession::ready(bool value) {
     auto& data = *data_;
     require(data.phase == SessionPhase::lobby && !data.lobby.seats.empty(), "No open lobby seat");
-    if (data.server) data.server->send(encode_message(SetReady{value}));
+    if (data.server) data.server->send(encode_message(SetReady{value, data.lobby.revision}));
     else {
         data.lobby.seats.front().ready = value;
         data.publish();
@@ -448,7 +477,8 @@ void NetworkSession::ready(bool value) {
 }
 
 bool NetworkSession::can_start() const {
-    return data_->listener && lobby().seats.size() >= 2 && std::ranges::all_of(lobby().seats, &LobbySeat::ready);
+    return data_->phase == SessionPhase::lobby && data_->listener && lobby().seats.size() >= 2 &&
+           std::ranges::all_of(lobby().seats, &LobbySeat::ready);
 }
 
 void NetworkSession::start() {
@@ -459,17 +489,54 @@ void NetworkSession::start() {
     // Do not start a smaller field than the caller requested.
     data.host_lobby();
     if (data.lobby.seats.size() != ready_count || !can_start()) return;
-    data.beacon.reset();
-    data.listener.reset();
+    if (!data.options.live_room) {
+        data.beacon.reset();
+        data.listener.reset();
+    } // A live room keeps its port but only accepts and advertises in host_lobby.
     std::erase_if(data.peers, [](const Peer& peer) { return !peer.seat; });
     data.broadcast(LoadRace{});
     data.phase = SessionPhase::loading;
 }
-
+void NetworkSession::select_course(std::string course, std::string weather) {
+    auto& data = *data_;
+    require(data.options.live_room && data.listener && data.phase == SessionPhase::lobby,
+            "Only the live room host can change the course in the lobby");
+    auto& rules = data.lobby.rules;
+    if (rules.course == course && rules.weather == weather) return;
+    require(valid_race_course(course), "Unsupported race course");
+    require(valid_race_weather(weather), "Unsupported race weather");
+    data.game.require(course);
+    rules.course = std::move(course);
+    rules.weather = std::move(weather);
+    ++data.lobby.revision;
+    data.reset_readiness();
+    data.publish();
+}
+void NetworkSession::return_to_lobby(const std::array<unsigned, max_race_players>& totals) {
+    auto& data = *data_;
+    require(data.options.live_room && data.phase == SessionPhase::confirmed, "No confirmed live round");
+    auto& lobby = data.lobby;
+    ++lobby.revision;
+    data.round = ++lobby.completed_rounds;
+    data.disconnected = 0;
+    data.progress = Clock::now();
+    data.phase = SessionPhase::lobby;
+    if (data.server) {
+        // Keep the expected revision but withhold Ready until an authoritative
+        // roster arrives. The next snapshot may also change the local lane.
+        lobby.seats.clear();
+        return;
+    }
+    lobby.seats.front().points = totals[0];
+    for (std::size_t i = 0; i < data.peers.size(); ++i)
+        data.peers[i].seat->points = totals[i + 1];
+    data.reset_readiness();
+    data.publish();
+}
 void NetworkSession::loaded(std::uint32_t checksum) {
     auto& data = *data_;
-    require(data.phase == SessionPhase::loading || data.phase == SessionPhase::confirmed,
-            "No new starting grid to load");
+    require(data.phase == SessionPhase::loading ||
+            (data.phase == SessionPhase::confirmed && !data.options.live_room), "No new starting grid to load");
     if (data.phase == SessionPhase::confirmed) ++data.round;
     data.tick = data.submitted = 0;
     data.expected_check.reset();
@@ -510,7 +577,11 @@ bool NetworkSession::racing() {
                         if (auto load = std::get_if<RaceLoaded>(&message)) {
                             require(load->checksum == data.checksum, "Starting grid mismatch");
                             peer.loaded = true;
-                        } else require(std::holds_alternative<SetReady>(message), "Expected starting grid");
+                        } else {
+                            const auto ready = std::get_if<SetReady>(&message);
+                            require(ready && bool(ready->revision) == data.options.live_room &&
+                                    ready->revision <= data.lobby.revision, "Expected starting grid");
+                        }
                     }
                 }
                 if (peer.loaded) {
@@ -602,8 +673,11 @@ bool NetworkSession::confirmed() {
         return false;
     }
     if (data.phase == SessionPhase::finishing) {
-        for (auto& peer : data.peers) data.collect(peer);
-        for (const auto& peer : data.peers) if (peer.link && !peer.done) return false;
+        bool drained = true;
+        for (auto& peer : data.peers) drained &= data.collect(peer);
+        require(data.has_guest(), "Last network rider disconnected during result confirmation");
+        if (!drained || std::ranges::any_of(data.peers, [](const Peer& peer) { return peer.link && !peer.done; }))
+            return false;
         data.broadcast(RaceDone{data.tick, data.checksum});
         data.phase = SessionPhase::flushing;
         data.progress = Clock::now();
@@ -618,6 +692,7 @@ bool NetworkSession::confirmed() {
             peer.drop();
         }
     }
+    require(data.has_guest(), "Last network rider disconnected during result confirmation");
     if (!flushed) return false;
     data.clear_pause();
     data.phase = SessionPhase::confirmed;
@@ -625,6 +700,6 @@ bool NetworkSession::confirmed() {
 }
 
 bool NetworkSession::has_opponent() const {
-    return data_->server || std::ranges::any_of(data_->peers, [](const Peer& peer) { return peer.link.has_value(); });
+    return data_->server || data_->has_guest();
 }
 } // namespace boarder

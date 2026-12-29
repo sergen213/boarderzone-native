@@ -66,7 +66,8 @@ int nearest(const Buckets& buckets, int target) {
 } // namespace
 
 std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view downhill_config,
-                                     std::span<const float> ratings, std::uint32_t& seed) {
+                                     std::span<const float> ratings, std::uint32_t& seed,
+                                     RivalRouteHistory* history) {
     // Supreme::Enter appends /AI_Paths/ to the course directory (US
     // 1013f15d, EU 1013f0bd). Use the same resource key as RivalPilot.
     const auto config = resource_key(downhill_config);
@@ -98,7 +99,9 @@ std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view 
     std::vector<RivalRoute> result;
     result.reserve(ratings.size());
     std::vector<float> cached(count);
-    unsigned last_random = 0; // G 10125cb2
+    // G 10125cb2 initializes the guard once; 10125e80 reloads slots without clearing it.
+    RivalRouteHistory fresh_history;
+    auto& last_unranked = (history ? *history : fresh_history).last_unranked;
     for (float rating : ratings) {
         // G 1007a265..1007a370: two float stores before the final _ftol.
         const float base = static_cast<float>(100 - 100.L * rating - 7);
@@ -114,8 +117,8 @@ std::vector<RivalRoute> rival_routes(const Installation& game, std::string_view 
             // G 1007a446 -> 101272b0, independent of the last ranked draw.
             do {
                 number = (career_random(seed) >> 6) % count;
-            } while (count > 2 && number == last_random);
-            last_random = number;
+            } while (count > 2 && number == last_unranked);
+            last_unranked = number;
         }
         // US 1012761f / EU 1012757f load the selected file's own row,
         // even if a skipped finish shifted the insertion ordinal.

@@ -38,6 +38,18 @@ struct CareerCompanions {
 };
 CareerCompanions import_career_companions(const Installation& game, const std::filesystem::path& slot, int club);
 void promote_unlocks(Unlocks& unlocks, int new_club);
+
+// Earned separately for this installation. Reaching club three through an
+// imported player need not have enabled the club-two level item.
+struct ClubPromotions {
+    bool second = false;
+    bool third = false;
+
+    void apply(Unlocks& unlocks) const {
+        if (second) promote_unlocks(unlocks, 2);
+        if (third) promote_unlocks(unlocks, 3);
+    }
+};
 // A native generation always contains all three files in its Saved_Data folder.
 void write_unlocks(const std::filesystem::path& saved_data, const Unlocks& unlocks);
 Unlocks load_unlocks(const std::filesystem::path& saved_data);

@@ -9,7 +9,7 @@ class TrickTracker;
 struct RideEvent {
     HalfpipeRide* pipe = nullptr;
     TrickTracker* tricks = nullptr;
-    bool reversed = false, grabbing = false;
+    bool reversed = false;
 };
 float forward_projection(const RideBasis& rotation, glm::vec3 velocity);
 

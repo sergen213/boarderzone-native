@@ -9,8 +9,11 @@
 
 namespace {
 namespace fs = std::filesystem;
+using boarder::indexed_player_name;
 using boarder::inspect_save_data;
 using boarder::is_save_data;
+using boarder::SaveLiteralMode;
+using boarder::UnsupportedSaveIndexVersion;
 using nlohmann::json;
 
 struct Directory {
@@ -22,16 +25,18 @@ struct Directory {
     }
     ~Directory() { std::error_code error; fs::remove_all(root, error); }
 
-    json inspect(std::string_view name, std::string_view text) const {
+    json inspect(std::string_view name, std::string_view text,
+                 SaveLiteralMode mode = SaveLiteralMode::Windows) const {
         const auto file = root / name;
         std::ofstream output(file, std::ios::binary);
         output << text;
         output.close();
         if (!output) throw std::logic_error("Failed to write synthetic save");
-        return inspect_save_data(file);
+        return inspect_save_data(file, mode);
     }
-    void reject(std::string_view name, std::string_view text) const {
-        try { inspect(name, text); }
+    void reject(std::string_view name, std::string_view text,
+                SaveLiteralMode mode = SaveLiteralMode::Windows) const {
+        try { inspect(name, text, mode); }
         catch (const std::runtime_error&) { return; }
         throw std::logic_error("Accepted invalid data in " + std::string(name));
     }
@@ -59,6 +64,31 @@ void profiles(const Directory& temp) {
     for (auto invalid : {R"(005 {"1","A","\61","B"})", R"(005 {"\056\056\0572","A"})",
                          R"(005 {"\0601","A"})", R"(005 {"1\x00","A"})"})
         temp.reject("saved_players.txt", invalid);
+}
+
+void windows_index(const Directory& temp) {
+    constexpr auto name = "Saved_Players.txt";
+    constexpr auto index = "005 {\r\n\t\"0\",\"First\",\r\n\t\"17\",\"Ren\xe9\"\r\n}\r\n\x1a"
+                           "bytes after DOS EOF";
+    temp.inspect(name, index);
+    if (indexed_player_name(temp.root / name, temp.root / "SAVEGAME_17.SAV") != "René" ||
+        indexed_player_name(temp.root / name, temp.root / "Savegame_3.sav"))
+        throw std::logic_error("Indexed names did not follow the numbered slot");
+    temp.reject(name, "005 {\r\n\t\"17\",\"Ren\xe9\"\x1a"
+                      "}\r\n");
+    temp.reject(name, index, SaveLiteralMode::LegacyNative);
+
+    for (auto text : {"000 {}\r\n", "004 {}\r\n"}) {
+        try { temp.inspect(name, text); }
+        catch (const UnsupportedSaveIndexVersion&) { continue; }
+        throw std::logic_error("Old player index was not distinguished from a malformed index");
+    }
+    for (auto text : {"004{}", "004x {}", "006 {}", "004", "005 {\"0\"}"}) {
+        try { temp.inspect(name, text); }
+        catch (const UnsupportedSaveIndexVersion&) { throw std::logic_error("Misidentified malformed index as old"); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::logic_error("Accepted a malformed index");
+    }
 }
 
 void championship(const Directory& temp) {
@@ -91,6 +121,24 @@ void championship(const Directory& temp) {
     temp.reject(name, R"(005 {"R","M","D",17,4,1,1,2,3,1,2,3,4}{})");
     temp.reject(name, R"(005 {"R","M","D",17,1,1,1,2,3,1,-2,3,4}{})");
     temp.reject(name, R"(005 {"R","M","D",17,1,1,1,2,3,1,4294967296,3,4}{})");
+}
+
+void windows_whitespace(const Directory& temp) {
+    constexpr auto name = "Savegame_17.sav";
+    constexpr auto text = "005\v{\r\n\t\"Ren\xe9\",\"Model\",\"Deck\",\v-17,+3,\f12,1,29,2,4,+4294967295,2,1\r\n}\r\n"
+                          "{\r\n\t\"Zo\\353\",\"Other\",\"Deck\",9,1,8,2,7,3,+2.5e-1\r\n}\r\n";
+    const auto save = temp.inspect(name, text);
+    const auto& human = save.at("human");
+    const auto& cpu = save.at("cpu_players").at(0);
+    if (human.at("name") != "René" || human.at("championship") != json{{"points", -17}, {"club", 3}, {"races", 4}} ||
+        human.at("additional_counter") != 4294967295u || cpu.at("name") != "Zoë" || cpu.at("rating") != 0.25)
+        throw std::logic_error("Changed formatted Windows save fields");
+
+    temp.reject(name, text, SaveLiteralMode::LegacyNative);
+    temp.reject(name, "005 {\r\n\t\"Ren\xe9\",\"Model\",\"Deck\",17,+-3,12,1,29,2,4,0,2,1\r\n}\r\n{}\r\n");
+    temp.reject(name, "005 {\r\n\t\"Ren\xe9\",\"Model\",\"Deck\",17,3,12,1,29,2,4,0,2,1\r\n}\r\n"
+                      "{\r\n\t\"Racer\",\"Other\",\"Deck\",9,1,8,2,7,3,2e+\r\n}\r\n");
+    temp.reject("arcade_player.txt", "\v\"Racer\"");
 }
 
 void settings(const Directory& temp) {
@@ -132,7 +180,9 @@ int main() {
     try {
         Directory temp;
         profiles(temp);
+        windows_index(temp);
         championship(temp);
+        windows_whitespace(temp);
         settings(temp);
         literal_limits(temp);
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -6,4 +6,28 @@ The native project is licensed under [GPL-3.0-or-later](LICENSE). `third_party/h
 
 No proprietary game content or original executable code is distributed. The two game names identify compatible user-supplied media. Upstream preservation projects were inspected for interoperability; see [repository audit](docs/repository-audit.md) and [reuse matrix](docs/reuse-matrix.md).
 
+The optional native snow effects draw on [dxu/wobble-fx, Snow, 23a6b012003b](https://github.com/dxu/wobble-fx/tree/23a6b012003b0ae1994ba65cafcb7a7c25182bf7/snow). The demo, its assets, Three.js and its other bundled dependencies are not included.
+
+> MIT License
+>
+> Copyright (c) 2026 dxu
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
 Build dependencies include [SDL3](https://github.com/libsdl-org/SDL) (zlib), [Qt 6](https://www.qt.io/licensing/open-source-lgpl-obligations) (dynamic Qt Widgets and platform plugins; check each module's terms), [GLM](https://github.com/g-truc/glm) (MIT or Happy Bunny), [nlohmann/json](https://github.com/nlohmann/json) (MIT), [libarchive](https://github.com/libarchive/libarchive) (BSD-style), [unshield](https://github.com/twogood/unshield) (MIT), and [OpenSSL](https://github.com/openssl/openssl) (Apache 2.0 for version 3 and newer). Packaging uses linuxdeploy and appimagetool. Check the exact installed versions, bundled transitive libraries, license texts and source/relinking obligations before public distribution. Local development artifacts are not release approval.

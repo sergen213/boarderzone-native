@@ -16,9 +16,8 @@ unsigned checked_materials(const MaterialMap& map, unsigned columns, unsigned ro
     for (unsigned z = 0; z < rows; ++z) {
         for (unsigned x = 0; x < columns; ++x) {
             const auto blend = map.sample(x, z);
-            if (blend.first_weight + blend.second_weight != 255)
-                throw std::runtime_error("Invalid ground blend weights");
-            // Transition triangles start with the raw first ID even at weight zero.
+            // Tag 1 stores two independent weights. Transition triangles
+            // start with the raw first ID even at weight zero.
             include(blend.first);
             if (blend.second_weight) include(blend.second);
         }
@@ -57,16 +56,23 @@ GroundPaint::GroundPaint(const Installation& game, const std::string& path, cons
     if (!(world_step >= 2 && world_step < 9)) return;
     const unsigned stride = static_cast<unsigned>(world_step);
     if (stride != 2 && stride != 4 && stride != 8) return;
-    auto key = resource_key(path);
-    key += stride == 2 ? '1' : stride == 4 ? '2' : '3';
-    const auto level = game.files().find(key);
-    if (level == game.files().end()) {
-        warnings.insert("Missing ground paint level: " + key + "; using base map");
-        return;
-    }
-    if (owner(game.require(path), path.size()) != owner(level->second, key.size())) {
-        warnings.insert("Ground paint level from a different overlay: " + key + "; using base map");
-        return;
+    const unsigned level = stride == 2 ? 1 : stride == 4 ? 2 : 3;
+    std::string key;
+    if (const auto* generated = base_.generated_level(level)) {
+        filtered_.emplace(*generated);
+    } else {
+        key = resource_key(path);
+        key += static_cast<char>('0' + level);
+        const auto file = game.files().find(key);
+        if (file == game.files().end()) {
+            warnings.insert("Missing ground paint level: " + key + "; using base map");
+            return;
+        }
+        if (owner(game.require(path), path.size()) != owner(file->second, key.size())) {
+            warnings.insert("Ground paint level from a different overlay: " + key + "; using base map");
+            return;
+        }
+        filtered_.emplace(file->second);
     }
 
     // G 100c5620 rounds storage up to tiles but halves the logical sample
@@ -74,9 +80,10 @@ GroundPaint::GroundPaint(const Installation& game, const std::string& path, cons
     const auto padded = [](unsigned samples) { return (samples + 15) / 16 * 16; };
     sample_columns_ = base_.columns() / stride;
     sample_rows_ = base_.rows() / stride;
-    const auto& map = filtered_.emplace(level->second);
+    const auto& map = *filtered_;
     if (map.columns() != padded(sample_columns_) || map.rows() != padded(sample_rows_))
-        throw std::runtime_error("Ground paint level dimensions do not match base map: " + key);
+        throw std::runtime_error("Ground paint level dimensions do not match base map: " +
+                                 (key.empty() ? "generated level " + std::to_string(level) : key));
     used_ |= checked_materials(map, sample_columns_, sample_rows_, palette_size);
 }
 

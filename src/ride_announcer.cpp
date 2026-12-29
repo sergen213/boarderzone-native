@@ -1,4 +1,5 @@
 #include "ride_announcer.hpp"
+#include <cmath>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -6,16 +7,28 @@
 
 namespace boarder {
 RideAnnouncer::RideAnnouncer(const Installation& game, std::string_view phrases, std::string_view samples,
-                             std::string character, std::string_view discipline, float volume)
+                             std::string_view player_config, std::string_view discipline, float volume,
+                             std::uint32_t& random_state)
     : game_(game), rules_(game, phrases, samples), discipline_(discipline),
-      gain_(.8f * volume) { // G 1010c9d7: 0.8 per clip, independent of board effects.
+      // G US 1010c9d7 / EU 1010c937 supplies .8f; both HMG_Sound builds
+      // multiply by the sample master and truncate to 1/64 (10001aa8..10001abe).
+      gain_(static_cast<float>(std::trunc(double(.8f) * volume * 64) / 64)), random_state_(random_state) {
+    // In both editions, 10093c40 takes the config file's parent directory
+    // and 10092a92 binds that token, not the player's display name.
+    std::string character;
+    if (const auto leaf = player_config.rfind('/'); leaf != player_config.npos) {
+        const auto parent = player_config.substr(0, leaf);
+        const auto slash = parent.rfind('/');
+        character = parent.substr(slash == parent.npos ? 0 : slash + 1);
+    }
     rules_.bind("CHARACTER_NAME", {&character, 1});
     rules_.bind("EVENT_NAME", {&discipline_, 1});
 }
 
 void RideAnnouncer::queue(std::string_view rule, unsigned tick) {
     try {
-        auto clips = rules_.expand(rule, seed_);
+        // G US 1010c87c / EU 1010c7dc and the rider variants at 100a3900 share a draw stream.
+        auto clips = rules_.expand(rule, random_state_);
         if (pending_.size() + clips.size() > 512) throw std::runtime_error("Speech queue full");
         for (auto& key : clips) pending_.push_back(std::move(key));
         last_tick_ = tick;
@@ -26,11 +39,12 @@ void RideAnnouncer::queue(std::string_view rule, unsigned tick) {
     }
 }
 
-void RideAnnouncer::introduce() {
-    // G 101419b8 clears speech before a mode change's two introductions
-    // (10141aed / 10141d7c, then 10141e38).
+void RideAnnouncer::introduce(Introduction opening) {
+    // Set_Game_Mode clears the speaker. Only modes 9 and 10 welcome the
+    // venue before the rider; other changed modes jump straight to next_up
+    // (US G 10141e85 / EU 10141de5).
     stop();
-    queue("welcome_to", 0);
+    if (opening == Introduction::event_and_rider) queue("welcome_to", 0);
     queue("next_up", 0);
 }
 

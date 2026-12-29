@@ -11,6 +11,30 @@ class RaceField;
 class NetworkField;
 class RemoteRider;
 
+// Pair pre-move board effects with speech decided by the simulation, in
+// observer order, without rolling for another line on the output side.
+class CapturedMaterialMix {
+public:
+    struct Result {
+        unsigned effects = 0, lines = 0;
+        std::string_view last_line;
+    };
+
+    explicit CapturedMaterialMix(std::size_t riders);
+    void queue(std::size_t slot, const RideAudioUpdate& board);
+    Result play(DownhillSound& sound, std::span<RideSoundCapture::Cue> cues, float voices_gain);
+    void clear();
+
+private:
+    struct Rider {
+        RideAudioUpdate board{};
+        RideSoundCapture::Cue* line = nullptr;
+        bool queued = false;
+    };
+    std::vector<Rider> riders_;
+    std::vector<std::size_t> order_;
+};
+
 // One camera clock and one output device per race. Mixer slots stay fixed:
 // local rider first, then opponents in starting lanes. Query order is separate.
 class LiveAudio {
@@ -33,11 +57,14 @@ class LiveAudio {
     const float voices_level_;
     const glm::vec2 inverse_terrain_extent_;
     RideSoundCapture capture_;
+    std::optional<CapturedMaterialMix> material_mix_;
+    std::optional<std::span<const std::size_t>> pending_dispatch_;
     bool shared_start_ = false;
     void bind_capture(RideSoundCapture* capture);
     void reset_actors();
     void observe_actors(const LiveCamera& camera, bool runout, unsigned disconnected,
                         std::span<const ReviewFrame* const> review);
+    void finish_dispatch(std::span<const std::size_t> candidates);
     RideAudioInput review_input(const Actor& actor, const ReviewFrame& frame) const;
     void review_listener(const LiveCamera& camera, const ReviewFrame& local);
     void refresh_index(std::size_t slot, glm::vec3 position);
@@ -59,6 +86,7 @@ public:
               float effects_gain, float voices_gain, bool spatial_audio,
               DownhillSound::Milliseconds milliseconds = nullptr);
     ~LiveAudio();
+    void set_sound_phase(unsigned phase);
     void reset();
     // Observe the completed camera and riders before moving. For network
     // ticks, exclude seats disconnected by the input about to be applied.

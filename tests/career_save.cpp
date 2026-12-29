@@ -72,6 +72,24 @@ void progress(const Directory& dir) {
         read_career(dir.write(filename, encoded)) != career)
         throw std::logic_error("Changed signed points, unsigned counters or adjacent CPU ratings");
 
+    const auto slot = read_career(dir.write(filename, encode_career(career, CareerFormat::Windows005)));
+    if (slot.opponents.at(0).rating != 1.f || slot.opponents.at(1).rating != 1.f ||
+        slot.completed != career.completed || slot.human != career.human)
+        throw std::logic_error("Windows rating precision changed the human record or adjacent CPU rating tie");
+
+    // Observed in a US chooser Load / Save / Quit round trip. The first
+    // midpoint would round down under ties-to-even.
+    career.opponents[0].rating = .1953125f;
+    career.opponents[1].rating = .2109375f;
+    const auto ties = encode_career(career, CareerFormat::Windows005);
+    if (!ties.contains(",0.195313,\r\n") || !ties.contains(",0.210938\r\n"))
+        throw std::logic_error("Windows halfway CPU ratings did not round up");
+    career.opponents[0].rating = .000012345678f;
+    career.opponents[1].rating = std::nextafter(.1953125f, 0.f);
+    const auto small = encode_career(career, CareerFormat::Windows005);
+    if (!small.contains(",1.23457e-005,\r\n") || !small.contains(",0.195312\r\n"))
+        throw std::logic_error("Windows exponent width or below-half rating changed");
+
     career.opponents.clear();
     if (read_career(dir.write(filename, encode_career(career))) != career)
         throw std::logic_error("An empty roster did not survive saving");

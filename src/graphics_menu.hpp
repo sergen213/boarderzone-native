@@ -20,12 +20,13 @@ MenuPresentation menu_presentation();
 class GraphicsEditor final : public QScrollArea {
 public:
     enum class Context { Launcher, Menu };
+    enum class CourseLaunch { Terrain, Replay, CourseCameras, Ride };
     GraphicsEditor(QSettings& settings, Context context);
 
     void refresh();
     void save();
     void append_rider_arguments(QStringList& arguments) const;
-    void append_course_arguments(QStringList& arguments, bool live, bool replay) const;
+    void append_course_arguments(QStringList& arguments, CourseLaunch mode) const;
     bool record_ride() const;
 
 private:

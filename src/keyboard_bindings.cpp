@@ -7,18 +7,65 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#ifdef __linux__
+#include <linux/input-event-codes.h>
+#endif
 
 namespace boarder {
 namespace {
 constexpr auto variable = "BZ_KEYBOARD";
 constexpr auto keyboard_key = "controls/keyboard";
 constexpr int numpad(int key) { return key | int(Qt::KeypadModifier); }
+constexpr unsigned xkb_offset = 8; // XKB's evdev keycodes start at the Linux key code plus 8.
 
-// HMG_Cetsup's KC_ captions without the prefix. This is a translation table,
-// not a keyboard layout: resolve the logical keys against SDL at event start.
+int keypad_key(int qt_key, [[maybe_unused]] unsigned xkb_scan_code) {
+    switch (qt_key) {
+    case Qt::Key_Insert:   return numpad(Qt::Key_0);
+    case Qt::Key_End:      return numpad(Qt::Key_1);
+    case Qt::Key_Down:     return numpad(Qt::Key_2);
+    case Qt::Key_PageDown: return numpad(Qt::Key_3);
+    case Qt::Key_Left:     return numpad(Qt::Key_4);
+    case Qt::Key_Clear:    return numpad(Qt::Key_5);
+    case Qt::Key_Right:    return numpad(Qt::Key_6);
+    case Qt::Key_Home:     return numpad(Qt::Key_7);
+    case Qt::Key_Up:       return numpad(Qt::Key_8);
+    case Qt::Key_PageUp:   return numpad(Qt::Key_9);
+    case Qt::Key_Delete:
+    case Qt::Key_Period:   return numpad(Qt::Key_Period);
+#ifdef __linux__
+    case Qt::Key_Comma:
+        // Some layouts give the physical decimal key a comma symbol.
+        // The separate keypad comma key is not the decimal key.
+        if (xkb_scan_code == KEY_KPDOT + xkb_offset) return numpad(Qt::Key_Period);
+        break;
+#endif
+    default:
+        if (qt_key >= Qt::Key_0 && qt_key <= Qt::Key_9) return numpad(qt_key);
+        break;
+    }
+    return qt_key;
+}
+
+SDL_Keycode modifier_side([[maybe_unused]] int qt_key, [[maybe_unused]] unsigned xkb_scan_code) {
+#ifdef __linux__
+    // Only known evdev positions that agree with Qt's modifier family.
+    switch (xkb_scan_code) {
+    case KEY_LEFTCTRL + xkb_offset:   if (qt_key == Qt::Key_Control) return SDLK_LCTRL; break;
+    case KEY_RIGHTCTRL + xkb_offset:  if (qt_key == Qt::Key_Control) return SDLK_RCTRL; break;
+    case KEY_LEFTSHIFT + xkb_offset:  if (qt_key == Qt::Key_Shift) return SDLK_LSHIFT; break;
+    case KEY_RIGHTSHIFT + xkb_offset: if (qt_key == Qt::Key_Shift) return SDLK_RSHIFT; break;
+    case KEY_LEFTALT + xkb_offset:    if (qt_key == Qt::Key_Alt) return SDLK_LALT; break;
+    case KEY_RIGHTALT + xkb_offset:   if (qt_key == Qt::Key_Alt) return SDLK_RALT; break;
+    }
+#endif
+    return SDLK_UNKNOWN;
+}
+
+// HMG_Cetsup's KC_ captions without the prefix, plus native-only aliases.
+// Resolve the keys against SDL at event start.
 constexpr KeyboardBindings::Key keys[]{
-    // Qt capture and defaults take the first match (either side). Saved
-    // Cetsup names can also select just one side, as in host 40f710.
+    // Defaults and captures without a known side take the first match.
+    // Saved Cetsup names can also select just one side, as in host 40f710.
     {Qt::Key_Control, "CONTROL", SDLK_LCTRL, SDLK_RCTRL},
     {Qt::Key_Control, "L_CONTROL", SDLK_LCTRL}, {Qt::Key_Control, "R_CONTROL", SDLK_RCTRL},
     {Qt::Key_Shift, "SHIFT", SDLK_LSHIFT, SDLK_RSHIFT},
@@ -65,6 +112,8 @@ constexpr KeyboardBindings::Key keys[]{
     {numpad(Qt::Key_4), "NUMPAD_4", SDLK_KP_4}, {numpad(Qt::Key_5), "NUMPAD_5", SDLK_KP_5},
     {numpad(Qt::Key_6), "NUMPAD_6", SDLK_KP_6}, {numpad(Qt::Key_7), "NUMPAD_7", SDLK_KP_7},
     {numpad(Qt::Key_8), "NUMPAD_8", SDLK_KP_8}, {numpad(Qt::Key_9), "NUMPAD_9", SDLK_KP_9},
+    // Keep legacy POINT preferences; newly captured keypad decimal is physical.
+    {numpad(Qt::Key_Period), "NUMPAD_POINT", SDLK_KP_PERIOD},
 };
 } // namespace
 
@@ -107,12 +156,16 @@ KeyboardBindings::KeyboardBindings() {
     for (int i = 0; i < count; ++i) keys_[i] = std::ranges::find(keys, defaults[i], &Key::qt_key);
 }
 
-bool KeyboardBindings::assign(int row, int qt_key, bool keypad) {
+bool KeyboardBindings::assign(int row, int qt_key, bool keypad, unsigned xkb_scan_code) {
     if (qt_key == Qt::Key_AltGr) qt_key = Qt::Key_Alt;
     if (qt_key == Qt::Key_Enter) qt_key = Qt::Key_Return;
     if (qt_key == Qt::Key_Backtab) qt_key = Qt::Key_Tab;
-    if (keypad && qt_key >= Qt::Key_0 && qt_key <= Qt::Key_9) qt_key = numpad(qt_key);
-    const auto* key = std::ranges::find(keys, qt_key, &Key::qt_key);
+    if (keypad) qt_key = keypad_key(qt_key, xkb_scan_code);
+    const auto side = modifier_side(qt_key, xkb_scan_code);
+    const auto* key = std::ranges::find_if(keys, [&](const Key& candidate) {
+        return candidate.qt_key == qt_key &&
+               (!side || (candidate.code == side && !candidate.alternate));
+    });
     if (key == std::end(keys)) return false;
     if (key == keys_[row]) return true;
 

@@ -25,6 +25,7 @@ struct DownhillState {
     RideBasis inertia;
     RideFinish motion;
     RideImpulseState targets;
+    bool first_step_after_placement = false;
 };
 DownhillState start_downhill(const HeightField& terrain, const RideStart& start);
 struct RideAnimation {
@@ -63,6 +64,7 @@ struct DownhillResult {
     std::array<SceneryContact, 4> scenery;
     RideSoundEvent collision_sound{};
     std::optional<float> selected_scene_radius;
+    std::optional<TreeImpact> tree_impact{};
 };
 DownhillResult step_downhill(DownhillState& state, const DownhillSettings& settings, const RideSurface& surface,
                              const RideInputState& keys, const RideAnimation& animation,

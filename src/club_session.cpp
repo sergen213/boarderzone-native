@@ -20,7 +20,8 @@ void ClubSession::refresh() {
     if (discipline_ != Discipline::Downhill && player.qualifier)
         throw std::runtime_error("Finish your qualified downhill race before entering an Exhibition.");
     player.recover_unlocks(game_);
-    apply_promotions(*player.unlocks, root_);
+    menu_promotions(root_).apply(*player.unlocks);
+    if (discipline_ == Discipline::Downhill) player.enable_current_level();
     player_ = std::move(player);
 }
 
@@ -42,7 +43,7 @@ void ClubSession::equip(const NewPlayer& selection) {
 void ClubSession::skip_qualification() {
     // Skip has no ride or lighting draw. Only adopt the grid after publication.
     auto next = player_;
-    next.qualify_for_race(game_, Qualifier::Skip, {});
+    next.skip_qualification(game_);
     save_championship(championship_profile_path(root_, folder_), next);
     player_ = std::move(next);
 }

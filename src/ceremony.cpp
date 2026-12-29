@@ -2,13 +2,18 @@
 #include "graphics_menu.hpp"
 #include "menu_keys.hpp"
 #include "menu_results.hpp"
+#include "music_session.hpp"
+#include "sound.hpp"
 #include <QDialog>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QScreen>
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -29,8 +34,65 @@ class ClubCeremony final : public QDialog {
     QPointF title_, subtitle_;
     float title_scale_, subtitle_scale_;
     bool pressed_ = false;
-    QTimer transition_, scroll_;
+    std::optional<MenuSoundPlayer> sounds_;
+    MenuMusic music_;
+    QTimer transition_, scroll_, audio_tick_;
     Clock::time_point opened_, animation_tick_;
+
+    void pump_audio() {
+        if (music_) {
+            try {
+                music_.update();
+            } catch (const std::runtime_error& error) {
+                music_.stop();
+                std::cerr << "Cannot play ceremony music: " << error.what() << '\n';
+            }
+        }
+        if (sounds_) {
+            try {
+                if (sounds_->update() == 0) sounds_.reset();
+            } catch (const std::runtime_error& error) {
+                sounds_.reset();
+                std::cerr << "Cannot play ceremony page sound: " << error.what() << '\n';
+            }
+        }
+        if (!music_ && !sounds_) audio_tick_.stop();
+    }
+
+    void play_entry_sound(const Installation& game, const Settings& templates) {
+        const auto gain = effects_gain();
+        if (gain == 0) return;
+        try {
+            // US Main_Menu 10037c90 / EU 10037c70 gate the template's sound.
+            // Service the one-shot independently of the entrance animation.
+            const auto sample = MenuPageSounds(game, templates).sample(page_.background_template);
+            if (!sample.file) return;
+            sounds_.emplace(game).play_page(sample, gain);
+        } catch (const std::runtime_error& error) {
+            sounds_.reset();
+            std::cerr << "Cannot play ceremony page sound: " << error.what() << '\n';
+        }
+    }
+
+    void start_audio(const Installation& game, const Settings& templates) {
+        // Both hosts open the menu stream at 42634d before 437c95 or
+        // 41fbc6 enters the ceremony's menu cycle. Do not start it twice.
+        const auto* host = std::getenv(menu_music_host_key);
+        if (host && std::string_view(host) == "1") {
+            std::cout << ceremony_music_ready << std::flush;
+        } else {
+            try {
+                music_.set_master(music_gain());
+            } catch (const std::runtime_error& error) {
+                std::cerr << "Cannot start ceremony music: " << error.what() << '\n';
+            }
+        }
+        play_entry_sound(game, templates);
+        if (!music_ && !sounds_) return;
+        connect(&audio_tick_, &QTimer::timeout, this, &ClubCeremony::pump_audio);
+        audio_tick_.start(10);
+        pump_audio();
+    }
 
     double elapsed() const {
         return std::chrono::duration<double>(Clock::now() - opened_).count();
@@ -102,13 +164,12 @@ class ClubCeremony final : public QDialog {
     }
 public:
     ClubCeremony(QWidget* parent, const Installation& game, const MenuStrings& strings,
-                 const nlohmann::json& round, bool exhibition, int next_club)
+                 const Settings& templates, const nlohmann::json& round, bool exhibition, int next_club)
         : QDialog(parent), page_(menu_selection_page(game, strings,
               (exhibition ? "ID_OEE_CEREMONY_" : "ID_CHAMPIONSHIP_CEREMONY_") + std::to_string(round.at("previous_club").get<int>()))),
-          background_(game, page_.background_template, films_, this,
-                      block(read_settings(game.require("data/main_menu/templates/page_list.txt")), page_.background_template)),
+          background_(game, page_.background_template, films_, this, block(templates, page_.background_template)),
           font_(game, {}), forward_(find("ID_OK")),
-          results_(strings, font_, find("Results"), round.at("ranking")) {
+          results_(font_, find("Results"), round), music_(game) {
         const auto previous = round.at("previous_club").get<int>();
         // B 455e40 and 456cb0 select the transfer message for each series.
         const auto prefix = next_club > previous ? "TEXT_ID_RISE_TO_" :
@@ -153,12 +214,15 @@ public:
             connect(&scroll_, &QTimer::timeout, this, [this] { update(); });
             scroll_.start(40);
         }
+        start_audio(game, templates);
     }
 };
 } // namespace
 
-void show_club_ceremony(QWidget* parent, const Installation& game, const nlohmann::json& round,
+bool show_club_ceremony(QWidget* parent, const Installation& game, const nlohmann::json& round,
                         bool exhibition, int next_club) {
-    ClubCeremony(parent, game, menu_captions(game), round, exhibition, next_club).exec();
+    return ClubCeremony(parent, game, menu_captions(game),
+                        read_settings(game.require("data/main_menu/templates/page_list.txt")),
+                        round, exhibition, next_club).exec() == QDialog::Accepted;
 }
 } // namespace boarder

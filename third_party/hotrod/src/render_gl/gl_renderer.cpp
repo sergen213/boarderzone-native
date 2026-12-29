@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <stdexcept>
 #include <vector>
 
 #include <GL/glcorearb.h>
@@ -48,6 +49,7 @@ const char* loadGlFunctions()
 
 constexpr GLuint kUboFrame = 0, kUboDraw = 1, kUboSprite = 2;
 constexpr GLuint kUnitBase = 0, kUnitSecond = 1, kUnitEnv = 2, kUnitShadow = 3;
+constexpr GLuint kUnitSnowField = 4, kUnitPowderLight = 5;
 constexpr int kTimerQueries = 4;
 
 struct GlTexture {
@@ -55,6 +57,7 @@ struct GlTexture {
     std::uint32_t w = 0, h = 0, levels = 1;
     GLuint iso = 0; // sampler object with the same filtering minus anisotropy; 0 = the texture is isotropic
     MipRounding mipRounding = MipRounding::Nearest;
+    bool streaming = false;
 };
 
 struct GlMesh {
@@ -62,6 +65,7 @@ struct GlMesh {
     std::uint32_t vertexCount = 0, indexCount = 0;
     GLenum mode = GL_TRIANGLES;
     GLenum usage = GL_STATIC_DRAW;
+    bool fixedIndices = false;
 };
 
 struct SpriteBatch {
@@ -152,6 +156,7 @@ void applyBlend(BlendMode b)
     case BlendMode::Sum: glBlendFunc(GL_ONE, GL_ONE); break;
     case BlendMode::AlphaCoverage:
     case BlendMode::AlphaBlend: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
+    case BlendMode::Premultiplied: glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
     case BlendMode::Additive: glBlendFunc(GL_SRC_ALPHA, GL_ONE); break;
     case BlendMode::Modulate: glBlendFunc(GL_DST_COLOR, GL_ZERO); break;
     case BlendMode::InverseModulate: glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR); break;
@@ -171,6 +176,8 @@ public:
 
     TextureHandle createTexture(const TextureDesc& desc) override;
     void updateTexture(TextureHandle h, std::span<const std::uint8_t> rgba) override;
+    void updateTextureRows(TextureHandle h, std::span<const std::uint8_t> rgba,
+                           std::uint32_t firstRow, std::uint32_t rowCount) override;
     void destroyTexture(TextureHandle h) override;
     MeshHandle createMesh(const MeshDesc& desc) override;
     void updateMesh(MeshHandle h, std::span<const Vertex> vertices, std::span<const std::uint32_t> indices) override;
@@ -182,7 +189,7 @@ public:
     void draw(const DrawItem& item) override;
     void setCanvas(glm::vec2 canvasSize, const Rect& windowRect) override;
     void sprite(const Sprite& s) override;
-    void endFrame() override;
+    void endFrame(FrameSync sync) override;
     bool readback(std::vector<std::uint8_t>& rgba, int& width, int& height) override;
     void resize(int width, int height) override;
     void setVsync(bool on) override;
@@ -202,9 +209,15 @@ private:
     GLuint textureId(TextureHandle h) const;
     // Binds texture + sampler to a unit; aniso=false samples an anisotropic texture through its isotropic sampler.
     void bindTexture(GLuint unit, TextureHandle h, bool aniso) const;
+    void bindFieldTexture(GLuint unit, TextureHandle h, GLuint& bound) const;
+    void updateTextureRows(const GlTexture& t, std::span<const std::uint8_t> rgba,
+                           std::uint32_t firstRow, std::uint32_t rowCount);
+    void uploadTextureRows(const GlTexture& t, std::span<const std::uint8_t> rgba,
+                           std::uint32_t firstRow, std::uint32_t rowCount);
     void uploadTexture(const GlTexture& t, std::span<const std::uint8_t> rgba,
                        std::span<const std::vector<std::uint8_t>> mips);
-    void uploadMesh(GlMesh& m, std::span<const Vertex> v, std::span<const std::uint32_t> i);
+    void uploadMeshVertices(GlMesh& m, std::span<const Vertex> v);
+    void uploadMeshIndices(GlMesh& m, std::span<const std::uint32_t> i);
 
     SDL_Window* window_;
     InitOptions opts_;
@@ -212,7 +225,7 @@ private:
     Capabilities caps_;
 
     GLuint sceneProg_ = 0, shadowProg_ = 0, spriteProg_ = 0;
-    GLuint whiteTex_ = 0;
+    GLuint whiteTex_ = 0, boundSnowField_ = 0, boundPowderLight_ = 0;
     GLuint frameUbo_ = 0, drawUbo_ = 0, spriteUbo_ = 0;
     GLint uboAlign_ = 256;
 
@@ -411,13 +424,20 @@ GlRenderer::~GlRenderer()
 
 // ---- resources ------------------------------------------------------------------------------------
 
+void GlRenderer::uploadTextureRows(const GlTexture& t, std::span<const std::uint8_t> rgba,
+                                   std::uint32_t firstRow, std::uint32_t rowCount)
+{
+    const auto rowBytes = std::size_t(t.w) * 4;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTextureSubImage2D(t.id, 0, 0, GLint(firstRow), GLsizei(t.w), GLsizei(rowCount),
+                        GL_RGBA, GL_UNSIGNED_BYTE, rgba.data() + rowBytes * firstRow);
+    profile_.textureUploadBytes += rowBytes * rowCount;
+}
+
 void GlRenderer::uploadTexture(const GlTexture& t, std::span<const std::uint8_t> rgba,
                                std::span<const std::vector<std::uint8_t>> mips)
 {
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTextureSubImage2D(t.id, 0, 0, 0, GLsizei(t.w), GLsizei(t.h), GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    // Source spans may include trailing bytes. The CPU-built mip levels are uploaded too.
-    profile_.textureUploadBytes += std::uint64_t(t.w) * t.h * 4;
+    uploadTextureRows(t, rgba, 0, t.h);
     for (std::uint32_t l = 1; l < t.levels; ++l) {
         glTextureSubImage2D(t.id, GLint(l), 0, 0, GLsizei(std::max(1u, t.w >> l)), GLsizei(std::max(1u, t.h >> l)),
                             GL_RGBA, GL_UNSIGNED_BYTE, mips[l - 1].data());
@@ -427,22 +447,24 @@ void GlRenderer::uploadTexture(const GlTexture& t, std::span<const std::uint8_t>
 
 TextureHandle GlRenderer::createTexture(const TextureDesc& d)
 {
-    if (!d.width || !d.height || d.pixels.size() < std::size_t(d.width) * d.height * 4)
+    if (!d.width || !d.height || d.pixels.size() / 4 / d.width < d.height)
         return 0;
     GlTexture t;
     t.w = d.width;
     t.h = d.height;
     t.mipRounding = d.mipRounding;
-    const auto mips = d.generateMips ? buildMipChain(t.w, t.h, d.pixels, t.mipRounding)
-                                     : std::vector<std::vector<std::uint8_t>>{};
+    t.streaming = d.streaming;
+    const auto mips = !t.streaming && d.generateMips ? buildMipChain(t.w, t.h, d.pixels, t.mipRounding)
+                                                     : std::vector<std::vector<std::uint8_t>>{};
     t.levels = std::uint32_t(mips.size()) + 1;
     glCreateTextures(GL_TEXTURE_2D, 1, &t.id);
     glTextureStorage2D(t.id, GLsizei(t.levels), GL_RGBA8, GLsizei(t.w), GLsizei(t.h));
     uploadTexture(t, d.pixels, mips);
-    const bool tri = d.filter == Filter::Trilinear && t.levels > 1;
-    const GLenum mag = d.filter == Filter::Nearest ? GL_NEAREST : GL_LINEAR;
+    const Filter filter = d.streaming ? Filter::Linear : d.filter;
+    const bool tri = filter == Filter::Trilinear && t.levels > 1;
+    const GLenum mag = filter == Filter::Nearest ? GL_NEAREST : GL_LINEAR;
     const GLenum minFilter = tri ? GL_LINEAR_MIPMAP_LINEAR :
-                             d.filter == Filter::BilinearMip && t.levels > 1 ? GL_LINEAR_MIPMAP_NEAREST : mag;
+                             filter == Filter::BilinearMip && t.levels > 1 ? GL_LINEAR_MIPMAP_NEAREST : mag;
     glTextureParameteri(t.id, GL_TEXTURE_MIN_FILTER, GLint(minFilter));
     glTextureParameteri(t.id, GL_TEXTURE_MAG_FILTER, GLint(mag));
     glTextureParameteri(t.id, GL_TEXTURE_WRAP_S, GLint(glWrap(d.wrapU)));
@@ -479,11 +501,28 @@ void GlRenderer::updateTexture(TextureHandle h, std::span<const std::uint8_t> rg
 {
     if (!h || h > textures_.size() || !textures_[h - 1].id)
         return;
-    GlTexture& t = textures_[h - 1];
-    if (rgba.size() < std::size_t(t.w) * t.h * 4)
+    const GlTexture& t = textures_[h - 1];
+    updateTextureRows(t, rgba, 0, t.h);
+}
+
+void GlRenderer::updateTextureRows(TextureHandle h, std::span<const std::uint8_t> rgba,
+                                   std::uint32_t firstRow, std::uint32_t rowCount)
+{
+    if (!h || h > textures_.size() || !textures_[h - 1].id)
         return;
-    const auto mips = t.levels > 1 ? buildMipChain(t.w, t.h, rgba, t.mipRounding)
-                                   : std::vector<std::vector<std::uint8_t>>{};
+    updateTextureRows(textures_[h - 1], rgba, firstRow, rowCount);
+}
+
+void GlRenderer::updateTextureRows(const GlTexture& t, std::span<const std::uint8_t> rgba,
+                                   std::uint32_t firstRow, std::uint32_t rowCount)
+{
+    if (!rowCount || firstRow >= t.h || rowCount > t.h - firstRow || rgba.size() / 4 / t.w < t.h)
+        return;
+    if (t.levels == 1) {
+        uploadTextureRows(t, rgba, t.streaming ? firstRow : 0, t.streaming ? rowCount : t.h);
+        return;
+    }
+    const auto mips = buildMipChain(t.w, t.h, rgba, t.mipRounding);
     uploadTexture(t, rgba, mips);
 }
 
@@ -492,8 +531,13 @@ void GlRenderer::destroyTexture(TextureHandle h)
     if (!h || h > textures_.size() || !textures_[h - 1].id)
         return;
     flush(); // queued draws may still reference it
-    glDeleteTextures(1, &textures_[h - 1].id);
-    textures_[h - 1] = {};
+    GlTexture& t = textures_[h - 1];
+    if (boundSnowField_ == t.id)
+        boundSnowField_ = 0;
+    if (boundPowderLight_ == t.id)
+        boundPowderLight_ = 0;
+    glDeleteTextures(1, &t.id);
+    t = {};
     freeTextures_.push_back(h - 1);
 }
 
@@ -509,24 +553,45 @@ void GlRenderer::bindTexture(GLuint unit, TextureHandle h, bool aniso) const
     glBindSampler(unit, s);
 }
 
-void GlRenderer::uploadMesh(GlMesh& m, std::span<const Vertex> v, std::span<const std::uint32_t> i)
+void GlRenderer::bindFieldTexture(GLuint unit, TextureHandle h, GLuint& bound) const
+{
+    const GLuint id = textureId(h);
+    if (id != bound) {
+        // Field units use the streamed texture's own linear sampling.
+        glBindTextureUnit(unit, id);
+        bound = id;
+    }
+}
+
+void GlRenderer::uploadMeshVertices(GlMesh& m, std::span<const Vertex> v)
 {
     glNamedBufferData(m.vbo, GLsizeiptr(std::max<std::size_t>(v.size_bytes(), 4)), v.empty() ? nullptr : v.data(), m.usage);
-    glNamedBufferData(m.ibo, GLsizeiptr(std::max<std::size_t>(i.size_bytes(), 4)), i.empty() ? nullptr : i.data(), m.usage);
-    profile_.meshUploadBytes += v.size_bytes() + i.size_bytes();
+    profile_.meshUploadBytes += v.size_bytes();
     m.vertexCount = std::uint32_t(v.size());
+}
+
+void GlRenderer::uploadMeshIndices(GlMesh& m, std::span<const std::uint32_t> i)
+{
+    glNamedBufferData(m.ibo, GLsizeiptr(std::max<std::size_t>(i.size_bytes(), 4)), i.empty() ? nullptr : i.data(),
+                      m.fixedIndices ? GL_STATIC_DRAW : m.usage);
+    profile_.meshUploadBytes += i.size_bytes();
     m.indexCount = std::uint32_t(i.size());
 }
 
 MeshHandle GlRenderer::createMesh(const MeshDesc& d)
 {
+    if (d.fixedIndices && (!d.dynamic || !d.retainUpdates || d.indices.empty()))
+        throw std::invalid_argument("Fixed indices require a retained dynamic mesh with indices");
+
     GlMesh m;
     m.mode = glTopology(d.topology);
     m.usage = d.dynamic ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW;
+    m.fixedIndices = d.fixedIndices;
     glCreateVertexArrays(1, &m.vao);
     glCreateBuffers(1, &m.vbo);
     glCreateBuffers(1, &m.ibo);
-    uploadMesh(m, d.vertices, d.indices);
+    uploadMeshVertices(m, d.vertices);
+    uploadMeshIndices(m, d.indices);
     glVertexArrayVertexBuffer(m.vao, 0, m.vbo, 0, sizeof(Vertex));
     glVertexArrayElementBuffer(m.vao, m.ibo);
     struct Attr {
@@ -564,8 +629,14 @@ void GlRenderer::updateMesh(MeshHandle h, std::span<const Vertex> v, std::span<c
 {
     if (!h || h > meshes_.size() || !meshes_[h - 1].vao)
         return;
-    flush(); // queued draws must see the old contents
-    uploadMesh(meshes_[h - 1], v, i);
+    GlMesh& m = meshes_[h - 1];
+    if (m.fixedIndices && !i.empty())
+        throw std::invalid_argument("Cannot update fixed mesh indices");
+
+    flush(); // queued draws must see the old contents, including when only vertices change
+    uploadMeshVertices(m, v);
+    if (!m.fixedIndices)
+        uploadMeshIndices(m, i);
 }
 
 void GlRenderer::destroyMesh(MeshHandle h)
@@ -829,6 +900,8 @@ void GlRenderer::flushScene()
         bindTexture(kUnitBase, m.baseTexture, m.anisotropic);
         bindTexture(kUnitSecond, m.secondTexture, m.anisotropic);
         bindTexture(kUnitEnv, m.envTexture, m.anisotropic);
+        bindFieldTexture(kUnitSnowField, m.snowField, boundSnowField_);
+        bindFieldTexture(kUnitPowderLight, m.powderLight, boundPowderLight_);
         bindDraw(i);
         drawMesh(it);
     }
@@ -873,7 +946,7 @@ void GlRenderer::flushSprites()
     spriteBatches_.clear();
 }
 
-void GlRenderer::endFrame()
+void GlRenderer::endFrame(FrameSync sync)
 {
     if (!inFrame_)
         return;
@@ -888,6 +961,13 @@ void GlRenderer::endFrame()
     // Only the window framebuffer is bottom-up. Keep readback and shadow textures top-down.
     glBlitNamedFramebuffer(fbo_, 0, 0, 0, width_, height_, 0, height_, width_, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     SDL_GL_SwapWindow(window_);
+    if (sync == FrameSync::complete) {
+        glFinish();
+        if (robust_ && glGetGraphicsResetStatus() != GL_NO_ERROR) {
+            lost_ = true;
+            return;
+        }
+    }
     stats_.gpuMs = lastGpuMs_;
     lastStats_ = stats_;
     hasFrame_ = true;

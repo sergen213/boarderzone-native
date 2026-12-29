@@ -83,7 +83,7 @@ public:
     void setViewport(const render::Rect&) override { unexpected(); }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
     void sprite(const render::Sprite&) override { unexpected(); }
-    void endFrame() override { unexpected(); }
+    void endFrame(hr::render::FrameSync) override { unexpected(); }
     bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
     void resize(int, int) override { unexpected(); }
     void setVsync(bool) override { unexpected(); }
@@ -261,8 +261,18 @@ void live_markers(const char* directory) {
     check(rival.frame().released && rival.frame().velocity.x != launch &&
           near(heading(0), {0, 32}) && near(heading(1), {0, 32}),
           "The release contact rotated a marker before movement published its velocity");
+    const auto local_start = human.frame().display_position();
+    const auto rival_start = rival.frame().display_position();
     field.step({}, false);
     check(heading(0).x < 0 && heading(1).x < 0, "Moving markers did not turn with the riders");
+    const auto follows_model = [&](unsigned lane, glm::vec3 start) {
+        const auto& ride = field.rider(lane);
+        const auto center = map.marker(RideMap::Rider::live(lane, ride)).center;
+        return near(center, map.marker({lane, start, {}}).center) &&
+               !near(center, map.marker({lane, ride.frame().position, {}}).center);
+    };
+    check(follows_model(0, local_start) && follows_model(1, rival_start),
+          "Local or rival map marker moved ahead of its visible rider");
     remote_markers(game, human);
 }
 

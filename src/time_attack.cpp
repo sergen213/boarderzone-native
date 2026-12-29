@@ -76,6 +76,16 @@ std::optional<unsigned> shifted_ghost_slot(unsigned current, unsigned inserted, 
     return current + 1;
 }
 
+unsigned shifted_ghost_selection(unsigned selected, unsigned inserted, bool locked) {
+    if (!locked || inserted >= 4) return selected;
+    unsigned shifted = 0;
+    for (unsigned current = 0; current < 5; ++current) {
+        if (!(selected & (1u << current))) continue;
+        if (const auto next = shifted_ghost_slot(current, inserted, true)) shifted |= 1u << *next;
+    }
+    return shifted;
+}
+
 TimeAttackPlacement time_attack_placement(std::span<const TimeAttackRecord> records, float elapsed_seconds) {
     const float finish = time_attack_seconds(elapsed_seconds);
     const HighTimes table(records);

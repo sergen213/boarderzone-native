@@ -20,6 +20,23 @@ BoardConfig::BoardConfig(const Installation& game, std::string_view file) : path
     }
 }
 
+// 3DE 1000e540 (US) / 1000e500 (EU) feeds the registered mesh
+// fields through HTL. Unlike scene lookups, keys are exact and every
+// assignment is applied in stream order.
+std::string board_triangle_hx_file(const Settings& triangle) {
+    std::string file = "not_defined";
+    for (const auto& field : triangle)
+        if (field.name == "hx_file") file = text(field);
+    return file;
+}
+
+glm::vec3 board_triangle_scale(const Settings& triangle) {
+    glm::vec3 scale(.01f);
+    for (const auto& field : triangle)
+        if (field.name == "scale") scale = vector3(field);
+    return scale;
+}
+
 BoardSlot first_board_mesh(const Settings& triangle) {
     // 3DE 1000dae0 registers eight distinct names. Finish assigning them
     // before filling empty lower slots from the first available mesh.
@@ -57,5 +74,5 @@ const surrender::Mesh& rider_mesh(const surrender::Database& database, const std
 BoardAsset::BoardAsset(const Installation& game, const BoardConfig& board)
     : materials(read_settings(game.require(board.material_file))),
       triangle(read_settings(game.require(board.triangle_file))), slot(first_board_mesh(triangle)),
-      database(surrender::load_hx(game.require(text(triangle, "hx_file")))) {}
+      database(surrender::load_hx(game.require(board_triangle_hx_file(triangle)))) {}
 } // namespace boarder

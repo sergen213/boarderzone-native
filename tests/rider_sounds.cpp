@@ -47,14 +47,18 @@ struct Fixture {
     }
 };
 
+constexpr std::string_view fixture_player = "Data/Characters/Test/plrcnf.txt";
+
 struct Rider {
+    std::uint32_t speech_seed = 1;
     RiderSounds voice;
     RideDispatch control{};
     glm::vec3 origin{}, published_velocity{};
     HeightField terrain{4, 4, 1, std::vector<float>(16, 0)};
 
-    explicit Rider(const Installation& game, std::string_view player = "Data/Characters/Test/plrcnf.txt")
-        : voice(game, player) {}
+    explicit Rider(const Installation& game, std::string_view player = fixture_player,
+                   SpeechClock clock = SpeechClock::steady)
+        : voice(game, player, speech_seed, 0, clock) {}
 
     RideSoundEvent step(double now, int entry, int state, bool selected = true) {
         RideDispatchFrame frame{};
@@ -104,6 +108,40 @@ void timer_precision(const Installation& game) {
     expect(r.step(1008.000000257, 7, 7), "scream.au");
 }
 
+void reference_timer_precision(const Installation& game) {
+    Rider r(game, fixture_player, SpeechClock::reference);
+    r.voice.reset(1000);
+    // At 10 MHz, one tick below 2 s and four below 8 s are binary32
+    // halfway cases. Both round up, and the unrounded products exceed
+    // their gates. The immediately preceding QPC ticks are still blocked.
+    const auto contact = RiderLine::hit_by_other;
+    check(r.voice.request(contact, 1001.9999998, true).file.empty(), "Reference contact opened before the tie");
+    expect(r.voice.request(contact, 1001.9999999, true), "hit_by_other3.au");
+
+    r.origin = {2, 0, 2};
+    r.published_velocity = {0, -21, 0};
+    check(r.step(1007.9999995, 6, 6).file.empty(), "Reference flight opened before the tie");
+    expect(r.step(1007.9999996, 7, 7), "scream.au");
+}
+
+void reference_jump_fall_landing(const Installation& game) {
+    Rider r(game, fixture_player, SpeechClock::reference);
+    RideAudioUpdate jump{};
+    jump.edge = RideAudioEdge::jump;
+    expect(r.voice.material(jump, 974 / 100.0, true), "jump.au");
+    r.fall();
+    expect(r.step(1174 / 100.0, 11, 11), "voice/hit.au");
+
+    RideAudioUpdate landing{};
+    landing.edge = RideAudioEdge::landing;
+    landing.hard_landing_speech = true;
+    check(r.voice.material(landing, 1232 / 100.0, true).file.empty(), "Reference fall did not suppress landing speech");
+
+    // The accepted jump consumed one draw; the fall and blocked landing
+    // consumed none. The next accepted variant still uses the second draw.
+    expect(r.voice.request(RiderLine::hit_by_other, 1374 / 100.0, true), "hit_by_other3.au");
+}
+
 void impacts(const Installation& game) {
     Rider r(game);
     r.fall();
@@ -132,6 +170,33 @@ void impacts(const Installation& game) {
     check(r.step(9, 10, 1).file.empty(), "Manual recovery reset the speech clock");
     r.control.previous_state = 2;
     expect(r.step(11, 2, 1), "close.au");
+}
+
+void unselected_fall(const Installation& game) {
+    Rider r(game);
+    r.fall();
+    check(r.step(3, 11, 11, false).file.empty(), "Unselected fall played a line");
+    RideAudioUpdate sideways_landing{};
+    sideways_landing.hard_landing_speech = true;
+    check(r.voice.material(sideways_landing, 3.1, true).file.empty(),
+          "The unselected fall failed to claim the selected landing's cooldown");
+    check(r.step(5.1, 11, 11).file.empty(), "The unselected fall played when the rider returned");
+    expect(r.voice.material(sideways_landing, 5.1, true), "hard_landing3.au");
+}
+
+void recovery_voice(const Installation& game) {
+    Rider r(game);
+    r.origin = {2, 0, 2};
+    r.published_velocity = {0, -21, 0};
+    expect(r.step(3, 10, 1), "hop3.au");
+    expect(r.step(9, 6, 6), "cheer.au");
+    r.fall();
+    r.voice.cancel_fall();
+    check(r.step(9.01, 1, 1).file.empty(), "Recovery played the queued hit even though the rider was reset");
+    expect(r.step(9.02, 10, 1), "hop3.au");
+    check(r.step(11, 7, 7).file.empty(), "Recovery reset the independent airborne cooldown");
+    check(r.step(11, 10, 1).file.empty(), "Recovery let the queued hit or airborne speech change the ordinary timer");
+    expect(r.step(17.01, 7, 7), "scream.au");
 }
 
 void releases(const Installation& game) {
@@ -193,14 +258,18 @@ void materials(const Installation& game) {
     expect(r.step(5.01, 10, 1), "hop3.au");
     check(r.voice.material(landing, 6, true).file.empty(), "Full stop bypassed dispatch cooldown");
 
+    r.voice.reset(10);
+    expect(r.step(13, 10, 1), "hop2.au"); // Clearing timers does not rewind the two previous draws.
+
+    Rider takeoff(game);
     RideAudioUpdate jump{};
     jump.edge = RideAudioEdge::jump;
-    r.voice.reset(10);
+    takeoff.voice.reset(10);
     // Low bytes 41, 35, 190, 132: even a timer-blocked jump rolls first.
-    check(r.voice.material(jump, 12, true).file.empty(), "Jump spoke at exactly two seconds");
-    expect(r.voice.material(jump, 12.01, true), "jump.au");
-    check(r.voice.material(jump, 15, true).file.empty(), "Rejected jump draw spoke");
-    expect(r.step(15.01, 10, 1), "hop1.au");
+    check(takeoff.voice.material(jump, 12, true).file.empty(), "Jump spoke at exactly two seconds");
+    expect(takeoff.voice.material(jump, 12.01, true), "jump.au");
+    check(takeoff.voice.material(jump, 15, true).file.empty(), "Rejected jump draw spoke");
+    expect(takeoff.step(15.01, 10, 1), "hop1.au");
 }
 
 void out_of_my_way(const Installation& game) {
@@ -287,7 +356,11 @@ int main(int argc, char** argv) {
         const Installation game(fixture.root);
         bindings(game);
         timer_precision(game);
+        reference_timer_precision(game);
+        reference_jump_fall_landing(game);
         impacts(game);
+        unselected_fall(game);
+        recovery_voice(game);
         releases(game);
         flight(game);
         materials(game);

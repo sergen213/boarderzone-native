@@ -7,6 +7,7 @@ class LiveRide;
 class PoseSampler;
 class RemoteRider;
 struct BoardFrame;
+struct LiveFrame;
 struct ReplayAnimation;
 struct ReviewFrame;
 struct Trajectory;
@@ -23,6 +24,9 @@ public:
                  double sample, bool first_person);
     void prepare_review(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig,
                         const ReviewFrame& frame, bool first_person = false);
+    void observe_rival_visibility(bool visible, unsigned recovery_generation);
+    void prepare_rival(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig, const ReplayAnimation& pose,
+                       const LiveFrame& frame, glm::vec3 paint_origin, const BoardFrame& board);
     // Cone transitions change submission even between paints; the mesh stays mounted.
     void observe_remote_visibility(bool visible) { remote_visible_ = visible; }
     void prepare_remote(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig, const RemoteRider& remote);
@@ -43,6 +47,9 @@ private:
     const HeightField* grid_ = nullptr;
     render::IRenderer* renderer_ = nullptr;
     render::DrawItem draw_;
+    enum class RivalProjection { normal, hidden, shadow_only };
+    RivalProjection rival_projection_ = RivalProjection::normal;
+    unsigned rival_recovery_generation_ = 0;
     bool remote_visible_ = true;
     std::vector<glm::vec3> points_;
     std::vector<ShadowCorner> corners_;

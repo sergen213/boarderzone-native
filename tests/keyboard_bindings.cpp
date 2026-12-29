@@ -131,6 +131,57 @@ void timed_edges() {
     unsetenv("BZ_KEYBOARD");
 }
 
+boarder::RideActions press(boarder::RideKeyboard& keyboard, SDL_Scancode code) {
+    keyboard.reset();
+    SDL_KeyboardEvent event{};
+    event.scancode = code;
+    event.down = true;
+    keyboard.enqueue(event);
+    return keyboard.actions(0);
+}
+
+void keypad_aliases() {
+    check(!setenv("BZ_KEYBOARD", "A,B,C,D,E,F,G,H", 1), "Cannot set keypad capture fixture");
+    constexpr struct {
+        int key;
+        SDL_Scancode keypad, dedicated;
+    } aliases[]{
+        {Qt::Key_Insert,   SDL_SCANCODE_KP_0, SDL_SCANCODE_INSERT},
+        {Qt::Key_End,      SDL_SCANCODE_KP_1, SDL_SCANCODE_END},
+        {Qt::Key_Down,     SDL_SCANCODE_KP_2, SDL_SCANCODE_DOWN},
+        {Qt::Key_PageDown, SDL_SCANCODE_KP_3, SDL_SCANCODE_PAGEDOWN},
+        {Qt::Key_Left,     SDL_SCANCODE_KP_4, SDL_SCANCODE_LEFT},
+        {Qt::Key_Clear,    SDL_SCANCODE_KP_5, SDL_SCANCODE_UNKNOWN},
+        {Qt::Key_Right,    SDL_SCANCODE_KP_6, SDL_SCANCODE_RIGHT},
+        {Qt::Key_Home,     SDL_SCANCODE_KP_7, SDL_SCANCODE_HOME},
+        {Qt::Key_Up,       SDL_SCANCODE_KP_8, SDL_SCANCODE_UP},
+        {Qt::Key_PageUp,   SDL_SCANCODE_KP_9, SDL_SCANCODE_PAGEUP},
+        {Qt::Key_Delete,   SDL_SCANCODE_KP_PERIOD, SDL_SCANCODE_DELETE},
+        {Qt::Key_Period,   SDL_SCANCODE_KP_PERIOD, SDL_SCANCODE_UNKNOWN},
+    };
+    Keys keys;
+    for (const auto [key, keypad, dedicated] : aliases) {
+        check(keys.assign(Keys::jump, key, true), "Cannot bind a keypad alias");
+        boarder::RideKeyboard keypad_binding;
+        check(press(keypad_binding, keypad).jump && !press(keypad_binding, dedicated).jump &&
+              !press(keypad_binding, SDL_SCANCODE_PERIOD).jump,
+              "A captured keypad key responded to the wrong physical key");
+        if (dedicated) {
+            check(keys.assign(Keys::jump, key, false), "Cannot bind a dedicated navigation key");
+            boarder::RideKeyboard navigation_binding;
+            check(press(navigation_binding, dedicated).jump && !press(navigation_binding, keypad).jump,
+                  "A dedicated navigation key was mistaken for a keypad alias");
+        }
+    }
+#ifdef __linux__
+    check(keys.assign(Keys::jump, Qt::Key_Comma, true, 91), "Cannot bind a localized keypad decimal");
+    boarder::RideKeyboard localized;
+    check(press(localized, SDL_SCANCODE_KP_PERIOD).jump && !press(localized, SDL_SCANCODE_COMMA).jump &&
+          !press(localized, SDL_SCANCODE_KP_COMMA).jump, "A localized keypad decimal was bound as a comma");
+#endif
+    unsetenv("BZ_KEYBOARD");
+}
+
 void modifier_sides() {
     check(!setenv("BZ_KEYBOARD", "KC_L_CONTROL,R_CONTROL,KC_CONTROL,L_SHIFT,KC_R_SHIFT,L_ALT,KC_R_ALT,KC_TAB", 1),
           "Cannot set side-specific bindings");
@@ -138,26 +189,19 @@ void modifier_sides() {
     check(keys[Keys::jump].name == "L_CONTROL" && keys[Keys::menu].name == "TAB",
           "Menu displayed the internal key prefix");
     boarder::RideKeyboard keyboard;
-    const auto press = [&](SDL_Scancode code) {
-        keyboard.reset();
-        SDL_KeyboardEvent event{};
-        event.scancode = code;
-        event.down = true;
-        keyboard.enqueue(event);
-        return keyboard.actions(0);
-    };
     using boarder::RideActions;
-    check(press(SDL_SCANCODE_LCTRL) == RideActions{.trick = true, .jump = true} &&
-          press(SDL_SCANCODE_RCTRL) == RideActions{.cant = true, .trick = true},
+    check(press(keyboard, SDL_SCANCODE_LCTRL) == RideActions{.trick = true, .jump = true} &&
+          press(keyboard, SDL_SCANCODE_RCTRL) == RideActions{.cant = true, .trick = true},
           "Side-specific Control and either-side Control did not overlap correctly");
-    check(press(SDL_SCANCODE_LSHIFT) == RideActions{.left = true} &&
-          press(SDL_SCANCODE_RSHIFT) == RideActions{.right = true},
+    check(press(keyboard, SDL_SCANCODE_LSHIFT) == RideActions{.left = true} &&
+          press(keyboard, SDL_SCANCODE_RSHIFT) == RideActions{.right = true},
           "Left and right Shift were not independent");
-    check(press(SDL_SCANCODE_LALT) == RideActions{.forward = true} &&
-          press(SDL_SCANCODE_RALT) == RideActions{.backward = true},
+    check(press(keyboard, SDL_SCANCODE_LALT) == RideActions{.forward = true} &&
+          press(keyboard, SDL_SCANCODE_RALT) == RideActions{.backward = true},
           "Left and right Alt were not independent");
 
-    check(keys.assign(Keys::jump, Qt::Key_Control, false) && keys.assign(Keys::left, Qt::Key_Shift, false) &&
+    // Missing and mismatched native codes must not narrow the binding.
+    check(keys.assign(Keys::jump, Qt::Key_Control, false) && keys.assign(Keys::left, Qt::Key_Shift, false, 105) &&
           keys.assign(Keys::forward, Qt::Key_AltGr, false), "Cannot restore either-side modifiers");
     const Keys edited;
     check(edited[Keys::jump].alternate == SDLK_RCTRL && edited[Keys::left].alternate == SDLK_RSHIFT &&
@@ -166,6 +210,32 @@ void modifier_sides() {
           edited[Keys::backward].name == "R_ALT", "Generic assignments displaced existing side bindings");
     unsetenv("BZ_KEYBOARD");
 }
+
+#ifdef __linux__
+void capture_modifier_sides() {
+    check(!setenv("BZ_KEYBOARD", "A,B,C,D,E,F,G,H", 1), "Cannot set modifier capture fixture");
+    constexpr struct {
+        int key;
+        unsigned scan;
+        SDL_Scancode expected, opposite;
+    } sides[]{
+        {Qt::Key_Control,  37, SDL_SCANCODE_LCTRL,  SDL_SCANCODE_RCTRL},
+        {Qt::Key_Control, 105, SDL_SCANCODE_RCTRL,  SDL_SCANCODE_LCTRL},
+        {Qt::Key_Shift,    50, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT},
+        {Qt::Key_Shift,    62, SDL_SCANCODE_RSHIFT, SDL_SCANCODE_LSHIFT},
+        {Qt::Key_Alt,      64, SDL_SCANCODE_LALT,   SDL_SCANCODE_RALT},
+        {Qt::Key_AltGr,   108, SDL_SCANCODE_RALT,   SDL_SCANCODE_LALT},
+    };
+    Keys keys;
+    for (const auto [key, scan, expected, opposite] : sides) {
+        check(keys.assign(Keys::jump, key, false, scan), "Cannot bind a physical modifier");
+        boarder::RideKeyboard keyboard;
+        check(press(keyboard, expected).jump && !press(keyboard, opposite).jump,
+              "Capture lost left/right modifier identity");
+    }
+    unsetenv("BZ_KEYBOARD");
+}
+#endif
 
 void function_keys() {
     check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,F5", 1),
@@ -219,7 +289,11 @@ int main(int argc, char** argv) try {
     preferences();
     malformed_preferences();
     timed_edges();
+    keypad_aliases();
     modifier_sides();
+#ifdef __linux__
+    capture_modifier_sides();
+#endif
     function_keys();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

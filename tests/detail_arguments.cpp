@@ -56,9 +56,12 @@ void overrides() {
     graphics.snowflakes_lit = false;
     check("custom,resolution=low,depth=16,player-shadow=on,player-trail=off,player-lit=off,"
           "volumetric-shadows=on,snowflakes-lit=off", graphics);
+    graphics.custom_base = GameDetail::very_high;
+    check("custom,base=very-high,resolution=low,depth=16,player-shadow=on,player-trail=off,player-lit=off,"
+          "volumetric-shadows=on,snowflakes-lit=off", graphics);
     graphics.preset = GameDetail::standard;
     if (detail_argument(graphics) != "standard")
-        throw std::runtime_error("Inactive Custom draft leaked into the preset argument");
+        throw std::runtime_error("Inactive Custom settings leaked into the preset argument");
 
     graphics = {};
     graphics.preset = GameDetail::custom;
@@ -113,7 +116,8 @@ int main() try {
     overrides();
     resource_mipmaps();
     for (const auto* invalid : {
-             "", "medium", "very_high", "Custom", "installed,depth=16", "low,player-lit=on",
+             "", "medium", "very_high", "Custom", "installed,depth=16", "low,player-lit=on", "high,base=low",
+             "custom,base=installed", "custom,base=custom", "custom,base=low,base=high",
              "custom,", "custom,,depth=8", "custom,depth=8,", "custom,depth", "custom,depth=",
              "custom,=8", "custom,depth=16=8", "custom, depth=16", "custom,depth=32",
              "custom,resolution=very-high", "custom,player-lit=true", "custom,shadow=on",

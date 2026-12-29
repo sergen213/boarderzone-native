@@ -18,12 +18,13 @@ public:
     void clear() { samples_.clear(); }
     std::size_t size() const { return samples_.size(); }
     // Use the published frame, the pose after leg correction and the control's
-    // cant angle (not the keyboard steering). The first frame has tick 1.
-    void append(const LiveFrame& frame, const ReplayAnimation& display, float cant_angle);
-    // Marker values index samples from zero. The finish occupies the final
-    // marker slot, replacing the last checkpoint (or the start if none).
+    // cant angle (not the keyboard steering). The first sample has tick 1.
+    void append(unsigned tick, const LiveFrame& frame, const ReplayAnimation& display, float cant_angle);
+    // A numbered recording preserves the last write to each marker slot,
+    // even when a checkpoint was reported after the finish.
+    enum class Kind { standalone, numbered };
     void save(const std::filesystem::path& file, std::string_view rider,
-              std::span<const std::uint32_t> markers) const;
+              std::span<const std::uint32_t> markers, std::size_t count, Kind kind = Kind::standalone) const;
 
 private:
     using Sample = std::array<char, 109>;

@@ -52,7 +52,7 @@ build/boarderzone-native --game-dir "$GAME" --view-rider data/characters/vincent
  
 On **Tracks**, choose a guide or replay and scrub to a sample. On **Characters**, choose the **Replay blend** at the top of the animation list, a rider and a board. Click **View animation**, then Space to play or Left/Right to step by 10 ms. Drag to orbit and scroll to zoom.
  
-Each tick resolves only the active [recorded leaves](replay-animation.md) by handle on the selected rig. Each phase selects a time within its own clip. Pairwise local rotations and translations are blended before composing parent transforms. For recorded riders the signed leg adjustments bend both legs and realign the feet before evaluating skin weights and board helpers. The animation and course viewers blend adjacent evaluated poses at fractional ticks; `--pose` instead reports the discrete `sample`, `recorded_animation` and `leg_correction` status at or before the requested time. The standalone view stays in authored space. Only [course playback](rendering.md) applies recorded stance reversal and world placement. Neither view reproduces the runtime key optimization or verifies scoring or landings.
+Each tick resolves only the active [recorded leaves](replay-animation.md) by handle on the selected rig. Each phase selects a time within its own clip. Pairwise local rotations and translations are blended before composing parent transforms. For recorded riders the signed leg adjustments bend both legs and realign the feet before evaluating skin weights and board helpers. The animation and course viewers blend adjacent evaluated poses at fractional ticks; `--pose` instead reports the discrete `sample`, `recorded_animation` and `leg_correction` status at or before the requested time. The standalone view applies the recorded stance reversal to the rider and board in place. Only [course playback](rendering.md) adds the world transform. Neither view reproduces the runtime key optimization or verifies scoring or landings.
  
 ## What determines the pose
 
@@ -70,6 +70,8 @@ For recorded and live blends, G `1007d403–1007d41e` reduces each bone separate
 For a local rider G `1008d9b9` and `1008eb70` refresh the uncorrected skeleton every fourth update. The three helper points are transformed into world space **before** constructing the physics board axes each tick. The corrected pose never supplies the next physics transform.
 
 G `1008d6ad` primes both legs on startup and recovery. The countdown holds the rider 3.5 cm above the physics origin. The first movement keeps that correction; the second updates it. Foot contacts then update every other tick (`1008e5d0`). The game stores the height after the common leg lift **before** subtracting the fall lift (`1008e9b9`, `1008dad7`). The ride report gives the physical `position`, the recorded `display_position` and their signed Y difference `display_shift`.
+
+For a live rider or computer opponent, the visible model uses the previous captured position and leg corrections with the newest animation, stance and orientation. The first capture supplies both. Map markers follow the visible riders, but the map arrows use the published velocity. `display_position` in a ride report is the latest capture, not the earlier position used to draw the model. Neither the camera nor the recording is delayed by a frame.
 
 ### Board clearance
 

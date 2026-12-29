@@ -44,8 +44,10 @@ inline ReplayReadout replay_readout(const Trajectory& route, double sample) {
     result.elapsed_ticks = result.marked_clock ? marker_ticks(route.markers, cursor) : std::floor(sample);
 
     // Velocity uses the selected pair, even at an odd tick with fraction 1.
+    // A recovery cut has no meaningful speed estimate for that interval.
     const auto pair = replay_pair(route.points.size(), sample);
-    if (pair.current != pair.next) result.speed_kmh = live_speed_kmh(replay_velocity(route.points, pair.current));
+    if (pair.current != pair.next && !recording_cut(route.points, pair.current))
+        result.speed_kmh = live_speed_kmh(replay_velocity(route.points, pair.current));
     return result;
 }
 } // namespace boarder

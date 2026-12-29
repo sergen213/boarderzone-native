@@ -5,7 +5,7 @@
 class QComboBox;
 
 namespace boarder {
-void apply_promotions(Unlocks& unlocks, const fs::path& root);
+ClubPromotions menu_promotions(const fs::path& root);
 Unlocks menu_unlocks(const Installation& game, const fs::path& root);
 bool save_promotion(const fs::path& root, int club);
 

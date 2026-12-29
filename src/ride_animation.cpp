@@ -41,8 +41,10 @@ RidePoseTuning read_tuning(const RiderConfig& config) {
          // G 1008a9f5 returns the product in ST(0). The first float store
          // is after adding the previous weight at 1008d826–1008d82c.
          double(normal) * 1.45f, rate("start_push_trans_speed", .05f), rate("fall_trans_speed", .07f)}, {}};
-    if (tuning.cant_damp_speed <= 0 || tuning.air_end <= tuning.air_start)
-        throw std::runtime_error("Invalid cant damping speed or fall height range");
+    // G 1008aa29/1008b013 only divide below the cant threshold, so zero
+    // disables speed damping. G 10089bfa constructs a signed height ramp.
+    if (tuning.air_end == tuning.air_start)
+        throw std::runtime_error("Fall blend heights must differ");
 
     const auto players = read_settings(game.require("data/characters/player_types.txt"));
     const auto entry = std::ranges::find_if(players, [&](const Setting& item) {
@@ -93,14 +95,28 @@ RideAnimator::RideAnimator(const RidePoseTuning& tuning)
 }
 
 void RideAnimator::reset(bool reversed) {
-    // G 1008d670 calls the normal update once before racing, with no load.
+    prime_normal(reversed, 0, 0, 0);
+}
+
+void RideAnimator::reset(bool reversed, const DownhillState& ride, float steering) {
+    prime_normal(reversed, steering, ride.motion.speed, ride.motion.support_force);
+}
+
+void RideAnimator::prime_normal(bool reversed, float steering, float speed, float support_force) {
+    // G 1008d670 enters riding and runs one normal update before the
+    // controller ticks: current launch speed and held steering, no squat.
     active_ = riding;
     foot_probes_ = true;
     destination_ = 0;
     leaving_ = false;
     normal_ = {};
-    approach(normal_.down, 0, rates_.down);
-    frame_ = {{mix(0, 2, .5f, normal_.down), mix(1, 3, .5f, normal_.down), 0}, 0, 0, reversed};
+    frame_ = {};
+    frame_.flip_output_z = reversed;
+    RidePoseInput input{};
+    input.state = riding;
+    input.steering = steering;
+    input.reversed = reversed;
+    normal(input, speed, support_force);
 }
 
 void RideAnimator::enter(int label, const RidePoseInput& input, const DownhillState& ride) {
@@ -161,14 +177,13 @@ RideAnimator::Pair RideAnimator::pair(int label) const {
 
 // G 1008aa10: turn samples all four clips at a common phase. The two
 // independent weights are posture (down) and tilt, continuing into squat.
-bool RideAnimator::normal(const RidePoseInput& input, const DownhillState& ride) {
+bool RideAnimator::normal(const RidePoseInput& input, float speed, float support_force) {
     constexpr AnimationRamp down(8.3f, 0, 27.8f, .6f), sensitivity(6, 1, 30, .25f), tilt(10, 0, 16, 1);
     auto& n = normal_;
-    const float speed = ride.motion.speed;
     // G 1008aad7 reloads sensitivity from a float; 1008ab37 keeps the
     // posture ramp in the register until after combining it with pressure.
     constexpr float retention = .99f;
-    const double load = double(ride.motion.support_force) / rates_.mass * 1.3f * float(sensitivity(speed));
+    const double load = double(support_force) / rates_.mass * 1.3f * float(sensitivity(speed));
     n.load = std::clamp(float(double(n.load) * retention + load * (1 - retention)), 0.f, 1.f);
     const double pressure = n.load > .3f ? n.load : 0;
     const float posture = float(pressure + down(speed) * (1 - pressure));
@@ -278,7 +293,7 @@ bool RideAnimator::advance(const RidePoseInput& input, const DownhillState& ride
     pose.second_weight = 0;
     bool ready = leaving_;
     switch (active_) {
-    case riding: return normal(input, ride);
+    case riding: return normal(input, ride.motion.speed, ride.motion.support_force);
     case crouching:
         approach(phase_, leaving_ ? .5f : float(.5 - .5 * turn(input, ride.motion.speed, rates_.cant_damp_speed)),
                  rates_.down_turn);

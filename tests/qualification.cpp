@@ -41,7 +41,8 @@ void synthetic() {
     career.human.name = "Nora";
     career.human.standings[0].club = 2;
     std::uint32_t seed = 1;
-    const auto solo = qualify(game, course, career, Qualifier::Time, {.seconds = 23, .finished = true}, seed);
+    const auto solo = qualify(game, course, career, Qualifier::Time,
+                              {.seconds = 23, .finished = true, .finish_seconds = 23}, seed);
     if (solo.order != std::vector<std::size_t>{0} || solo.results.at(0).seconds != 23 || seed != 1)
         throw std::runtime_error("A solo run must not simulate opponents");
     career.opponents.resize(4);
@@ -86,10 +87,79 @@ void synthetic() {
 
     career.opponents[1].name = "Nora";
     seed = 1;
-    const auto namesake = qualify(game, course, career, Qualifier::Time, {.seconds = 19, .finished = true}, seed);
+    const auto namesake = qualify(game, course, career, Qualifier::Time,
+                                  {.seconds = 19, .finished = true, .finish_seconds = 19}, seed);
     if (namesake.order != original || namesake.results[0].seconds != dnf.results[0].seconds ||
         namesake.results.back().finished || namesake.results.back().seconds != 0 || seed != 3357800067u)
         throw std::runtime_error("A namesake's simulated time must replace the posted finish");
+}
+
+void skipped_trick_grid() {
+    Directory temp;
+    const Installation game(temp.root); // No course or judge files should be needed.
+    constexpr auto course = "data/levels/test/tracks/easy/resource_config.txt";
+    Career career;
+    career.human.name = "Nora";
+    career.opponents.resize(3);
+    career.opponents[0].name = "Al";
+    career.opponents[1].name = "nora";
+    career.opponents[2].name = "Pat";
+
+    std::uint32_t seed = 1;
+    const auto check = [&](QualifyingResult mark, const std::vector<std::size_t>& order, std::size_t slot) {
+        const auto skipped = qualify(game, course, career, Qualifier::Skip, mark, seed);
+        if (skipped.order != order || seed != 1)
+            throw std::runtime_error("Skipping a posted trick must rank only the posted mark, without draws");
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const auto expected = i == slot ? mark : QualifyingResult{};
+            const auto& row = skipped.results.at(i);
+            if (row.score != expected.score || row.components != expected.components || row.finished != expected.finished)
+                throw std::runtime_error("Skipping a posted trick must keep the mark in its original name-matched row only");
+        }
+    };
+    constexpr QualifyingResult posted{.score = 7.5f, .finished = true, .components = {4, 0, 0, 3.5f}};
+    check(posted, {3, 0, 1, 2}, 3);
+
+    career.opponents[1].name = career.opponents[2].name = "Nora";
+    check(posted, {1, 0, 2, 3}, 1);
+    check({.finished = true}, {0, 1, 2, 3}, 1);
+
+    const auto unfinished = qualify(game, course, career, Qualifier::Skip, {.score = posted.score}, seed);
+    if (unfinished.order != std::vector<std::size_t>{0, 1, 2, 3} || seed != 1)
+        throw std::runtime_error("An unfinished trick must not change the skipped grid or random stream");
+}
+
+void time_qualifier_grid() {
+    Directory temp;
+    const auto track = temp.root / "Data/Levels/Test/Tracks/Easy";
+    fs::create_directories(track);
+    std::ofstream(track / "AI_Times_Config.txt") << "ai_minimum_time=20; ai_maximum_time=20;";
+    const Installation game(temp.root);
+    Career career;
+    career.human.name = "Nora";
+    career.opponents.resize(2);
+    career.opponents[0].name = "Al";
+    career.opponents[1].name = "Pat";
+    constexpr auto course = "data/levels/test/tracks/easy/resource_config.txt";
+
+    // No first split was posted, but a finish through the full gate still
+    // put the raw clock and the completion flag into the original row.
+    std::uint32_t seed = 1, one_judgment = seed;
+    career_random(one_judgment);
+    career_random(one_judgment);
+    std::array<std::size_t, 3> replay_order;
+    const auto missed = qualify(game, course, career, Qualifier::Time,
+                                 {.finished = true, .finish_seconds = 30}, seed, replay_order);
+    if (replay_order != std::array<std::size_t, 3>{2, 0, 1} ||
+        missed.order != std::vector<std::size_t>{0, 1, 2} || seed != one_judgment ||
+        !missed.results[2].finished || missed.results[2].seconds != 0 || missed.results[2].finish_seconds != 30)
+        throw std::runtime_error("A missed split must lead the replay but seed by posted finish, with one set of opponent draws");
+
+    seed = 1;
+    const auto tied = qualify(game, course, career, Qualifier::Time,
+                               {.finished = true, .finish_seconds = 20}, seed);
+    if (tied.order != std::vector<std::size_t>{2, 0, 1})
+        throw std::runtime_error("Finish-time ties must inherit the first-split order, not the original roster order");
 }
 
 void exhibition() {
@@ -186,7 +256,7 @@ void judge_settings() {
     seed = 149;
     constexpr float tied = 18.26506805419922f;
     const auto precise = qualify(game, "data/levels/alpine/tracks/medium/resource_config.txt", career,
-                                 Qualifier::Time, {.seconds = tied, .finished = true}, seed);
+                                 Qualifier::Time, {.seconds = tied, .finished = true, .finish_seconds = tied}, seed);
     if (!precise.defaulted_file.empty() || precise.results[0].seconds != tied ||
         precise.order != std::vector<std::size_t>{0, 2, 1})
         throw std::runtime_error("An exact time tie lost grid priority");
@@ -259,7 +329,8 @@ void installed(const fs::path& root) {
         opponent.standings[0].club = 3;
     }
     std::uint32_t seed = 1;
-    const auto times = qualify(game, course, career, Qualifier::Time, {.seconds = 30, .finished = true}, seed);
+    const auto times = qualify(game, course, career, Qualifier::Time,
+                               {.seconds = 30, .finished = true, .finish_seconds = 30}, seed);
     if (times.order != std::vector<std::size_t>{0, 2, 3, 5, 1, 4} || seed != 3403800452u)
         throw std::runtime_error("Wrong downhill grid for Alpine Hard");
     near(times.results.at(0).seconds, 22.0492f);
@@ -280,6 +351,8 @@ void installed(const fs::path& root) {
 
 int main(int argc, char** argv) try {
     synthetic();
+    skipped_trick_grid();
+    time_qualifier_grid();
     exhibition();
     judge_settings();
     halfpipe_excess();

@@ -18,6 +18,7 @@ struct RaceRules {
 struct LobbySeat {
     Racer rider;
     bool ready = false;
+    unsigned points = 0;
     bool operator==(const LobbySeat&) const = default;
 };
 struct JoinRace { std::string edition; Racer rider; };
@@ -25,8 +26,10 @@ struct LobbyState {
     RaceRules rules;
     std::vector<LobbySeat> seats;
     unsigned local_lane;
+    unsigned revision = 0; // Zero for scheduled races; live rooms start at one.
+    unsigned completed_rounds = 0;
 };
-struct SetReady { bool ready; };
+struct SetReady { bool ready; unsigned revision = 0; };
 struct LoadRace {};
 struct RaceLoaded { std::uint32_t checksum; };
 struct RaceStart {};
@@ -53,6 +56,7 @@ using RaceMessage = std::variant<JoinRace, LobbyState, SetReady, LoadRace, RaceL
 
 bool valid_race_name(std::string_view name);
 bool valid_race_course(std::string_view course);
+bool valid_race_weather(std::string_view weather);
 std::string encode_message(const RaceMessage& message);
 RaceMessage decode_message(std::string_view bytes);
 } // namespace boarder

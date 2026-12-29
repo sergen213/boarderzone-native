@@ -259,9 +259,9 @@ void TextureLibrary::load_coverage(LightOcclusion& occlusion) const {
     }
 }
 
-void ReflectionPass::submit(render::IRenderer& renderer, const render::DrawItem& base) const {
-    // HMG_3DE 10013786: shader 0100a033. Ghost opacity affects only the
-    // first pass. Reuse its geometry, not its tint, lights or depth writes.
+void ReflectionPass::submit(render::IRenderer& renderer, const render::DrawItem& base, float opacity_scale) const {
+    // HMG_3DE 10013786: shader 0100a033. Classic reflections do not inherit
+    // the base tint. Enhanced fading scales the additive contribution itself.
     render::DrawItem pass;
     pass.mesh = base.mesh;
     pass.firstIndex = base.firstIndex;
@@ -272,6 +272,7 @@ void ReflectionPass::submit(render::IRenderer& renderer, const render::DrawItem&
     pass.material.baseTexture = texture;
     pass.material.mipFilter = base.material.mipFilter;
     pass.material.coordinates = coordinates;
+    pass.material.color = glm::vec4(opacity_scale);
     pass.material.blend = render::BlendMode::Sum;
     pass.material.depthWrite = pass.material.lit = false;
     pass.material.fog = render::FogMode::None;

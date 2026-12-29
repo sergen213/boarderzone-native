@@ -1,6 +1,7 @@
 #include "snow_field.hpp"
 #include "career.hpp"
 #include "ride_surface.hpp"
+#include "scenery_detail.hpp"
 #include "world_config.hpp"
 
 #include <algorithm>
@@ -72,11 +73,25 @@ SnowField::SnowField(const HeightField& terrain, glm::vec3 size, float speed, un
     if (glm::any(glm::lessThanEqual(size_, glm::vec3(0)))) throw std::runtime_error("Invalid snowfall box");
 }
 
-glm::vec3 SnowField::random_fractions() {
-    // G 1004195c: Z, Y, X. A private MSVCRT stream keeps the presentation
-    // independent of gameplay draws; the Windows entry seed is unknown.
+std::optional<SnowField> SnowField::race_weather(const Installation& game, std::string_view course,
+                                                 std::string_view weather, const HeightField& terrain) {
+    const auto level = read_settings(game.require(course_content_directory(course) + std::string(weather) +
+                                                  "/level_data.txt"));
+    const auto* snow = find_setting(level, "Global_Snowing_Class");
+    if (!snow) return std::nullopt;
+    const auto& settings = snow->children;
+    const auto amount = number(settings, "num_of_snowflakes", 1600);
+    if (amount == 0) return std::nullopt;
+    const auto count = snowfall_count(amount, original_course_quality(game).snowflake_amount, 0);
+    if (count == 0) return std::nullopt;
+    return std::optional<SnowField>(std::in_place, terrain, vector3(settings, "box_size", {50, 40, 50}),
+                                    number(settings, "speed", .03f), count);
+}
+
+glm::vec3 SnowField::random_fractions(std::uint32_t& seed) {
+    // G 1004195c: Z, Y, X.
     glm::vec3 fraction;
-    for (int axis = 2; axis >= 0; --axis) fraction[axis] = career_random(random_state_) / 32768.f;
+    for (int axis = 2; axis >= 0; --axis) fraction[axis] = career_random(seed) / 32768.f;
     return fraction;
 }
 
@@ -90,15 +105,32 @@ float SnowField::surface(glm::vec3 position) const {
     return float(ride_surface_height(terrain_, position.x, position.z));
 }
 
-void SnowField::fill() {
+void SnowField::fill(std::uint32_t& seed) {
     for (auto& flake : particles_) {
-        const auto offset = random_fractions() * size_;
+        const auto offset = random_fractions(seed) * size_;
         flake.position = glm::vec3(glm::dvec3(offset) + glm::dvec3(center_) - glm::dvec3(size_ * .5f));
         flake.ground = surface(flake.position);
     }
 }
 
+void SnowField::fill_origin(std::uint32_t& seed) {
+    if (initialized_) return;
+    // G 10040f29 fills the origin box and caches the terrain before placement.
+    center_ = glm::vec3(0);
+    fill(seed);
+    initialized_ = true;
+}
+
 void SnowField::paint(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate) {
+    advance(eye, forward, cycles, rate, nullptr);
+}
+
+void SnowField::paint_race(glm::vec3 eye, glm::vec3 forward, unsigned cycles, std::uint32_t& seed) {
+    advance(eye, forward, cycles, 1, &seed);
+}
+
+void SnowField::advance(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate, std::uint32_t* race_seed) {
+    auto& seed = race_seed ? *race_seed : random_state_;
     // G 10041ac1: multiply the Paint cycle count by speed and the latest
     // signed playback rate. Only the translation spills before maintenance.
     const double fall = double(cycles) * speed_ * rate;
@@ -117,23 +149,23 @@ void SnowField::paint(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float r
                                   shift_y > size_.y || shift_y > double(size_.y) - displacement);
     if (!initialized_) {
         initialized_ = true;
-        // G 10040f29 fills at the origin. If this Paint replaces that box,
-        // consume the origin draws but leave its discarded heights unsampled.
-        if (redraw) {
+        // Fields that did not opt into cold load still use their private
+        // origin stream. A race redraw spends only the current shared draws.
+        if (!redraw) fill(random_state_);
+        else if (!race_seed)
             for (std::size_t i = 0; i < particles_.size() * 3; ++i) career_random(random_state_);
-        } else fill();
     }
     if (moved) {
         center_ = next;
         maintain = true;
-        if (redraw) fill();
+        if (redraw) fill(seed);
     }
     if (displacement != 0)
         for (auto& flake : particles_) flake.position.y += displacement;
-    if (maintain) recycle();
+    if (maintain) recycle(seed);
 }
 
-void SnowField::recycle() {
+void SnowField::recycle(std::uint32_t& seed) {
     const auto low = center_ - size_ * .5f;
     const auto high = center_ + size_ * .5f;
     // G 100420b0: random replacements run backwards within each 256-flake
@@ -161,7 +193,7 @@ void SnowField::recycle() {
         }
         while (pending) {
             auto& flake = particles_[replace[--pending]];
-            const auto fraction = random_fractions();
+            const auto fraction = random_fractions(seed);
             auto& p = flake.position;
             p.x = float(low.x + double(fraction.x) * size_.x);
             p.z = float(low.z + double(fraction.z) * size_.z);
@@ -179,7 +211,7 @@ void SnowField::seek(glm::vec3 eye, glm::vec3 forward, double tick, float wind) 
         random_state_ = 1;
         starts_.reserve(particles_.size());
         for (std::size_t i = 0; i < particles_.size(); ++i)
-            starts_.push_back(random_fractions() * size_ - size_ * .5f);
+            starts_.push_back(random_fractions(random_state_) * size_ - size_ * .5f);
     }
     center_ = target(eye, forward);
     const auto low = center_ - size_ * .5f;

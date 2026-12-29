@@ -77,6 +77,16 @@ Village Easy `Material_Map.bin` SHA-256 `bd58293b10e0ba90fc1233fcfb6eaae316b9cd0
 
 IDs index `materials_file` entries in order: here Snow00, Rock00, Ice00, Powder00, Asphalt00, Void. Follow each `material_file` into `Data/Levels/MATERIAL_CONFIGS/` for surface coefficients and texture keys. The named authoring blend TGAs are absent. Packaged textures live under `Data/GENERAL/GROUND_TEXTURES/<tier>/<mode>/`; `medres/24bit` has JPEGs for the first five and `medres/256` has TGAs. `hires` has only Asphalt00 of those five. Twelve supplied `Illegal_Map.tga` files are just 26 bytes with zero width and height; they cannot provide real pixel masks. Do not infer boundary or void behavior from the filenames alone.
 
+### Authoring masks and cache choice
+
+A course can supply `blend_map` images in its material entries. The order is significant. An empty path resets the surface to material zero. A nonempty path paints the entry's material using the first stored TGA channel (blue in BGR), not alpha or brightness. Use true-color type 2 or 10. Rows are reversed regardless of the origin flag. Matching dimensions copy directly, two smaller axes use bilinear interpolation, and other sizes use rectangle averages.
+
+If all four binaries are available, an equal or older image timestamp leaves them in use. Only the base binary and named masks participate in that comparison. An unreadable mask favors the cache, even after a newer image. If the cache is incomplete and import needs that image, loading reports its path. An already loaded base can survive a missing coarse level until a reset. Studio's explicit base-only overlays keep their own paint rather than borrowing a different layer's levels. No source file is rewritten.
+
+The importer packs each 16×16 tile after each layer, keeping the strongest pair. It builds three display levels in sequence from the preceding packed result; this is not the editor's smoothing operation. A malformed binary stream is an error, not permission to replace the data.
+
+In US Village Easy Time Attack, the original returned success at G `100bd49b` with 56×192, 28×96, 14×48 and 7×24 tiles. On a disposable copy with five newer 32×32 masks (blue values 64, 120, 0, 0, 0; green 23; red 231), it reached `100bd839` instead. At `100bd83e` all four first tiles were uniform with bytes `87 78 00 02` in hex: Snow00 135, Ice00 120. This is one controlled comparison, not proof of every edge or interpolation rule.
+
 ## Night lighting and unresolved dependencies
 
 Village Easy night `Ground_Mesh_Resource` sets distances 20/40/60/90/120/220 and tiling 8/8. `Light_Class` gives ambient `(0.05,0.1,0.3)` × 1.5, sun direction `(−0.5,−0.55,0)`, sun color `(0.2,0.4,0.6)` × 3, black fog from 700 to 1400. The sky material list is `Data/Levels/Village/BGR/night/cube_matlist.txt` modulo case.

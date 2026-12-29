@@ -1,4 +1,5 @@
 #include "rider_view.hpp"
+#include "pose.hpp"
 #include "rider_model.hpp"
 
 #include <SDL3/SDL.h>
@@ -8,13 +9,10 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
-#include <iostream>
 
 namespace boarder {
 nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
                              const Installation& game, const ViewOptions& options) {
-    if (resource_key(options.animation).ends_with(".dat"))
-        std::cerr << "Replay preview: authored clip blends before leg, stance and course-space corrections.\n";
     const auto detail = original_course_quality(game, options.original_graphics);
     TextureLibrary textures(game, renderer, detail.textures, detail.enable_mipmaps(), options.quality.anisotropy > 1);
     RiderModel rider(game, renderer, textures, options.player, options.animation, options.board);
@@ -26,6 +24,7 @@ nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
     float yaw = 0.42f, elevation = 0.13f, distance = 3.4f;
     auto previous = std::chrono::steady_clock::now();
     bool stopping = false;
+    std::optional<RecordedPreviewPose> recorded_pose;
     int width = 0, height = 0;
     render::SceneParams scene;
     scene.sun.direction = glm::normalize(glm::vec3(0.5f, 1.0f, 0.65f));
@@ -74,7 +73,7 @@ nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
                                                               -horizontal * std::cos(yaw));
         scene.view = glm::lookAtRH(scene.cameraPosition, center, glm::vec3(0, -1, 0));
         scene.projection = projection(width, height, options.vertical_fov);
-        rider.prepare_preview(seconds);
+        recorded_pose = rider.prepare_preview(seconds);
         renderer.setScene(scene);
         rider.draw();
         renderer.endFrame();
@@ -83,9 +82,25 @@ nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
         if (paused) SDL_WaitEventTimeout(nullptr, 50);
     }
     const auto stats = renderer.stats();
-    return {{"player", options.player}, {"animation", options.animation}, {"board", options.board},
-            {"seconds", seconds}, {"duration", duration}, {"width", width}, {"height", height},
-            {"renderer", render::backendName(renderer.backend())}, {"device", renderer.capabilities().deviceName},
-            {"draw_calls", stats.drawCalls}, {"triangles", stats.triangles}};
+    nlohmann::json report{{"player", options.player}, {"animation", options.animation}, {"board", options.board},
+                          {"seconds", seconds}, {"duration", duration}, {"width", width}, {"height", height},
+                          {"renderer", render::backendName(renderer.backend())}, {"device", renderer.capabilities().deviceName},
+                          {"draw_calls", stats.drawCalls}, {"triangles", stats.triangles}};
+    if (recorded_pose) {
+        const auto [current, next, fraction] = recorded_pose->pair;
+        const auto& sampler = rider.recorded_sampler();
+        const auto& first = sampler.recorded_animation(current);
+        const auto& last = sampler.recorded_animation(next);
+        const bool blend_tree = fraction != 0 && first.flip_output_z == last.flip_output_z;
+        // Leg inputs still interpolate across a flip, independently of the clip tree.
+        const auto interpolate = [fraction](double a, double b) { return std::lerp(a, b, double(fraction)); };
+        report["recorded_pose"] = {
+            {"space", "rider_local"}, {"current_sample", current}, {"next_sample", next}, {"fraction", fraction},
+            {"flip_output_z", recorded_pose->flip_output_z}, {"clip_tree", blend_tree ? "blend" : "destination"},
+            {"leg_adjustment", {{"left", interpolate(first.left_leg_adjustment, last.left_leg_adjustment)},
+                                {"right", interpolate(first.right_leg_adjustment, last.right_leg_adjustment)}}},
+        };
+    }
+    return report;
 }
 } // namespace boarder

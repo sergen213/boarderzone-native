@@ -351,6 +351,22 @@ void unsafe_edits() {
     expect(!fs::exists(f.project), "Load failure wrote a project");
 }
 
+void mask_source() {
+    Fixture f;
+    CourseProject course(f.root, f.course, f.project);
+    MaterialBrush brush(course);
+    brush.begin(0, 0, 1, 1);
+    brush.end();
+    expect(brush.dirty(), "Mask change must invalidate a pending brush stroke");
+    write(f.root / f.layers, Fixture::entry("snow") + R"(
+        Material_Entry { Config_Entry { material_file="data/levels/ice.txt"; blend_map="ice.tga"; }; };
+    )" + Fixture::entry("rock"));
+    write(f.root / "ice.tga", "authored mask");
+    rejects([&] { brush.save(); }, "outdated binary map");
+    rejects([&] { MaterialBrush stale(course); }, "outdated binary map");
+    expect(!fs::exists(f.project), "Published stale binary paint over a mask-driven course");
+}
+
 void installed(const fs::path& root) {
     Scratch scratch;
     CourseProject village(root, "data/levels/village/tracks/easy/resource_config.txt", scratch.path / "overlay");
@@ -373,6 +389,7 @@ int main(int argc, char** argv) try {
     recover_paint();
     stale_palette();
     unsafe_edits();
+    mask_source();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
     return 0;
 } catch (const std::exception& error) {

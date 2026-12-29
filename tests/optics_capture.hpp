@@ -2,6 +2,7 @@
 
 #include "render/renderer.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -16,6 +17,7 @@ public:
         hr::render::Filter filter;
         bool generateMips;
         std::vector<std::uint8_t> rgba;
+        int updated_rows = 0;
     };
     std::vector<Upload> textures;
     std::vector<std::vector<hr::render::Vertex>> meshes;
@@ -34,17 +36,34 @@ public:
 
     hr::render::Backend backend() const override { unexpected(); }
     const hr::render::Capabilities& capabilities() const override { unexpected(); }
-    void updateTexture(hr::render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
+    void updateTexture(hr::render::TextureHandle handle, std::span<const std::uint8_t> rgba) override {
+        auto& upload = textures.at(handle - 1);
+        if (rgba.size() != upload.rgba.size()) unexpected();
+        std::copy(rgba.begin(), rgba.end(), upload.rgba.begin());
+    }
+    void updateTextureRows(hr::render::TextureHandle handle, std::span<const std::uint8_t> rgba,
+                           std::uint32_t first, std::uint32_t count) override {
+        auto& upload = textures.at(handle - 1);
+        const auto height = unsigned(upload.height);
+        if (rgba.size() != upload.rgba.size() || !count || first >= height || count > height - first) unexpected();
+        const auto stride = 4 * std::size_t(upload.width);
+        std::copy_n(rgba.data() + first * stride, count * stride, upload.rgba.data() + first * stride);
+        if (!std::ranges::equal(upload.rgba, rgba))
+            throw std::runtime_error("Partial upload left stale texels outside the updated rows");
+        upload.updated_rows = int(count);
+    }
     void destroyTexture(hr::render::TextureHandle) override { unexpected(); }
-    void updateMesh(hr::render::MeshHandle, std::span<const hr::render::Vertex>,
-                    std::span<const std::uint32_t>) override { unexpected(); }
+    void updateMesh(hr::render::MeshHandle handle, std::span<const hr::render::Vertex> vertices,
+                    std::span<const std::uint32_t>) override {
+        meshes.at(handle - 1).assign(vertices.begin(), vertices.end());
+    }
     void destroyMesh(hr::render::MeshHandle) override { unexpected(); }
     bool beginFrame(const glm::vec4&) override { unexpected(); }
     void setViewport(const hr::render::Rect&) override { unexpected(); }
     void setScene(const hr::render::SceneParams&) override { unexpected(); }
     void setCanvas(glm::vec2, const hr::render::Rect&) override { unexpected(); }
     void sprite(const hr::render::Sprite&) override { unexpected(); }
-    void endFrame() override { unexpected(); }
+    void endFrame(hr::render::FrameSync) override { unexpected(); }
     bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
     void resize(int, int) override { unexpected(); }
     void setVsync(bool) override { unexpected(); }

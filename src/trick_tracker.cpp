@@ -45,9 +45,7 @@ void TrickTracker::begin_tick(const TrickJudge& judge, int gesture, bool goofy) 
     speech_.clear();
     gesture_ = gesture;
     goofy_ = goofy;
-    max_height_ = judge.max_height;
-    height_offset_ = judge.height_offset;
-    height_max_points_ = judge.height_max_points;
+    pipe_amplitude_ = judge.pipe_amplitude;
 }
 
 void TrickTracker::finish(const TrickJudge& judge, const TrickScore& score) {
@@ -72,7 +70,7 @@ void TrickTracker::takeoff(int side, bool reversed, const RideBasis& rotation, f
     speech_.push_back({"jumping", {}, false, true}); // G 100aa54e: only if idle.
 }
 
-void TrickTracker::air(float clearance, const RideBasis& rotation, bool grabbing, glm::vec3 angular) {
+void TrickTracker::air(float clearance, const RideBasis& rotation, glm::vec3 angular) {
     if (hits_.empty()) return;
     if (landing_age_ >= 0) {
         landing_age_ += tick;
@@ -89,12 +87,13 @@ void TrickTracker::air(float clearance, const RideBasis& rotation, bool grabbing
         flight_.gesture = gesture_;
         flight_.held = 0;
     }
-    // G 100aa761: score the same retained name used for the caption.
-    // Physics-only callers can report a grab without identifying the gesture.
-    if (flight_.gesture || grabbing || flight_.grab_samples) ++flight_.grab_samples;
-    if (flight_.gesture && ++flight_.held > flight_.longest) {
-        flight_.longest = flight_.held;
-        flight_.description.gesture = flight_.gesture; // G 100abdab: first wins ties.
+    // G 100aa761: score only the retained named grab used for the caption.
+    if (flight_.gesture) {
+        ++flight_.grab_samples;
+        if (++flight_.held > flight_.longest) {
+            flight_.longest = flight_.held;
+            flight_.description.gesture = flight_.gesture; // G 100abdab: first wins ties.
+        }
     }
     const bool inverted = head_down(rotation);
     if (inverted && !flight_.head_down) ++flight_.inversions;
@@ -122,9 +121,8 @@ void TrickTracker::landing(float alignment) {
     if (!hit.fell) {
         // G 100aa909 compares the launch direction to the rider's stance at contact.
         flight_.description.switched = flight_.reversed != goofy_;
-        // G 100ab000 uses amplitude before any subsequent fall penalty.
-        const double height = double(hit.height) + height_offset_;
-        const double amplitude = pipe ? std::clamp(height / max_height_, 0., 1.) * height_max_points_ : 0.;
+        // G 100aad91 uses unpenalized wall amplitude, not the event's scoring mode.
+        const double amplitude = pipe ? pipe_amplitude_.points(hit.height) : 0.;
         speech_.push_back(landing_speech(hit, flight_.description, amplitude, &caption_));
     }
 }

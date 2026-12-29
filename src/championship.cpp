@@ -1,7 +1,9 @@
 #include "championship.hpp"
+#include "camera_history_json.hpp"
 #include "snapshot.hpp"
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -16,6 +18,12 @@ constexpr std::array<std::string_view, 4> downhill_lighting{"day", "night", "sun
 constexpr std::array<std::string_view, 4> qualifying_lighting{"day", "cloudy", "sunset", "night"};
 // A full roster can have 4,096 opponents as well as the local player.
 constexpr std::size_t metadata_limit = 32 * 1024;
+
+std::uint32_t read_draw_word(const json& value, const char* error) {
+    if (!value.is_number_unsigned() || value > std::numeric_limits<std::uint32_t>::max())
+        throw std::runtime_error(error);
+    return value.get<std::uint32_t>();
+}
 
 std::string item_key(std::string_view id) {
     auto key = resource_key(id);
@@ -66,13 +74,21 @@ void validate(const Championship& session) {
     if (!std::ranges::contains(downhill_lighting, session.lighting))
         throw std::runtime_error("Invalid championship lighting");
     validate_standings(session);
+    if (session.cold_race &&
+        ((session.qualifier != Qualifier::Skip && session.qualifier != Qualifier::BigAir &&
+          session.qualifier != Qualifier::Halfpipe) || session.qualifying_placement))
+        throw std::runtime_error("Cold race requires a Skip or trick grid without qualifying placement");
+    if (session.qualifying_placement && session.qualifier != Qualifier::Time && session.qualifier != Qualifier::Skip)
+        throw std::runtime_error("Qualifying placement requires a Time or Skip grid");
+    if (!session.qualifying_observer.samples.empty() && !session.qualifying_placement)
+        throw std::runtime_error("Qualifying observer history requires a warm placement");
     if (!session.qualifier) return;
     const auto grid = race_grid(session.career);
     if (session.grid.results.size() != grid.size() || session.grid.order.size() != grid.size() ||
         !std::ranges::is_permutation(grid, session.grid.order))
         throw std::runtime_error("Qualifying grid does not match the club roster");
     for (const auto& entry : session.grid.results) {
-        if (!std::isfinite(entry.seconds) || !std::isfinite(entry.score) ||
+        if (!std::isfinite(entry.seconds) || !std::isfinite(entry.finish_seconds) || !std::isfinite(entry.score) ||
             !std::ranges::all_of(entry.components, [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("Invalid qualifying result");
     }
@@ -82,6 +98,8 @@ json session_data(const Championship& session) {
     json data{{"version", 4}, {"seed", session.seed}, {"lighting", session.lighting},
               {"highest_club", session.highest_club}, {"has_unlocks", session.unlocks.has_value()},
               {"standing_order", json::array()}};
+    if (session.fixed_clock) data["fixed_clock"] = *session.fixed_clock;
+    write_camera_history(data, session.qualifying_observer);
     // A live name-keyed table cannot be reconstructed from its order alone.
     // Reopen those series from the saved roster as the original menu does.
     auto& orders = data["standing_order"];
@@ -91,12 +109,16 @@ json session_data(const Championship& session) {
     }
     if (session.qualifier) {
         data["qualifier"] = qualifier_name(*session.qualifier);
+        if (session.cold_race) data["cold_race"] = true;
+        if (session.qualifying_placement) data["qualifying_placement"] = *session.qualifying_placement;
         if (!session.grid.defaulted_file.empty()) data["defaulted_file"] = session.grid.defaulted_file;
         data["order"] = session.grid.order;
         auto& results = data["results"] = json::array();
-        for (const auto& row : session.grid.results)
+        for (const auto& row : session.grid.results) {
             results.push_back({{"seconds", row.seconds}, {"score", row.score}, {"finished", row.finished},
                                {"components", row.components}});
+            if (*session.qualifier == Qualifier::Time) results.back()["finish_seconds"] = row.finish_seconds;
+        }
     }
     return data;
 }
@@ -125,11 +147,22 @@ std::string_view Championship::draw_lighting(LightingDraw event) {
     return drawn;
 }
 
+std::uint32_t Championship::load_clock() const {
+    return fixed_clock ? *fixed_clock : static_cast<std::uint32_t>(std::time(nullptr));
+}
+
 void Championship::enter_series(Discipline discipline) {
     // The original menu entry rebuilds its table (B 405a9e, 40da47).
     // Consecutive rounds of one series retain the previous tie order.
     for (std::size_t i = 0; i < standings.disciplines.size(); ++i)
         if (i != std::size_t(discipline)) standings.clear(i);
+    if (discipline == Discipline::Downhill) enable_current_level();
+}
+
+void Championship::enable_current_level() {
+    // B/E 41c53d makes the scheduled difficulty selectable independently
+    // of the Arcade track mask and board unlocks awarded on promotion.
+    if (unlocks) unlocks->levels.at(career.human.standings[0].club - 1) = true;
 }
 
 std::string Championship::course() const {
@@ -161,6 +194,11 @@ void Championship::equip(const Installation& game, std::string_view board) {
     throw std::runtime_error("Board not unlocked in this profile");
 }
 
+void Championship::skip_qualification(const Installation& game) {
+    qualify_for_race(game, Qualifier::Skip, {});
+    cold_race = true;
+}
+
 void Championship::qualify_for_race(const Installation& game, Qualifier type, QualifyingResult human) {
     if (qualifier) throw std::runtime_error("Already qualified: race before qualifying again");
     if (type != Qualifier::Skip && !human.finished) throw std::runtime_error("Finish qualifying first");
@@ -169,6 +207,9 @@ void Championship::qualify_for_race(const Installation& game, Qualifier type, Qu
     enter_series(Discipline::Downhill);
     seed = next;
     qualifier = type;
+    cold_race = false;
+    qualifying_placement.reset();
+    qualifying_observer = {};
 }
 
 RoundResult Championship::finish_race(std::span<const std::size_t> order) {
@@ -179,8 +220,14 @@ RoundResult Championship::finish_race(std::span<const std::size_t> order) {
     if (unlocks && career.human.standings[0].club > result.previous_club)
         promote_unlocks(*unlocks, career.human.standings[0].club);
     highest_club = std::max(highest_club, career.human.standings[0].club);
+    // B/E 420261 rebuilds the schedule and enables its difficulty
+    // after every season transfer, including relegation and staying put.
+    if (result.ceremony) enable_current_level();
     grid = {};
     qualifier.reset();
+    cold_race = false;
+    qualifying_placement.reset();
+    qualifying_observer = {};
     return result;
 }
 
@@ -232,8 +279,10 @@ json Championship::summary() const {
         json row{{"name", rider.name}, {"points", rider.standings[0].points}, {"human", &rider == &human}};
         if (qualifier && *qualifier != Qualifier::Skip) {
             const auto& placed = grid.results.at(std::ranges::find(entrants, id) - entrants.begin());
-            if (*qualifier == Qualifier::Time) row["seconds"] = placed.seconds;
-            else {
+            if (*qualifier == Qualifier::Time) {
+                row["seconds"] = placed.seconds;
+                row["finish_seconds"] = placed.finish_seconds;
+            } else {
                 row["score"] = placed.score;
                 row["components"] = placed.components;
             }
@@ -278,10 +327,16 @@ Championship load_championship(const fs::path& directory) {
             throw std::runtime_error("Invalid championship standings");
         for (std::size_t i = 0; i < disciplines.size(); ++i) load_order(orders[i], disciplines[i]);
     }
-    const auto& seed = data.at("seed");
-    if (!seed.is_number_unsigned() || seed > std::numeric_limits<std::uint32_t>::max())
-        throw std::runtime_error("Invalid championship seed");
-    session.seed = seed.get<std::uint32_t>();
+    session.seed = read_draw_word(data.at("seed"), "Invalid championship seed");
+    if (const auto fixed_clock = data.find("fixed_clock"); fixed_clock != data.end())
+        session.fixed_clock = read_draw_word(*fixed_clock, "Invalid championship fixed clock");
+    if (const auto cold_race = data.find("cold_race"); cold_race != data.end()) {
+        if (!cold_race->is_boolean()) throw std::runtime_error("Invalid championship cold race flag");
+        session.cold_race = cold_race->get<bool>();
+    }
+    if (const auto placement = data.find("qualifying_placement"); placement != data.end())
+        session.qualifying_placement = read_draw_word(*placement, "Invalid qualifying placement");
+    session.qualifying_observer = read_camera_history(data);
     // Earlier snapshots didn't store the daytime. Keep the initial Day without consuming a draw.
     if (data.contains("lighting")) session.lighting = data.at("lighting").get<std::string>();
     const auto& highest = data.at("highest_club");
@@ -292,9 +347,12 @@ Championship load_championship(const fs::path& directory) {
         load_order(data.at("order"), session.grid.order);
         if (data.contains("defaulted_file"))
             session.grid.defaulted_file = resource_key(data.at("defaulted_file").get<std::string>());
-        for (const auto& row : data.at("results"))
-            session.grid.results.push_back({row.at("seconds").get<float>(), row.at("score").get<float>(),
-                row.at("finished").get<bool>(), row.at("components").get<std::array<float, 4>>()});
+        for (const auto& row : data.at("results")) {
+            const auto split = row.at("seconds").get<float>();
+            // Older snapshots stored a single time and the already-selected grid.
+            session.grid.results.push_back({split, row.at("score").get<float>(), row.at("finished").get<bool>(),
+                row.at("components").get<std::array<float, 4>>(), row.value("finish_seconds", split)});
+        }
     }
     validate(session);
     return session;
@@ -310,8 +368,8 @@ void require_career_items(const Installation& game, const Career& career) {
 }
 
 namespace {
-void write_player_slot(const fs::path& saves, const Career& career) {
-    write_new(saves / "Savegame_0.sav", encode_career(career));
+void write_player_slot(const fs::path& saves, const Career& career, CareerFormat format) {
+    write_new(saves / "Savegame_0.sav", encode_career(career, format));
     write_new(saves / "Saved_Players.txt", encode_player_index({{0, career.human.name}}));
 }
 } // namespace
@@ -319,7 +377,7 @@ void write_player_slot(const fs::path& saves, const Career& career) {
 void save_championship(const fs::path& directory, Championship& session) {
     validate(session);
     Snapshot next(profile_root(directory), session.revision);
-    write_player_slot(next.saves(), session.career);
+    write_player_slot(next.saves(), session.career, CareerFormat::NativeSnapshot);
     if (session.unlocks) write_unlocks(next.saves(), *session.unlocks);
     const auto metadata = session_data(session).dump();
     if (metadata.size() > metadata_limit) throw std::runtime_error("Championship metadata too large");
@@ -373,31 +431,18 @@ void copy_championship(const fs::path& game_root, const fs::path& source, unsign
 }
 
 void export_championship(const Installation& game, const fs::path& game_root, const fs::path& source,
-                         const fs::path& destination, std::optional<unsigned> revision) {
+                         const fs::path& destination, ClubPromotions promotions, std::optional<unsigned> revision) {
     const auto to = championship_profile_path(game_root, destination);
     auto session = profile_to_copy(game_root, source, to, revision);
-    // B 44ee06..44eeb8 expects the first CPU name immediately after '{'.
-    if (session.career.opponents.empty())
-        throw std::runtime_error("A Windows championship save needs an opponent roster.");
     require_career_items(game, session.career);
     session.recover_unlocks(game);
-
-    // B 44e371 streams raw strings; a later Windows save would not escape
-    // embedded delimiters, even though Get_Literal can read them.
-    const auto unsafe_text = [](const CareerPlayer& player) {
-        constexpr std::string_view delimiters = "\"\\";
-        return player.name.find_first_of(delimiters) != std::string::npos ||
-               player.character.find_first_of(delimiters) != std::string::npos ||
-               player.board.find_first_of(delimiters) != std::string::npos;
-    };
-    if (unsafe_text(session.career.human) || std::ranges::any_of(session.career.opponents, unsafe_text))
-        throw std::runtime_error("Windows export cannot preserve quotes or backslashes in rider or equipment names.");
+    promotions.apply(*session.unlocks);
 
     Workspace staging(to);
     const auto saves = staging.root / "Saved_Data";
     fs::create_directory(saves);
     write_windows_unlocks(saves, *session.unlocks, read_course_defaults(game));
-    write_player_slot(saves, session.career);
+    write_player_slot(saves, session.career, CareerFormat::Windows005);
     publish_save_folder(staging, to);
 }
 } // namespace boarder

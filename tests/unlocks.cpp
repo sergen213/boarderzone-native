@@ -135,7 +135,7 @@ void synthetic() {
     require(!imported.indexed_name &&
             imported.unlocks == Unlocks{4, {true, true, false}, {{"Gold", true}, {"Blue", false}, {"Silver", true}}},
             "Import lost external board order, current level or installed track-mask fallback");
-    file(companions / "DEFAULTS.txt") << "available_tracks=5;";
+    file(companions / "DEFAULTS.txt") << "available_tracks=+5;";
     const auto index = companions / "saved_PLAYERS.txt";
     file(index) << "005 {\"12\",\"Another\",\"7\",\"No\xebl\"}";
     const auto mapped = import_career_companions(game, slot, 1);
@@ -151,6 +151,7 @@ void synthetic() {
     reject([&] { import_career_companions(game, slot, 1); }, "Followed a linked player index");
     fs::remove(index);
     file(source.root / "Defaults.txt") << "available_tracks=0;";
+    file(source.root / "track-mask.txt") << "0\n";
     const auto loose = import_career_companions(game, source.root / "Savegame_7.sav", 3);
     require(!loose.indexed_name && loose.unlocks == read_unlocks(game),
             "A loose save read unrelated companion files");
@@ -163,8 +164,9 @@ void synthetic() {
     fs::create_symlink(boards, decks);
     reject([&] { import_career_companions(game, slot, 2); }, "Followed a linked board list");
 
-    for (auto invalid : {"available_tracks=2.5;", "available_tracks=-1;",
-                         "available_tracks=2147483648;", "available_tracks=2;AVAILABLE_TRACKS=1;"}) {
+    for (auto invalid : {"available_tracks=2.5;", "available_tracks=-2147483649;",
+                         "available_tracks=2147483648;", "available_tracks=+-1;",
+                         "available_tracks=2;AVAILABLE_TRACKS=1;"}) {
         file(defaults) << invalid;
         reject([&] { read_unlocks(game); }, "Accepted invalid Defaults");
     }
@@ -277,7 +279,7 @@ void windows_persistence() {
               board {board_config_file="Data/Boards/blue/boardcnf.txt";};)";
     file(fixture.root / "Data/Boards/red/boardcnf.txt");
     file(fixture.root / "Data/Boards/blue/boardcnf.txt");
-    const Unlocks custom{5, {false, true, false}, {{"Blue", false}, {"Red", true}}};
+    const Unlocks custom{0x80000005u, {false, true, false}, {{"Blue", false}, {"Red", true}}};
     const CourseDefaults choices{"forest", "medium", "sunset", true, 21, true, true, 4, "Jean-Luc O'Neil", "Blue"};
     auto invalid = choices;
     invalid.ghosts = 32;
@@ -300,6 +302,8 @@ void windows_persistence() {
     const Installation game(fixture.root);
     require(!fs::exists(saved / "track-mask.txt") && read_unlocks(game) == custom,
             "Windows companions lost board order, level flags or the independent track mask");
+    require(track_available(custom, "easy") && !track_available(custom, "medium") && track_available(custom, "hard"),
+            "A signed Windows mask changed the track buttons");
     const auto menu = read_course_defaults(game);
     require(menu.character == choices.character && menu.board == "Blue",
             "Windows export changed a custom rider ID or replaced a locked board");
@@ -310,6 +314,11 @@ void windows_persistence() {
 
 void installed(const Installation& game) {
     const auto state = read_unlocks(game);
+    require(state.track_mask == 3 && state.levels == std::array{true, false, false},
+            "Wrong installed track mask or level availability");
+    const auto defaults = read_course_defaults(game);
+    require(defaults.character == "Akiko" && defaults.board == "Board_1" && defaults.difficulty == "easy",
+            "Wrong installed menu selection");
     constexpr std::array ids{1, 2, 3, 4, 5, 8, 10, 11, 12, 13};
     require(state.boards.size() == ids.size(), "Wrong installed board count");
     for (std::size_t i = 0; i < ids.size(); ++i)

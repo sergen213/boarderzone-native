@@ -1,4 +1,5 @@
 #include "material_brush.hpp"
+#include "course_materials.hpp"
 #include "overlay_file.hpp"
 #include "recovery_codec.hpp"
 #include "world_config.hpp"
@@ -28,17 +29,9 @@ std::string map_key(const Settings& settings) {
 
 std::vector<std::string> palette(const Installation& game, const Settings& settings) {
     unambiguous(settings, "materials_file");
-    std::vector<std::string> files;
-    for (const auto& entry : read_settings(game.require(text(settings, "materials_file")))) {
-        if (resource_key(entry.name) != "material_entry") continue;
-        unambiguous(entry.children, "config_entry");
-        const auto& config = block(entry.children, "Config_Entry");
-        unambiguous(config, "material_file");
-        files.push_back(resource_key(ground_material_file(config)));
-        if (files.size() > 16) throw std::runtime_error("A material map supports at most 16 materials");
-    }
-    if (files.empty()) throw std::runtime_error("Empty ground material palette");
-    return files;
+    CourseMaterials materials(game, settings, CourseMaterials::Use::Editing);
+    for (auto& path : materials.configs) path = resource_key(path);
+    return std::move(materials.configs);
 }
 
 // Match the renderer and contact sampler, including fractional scales on

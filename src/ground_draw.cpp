@@ -1,5 +1,6 @@
 #include "ground_draw.hpp"
 #include "ground_visibility.hpp"
+#include "snow_interaction.hpp"
 #include "world.hpp"
 
 #include <algorithm>
@@ -37,64 +38,93 @@ std::optional<GroundSlab> clip_ground_slab(const GroundSurface& surface, const G
     return GroundSlab{surface, band, row, left, right, top, bottom, eye, clip_from_world};
 }
 
-void GroundDraw::record_occluder(const std::array<std::size_t, 16>& starts) {
-    Occluder occluder;
-    glm::vec3 low(std::numeric_limits<float>::infinity()), high(-std::numeric_limits<float>::infinity());
+void GroundDraw::record_slab(const std::array<std::size_t, 16>& starts) {
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    DrawSlab slab{glm::vec3(infinity), glm::vec3(-infinity), {}};
     for (unsigned id = 0; id < starts.size(); ++id) {
         const auto& indices = scratch_.indices[id];
         const auto first = starts[id];
-        occluder.ranges[id] = {std::uint32_t(first), std::uint32_t(indices.size() - first)};
+        slab.ranges[id] = {std::uint32_t(first), std::uint32_t(indices.size() - first)};
         for (const auto index : std::span(indices).subspan(first)) {
             const auto position = scratch_.vertices[index].position;
-            low = glm::min(low, position);
-            high = glm::max(high, position);
+            slab.low = glm::min(slab.low, position);
+            slab.high = glm::max(slab.high, position);
         }
     }
-    if (low.x > high.x) return;
-    const auto minimum = glm::dvec3(low), maximum = glm::dvec3(high);
-    occluder.center = (minimum + maximum) * .5;
-    const auto center = glm::dvec3(occluder.center);
-    occluder.radius = float(glm::length(glm::max(maximum - center, center - minimum)));
-    occluders_.push_back(occluder);
+    if (slab.low.x <= slab.high.x) drawn_slabs_.push_back(slab);
+}
+
+float GroundDraw::deck_lift(std::span<const render::Vertex> deck, const glm::mat4& deck_to_world, glm::vec3 eye) const {
+    return deck_clearance_lift(deck, deck_to_world, meshes_[near_mesh_slot_].vertices, deck_slabs_, eye);
+}
+
+float GroundDraw::powder_weight(glm::vec2 xz) const {
+    return powder_mesh_slot_ ? powder_.displacement_weight(xz) : 0.f;
+}
+
+float CourseScene::snow_rise(glm::vec2 xz) const {
+    if (!snow_contacts || !snow_field) return 0.f;
+    const float rise = snow_contacts->rise(xz);
+    return rise != 0.f ? rise * snow_ground->powder_weight(xz) : 0.f;
 }
 
 void GroundDraw::prepare(render::IRenderer& renderer, CourseScene& scene, const GroundVisibility& visibility,
                          glm::vec3 eye, const glm::mat4& clip_from_world) {
+    ++revision_;
     visible_rows.fill(0);
     part_count_ = draws = 0;
+    const auto previous_powder = powder_mesh_slot_;
+    powder_mesh_slot_.reset();
     visibility.scan(bands_);
+    deck_slabs_.clear();
+    const auto near_patch = scene.snow_field
+        ? powder_patch(0, scene.ground_surface.step, scene.snow_bounds, scene.lighting.snowWindow)
+        : PowderPatch{};
+    unsigned powder_materials = 0;
+    if (near_patch.divisions) {
+        for (unsigned id = 0; id < scene.ground_surface.palette.size(); ++id) {
+            const auto& layer = scene.ground_surface.palette[id];
+            if (layer.powder > 0 && !layer.void_surface) powder_materials |= 1u << id;
+        }
+    }
     std::size_t total_vertices = 0, total_indices = 0;
     for (unsigned level = 0; level < bands_.size(); ++level) {
         const auto& band = bands_[level];
         auto& mesh = meshes_[level];
+        const bool deck_ground = scene.display_ground == this && band.level == 0;
+        const bool track_slabs = deck_ground || scene.occlusion.enabled;
         scratch_.vertices.clear();
         for (auto& indices : scratch_.indices) indices.clear();
-        occluders_.clear();
+        drawn_slabs_.clear();
         for (unsigned row = 0; row < band.rows.size(); ++row) {
             const auto slab = clip_ground_slab(scene.ground_surface, band, row, eye, clip_from_world);
             if (!slab) continue;
             ++visible_rows[level];
             std::array<std::size_t, 16> starts;
-            if (scene.occlusion.enabled) {
+            if (track_slabs) {
                 for (unsigned id = 0; id < starts.size(); ++id) starts[id] = scratch_.indices[id].size();
             }
             // G 100b1179..11a1 emits the exposed edge triangles before the subrows.
             if (scene.ground_surface.step == 2.f && band.level < 2) append_ground_seams(scratch_, *slab);
             append_ground_runs(scratch_, *slab);
-            if (scene.occlusion.enabled) record_occluder(starts);
+            if (track_slabs) record_slab(starts);
         }
         total_vertices += scratch_.vertices.size();
         std::size_t count = 0;
+        GroundDrawRanges ranges;
         for (unsigned pass = 0; pass < scratch_.indices.size(); ++pass) {
             const auto size = scratch_.indices[pass].size();
-            mesh.ranges[pass] = {std::uint32_t(count), std::uint32_t(size)};
+            ranges[pass] = {std::uint32_t(count), std::uint32_t(size)};
             count += size;
             part_count_ += size != 0;
         }
         total_indices += count;
         if (total_vertices > vertex_budget || total_indices > index_budget)
             throw std::runtime_error("Terrain exceeds ground mesh budget");
-        if (!count) continue; // An empty band has no draw ranges; keep its last uploaded contents.
+        if (!count) {
+            mesh.ranges = mesh.draw_ranges = {};
+            continue; // Keep the retained upload and its source until the band is visible again.
+        }
 
         packed_indices_.clear();
         if (packed_indices_.capacity() < count)
@@ -102,29 +132,68 @@ void GroundDraw::prepare(render::IRenderer& renderer, CourseScene& scene, const 
         for (const auto& indices : scratch_.indices)
             packed_indices_.insert(packed_indices_.end(), indices.begin(), indices.end());
 
-        if (mesh.indices != packed_indices_ || !std::ranges::equal(mesh.vertices, scratch_.vertices, same_vertex)) {
-            if (mesh.handle) {
-                renderer.updateMesh(mesh.handle, scratch_.vertices, packed_indices_);
-            } else {
-                render::MeshDesc desc;
-                desc.vertices = scratch_.vertices;
-                desc.indices = packed_indices_;
-                desc.dynamic = true;
-                desc.retainUpdates = true;
-                desc.debugName = "Visible course ground";
-                mesh.handle = renderer.createMesh(desc);
-                if (!mesh.handle) throw std::runtime_error("Cannot upload ground mesh");
-            }
+        const bool source_changed =
+            mesh.indices != packed_indices_ || !std::ranges::equal(mesh.vertices, scratch_.vertices, same_vertex);
+        if (source_changed) {
             mesh.vertices.swap(scratch_.vertices);
             mesh.indices.swap(packed_indices_);
         }
-        // Borrow the retained mesh only after any swap. A band overwrites its
-        // buffers after the next LightOcclusion::begin has dropped these views.
-        for (const auto& slab : occluders_) {
+        const auto patch = band.level == 0 && powder_materials ? near_patch : PowderPatch{};
+        const unsigned materials = patch.divisions ? powder_materials : 0;
+        // Only the near band owns the refined mesh. If band order changes,
+        // a retained GPU upload may outlive its CPU contact geometry.
+        const bool refresh = source_changed || mesh.ranges != ranges || mesh.patch != patch ||
+                             mesh.powder_materials != materials || (mesh.refined && previous_powder != level);
+        if (refresh) {
+            mesh.ranges = ranges;
+            mesh.patch = patch;
+            mesh.powder_materials = materials;
+            const bool was_refined = mesh.refined;
+            mesh.refined = materials && powder_.refine(mesh.vertices, mesh.indices, ranges, patch, materials);
+            if (source_changed || mesh.refined || was_refined) {
+                const auto& vertices = mesh.refined ? powder_.vertices : mesh.vertices;
+                const auto& indices = mesh.refined ? powder_.indices : mesh.indices;
+                if (mesh.handle) {
+                    renderer.updateMesh(mesh.handle, vertices, indices);
+                } else {
+                    render::MeshDesc desc;
+                    desc.vertices = vertices;
+                    desc.indices = indices;
+                    desc.dynamic = true;
+                    desc.retainUpdates = true;
+                    desc.debugName = "Visible course ground";
+                    mesh.handle = renderer.createMesh(desc);
+                    if (!mesh.handle) throw std::runtime_error("Cannot upload ground mesh");
+                }
+            }
+            if (mesh.refined) mesh.draw_ranges = powder_.ranges;
+        }
+        if (!mesh.refined) mesh.draw_ranges = mesh.ranges;
+        if (band.level == 0 && mesh.refined) powder_mesh_slot_ = level;
+        // Borrow the retained mesh only after any swap, and drop these views
+        // before preparing the next frame. Band submission order can vary by quality.
+        if (deck_ground) {
+            near_mesh_slot_ = level;
+            if (deck_slabs_.capacity() < drawn_slabs_.size()) deck_slabs_.reserve(band.rows.size());
+        }
+        for (const auto& slab : drawn_slabs_) {
+            DeckTerrainSlab* deck_slab = nullptr;
+            if (deck_ground) deck_slab = &deck_slabs_.emplace_back(
+                glm::vec2(slab.low.x, slab.low.z), glm::vec2(slab.high.x, slab.high.z));
+            glm::vec3 center;
+            float radius = 0;
+            if (scene.occlusion.enabled) {
+                const auto minimum = glm::dvec3(slab.low), maximum = glm::dvec3(slab.high);
+                center = (minimum + maximum) * .5;
+                const auto rounded = glm::dvec3(center);
+                radius = float(glm::length(glm::max(maximum - rounded, rounded - minimum)));
+            }
             for (unsigned id = 0; id < slab.ranges.size(); ++id) {
                 const auto [first, size] = slab.ranges[id];
-                if (size) scene.occlusion.submit_terrain(mesh.vertices,
-                    std::span(mesh.indices).subspan(mesh.ranges[id].first + first, size), slab.center, slab.radius);
+                if (!size) continue;
+                const auto indices = std::span(mesh.indices).subspan(mesh.ranges[id].first + first, size);
+                if (deck_slab) deck_slab->indices[id] = indices;
+                if (scene.occlusion.enabled) scene.occlusion.submit_terrain(mesh.vertices, indices, center, radius);
             }
         }
     }
@@ -137,8 +206,8 @@ void GroundDraw::submit(render::IRenderer& renderer, CourseScene& scene, double 
         if (scene.scrolling_materials & (1u << id)) scroll[id] = ground_scroll(scene.ground_velocity[id], ticks);
     }
     for (const auto& mesh : meshes_) {
-        for (unsigned pass = 0; pass < mesh.ranges.size(); ++pass) {
-            const auto [first, count] = mesh.ranges[pass];
+        for (unsigned pass = 0; pass < mesh.draw_ranges.size(); ++pass) {
+            const auto [first, count] = mesh.draw_ranges[pass];
             if (!count) continue;
             const unsigned id = pass % 16;
             render::DrawItem draw;
@@ -146,8 +215,21 @@ void GroundDraw::submit(render::IRenderer& renderer, CourseScene& scene, double 
             draw.firstIndex = first;
             draw.indexCount = count;
             draw.material.lit = false;
-            draw.material.baseTexture = scene.ground_surface.palette[id].texture;
-            draw.material.baseOffset = scroll[id];
+            // Base and additive paint must lose the same light at a seam.
+            draw.material.contactReceiver = scene.lighting.deckCount != 0;
+            const auto& layer = scene.ground_surface.palette[id];
+            if (layer.powder > 0) {
+                draw.material.snowPowder = layer.powder;
+                draw.material.snowField = scene.snow_field;
+                draw.material.powderLight = scene.powder_light;
+                if (scene.sunlit_crystals) draw.material.specularColor = scene.lighting.sun.color;
+                draw.material.baseTexture = scene.crystals;
+                draw.material.secondTexture = scene.clods;
+                draw.material.envTexture = scene.drifts;
+            } else {
+                draw.material.baseTexture = layer.texture;
+                draw.material.baseOffset = scroll[id];
+            }
             if (pass >= 16) {
                 draw.material.blend = render::BlendMode::Sum;
                 draw.material.depthWrite = false;

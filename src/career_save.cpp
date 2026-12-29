@@ -27,13 +27,17 @@ CareerPlayer take_player(json& row) {
     return player;
 }
 
-void append_text(std::string& out, std::string_view text) {
+void append_text(std::string& out, std::string_view text, CareerFormat format) {
     if (text.empty()) throw std::runtime_error("Empty save string");
     out += '"';
     while (!text.empty()) {
         const auto c = take_latin1_byte(text);
         if (c < 32 || c == 127) throw std::runtime_error("Invalid character in save string");
         const bool escape = c == '"' || c == '\\';
+        // B 44e371 streams raw names, so even text Get_Literal can read
+        // escaped would become ambiguous the next time Windows saves it.
+        if (escape && format == CareerFormat::Windows005)
+            throw std::runtime_error("Windows export cannot preserve quotes or backslashes in rider or equipment names.");
         if (out.size() > save_byte_limit - (escape ? 2 : 1)) throw std::runtime_error("Save file too large");
         if (escape) out += '\\';
         out += static_cast<char>(c);
@@ -41,8 +45,6 @@ void append_text(std::string& out, std::string_view text) {
     out += '"';
 }
 
-// Windows inserts CPU ratings through its float stream overload (US 44e5df,
-// EU 44e5cf). Keep round-trip precision here rather than its default six digits.
 void append_number(std::string& out, auto value) {
     char buffer[32];
     const auto [end, error] = std::to_chars(buffer, buffer + sizeof buffer, value);
@@ -50,12 +52,12 @@ void append_number(std::string& out, auto value) {
     out.append(buffer, end);
 }
 
-void append_player(std::string& out, const CareerPlayer& player) {
-    append_text(out, player.name);
+void append_player(std::string& out, const CareerPlayer& player, CareerFormat format) {
+    append_text(out, player.name, format);
     out += ',';
-    append_text(out, player.character);
+    append_text(out, player.character, format);
     out += ',';
-    append_text(out, player.board);
+    append_text(out, player.board, format);
     for (const auto& [points, club] : player.standings) {
         if (club < 1 || club > 3) throw std::runtime_error("Invalid club number");
         out += ',';
@@ -105,11 +107,14 @@ Career read_legacy_native_career(const std::filesystem::path& file) {
     return load_career(file, SaveLiteralMode::LegacyNative);
 }
 
-std::string encode_career(const Career& career) {
+std::string encode_career(const Career& career, CareerFormat format) {
+    // B 44ee06..44eeb8 expects the first CPU name immediately after '{'.
+    if (format == CareerFormat::Windows005 && career.opponents.empty())
+        throw std::runtime_error("A Windows championship save needs an opponent roster.");
     if (career.human.rating != 0 || std::signbit(career.human.rating))
         throw std::runtime_error("Cannot save a CPU rating for the human player");
     std::string out = "005 {\r\n\t";
-    append_player(out, career.human);
+    append_player(out, career.human, format);
     for (auto counter : career.completed) {
         out += ',';
         append_number(out, counter);
@@ -117,9 +122,11 @@ std::string encode_career(const Career& career) {
     out += "\r\n}\r\n";
     append_list(out, career.opponents, [&](const CareerPlayer& player) {
         if (!std::isfinite(player.rating)) throw std::runtime_error("Non-finite CPU rating");
-        append_player(out, player);
+        append_player(out, player, format);
         out += ',';
-        append_number(out, player.rating);
+        // Only Windows exports round; native snapshots must resume exactly.
+        if (format == CareerFormat::Windows005) append_windows_float(out, player.rating);
+        else append_number(out, player.rating);
     });
     return out;
 }
@@ -133,7 +140,7 @@ std::string encode_player_index(const std::vector<std::pair<int, std::string>>& 
         out += '"';
         append_number(out, slot);
         out += "\",";
-        append_text(out, name);
+        append_text(out, name, CareerFormat::NativeSnapshot);
     });
     return out;
 }

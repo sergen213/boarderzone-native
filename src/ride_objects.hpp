@@ -2,6 +2,7 @@
 #include "board_contact.hpp"
 #include "ride_sweep.hpp"
 #include "scenery_detail.hpp"
+#include <cstdint>
 #include <set>
 
 namespace boarder {
@@ -27,6 +28,7 @@ struct RideObject {
     // Course bodies carry the box used for octant membership. A bare span
     // without boxes is already in query order.
     std::optional<SceneryBounds> spatial_bounds{};
+    std::optional<SceneryBounds> tree_crown{};
     glm::vec3 world_point(glm::vec3 point) const;
     void index_live_mesh(std::span<const glm::vec3> vertices);
 };
@@ -73,12 +75,13 @@ std::array<SceneryContact, 4> ride_object_contacts(const RideBody& body, const B
 class RideObjects {
 public:
     RideObjects(const Installation& game, const HeightField& terrain, std::string_view course_config,
-                std::string_view weather);
+                std::string_view weather, std::uint32_t placement_seed = 1);
     RideObjects(const RideObjects&) = delete;
     RideObjects& operator=(const RideObjects&) = delete;
     RideObjects(RideObjects&&) = default;
     RideObjects& operator=(RideObjects&&) = default;
     std::span<const RideObject> objects() const { return objects_; }
+    std::uint32_t seed_after_placement() const { return placement_random_; }
 
 private:
     struct Mesh {
@@ -88,5 +91,6 @@ private:
     std::vector<Mesh> meshes_;
     std::set<std::string> collision_files_; // Stable views across insertion and course moves.
     std::vector<RideObject> objects_;
+    std::uint32_t placement_random_;
 };
 } // namespace boarder

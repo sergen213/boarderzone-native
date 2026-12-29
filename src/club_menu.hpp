@@ -21,7 +21,7 @@ public:
     bool animated() const { return screen_ == club && ranking_->scrolling(); }
     bool scroll(int direction) { return screen_ == club && ranking_->scroll(direction); }
 
-    enum class Action { page, back, load, save, equip, practice, qualify_time, qualify_pipe, qualify_air,
+    enum class Action { page, quit, load, save, equip, practice, qualify_time, qualify_pipe, qualify_air,
                         skip, race, compete };
     Action choose(int index);
     Action back();
@@ -50,8 +50,9 @@ private:
 };
 
 struct ClubResume {
+    enum class Target { club, race, players, home };
     std::unique_ptr<ClubMenu> menu;
-    ClubMenu::Action action;
+    Target target;
 };
 
 ClubResume resume_club(const Installation& game, MenuFont& font, MenuSprites& sprites,

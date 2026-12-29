@@ -19,10 +19,16 @@ struct TrickWeights {
     float offset = 0, landing = 0, clamp = 10;
 };
 
+struct TrickAmplitude {
+    float max_height = 15, height_offset = 0, height_max_points = 10;
+
+    double points(float clearance) const;
+};
+
 struct TrickJudge {
     bool halfpipe = false;
     TrickWeights bigair, non_rotation, rotation;
-    float max_height = 15, height_offset = 0, height_max_points = 10;
+    TrickAmplitude bigair_amplitude, pipe_amplitude;
     float fall_factor = .25f;
     unsigned min_rot_hits = 5, min_non_rot_hits = 1;
 };

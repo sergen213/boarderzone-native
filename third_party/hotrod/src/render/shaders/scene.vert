@@ -8,6 +8,12 @@
 #define BIND(s, b, g) binding = g
 #endif
 
+struct DeckOccluder {
+    vec4 center;
+    vec4 across;
+    vec4 along;
+};
+
 layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     mat4 view;
     mat4 proj;
@@ -19,7 +25,7 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 fogColor;     // rgb
     vec4 fogParams;    // x start, y end, z = 1 when fog enabled (end > start)
     vec4 shadowParams; // x 1/shadowMapSize, y constant bias, z slope bias (map depth), w normal offset (world)
-    ivec4 counts;      // x number of point lights (<= 8), y spot lights (<= 4)
+    ivec4 counts;      // x point lights, y spot lights, z deck occluders
     vec4 pointPos[8];  // xyz position, w range
     vec4 pointColor[8];
     vec4 tint;         // rgb time-of-day tint of pre-lit colours, w shadow strength on pre-lit receivers
@@ -27,6 +33,9 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 spotDir[16];   // xyz direction, w cos outer
     vec4 spotColor[16]; // rgb, w cos inner
     vec4 haze;
+    vec4 snowWindow;
+    DeckOccluder decks[8];
+    vec4 powderOrigin;
 } frame;
 
 layout(std140, BIND(1, 0, 1)) uniform DrawUBO {
@@ -40,7 +49,11 @@ layout(std140, BIND(1, 0, 1)) uniform DrawUBO {
     vec4 params2;    // mipBias, minMipLevel, mipFilter (0 Linear, 1 Point, 2 None), vertexColorLit
     vec2 baseOffset;
     float atInfinity;
+    float snowPowder;
+    vec4 snowEffects;
 } draw;
+
+layout(BIND(1, 4, 4)) uniform sampler2D snowField;
 
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
@@ -59,6 +72,13 @@ layout(location = 6) out vec2 vEnvUv; // ReflectionLerp: per-vertex camera-space
 void main()
 {
     vec4 world = draw.model * vec4(inPos, 1.0);
+    if (draw.snowEffects.w > .5 && inUv1.x > 0.0) {
+        vec2 uv = (world.xz - frame.snowWindow.xy) * frame.snowWindow.z;
+        float border = max(abs(uv.x - .5), abs(uv.y - .5));
+        float height = textureLod(snowField, uv, 0.0).r * 255.0 - 128.0;
+        float rise = .20 * height / (height < 0.0 ? 128.0 : 127.0);
+        world.y -= rise * inUv1.x * (1.0 - smoothstep(.34, .48, border));
+    }
     vec4 viewPos = frame.view * world;
     vWorld = world.xyz;
     vNormal = mat3(draw.normalMat) * inNormal;

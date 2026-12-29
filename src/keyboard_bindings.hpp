@@ -19,7 +19,8 @@ public:
 
     KeyboardBindings();
     const Key& operator[](int row) const { return *keys_[row]; }
-    bool assign(int row, int qt_key, bool keypad);
+    // xkb_scan_code is nonzero only for an XKB-backed native key event.
+    bool assign(int row, int qt_key, bool keypad, unsigned xkb_scan_code = 0);
 
 private:
     bool decode(std::string_view remaining);

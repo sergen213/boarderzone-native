@@ -1,4 +1,5 @@
 #include "installation.hpp"
+#include "new_downhill.hpp"
 #include "trick_judge.hpp"
 #include "trick_tracker.hpp"
 
@@ -13,6 +14,17 @@
 namespace {
 using namespace boarder;
 
+struct JudgeDirectory {
+    fs::path root;
+
+    JudgeDirectory() {
+        auto pattern = (fs::temp_directory_path() / "boarder-judge.XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create judge fixture");
+        root = pattern;
+    }
+    ~JudgeDirectory() { fs::remove_all(root); }
+};
+
 void expect(const TrickScore& score, std::array<float, 4> expected, const std::string& what) {
     float total = 0;
     for (std::size_t i = 0; i < expected.size(); ++i) {
@@ -25,9 +37,7 @@ void expect(const TrickScore& score, std::array<float, 4> expected, const std::s
 
 void ramp() {
     TrickJudge judge;
-    judge.max_height = 8;
-    judge.height_offset = -1;
-    judge.height_max_points = 12;
+    judge.bigair_amplitude = {.max_height = 8, .height_offset = -1, .height_max_points = 12};
     judge.bigair = {.p180 = .5f, .alley_oop = 1, .flip = 2, .grab = 3, .to_fakie = .75f,
                     .offset = .25f, .landing = 2, .clamp = 9};
     judge.fall_factor = .5f;
@@ -46,10 +56,48 @@ void ramp() {
     expect(judge_tricks(judge, jumps), {0, 0, 0, 4.5f}, "Below amplitude threshold");
 }
 
+void ramp_rounded_total() {
+    constexpr TrickJudge judge{.bigair = {.landing = 0x1p-24f},
+                               .bigair_amplitude = {.max_height = 1, .height_max_points = 0x1.000004p+0f},
+                               .fall_factor = .25f};
+    constexpr RideBasis upright{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const auto score = [&](bool longer_fallen_jump) {
+        TrickTracker tracker;
+        const auto land = [&](int ticks, float height, float alignment) {
+            tracker.begin_tick(judge, 0, false);
+            tracker.takeoff(0, false, upright, 0, 1, {});
+            for (int i = 0; i < ticks; ++i) tracker.air(height, upright, {});
+            tracker.landing(alignment);
+        };
+        land(51, 1, 1);
+        land(60, 0x1.fffffep-1f, .5f);
+        land(longer_fallen_jump ? 61 : 60, 1, 1);
+        if (longer_fallen_jump) tracker.fall();
+        if (tracker.hits().size() != 3)
+            throw std::runtime_error("Big Air rounding fixture requires three flights");
+        return judge_tricks(judge, tracker.hits());
+    };
+
+    // US/EU G 100acace keeps the earlier 61-sample hit. G 100acb3d/68
+    // stores both floats before G 1008554d..62 sums them. Adding the raw
+    // grades instead would round the total up to 0x1.000004p+0f.
+    const auto tied = score(false);
+    if (tied.components != std::array{0x1.000002p+0f, 0.f, 0.f, 0x1p-25f} ||
+        tied.total != 0x1.000002p+0f)
+        throw std::runtime_error("Big Air must sum the stored grades of the first longest flight");
+
+    // One more sample selects the fallen hit. Its two discounted components
+    // add to a midpoint; the final float store rounds to the even amplitude.
+    const auto fallen = score(true);
+    if (fallen.components != std::array{0x1.000004p-2f, 0.f, 0.f, 0x1p-26f} ||
+        fallen.total != 0x1.000004p-2f)
+        throw std::runtime_error("Big Air must round a halfway final score to even");
+}
+
 void pipe() {
     TrickJudge judge;
     judge.halfpipe = true;
-    judge.max_height = 10;
+    judge.pipe_amplitude.max_height = 10;
     judge.non_rotation = {.p180 = 0, .grab = 4};
     judge.rotation = {.p180 = 1.5f, .flip = 4};
     judge.min_rot_hits = 0;
@@ -98,7 +146,7 @@ void landing_penalties() {
     for (bool pipe : {false, true}) {
         TrickJudge judge;
         judge.halfpipe = pipe;
-        judge.max_height = 10;
+        (pipe ? judge.pipe_amplitude : judge.bigair_amplitude).max_height = 10;
         judge.min_rot_hits = 0;
         judge.non_rotation = judge.bigair = {.p180 = 0, .alley_oop = 0, .landing = 4};
 
@@ -106,11 +154,11 @@ void landing_penalties() {
             TrickTracker tracker;
             tracker.begin_tick(judge, 0, false);
             tracker.takeoff(side, false, upright, 0, 1, {});
-            for (int i = 0; i < 50; ++i) tracker.air(8, upright, false, {});
+            for (int i = 0; i < 50; ++i) tracker.air(8, upright, {});
             tracker.landing(1); // 50 accumulated float ticks are still below half a second.
-            tracker.air(8, upright, false, {});
+            tracker.air(8, upright, {});
             tracker.landing(.5f);
-            for (int i = 0; i < after_landing; ++i) tracker.air(0, upright, false, {});
+            for (int i = 0; i < after_landing; ++i) tracker.air(0, upright, {});
             tracker.fall();
             tracker.fall();
             return judge_tricks(judge, tracker.hits());
@@ -125,12 +173,7 @@ void landing_penalties() {
 }
 
 void pipe_settings() {
-    auto pattern = (fs::temp_directory_path() / "boarder-judge.XXXXXX").string();
-    if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create judge fixture");
-    struct Directory {
-        fs::path root;
-        ~Directory() { fs::remove_all(root); }
-    } directory{pattern};
+    const JudgeDirectory directory;
     const auto course = directory.root / "Data/Levels/Village/Halfpipe/Easy";
     fs::create_directories(course);
     std::ofstream(course / "judge.txt") << R"(
@@ -160,7 +203,7 @@ void pipe_settings() {
     expect(judge_tricks(sparse, jump), {1.25f, 0, 0, 1.75f}, "Sparse judge and ordered Big Air overrides");
     const TrickHit spin[] = {{.half_turns = -3, .grab_ratio = .5f, .landing = 1, .fakie = true}};
     expect(judge_tricks(sparse, spin), {0, 0, 0, 6.5f}, "Overriding flip leaves spin, grab and fakie weights intact");
-    const auto wall = read_trick_judge(game, "Data/Levels/Practice/Tracks/Easy/Resource_Config.txt");
+    const auto wall = read_trick_judge(game, "Data/Levels/Practice/Tracks/Easy/Resource_Config.txt").pipe_amplitude;
     if (wall.max_height != 21 || wall.height_offset != 1.5f || wall.height_max_points != 9)
         throw std::runtime_error("Practice did not load its wall amplitude");
     for (const auto* config : {"Data/Levels/Village/Tracks/Easy/resource_config.txt",
@@ -208,8 +251,140 @@ void pipe_settings() {
     }
 }
 
+void wall_landing_in_big_air() {
+    const JudgeDirectory directory;
+    const auto ramp = directory.root / "Data/Levels/Village/Ramp/Easy";
+    fs::create_directories(ramp);
+    std::ofstream(ramp / "judge.txt") << R"(
+        Bigair_Amplitude { max_height = 20; height_offset = 1; };
+        Pipe_Amplitude { max_height = 5; height_offset = .5; };
+        Bigair { landing = 4; offset = 1; };
+        Misc { bigair_fall_point_factor = .5; pipe_fall_point_factor = .125; };
+    )";
+    const Installation game(directory.root);
+    const auto judge = read_trick_judge(game, "Data/Levels/Village/Ramp/resource_config.txt");
+    constexpr RideBasis upright{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (bool upper_contact : {false, true}) {
+        TrickTracker tracker;
+        tracker.begin_tick(judge, 0, false);
+        tracker.takeoff(1, false, upright, 0, 1, {});
+        for (int i = 0; i < 51; ++i) tracker.air(4, upright, {});
+        tracker.begin_tick(judge, 0, false);
+
+        // On the finish tick G 1009a0d2 can mark a fall before landing
+        // (1009aca9), then 1009bb37 runs before the finish is judged.
+        if (upper_contact) tracker.fall();
+        tracker.landing(-.5f);
+        tracker.air(5, upright, {});
+        const auto speech = tracker.speech();
+        if (speech.size() != 1 || speech.front().rule != (upper_contact ? "falling" : "END_high"))
+            throw std::runtime_error("A clean wall landing uses Pipe_Amplitude even in Big Air");
+        const auto posted = judge_tricks(judge, tracker.hits());
+        expect(posted, {upper_contact ? 1.25f : 2.5f, 0, 0, upper_contact ? 1.5f : 3.f},
+               "Big Air scores the incoming landing and discount, not the wall amplitude");
+    }
+}
+
+void consecutive_wall_awards() {
+    constexpr RideBasis upright{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (bool pipe : {false, true}) {
+        TrickJudge judge;
+        judge.halfpipe = pipe;
+        judge.bigair_amplitude.max_height = judge.pipe_amplitude.max_height = 10;
+        judge.min_rot_hits = judge.min_non_rot_hits = 1;
+        judge.rotation = judge.non_rotation = judge.bigair = {.p180 = 3, .alley_oop = 0, .landing = 4};
+
+        for (bool fall : {false, true}) {
+            TrickTracker tracker;
+            tracker.begin_tick(judge, 0, false);
+            tracker.takeoff(1, false, upright, 0, 1, {});
+            for (int i = 0; i < 55; ++i) tracker.air(4, upright, {});
+            tracker.landing(-1);
+            tracker.takeoff(2, false, upright, 0, 1, {});
+            for (int i = 0; i < 60; ++i) tracker.air(8, upright, {0, 6, 0});
+
+            // The gate judges even the still-airborne second hit. Its
+            // clearance and samples count, but its rotation is not graded yet.
+            expect(judge_tricks(judge, tracker.hits()),
+                   pipe ? std::array{6.f, 4.f, 0.f, 2.f} : std::array{8.f, 0.f, 0.f, 0.f},
+                   "Finish just before the second wall landing");
+
+            // In both editions G 10084ab9 runs the fall, contact and sample
+            // callbacks before the gate dispatch at G 10084b36. Neither
+            // judge combines stunts: only the second hit receives this fall.
+            tracker.begin_tick(judge, 0, false);
+            if (fall) tracker.fall();
+            tracker.landing(-.5f);
+            tracker.air(12, upright, {});
+            const auto expected = pipe ? std::array{fall ? 3.f : 6.f, 4.f, fall ? 2.f : 8.f, fall ? 3.f : 6.f}
+                                       : std::array{fall ? 2.f : 8.f, 0.f, 0.f, fall ? 2.f : 8.f};
+            expect(judge_tricks(judge, tracker.hits()), expected,
+                   fall ? "Finish on the second wall wipeout" : "Finish on the second wall landing");
+        }
+    }
+}
+
+void authored_settings() {
+    const JudgeDirectory directory;
+    auto write_rules = [&](std::string_view venue, CourseMode mode) {
+        const auto course = "Data/Levels/Authored/" + std::string(venue);
+        const auto easy = directory.root / course / "Easy";
+        fs::create_directories(easy);
+        DownhillFiles files;
+        add_downhill_judge(files, {.length = DownhillDesign::trick_length, .grade = DownhillDesign::trick_grade,
+                                   .mode = mode});
+        for (const auto& file : files) std::ofstream(easy / file.leaf) << file.contents;
+        return course + "/resource_config.txt";
+    };
+    const auto ramp = write_rules("Ramp", CourseMode::BigAir);
+    const auto pipe = write_rules("Halfpipe", CourseMode::Halfpipe);
+    const Installation game(directory.root);
+    const auto air = read_trick_judge(game, ramp);
+    TrickHit jumps[] = {
+        {.samples = 25, .flips = 4, .height = 12},
+        {.samples = 90, .half_turns = -2, .height = 4.5f, .grab_ratio = .75f, .landing = .75f, .fakie = true},
+        {.samples = 90, .flips = 5, .height = 12, .fell = true},
+    };
+    expect(judge_tricks(air, {}), {}, "Authored ramp without a jump");
+    expect(judge_tricks(air, jumps), {6, 0, 0, 11}, "Authored ramp rewards the first longest flight");
+    jumps[1].height = .25f;
+    expect(judge_tricks(air, jumps), {0, 0, 0, 11}, "Authored ramp does not reward shallow clearance");
+    ++jumps[2].samples;
+    expect(judge_tricks(air, jumps), {2.25f, 0, 0, 3.5f}, "Authored ramp caps both grades before the fall");
+
+    // Feed actual gesture and angular samples through the original tracker
+    // rules: a clean 360 with a named Mute grab fits the ramp's score scale.
+    constexpr RideBasis upright{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    constexpr int mute = 1;
+    TrickTracker tracker;
+    tracker.begin_tick(air, 0, false);
+    tracker.takeoff(0, false, upright, 0, 1, {});
+    for (int i = 0; i < 100; ++i) {
+        tracker.begin_tick(air, i >= 25 ? mute : 0, false);
+        tracker.air(6.5f, upright, {0, 6, 0});
+    }
+    tracker.landing(1);
+    const auto clean = judge_tricks(air, tracker.hits());
+    expect(clean, {9, 0, 0, 7 + 5 * (75.f / 101)}, "Authored ramp scores a landed Mute 360");
+    if (score_speech(air, clean).rule != "big_air_success")
+        throw std::runtime_error("A clean Mute 360 at full height should earn Big Air praise");
+
+    const auto walls = read_trick_judge(game, pipe);
+    TrickHit hits[] = {
+        {.flips = 3, .height = 12, .grab_ratio = 1, .landing = 1},
+        {.side = -1, .half_turns = -1, .height = 2.5f, .grab_ratio = .75f, .landing = 1},
+        {.side = 1, .half_turns = -2, .height = 5, .grab_ratio = .5f, .landing = 1,
+         .alley_oop = true, .fakie = true},
+    };
+    expect(judge_tricks(walls, {hits, 1}), {}, "Authored pipe ignores flat jumps");
+    expect(judge_tricks(walls, {hits, 2}), {4, 6.5f, 0, 6.5f / 3}, "Authored pipe wants rotations as well as grabs");
+    expect(judge_tricks(walls, hits), {6.5f, 6.5f, 10.5f, 17.f / 3}, "Authored pipe separates a 180 from a spin");
+    hits[2].fell = true;
+    expect(judge_tricks(walls, hits), {3.6875f, 6.5f, 3.9375f, 10.4375f / 3}, "Authored pipe discounts the fallen hit");
+}
+
 void venues(const Installation& game) {
-    const auto practice = read_trick_judge(game, "Data/Levels/Practice/Tracks/Easy/Resource_Config.txt");
+    const auto practice = read_trick_judge(game, "Data/Levels/Practice/Tracks/Easy/Resource_Config.txt").pipe_amplitude;
     if (practice.max_height != 11.45f || practice.height_offset != .5f)
         throw std::runtime_error("Wrong Practice wall height settings");
     struct Venue {
@@ -276,10 +451,14 @@ void venues(const Installation& game) {
 int main(int argc, char** argv) {
     try {
         ramp();
+        ramp_rounded_total();
         pipe();
         pipe_grade_edges();
         landing_penalties();
         pipe_settings();
+        wall_landing_in_big_air();
+        consecutive_wall_awards();
+        authored_settings();
         for (int i = 1; i < argc; ++i) venues(Installation(argv[i]));
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

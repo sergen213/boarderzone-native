@@ -162,6 +162,24 @@ void check_replay_readout() {
           "A guide did not retain whole-tick file time");
 }
 
+void check_held_ghost_geometry() {
+    // An early end in a long secondary recording keeps the fractional
+    // cursor near its start, but evaluates the two records at the tail.
+    constexpr std::size_t tail = 16385;
+    constexpr float cursor = 0x1.0048p+0f;
+    const ReplayPair held{tail, tail + 1, float(double(cursor) - double(tail))};
+    Trajectory route;
+    route.points.resize(tail + 2);
+    route.orientations.resize(route.points.size(), glm::mat3(1));
+    route.points[tail] = {4096.f, 0.f, 0.f};
+    route.points[tail + 1] = {4096.0625f, 0.f, 0.f};
+
+    check(ghost_geometry_position(route.points, held, cursor).x == 3068.f,
+          "A secondary ghost's world position used the rounded draw weight or clamped to the endpoint");
+    check(replay_transform(route, held, false)[3].x == 3076.f,
+          "The displayed secondary ghost substituted the independent Geometry blend");
+}
+
 void check_placement() {
     check(std::floor(live_speed_kmh({0, 0, -3.5f})) == 12, "Goofy launch showed a negative speed");
     check(std::floor(live_speed_kmh({-2, 2, -4})) == 17, "Live speed omitted vertical or sideways motion");
@@ -224,6 +242,7 @@ void check_placement() {
 int main() {
     try {
         check_placement();
+        check_held_ghost_geometry();
         check_fractional_clock();
         check_interactive_playback();
         check_replay_readout();

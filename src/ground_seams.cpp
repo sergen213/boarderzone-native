@@ -59,9 +59,10 @@ void append_ground_seams(GroundGeometry& geometry, const GroundSlab& slab) {
         const std::array positions{slab.position(first.x, first.z), slab.position(middle.x, middle.z),
                                    slab.position(last.x, last.z)};
         const glm::dvec3 a(positions[0]), b(positions[1]), c(positions[2]);
-        // The original cross is stored to three floats before its facing dot.
-        const glm::vec3 face(glm::cross(c - b, a - b));
-        if (!(glm::dot(b - glm::dvec3(slab.eye), glm::dvec3(face)) > 0)) return;
+        // G 100aff40 takes (last - first) x (middle - first) and stores
+        // it to three floats before testing (first - eye) against it.
+        const glm::vec3 face(glm::cross(c - a, b - a));
+        if (!(glm::dot(a - glm::dvec3(slab.eye), glm::dvec3(face)) > 0)) return;
         const double rise = b.y - (a.y + c.y) * .5;
         if (!(rise >= 0)) return;
 
@@ -103,6 +104,7 @@ void append_ground_seams(GroundGeometry& geometry, const GroundSlab& slab) {
                 v.normal = grid.at(corners[i].x, corners[i].z).normal;
                 v.color = ground_tint(colors[i], corner_weights[i][pass]);
                 v.uv0 = uv[i];
+                v.uv1.y = corner_weights[i][pass] / 256.f;
             }
             auto& indices = geometry.indices[pass * 16 + id];
             indices.insert(indices.end(), {start, start + 1, start + 2});

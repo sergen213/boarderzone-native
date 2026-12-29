@@ -86,6 +86,47 @@ void queued_menu_buttons() {
     check(!release.rejects_menu_button(event), "Capture suppressed a keyboard command");
 }
 
+void automatic_ride_input() {
+    AutomaticRideInput input;
+    const RideActions released{}, centered{.stick = StickAxes{0, 0}},
+        jitter{.stick = StickAxes{-205, 380}}, steering{.stick = StickAxes{-25389, 703}},
+        cant{.cant = true, .stick = StickAxes{0, 0}}, jump{.jump = true, .stick = StickAxes{0, 0}};
+    check(input.sample(released, centered) == released, "Idle pad took over at startup");
+    check(input.sample(released, jitter) == released, "Idle drift acquired the pad");
+    check(input.sample(released, RideActions{.stick = StickAxes{6553, -6553}}) == released,
+          "Below-threshold diagonal acquired the pad");
+    check(input.sample(released, RideActions{.stick = StickAxes{-6553, 6553}}) == released,
+          "Opposite below-threshold diagonal acquired the pad");
+
+    for (const auto axes : {StickAxes{6554, 0}, StickAxes{-6554, 0},
+                            StickAxes{0, 6554}, StickAxes{0, -6554}}) {
+        const RideActions deflected{.stick = axes};
+        input.sample(released, std::nullopt);
+        check(input.sample(released, deflected) == deflected, "Intentional axis value did not acquire the pad");
+    }
+    check(input.sample(released, steering) == steering, "Held pad lost raw axes");
+    check(input.sample(released, centered) == centered, "Centered stick turned into released keys");
+    check(input.sample(released, jitter) == jitter, "Selected pad lost its raw sample within the dead zone");
+
+    for (const auto key : {RideActions{.left = true}, RideActions{.right = true},
+                           RideActions{.forward = true}, RideActions{.backward = true},
+                           RideActions{.cant = true}, RideActions{.trick = true}, RideActions{.jump = true}}) {
+        check(input.sample(released, steering) == steering, "Active stick did not take over from released keys");
+        check(input.sample(key, jump) == key, "Keyboard did not override a pressed pad button");
+        check(input.sample(key, steering) == key, "Held keyboard action did not override a deflected stick");
+        check(input.sample(released, centered) == released, "Key release returned to an idle pad");
+    }
+
+    check(input.sample(released, cant) == cant, "Cant alone did not acquire the pad");
+    check(input.sample(released, std::nullopt) == released, "Unplug left a held pad action");
+    check(input.sample(released, centered) == released, "Reconnected idle pad inherited selection");
+    check(input.sample(released, jump) == jump, "Jump alone did not acquire the pad");
+    const RideActions key{.forward = true};
+    check(input.sample(key, std::nullopt) == key, "Unplug lost a held keyboard action");
+    check(input.sample(key, steering) == key, "Reconnected pad overrode a held keyboard action");
+    check(input.sample(released, steering) == steering, "Held pad did not take over after the key was released");
+}
+
 void preferences() {
     unsetenv("BZ_JOYSTICK");
     unsetenv("BZ_CONTROL_DEVICE");
@@ -100,7 +141,6 @@ void preferences() {
         throw std::runtime_error("Cannot isolate control preferences");
     const auto saved = root / "Saved_Data";
     fs::create_directory(saved);
-    check(selected_control_device(Installation(root)) == ControlDevice::keyboard, "Missing preference changed device");
     const auto config = saved / "Control_Config.txt";
     std::ofstream(config) << " \tJoystick\r\nMouse\r\n";
     const Installation game(root);
@@ -113,6 +153,8 @@ void preferences() {
     check(selected_control_device(game) == ControlDevice::mouse, "Ignored original mouse selection");
     QSettings("boarderzone-native", "viewer").setValue("controls/device", "Other");
     check(selected_control_device(game) == ControlDevice::mouse, "Corrupt native preference hid the installed choice");
+    setenv("BZ_JOYSTICK", "0", 1);
+    check(selected_control_device(game) == ControlDevice::keyboard, "Ignored direct keyboard request");
     setenv("BZ_JOYSTICK", "1", 1);
     check(selected_control_device(game) == ControlDevice::joystick, "Ignored direct joystick request");
     select_control_device(ControlDevice::keyboard);
@@ -127,9 +169,15 @@ void preferences() {
           "Saved joystick preference was only a session override");
     setenv("BZ_CONTROL_DEVICE", "Mouse", 1);
     check(selected_control_device(game) == ControlDevice::mouse, "Direct launch ignored the device override");
-    select_control_device(ControlDevice::keyboard);
+    select_control_device(ControlDevice::automatic);
+    check(selected_control_device(game) == ControlDevice::automatic, "Menu Auto choice did not reach the overridden ride");
     unsetenv("BZ_CONTROL_DEVICE");
     check(selected_control_device(game) == ControlDevice::joystick, "Direct launch replaced saved device");
+    select_control_device(ControlDevice::automatic);
+    check(!std::getenv("BZ_CONTROL_DEVICE") && selected_control_device(game) == ControlDevice::automatic,
+          "Saved Auto did not override the installed mouse choice");
+    check(QSettings("boarderzone-native", "viewer").value("controls/device").toString() == QStringLiteral("Auto"),
+          "Auto did not use its native preference name");
     std::string original;
     std::getline(std::ifstream(saved / "Control_Config.txt"), original);
     check(original == "Mouse\r", "Menu changed the user's control config");
@@ -141,6 +189,7 @@ int main() try {
     signed_counter_wrap();
     focus_and_menu();
     queued_menu_buttons();
+    automatic_ride_input();
     preferences();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

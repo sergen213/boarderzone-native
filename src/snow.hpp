@@ -2,6 +2,7 @@
 #include "world.hpp"
 #include "board_dust.hpp"
 #include "board_trail.hpp"
+#include "powder_plume.hpp"
 #include "snow_field.hpp"
 #include <array>
 #include <optional>
@@ -108,7 +109,8 @@ private:
 class BoardEffects {
 public:
     void load(const CourseSource& source, const CourseScene& scene, bool original_tracks, bool powder,
-              float wind, glm::vec2 board_half_extent, PoseSampler* recorded_sampler = nullptr);
+              float wind, glm::vec2 board_half_extent, PoseSampler* recorded_sampler = nullptr,
+              PowderPlume::Detail detail = PowderPlume::Detail::background);
     void step(const LiveRide& ride, const SnowCover& cover, bool emitting);
     void step_remote(const HeightField& grid, const SnowCover& cover, const RemoteRider& remote, bool leaving);
     void step_review(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
@@ -118,8 +120,17 @@ public:
     void seek(const HeightField& grid, const SnowCover& cover, const Trajectory& recording, std::size_t sample);
     void reset();
     BoardEffectStats draw(render::IRenderer& renderer);
+    PowderPlume* powder_plume() { return plume_ ? &*plume_ : nullptr; }
 private:
     unsigned draw_dust(render::IRenderer& renderer);
+    void load_plume(const CourseSource& source, float wind, PowderPlume::Detail detail);
+    void draw_plume(render::IRenderer& renderer, BoardEffectStats& stats);
+    void step_plume(const HeightField& grid, const SnowCover& cover, const BoardFrame& board,
+                    const TrackPoint& body, glm::vec3 velocity, bool airborne);
+    void seek_plume(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
+                    const Trajectory& recording, std::size_t tick);
+    PowderContact plume_contact(const HeightField& grid, const BoardFrame& board, const TrackPoint& body,
+                                glm::vec3 velocity, bool airborne) const;
     void draw_stream(render::IRenderer& renderer, const SnowStream& stream, BoardEffectStats& stats);
     void load_stream_shadow(const CourseSource& source, const StreamConfig& config);
     struct Sample {
@@ -142,6 +153,19 @@ private:
     std::vector<render::Vertex> vertices_;
     std::vector<std::uint32_t> indices_;
     render::DrawItem powder_;
+
+    struct PlumeMesh {
+        render::DrawItem item;
+        std::vector<render::Vertex> vertices;
+        std::size_t index_capacity = 0;
+        void create(render::IRenderer& renderer, const char* label, std::span<const std::uint32_t> indices);
+        void submit(render::IRenderer& renderer, std::size_t vertex_count, std::size_t index_count);
+    };
+    std::optional<PowderPlume> plume_;
+    PlumeMesh clumps_, grains_, mist_;
+    float grain_drift_speed_bound_ = 0;
+    const HeightField* plume_grid_ = nullptr;
+    const SnowCover* plume_cover_ = nullptr;
 
     struct StripMesh {
         render::DrawItem item;

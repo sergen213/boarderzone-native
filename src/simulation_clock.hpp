@@ -38,6 +38,8 @@ private:
 class FinishRunout {
 public:
     void painted(const SimulationFrame& frame);
+    // B/E 42669d: the other trigger is a pending event command in the
+    // result collection, not the game's Space-controlled visibility flag.
     bool replay_due() const { return seconds_ > 3.f; }
 
 private:

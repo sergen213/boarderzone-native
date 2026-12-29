@@ -519,6 +519,62 @@ void caption_records() {
     std::ofstream(file) << "ID_UNCLOSED {A raw nested brace: {";
     reject([&] { menu_strings(game); });
 }
+void localized_catalogs() {
+    using namespace std::string_view_literals;
+    Directory temp;
+    const auto directory = temp.root / "Supreme/Main_Menu/Main_Menu";
+    fs::create_directories(directory / "English");
+    fs::create_directories(directory / "French");
+    std::ofstream(directory / "English/Menu_Strings.txt") << "ID_SAMPLE {Settings}; ID_ENGLISH_ONLY {Extra};";
+    std::ofstream(directory / "French/Menu_Strings.txt") << "ID_SAMPLE {R\xe9glages};";
+    if (menu_strings(Installation(temp.root)).at("ID_SAMPLE") != "Settings")
+        throw std::logic_error("Absent saved language did not use the English catalog");
+
+    const auto selection = temp.root / "Saved_Data/language.txt";
+    fs::create_directories(selection.parent_path());
+    std::ofstream(selection, std::ios::binary) << "French";
+    const Installation game(temp.root);
+    const std::string french = "R\xe9glages";
+    const auto captions = menu_captions(game);
+    if (captions.at("ID_SAMPLE") != french + '\0' || captions.contains("ID_ENGLISH_ONLY"))
+        throw std::logic_error("French without a final newline lost the accent or merged English captions");
+
+    std::ofstream(selection, std::ios::binary) << "fReNcH\r\n";
+    if (menu_strings(game).at("ID_SAMPLE") != french)
+        throw std::logic_error("Mixed-case CRLF language token did not select French");
+
+    if (setenv("BZ_MENU_LANGUAGE", "english", 1) ||
+        menu_strings(game).at("ID_SAMPLE") != "Settings" || inspect_installation(game).language != "fReNcH")
+        throw std::logic_error("Explicit menu override failed or changed the reported disc language");
+    for (const auto* malformed : {"English", "../english", "english/../english", "spanish"}) {
+        if (setenv("BZ_MENU_LANGUAGE", malformed, 1) || menu_strings(game).at("ID_SAMPLE") != french)
+            throw std::logic_error("An invalid override displaced the installed selection");
+    }
+
+    const auto missing_german = [&] {
+        try {
+            menu_strings(game);
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()).contains("german/menu_strings.txt")) return;
+            throw;
+        }
+        throw std::logic_error("An unavailable selected German catalog silently fell back");
+    };
+    if (setenv("BZ_MENU_LANGUAGE", "german", 1)) throw std::logic_error("Could not set menu override");
+    missing_german();
+    if (unsetenv("BZ_MENU_LANGUAGE")) throw std::logic_error("Could not clear menu override");
+    std::ofstream(selection, std::ios::binary) << "German";
+    missing_german();
+
+    for (const auto invalid : {"spanish"sv, "../French"sv, "French\\.."sv, "French\0/.."sv, "French\rjunk"sv}) {
+        std::ofstream(selection, std::ios::binary) << invalid;
+        if (menu_strings(game).at("ID_SAMPLE") != "Settings")
+            throw std::logic_error("Invalid saved language token was interpreted as a catalog name");
+    }
+    std::ofstream(selection, std::ios::binary) << "French" << std::string(128, ' ');
+    if (menu_strings(game).at("ID_SAMPLE") != "Settings")
+        throw std::logic_error("An overlong saved language token was accepted");
+}
 void pages() {
     caption_records();
     Directory temp;
@@ -617,6 +673,15 @@ void vue_records() {
 }
 } // namespace
 int main() {
-    try { headline_settings(); pages(); vue_records(); selectors(); network_pages(); hall_of_fame(); }
+    try {
+        if (unsetenv("BZ_MENU_LANGUAGE")) throw std::logic_error("Could not clear menu override");
+        headline_settings();
+        pages();
+        vue_records();
+        selectors();
+        network_pages();
+        hall_of_fame();
+        localized_catalogs();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

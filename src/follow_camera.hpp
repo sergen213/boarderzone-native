@@ -1,4 +1,5 @@
 #pragma once
+#include "camera_history.hpp"
 #include "installation.hpp"
 #include "pose.hpp"
 #include "trajectory.hpp"
@@ -29,10 +30,13 @@ public:
     explicit CameraVelocity(const Settings& observer);
     void reset();
     glm::vec3 update(glm::vec3 velocity);
+    const CameraVelocityHistory& history() const { return history_; }
+    glm::vec3 restore(const CameraVelocityHistory& history);
 
 private:
-    std::size_t window_size_, cursor_ = 0;
-    std::vector<glm::vec3> velocities_;
+    glm::vec3 average() const;
+    std::size_t window_size_;
+    CameraVelocityHistory history_;
 };
 
 // The original "fps" parent is a set of animated info-skin points, not
@@ -41,6 +45,7 @@ class FirstPersonCamera {
 public:
     explicit FirstPersonCamera(const Settings& camera);
     void reset();
+    void set_markers(const HeadMarkers& markers) { markers_ = markers; }
     template<class Sample>
     void update_markers(Sample sample) {
         if (marker_phase_ == 0) markers_ = sample();
@@ -76,7 +81,8 @@ private:
 };
 
 // A race view of a v5 recording, not the replay director. The points and
-// terrain must outlive this object. Sub-tick sampling never feeds the filters.
+// terrain must outlive this object. Only whole replay ticks feed the filters;
+// the presentation cursor selects a complete tick or blends two cached poses.
 class RecordedChaseCamera {
 public:
     RecordedChaseCamera(std::span<const TrackPoint> points, const HeightField& terrain,

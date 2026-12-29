@@ -21,7 +21,7 @@ struct RideDispatch {
 
     void accept(const DownhillResult& result);
     void hit_by_rider(DownhillState& rider, const DownhillSettings& settings, glm::vec3 impulse);
-    void reset(); // Retains stance. Automatic reset is already applied by dispatch_ride.
+    void reset(bool start_reversed);
 };
 
 struct RideDispatchFrame {

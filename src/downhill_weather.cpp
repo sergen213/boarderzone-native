@@ -5,6 +5,8 @@
 #include <bit>
 #include <cmath>
 #include <format>
+#include <stdexcept>
+#include <utility>
 
 namespace boarder {
 namespace {
@@ -20,10 +22,17 @@ constexpr Weather weathers[] = {
     {"night",  "{0.22,0.30,0.43}", "{0.24,0.34,0.46}", "{0.35,-0.85,0.22}", "{0.13,0.20,0.32}", 240, 570, 220},
 };
 
-std::string weather_level(const Weather& weather, std::string_view directory) {
+std::string weather_level(const Weather& weather, CourseMode mode, std::string_view directory) {
+    // A trick venue's terrain is above easy/, while its weather and shadows
+    // are still relative to the content directory.
+    constexpr std::string_view easy = "easy/";
+    const auto ground = mode == CourseMode::Downhill ? directory : directory.substr(0, directory.size() - easy.size());
+    // The original reads these as separate flags. All Halfpipe conditions
+    // use pipe movement, unlike the original Practice sunset.
+    const auto variables = mode == CourseMode::Halfpipe ? "Variable { halfpipe = 1; stadion = 0; };\n\n" : "";
     // No shadow textures are shipped: the native course loader bakes each
     // weather from the new terrain and scenery if its local shadow is absent.
-    return std::format(R"(Ground_Mesh_Resource {{
+    return std::format(R"({}Ground_Mesh_Resource {{
     ground_resource_file = "{}resource_config.txt";
     _distance_1__ = 24;
     _distance_2__ = 48;
@@ -72,7 +81,7 @@ Map {{
     item_size = 0.026;
     texture_format = "4444";
 }};
-)", directory, weather.name, weather.ambient, weather.direction, weather.sun, directory, weather.name,
+)", variables, ground, weather.name, weather.ambient, weather.direction, weather.sun, directory, weather.name,
         weather.horizon, weather.horizon, weather.fog_start, weather.fog_end, weather.flakes);
 }
 
@@ -84,8 +93,11 @@ constexpr int tga_header = 18;
 
 std::string map_picture(const DownhillDesign& design) {
     constexpr int width = DownhillDesign::columns;
-    const int height = static_cast<int>(std::bit_ceil(static_cast<unsigned>(design.rows())));
-    const int world_depth = design.rows() * DownhillDesign::spacing;
+    const int rows = design.rows();
+    const int world_depth = rows * DownhillDesign::spacing;
+    if (world_depth <= 0)
+        throw std::invalid_argument("Ride map requires a positive terrain depth");
+    const int height = static_cast<int>(std::bit_ceil(static_cast<unsigned>(rows)));
     const int center = DownhillDesign::center / DownhillDesign::spacing;
     std::string image(tga_header + width * height * 4, '\0');
     image[2] = 2; // Uncompressed true color.
@@ -123,14 +135,43 @@ std::string map_picture(const DownhillDesign& design) {
         }
     }
 
-    for (int z = DownhillDesign::start + 128; z < design.finish() - 24; z += 128) {
-        const int row = row_for_z(z);
-        for (int x = center - 11; x <= center + 11; ++x) paint(x, row, {94, 130, 148, 238});
+    if (design.mode == CourseMode::Downhill) {
+        for (int z = DownhillDesign::start + 128; z < design.finish() - 24; z += 128) {
+            const int row = row_for_z(z);
+            for (int x = center - 11; x <= center + 11; ++x) paint(x, row, {94, 130, 148, 238});
+        }
     }
     for (int y = finish; y <= start; ++y) {
         for (int dx = -3; dx <= 3; ++dx)
             paint(center + dx, y, std::abs(dx) <= 1 ? Rgba{103, 219, 240, 255} : dark);
     }
+    if (design.mode == CourseMode::BigAir) {
+        // Amber wedge: the bright edge sits on the takeoff lip, with the
+        // narrower approach below it in the ride map's coordinate system.
+        const int lip = row_for_z(DownhillDesign::ramp_lip);
+        for (int dy = 0; dy <= 8; ++dy) {
+            const int half_span = 7 - dy / 2;
+            for (int dx = -half_span; dx <= half_span; ++dx) {
+                const Rgba color = std::abs(dx) == half_span ? dark : dy <= 1 ? Rgba{255, 214, 116, 255}
+                    : std::abs(dx) <= 1 ? Rgba{225, 151, 62, 255} : Rgba{115, 70, 46, 255};
+                paint(center + dx, lip + dy, color);
+            }
+        }
+    } else if (design.mode == CourseMode::Halfpipe) {
+        // Follow the actual wall cut, leaving the flat entry and exit open.
+        constexpr int half_width = DownhillDesign::pipe_half_width / DownhillDesign::spacing;
+        for (int y = finish; y <= start; ++y) {
+            const float z = static_cast<float>(height - y) * world_depth / height;
+            const float floor = halfpipe_rise(design, DownhillDesign::center, z);
+            const float lip = halfpipe_rise(design, DownhillDesign::center + DownhillDesign::pipe_half_width, z);
+            if (lip - floor < 0.5f) continue;
+            for (const int side : {-1, 1}) {
+                paint(center + side * (half_width + 1), y, {66, 44, 111, 255});
+                paint(center + side * half_width, y, {211, 155, 246, 255});
+            }
+        }
+    }
+
     // The stamps sit on the exact timing line and are distinct even when
     // the miniature is too small to read the hand-drawn lettering.
     for (int dy = -5; dy <= 5; ++dy) {
@@ -163,9 +204,10 @@ std::string map_picture(const DownhillDesign& design) {
 }
 } // namespace
 
-void add_downhill_weather(DownhillFiles& files, const DownhillDesign& design, std::string_view directory) {
-    for (const auto& weather : weathers)
-        files.push_back({std::format("{}/level_data.txt", weather.name), weather_level(weather, directory)});
-    files.push_back({"map.tga", map_picture(design)});
+ void add_downhill_weather(DownhillFiles& files, const DownhillDesign& design, std::string_view directory) {
+     auto map = map_picture(design);
+     for (const auto& weather : weathers)
+         files.push_back({std::format("{}/level_data.txt", weather.name), weather_level(weather, design.mode, directory)});
+     files.push_back({"map.tga", std::move(map)});
 }
 } // namespace boarder

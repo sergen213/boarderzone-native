@@ -5,27 +5,18 @@
 #include "ride_surface.hpp"
 #include "world_config.hpp"
 
+#include <bit>
 #include <chrono>
 #include <cmath>
 
 namespace boarder {
 namespace {
-// HMG_Kernel 100039b0 rounds the counter difference to float, not the
-// elapsed seconds. G 100a383e / 100a388e compare the unrounded product.
-// Recover whole ticks from LiveRide's monotonic seconds, using its clock.
-double elapsed(double now, double last) {
-    using Period = std::chrono::steady_clock::period;
-    constexpr double frequency = double(Period::den) / Period::num;
-    constexpr float seconds_per_tick = 1.f / float(frequency);
-    const float ticks = float(std::round((now - last) * frequency));
-    return double(ticks) * seconds_per_tick;
-}
-
-bool ready(double now, double& last) {
-    if (!(elapsed(now, last) > 2)) return false;
-    last = now;
-    return true;
-}
+using SteadyPeriod = std::chrono::steady_clock::period;
+constexpr double steady_ticks_per_second = double(SteadyPeriod::den) / SteadyPeriod::num;
+constexpr float steady_seconds_per_tick = 1.f / float(steady_ticks_per_second);
+// HMG_Kernel +BF98/+BF9C on the original field clock.
+constexpr double reference_ticks_per_second = 10'000'000;
+constexpr float reference_seconds_per_tick = std::bit_cast<float>(std::uint32_t{0x33d6bf95});
 
 // G 1009640d / 10096892 call 10084f80 (+37c) and 10084e90 (alpha 1
 // after the pose swap). HMG_HTL_2 10002150 projects a full second ahead.
@@ -36,7 +27,11 @@ double air_clearance(const glm::vec3& origin, const glm::vec3& velocity, const H
 }
 } // namespace
 
-RiderSounds::RiderSounds(const Installation& game, std::string_view player_config, double now_seconds) {
+RiderSounds::RiderSounds(const Installation& game, std::string_view player_config, std::uint32_t& speech_seed,
+                         double now_seconds, SpeechClock clock)
+    : seconds_per_tick_(clock == SpeechClock::reference ? reference_seconds_per_tick : steady_seconds_per_tick),
+      ticks_per_second_(clock == SpeechClock::reference ? reference_ticks_per_second : steady_ticks_per_second),
+      seed_(speech_seed) {
     // G 100881ef, 100a1da0..100a344d. Characters can share a different
     // rider's recordings, so the directory name is not a sample identifier.
     auto path = resource_key(player_config);
@@ -84,13 +79,25 @@ RiderSounds::RiderSounds(const Installation& game, std::string_view player_confi
 void RiderSounds::reset(double now_seconds) {
     // G 100a1e09..100a1e24 initializes both clocks to the current time.
     last_voice_ = last_air_ = now_seconds;
-    seed_ = 1;
     cancel_fall();
 }
 
 void RiderSounds::cancel_fall() {
     previous_state_ = 1;
     fall_pending_ = false;
+}
+
+double RiderSounds::elapsed(double now, double last) const {
+    // US/EU HMG_Kernel 100039b0 rounds the counter delta to binary32.
+    // G 100a383e / 100a388e compare the product without rounding it to binary32.
+    const float ticks = float(std::round((now - last) * ticks_per_second_));
+    return double(ticks) * seconds_per_tick_;
+}
+
+bool RiderSounds::ordinary_ready(double now) {
+    if (!(elapsed(now, last_voice_) > 2)) return false;
+    last_voice_ = now;
+    return true;
 }
 
 void RiderSounds::accept(const DownhillResult& result) {
@@ -100,8 +107,8 @@ void RiderSounds::accept(const DownhillResult& result) {
 }
 
 unsigned RiderSounds::draw(unsigned count) {
-    // G 100a3900 uses only the low byte of rand(). Keep this stream private,
-    // as for the announcer: speaking must not change the race's random draws.
+    // G 100a3900 uses the low byte of the CRT draw. Field speakers share
+    // the race stream; other modes still share their event announcer seed.
     return (career_random(seed_) & 0xffu) % count;
 }
 
@@ -113,7 +120,7 @@ RideSoundEvent RiderSounds::speak(const std::string& file, bool selected) const 
 }
 
 RideSoundEvent RiderSounds::ordinary(const Variants& variants, double now, bool selected) {
-    if (!ready(now, last_voice_)) return {};
+    if (!ordinary_ready(now)) return {};
     return speak(variants[draw(3)], selected);
 }
 
@@ -126,7 +133,7 @@ RideSoundEvent RiderSounds::dispatch(const RideDispatchFrame& input, const RideD
     RideSoundEvent event;
     switch (input.entry_state) {
     case 2:
-        if (previous != 2 && ready(now, last_voice_))
+        if (previous != 2 && ordinary_ready(now))
             event = speak(control.recovery_state == 11 ? hard_hit_ : close_call_, selected);
         break;
     case 3:
@@ -154,7 +161,7 @@ RideSoundEvent RiderSounds::dispatch(const RideDispatchFrame& input, const RideD
     // G 100a10dd binds falling2.au to +138, but no start is established for it.
     if (fall_pending_) {
         fall_pending_ = false;
-        if (ready(now, last_voice_)) event = speak(medium_hit_, selected);
+        if (ordinary_ready(now)) event = speak(medium_hit_, selected);
     }
     return event;
 }
@@ -163,7 +170,7 @@ RideSoundEvent RiderSounds::material(const RideAudioUpdate& update, double now, 
     // G 100a1ac5 only on full stop. G 100a1b85 / 100a39c0 rolls before
     // testing the timer; a rejected jump does not consume the cooldown.
     if (update.hard_landing_speech) return ordinary(hard_landing_, now, selected);
-    if (update.edge == RideAudioEdge::jump && draw(2) == 1 && ready(now, last_voice_))
+    if (update.edge == RideAudioEdge::jump && draw(2) == 1 && ordinary_ready(now))
         return speak(medium_jump_, selected);
     return {};
 }
@@ -177,7 +184,7 @@ RideSoundEvent RiderSounds::request(RiderLine line, double now, bool selected) {
     // G 100a3aa0 always draws and requests a +58 variant. The subsequent
     // ordinary timer check advances the clock only if it was already ready.
     const auto event = speak(victory_[draw(3)], selected);
-    ready(now, last_voice_);
+    ordinary_ready(now);
     return event;
 }
 } // namespace boarder

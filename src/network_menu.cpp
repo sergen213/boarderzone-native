@@ -1,7 +1,9 @@
 #include "network_game.hpp"
 #include "network_endpoint.hpp"
+#include "controller_name.hpp"
 #include "gamepad_navigation.hpp"
 #include "graphics_menu.hpp"
+#include "launcher_workspace.hpp"
 #include "menu_progress.hpp"
 #include "music_session.hpp"
 #include <iostream>
@@ -71,37 +73,10 @@ QString results_text(const nlohmann::json& report) {
 class NetworkMenu final : public QWidget {
 public:
     NetworkMenu(const Installation& game, const fs::path& root, bool join_tab) : game_(game) {
-        setWindowTitle("Boarder Zone  /  Network Race");
         resize(760, 560);
         setObjectName("network");
-        setStyleSheet(R"(
-            #network, QTabWidget::pane { background: #102437; color: #e5f5ff; }
-            QLabel, QCheckBox { color: #d5e8f4; }
-            QLabel#title { color: #70e4df; font-weight: bold; font-style: italic; }
-            QLineEdit, QListView, QPlainTextEdit, QSpinBox, QComboBox {
-                background: #091826; color: #e5f5ff; border: 1px solid #36536b; padding: 5px;
-                selection-background-color: #166579; selection-color: white;
-            }
-            QLineEdit { placeholder-text-color: #a0bbcf; }
-            QListView::item { padding: 4px; }
-            QPushButton, QTabBar::tab {
-                background: #203e56; color: #e5f5ff; padding: 6px 11px; border: 1px solid #36536b;
-            }
-            QPushButton:hover, QTabBar::tab:hover { background: #29536d; }
-            QPushButton#action:enabled, QTabBar::tab:selected { background: #70e4df; color: #091826; }
-            QPushButton:disabled, QCheckBox:disabled { color: #88a2b5; }
-            QPushButton:focus, QLineEdit:focus, QListView:focus { border-color: #ffa956; }
-            QTabWidget::pane { border: 1px solid #36536b; }
-        )");
-        auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(18, 16, 18, 16);
-        auto* heading = new QLabel("BOARDER ZONE    /    NETWORK RACE");
-        heading->setObjectName("title");
-        auto heading_font = font();
-        heading_font.setPointSizeF(heading_font.pointSizeF() * 1.5);
-        heading->setFont(heading_font);
-        layout->addWidget(heading);
-        layout->addWidget(pages_, 1);
+        shell_.load(game_);
+        shell_.layout()->addWidget(pages_, 1);
         build_setup(root, join_tab);
         build_lobby();
         auto* results = new QVBoxLayout(summary_);
@@ -124,6 +99,7 @@ private:
         name_->setMaxLength(19);
         name_->setPlaceholderText("Player name (Latin-1)");
         name_->setAccessibleName("Player name");
+        name_->setProperty(controller_name_property, true);
         identity->addWidget(name_, 1);
         identity->addWidget(new QLabel("Character"));
         player_->setAccessibleName("Character");
@@ -135,6 +111,8 @@ private:
         setup->addLayout(identity);
 
         const auto catalog = inspect_installation(game_);
+        setWindowTitle(catalog.edition == "Supreme Snowboarding" ? "Supreme Snowboarding  /  Network Race"
+                                                                : "Boarder Zone  /  Network Race");
         const auto unlocks = menu_unlocks(game_, root);
         const auto defaults = read_course_defaults(game_);
         goofy_->setChecked(defaults.goofy);
@@ -146,7 +124,15 @@ private:
             if (key == selected) course_->setCurrentIndex(course_->count() - 1);
         }
 
-        auto* tabs = new QTabWidget;
+        auto* tabs = shell_.tabs();
+        tabs->setObjectName("networkSetupTabs");
+        auto* heading = new QLabel("NETWORK RACE");
+        auto heading_font = heading->font();
+        heading_font.setBold(true);
+        heading->setFont(heading_font);
+        heading->setContentsMargins(6, 0, 6, 0);
+        heading->setAlignment(Qt::AlignCenter);
+        tabs->setCornerWidget(heading);
         setup->addWidget(tabs, 1);
         auto* host = new QWidget;
         tabs->addTab(host, "Host");
@@ -162,7 +148,7 @@ private:
         weather_->setCurrentText(title(QString::fromStdString(defaults.weather)));
         options->addRow("Lighting", weather_);
         auto* create = new QPushButton("Host race");
-        create->setObjectName("action");
+        create->setProperty("launcherPrimary", true);
         create->setEnabled(course_->count() && player_->count() && board_->count());
         connect(create, &QPushButton::clicked, this, [this] { pump(Action::Host); });
         options->addRow(create);
@@ -172,7 +158,7 @@ private:
         if (join_tab) tabs->setCurrentWidget(join);
         auto* guest = new QVBoxLayout(join);
         auto* connect_to_host = new QPushButton("Join race");
-        connect_to_host->setObjectName("action");
+        connect_to_host->setProperty("launcherPrimary", true);
         connect_to_host->setEnabled(player_->count() && board_->count());
         connect(connect_to_host, &QPushButton::clicked, this, [this] { pump(Action::Join); });
         join_fields_ = new NetworkEndpointFields(NetworkOptions{}, "255.255.255.255", connect_to_host, search_);
@@ -195,18 +181,11 @@ private:
 
     void discover() {
         listings_->clear();
-        std::string destination;
-        try {
-            destination = join_fields_->discovery_address();
-        } catch (const std::invalid_argument& error) {
-            status_->setText(QString::fromUtf8(error.what()));
-            return;
-        }
         status_->setText("Looking for advertised races…");
         setup_->setEnabled(false);
         search_->setEnabled(false);
         const auto port = join_fields_->port();
-        worker_.start([this, destination = std::move(destination), port] {
+        worker_.start([this, destination = join_fields_->discovery_address(), port] {
             std::vector<ListedRace> races;
             QString error;
             try {
@@ -264,7 +243,7 @@ private:
         actions->addStretch();
         connect(ready_, &QCheckBox::clicked, this, [this] { pump(Action::Ready); });
         actions->addWidget(ready_);
-        start_->setObjectName("action");
+        start_->setProperty("launcherPrimary", true);
         connect(start_, &QPushButton::clicked, this, [this] { pump(Action::Start); });
         actions->addWidget(start_);
         layout->addLayout(actions);
@@ -345,6 +324,7 @@ private:
     }
 
     const Installation& game_;
+    LauncherTool shell_{this};
     QStackedWidget* pages_ = new QStackedWidget;
     QWidget* setup_ = new QWidget;
     QLineEdit* name_ = new QLineEdit;
@@ -389,8 +369,9 @@ int show_network_menu(const fs::path& destination, int argc, char** argv, bool j
     NetworkMenu menu(game, root, join_tab);
     menu.show();
     const int status = application.exec();
-    if (music_counters().tracks || music_counters().halfpipe)
-        std::cout << nlohmann::json{{"music", music_position()}} << '\n';
+    const auto music = music_position();
+    if (music.at("tracks") != 0 || music.at("halfpipe") != 0)
+        std::cout << nlohmann::json{{"music", music}} << '\n';
     return status;
 }
 } // namespace boarder

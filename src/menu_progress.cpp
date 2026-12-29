@@ -19,17 +19,17 @@ void add_item(QComboBox& choices, const std::vector<std::string>& catalog, std::
 }
 } // namespace
 
-void apply_promotions(Unlocks& unlocks, const fs::path& root) {
+ClubPromotions menu_promotions(const fs::path& root) {
     const auto prefix = promotion_prefix(root);
     QSettings settings("boarderzone-native", "viewer");
     settings.sync();
-    for (int club : {2, 3})
-        if (settings.value(prefix + QString::number(club), false).toBool()) promote_unlocks(unlocks, club);
+    return {.second = settings.value(prefix + "2", false).toBool(),
+            .third = settings.value(prefix + "3", false).toBool()};
 }
 
 Unlocks menu_unlocks(const Installation& game, const fs::path& root) {
     auto unlocks = read_unlocks(game);
-    apply_promotions(unlocks, root);
+    menu_promotions(root).apply(unlocks);
     return unlocks;
 }
 

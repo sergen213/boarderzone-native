@@ -50,9 +50,14 @@ void move_jump(RideBody& body, RideVelocity& velocity, glm::vec3& previous_posit
     // G 1009b825..9f: the judge sees post-impulse travel and the basis
     // before orthogonalization. The pipe forecast also runs without a judge.
     const auto launch = event.pipe ? event.pipe->takeoff(body.position) : PipeLaunch{};
-    if (event.tricks)
-        event.tricks->takeoff(launch.side, event.reversed, rotation, jump.flip,
-                              forward_projection(rotation, velocity.linear), launch.normal);
+    if (event.tricks) {
+        // G 1009b84d/855 round the Z and Y products at takeoff; X stays wide.
+        // The landing projection instead rounds X and Y.
+        const float z = rotation[8] * velocity.linear.z;
+        const float y = rotation[5] * velocity.linear.y;
+        const float forward = float(double(rotation[2]) * velocity.linear.x + y + z);
+        event.tricks->takeoff(launch.side, event.reversed, rotation, jump.flip, forward, launch.normal);
+    }
 }
 } // namespace
 
@@ -98,6 +103,6 @@ void finish_ride(RideBody& body, RideVelocity& velocity, glm::vec3& previous_pos
     state.published_velocity = velocity.linear;
     state.no_contact = contact.no_contact;
     if (event.pipe) event.pipe->save_motion(velocity);
-    if (event.tricks) event.tricks->air(state.clearance, body.rotation, event.grabbing, state.published_angular_velocity);
+    if (event.tricks) event.tricks->air(state.clearance, body.rotation, state.published_angular_velocity);
 }
 } // namespace boarder

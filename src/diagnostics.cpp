@@ -1,8 +1,16 @@
 #include "diagnostics.hpp"
+#include "arcade.hpp"
+#include "race_field.hpp"
 #include "championship.hpp"
+#include "championship_probe.hpp"
 #include "diagnostic_pilot.hpp"
+#include "equipment_probe.hpp"
 #include "gate_audio_probe.hpp"
+#include "halfpipe_probe.hpp"
+#include "impact_probe.hpp"
 #include "loopback_probe.hpp"
+#include "motion_probe.hpp"
+#include "practice_probe.hpp"
 #include "replay_clock.hpp"
 #include "replay_transform.hpp"
 #include "live_ride.hpp"
@@ -254,6 +262,45 @@ json check_finish(LiveRide& ride, const Trajectory& recording, std::vector<GateC
             {"result_frozen", true}};
 }
 
+json check_arcade(const Installation& game, LiveRide& ride, const Trajectory& recording) {
+    const auto race = arcade_race(game, village, character, board, 1);
+    ride.restart();
+    RaceField field(game, race, ride);
+    if (field.size() < 2 || !field.active(1))
+        return {{"status", "BLOCKED"}, {"reason", "Village Easy has no active computer riders"}};
+
+    // Only the local rider steers from the recording. Opponents must use
+    // their own routes, including when two pilots draw the same path.
+    DiagnosticPilot pilot(recording.points);
+    const auto& frame = ride.frame();
+    for (unsigned tick = 0; tick < 22000 && !frame.terminal(); ++tick) {
+        const auto input = pilot.steer(tick, frame, false, true);
+        field.step(input.keys, input.recover);
+    }
+    if (frame.phase != RacePhase::finished || field.results().size() != field.size())
+        throw std::runtime_error("Village Arcade did not finish with a classified field within 22000 ticks");
+
+    unsigned active = 0, crossed = 0;
+    for (std::size_t lane = 0; lane < field.size(); ++lane) {
+        if (lane == field.human_lane() || !field.active(lane)) continue;
+        const auto& rival = field.rider(lane).frame();
+        if (!rival.released || rival.phase == RacePhase::awaiting_start)
+            throw std::runtime_error("A Village Arcade opponent never started");
+        ++active;
+        if (rival.crossed_finish()) ++crossed;
+    }
+    auto result = field.report();
+    result["status"] = "PASS";
+    result["course"] = village;
+    result["weather"] = "night";
+    result["seed"] = race.seed;
+    result["tick"] = frame.tick;
+    result["splits"] = frame.results;
+    result["opponents"] = active;
+    result["opponents_crossed"] = crossed;
+    return result;
+}
+
 json check_big_air(const Installation& game) {
     if (!game.files().contains(village_ramp))
         return {{"status", "BLOCKED"}, {"missing", village_ramp}};
@@ -324,17 +371,11 @@ json check_big_air(const Installation& game) {
             {"restart", "PASS"}};
 }
 
-json check_save(const Installation& game, const fs::path& root) {
-    const auto parent = fs::canonical(fs::temp_directory_path());
-    const auto relative = parent.lexically_relative(fs::canonical(root));
-    if (relative.empty() || *relative.begin() != "..")
-        throw std::runtime_error("Choose a temporary directory outside the installation");
-    Workspace scratch(parent / "boarderzone-self-test");
+json check_save(const Installation& game, const fs::path& folder) {
     Championship session;
     session.unlocks = read_unlocks(game);
     session.career = create_career(game, "Test", character, board, session.seed);
     session.equip(game, session.career.human.board);
-    const auto folder = scratch.root / "race";
     save_championship(folder, session);
     const auto restored = load_championship(folder);
     if (session.revision != 1 || restored.summary() != session.summary() ||
@@ -343,7 +384,7 @@ json check_save(const Installation& game, const fs::path& root) {
     return {{"status", "PASS"}, {"profile", "temporary"}, {"revision", restored.revision}};
 }
 
-void check_gameplay(json& report, const Installation& game, const fs::path& root, SelfTestOptions options) {
+void check_gameplay(json& report, const Installation& game, const fs::path& root, const SelfTestOptions& options) {
     auto& checks = report["native_checks"];
     for (const auto* key : {village, character, board}) {
         if (!game.files().contains(key)) {
@@ -352,15 +393,23 @@ void check_gameplay(json& report, const Installation& game, const fs::path& root
             return;
         }
     }
+    bool requested_blocked = false;
     const auto test = [&](const char* name, auto probe) {
+        auto& result = checks[name];
         try {
-            checks[name] = probe();
-            return true;
+            result = probe();
         } catch (const std::runtime_error& error) {
-            checks[name] = {{"status", "FAIL"}, {"error", error.what()}};
-            report["failed_tests"].push_back({{"test", name}, {"error", error.what()}});
-            return false;
+            result = {{"status", "FAIL"}, {"error", error.what()}};
         }
+        if (result.at("status") != "FAIL") return true;
+        report["failed_tests"].push_back({{"test", name}, {"error", result.at("error")}});
+        return false;
+    };
+    const auto requested = [&](const char* name, auto probe) -> const json& {
+        test(name, probe);
+        const auto& result = checks.at(name);
+        requested_blocked |= result.at("status") == "BLOCKED";
+        return result;
     };
     std::optional<LiveRide> ride;
     const bool start = test("solo_start", [&] {
@@ -386,11 +435,32 @@ void check_gameplay(json& report, const Installation& game, const fs::path& root
         if (played) {
             finished = test("solo_finish", [&] { return check_finish(*ride, recording, options.audio ? &crossings : nullptr); });
             report["race_completion"] = finished ? "PARTIAL" : "FAIL";
+            if (!test("arcade", [&] { return check_arcade(game, *ride, recording); }))
+                report["game_modes"] = "FAIL";
         }
     }
     if (report["race_completion"] == "BLOCKED")
         checks["solo_finish"] = {{"status", "BLOCKED"}, {"reason", "Needs the original steering reference"}};
-    test("big_air", [&] { return check_big_air(game); });
+    if (checks["original_replay"].at("status") != "PASS")
+        checks["arcade"] = {{"status", "BLOCKED"}, {"reason", "Needs the original steering reference"}};
+    if (!test("big_air", [&] { return check_big_air(game); })) report["game_modes"] = "FAIL";
+    if (options.gameplay) {
+        const auto& gear = requested("equipment", [&] { return check_equipment(game); });
+        for (const auto* category : {"characters", "boards"})
+            report[category]["selection"] = (gear.contains(category) ? gear.at(category) : gear).at("status");
+        report["physics"]["collision_response"] = requested("impact", [&] { return check_impact(game); }).at("status");
+        const auto& practice = requested("practice", [&] { return check_practice_event(game); });
+        const auto& halfpipe = requested("halfpipe", [&] { return check_halfpipe_event(game); });
+        if (practice.at("status") == "FAIL" || halfpipe.at("status") == "FAIL")
+            report["game_modes"] = "FAIL";
+    }
+    if (!options.motion_trace.empty()) {
+        const auto& motion = requested("motion", [&] {
+            return check_motion_reference(game, options.motion_trace,
+                                          report.at("installation_version").get_ref<const std::string&>());
+        });
+        report["physics"]["original_motion_trace"] = motion.at("status");
+    }
     if (options.audio) {
         if (!finished) {
             checks["gate_audio"] = {{"status", "BLOCKED"}, {"reason", "Needs a complete solo run"}};
@@ -410,27 +480,48 @@ void check_gameplay(json& report, const Installation& game, const fs::path& root
             report["multiplayer"] = confirmed ? "PARTIAL" : "FAIL";
         }
     }
-    const bool saved = test("championship_save", [&] { return check_save(game, root); });
+    std::optional<Workspace> scratch;
+    const bool saved = test("championship_save", [&] {
+        const auto parent = fs::canonical(fs::temp_directory_path());
+        const auto relative = parent.lexically_relative(fs::canonical(root));
+        if (relative.empty() || *relative.begin() != "..")
+            throw std::runtime_error("Choose a temporary directory outside the installation");
+        scratch.emplace(parent / "boarderzone-self-test");
+        return check_save(game, scratch->root / "race");
+    });
     report["save_roundtrip"] = saved ? "PASS" : "FAIL";
+    if (options.gameplay && saved) {
+        const auto& series = requested("championship", [&] {
+            return check_championship_series(game, scratch->root / "race");
+        });
+        if (series.at("status") == "FAIL") report["game_modes"] = "FAIL";
+    }
     if (!report.at("failed_tests").empty()) checks["status"] = "FAIL";
-    else if (report["audio_playback"] == "BLOCKED" || report["multiplayer"] == "BLOCKED") checks["status"] = "BLOCKED";
-    else checks["status"] = finished && checks.at("big_air").at("status") == "PASS" ? "PASS" : "PARTIAL";
+    else if (requested_blocked || report["audio_playback"] == "BLOCKED" || report["multiplayer"] == "BLOCKED")
+        checks["status"] = "BLOCKED";
+    else checks["status"] = finished && checks.at("arcade").at("status") == "PASS" &&
+                            checks.at("big_air").at("status") == "PASS" ? "PASS" : "PARTIAL";
 }
 } // namespace
 
-json self_test(const fs::path& root, SelfTestOptions options) {
+json self_test(const fs::path& root, const SelfTestOptions& options) {
+    const auto gameplay = options.gameplay ? "BLOCKED" : "NOT TESTED";
+    const auto motion = options.motion_trace.empty() ? "NOT TESTED" : "BLOCKED";
     json report{{"build", {{"project", "boarderzone-native"}, {"version", BOARDERZONE_VERSION}, {"compiler", __VERSION__}}},
                 {"status", "BLOCKED"}, {"edition", "Unknown"}, {"installation_version", "Unverified"},
                 {"installation", {{"status", "BLOCKED"}}}, {"resources", {{"status", "BLOCKED"}}},
+                {"original_access", {{"registration", "NOT TESTED"}, {"trial", "NOT TESTED"},
+                                     {"disc_check", "NOT TESTED"}}},
                 {"renderer", "NOT TESTED"}, {"gpu", "NOT TESTED"}, {"performance", "NOT TESTED"},
                 {"physics", {{"status", "BLOCKED"}, {"host_clock", "BLOCKED"}, {"solo_start", "BLOCKED"},
-                             {"original_motion_trace", "NOT TESTED"}, {"collision_response", "NOT TESTED"}}},
-                {"characters", {{"status", "BLOCKED"}, {"selection", "NOT TESTED"}}},
-                {"boards", {{"status", "BLOCKED"}, {"selection", "NOT TESTED"}}},
+                             {"original_motion_trace", motion}, {"collision_response", gameplay}}},
+                {"characters", {{"status", "BLOCKED"}, {"selection", gameplay}}},
+                {"boards", {{"status", "BLOCKED"}, {"selection", gameplay}}},
                 {"animation", {{"live_pose", "BLOCKED"}}}, {"terrain_loading", "BLOCKED"},
                 {"missing_resources", json::array()}, {"failed_tests", json::array()},
                 {"known_deviations", {"No Windows code executes. Native repeatability is not original-game parity.",
-                 "The finish probe covers one key-driven Village solo run. No visual or timing equivalence established."}}};
+                 "The installation scan checks data files, not registration, trial limits or original disc acceptance.",
+                 "Key-driven finishes do not establish visual or timing equivalence across all events."}}};
     for (const auto* category : {"movement_solver", "game_modes", "animation_playback", "save_roundtrip",
                                  "original_replay_playback", "race_completion"})
         report[category] = "BLOCKED";
@@ -439,12 +530,16 @@ json self_test(const fs::path& root, SelfTestOptions options) {
     auto& resources = report["resources"];
     auto& native = report["native_checks"];
     native = {{"status", "BLOCKED"}};
-    for (const auto* name : {"solo_start", "original_replay", "solo_finish", "big_air", "championship_save"})
+    for (const auto* name : {"solo_start", "original_replay", "solo_finish", "arcade", "big_air", "championship_save"})
         native[name] = {{"status", "BLOCKED"}};
     report["audio_playback"] = options.audio ? "BLOCKED" : "NOT TESTED";
     report["multiplayer"] = options.loopback ? "BLOCKED" : "NOT TESTED";
     native["gate_audio"] = {{"status", report["audio_playback"]}};
     native["loopback_race"] = {{"status", report["multiplayer"]}};
+    if (options.gameplay)
+        for (const auto* name : {"equipment", "impact", "practice", "halfpipe", "championship"})
+            native[name] = {{"status", "BLOCKED"}};
+    if (!options.motion_trace.empty()) native["motion"] = {{"status", "BLOCKED"}};
 
     fs::path default_root;
     if (root.empty()) {
@@ -481,8 +576,8 @@ json self_test(const fs::path& root, SelfTestOptions options) {
         resources["bytes"] = catalog.bytes;
         report["missing_resources"] = catalog.missing;
         report["missing_disc_media"] = catalog.missing_disc_media;
-        report["characters"] = {{"configurations", catalog.characters.size()}, {"selection", "NOT TESTED"}};
-        report["boards"] = {{"configurations", catalog.boards.size()}, {"selection", "NOT TESTED"}};
+        report["characters"] = {{"configurations", catalog.characters.size()}, {"selection", gameplay}};
+        report["boards"] = {{"configurations", catalog.boards.size()}, {"selection", gameplay}};
         if (!catalog.missing.empty()) report["failed_tests"].push_back("Required catalog references are missing");
         for (const auto& [key, error] : catalog.invalid_configs)
             report["failed_tests"].push_back({{"path", key}, {"error", error}});
@@ -604,7 +699,9 @@ json self_test(const fs::path& root, SelfTestOptions options) {
     try {
         physics["host_clock"] = inspect_simulation_clock();
         physics["host_clock"]["status"] = "PASS";
-        physics["status"] = physics.at("solo_start") == "FAIL" ? "FAIL" : "PARTIAL";
+        const bool failed = physics.at("solo_start") == "FAIL" || physics.at("collision_response") == "FAIL" ||
+                            physics.at("original_motion_trace") == "FAIL";
+        physics["status"] = failed ? "FAIL" : "PARTIAL";
     } catch (const std::runtime_error& error) {
         failures.push_back({{"test", "host_clock"}, {"error", error.what()}});
         physics["host_clock"] = {{"status", "FAIL"}};

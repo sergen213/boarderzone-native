@@ -1,10 +1,13 @@
 #pragma once
 #include "follow_camera.hpp"
+#include <chrono>
 #include <optional>
+#include <span>
 
 namespace boarder {
 struct LiveFrame;
 struct ReviewFrame;
+struct Trajectory;
 enum class CourseShot { Spectator, Countdown, Finish };
 
 // Only the terrain is borrowed; objects is the event's Object_Data.txt.
@@ -26,29 +29,71 @@ public:
     float speed(float requested = 1.f) const; // Effective rate for the next actor pass.
 
 private:
+    friend class RecordedDirector;
+    static constexpr std::size_t no_shot = std::size_t(-1);
     struct Curve {
         float value, increment;
         int remaining;
-        float advance();
+        void advance();
     };
     struct Shot {
         glm::vec3 position, travel;
         int travel_ticks;
         double range_squared;
         Curve zoom, roll, speed;
+        void advance();
     };
-    std::size_t select(glm::vec3 position, CourseShot shot) const;
+    struct RailState {
+        std::size_t selected = no_shot;
+        Shot current{};
+    };
+    std::size_t select(glm::vec3 position, CourseShot shot, std::size_t fallback = 0) const;
+    Shot& select_shot(RailState& rail, glm::vec3 position, CourseShot shot, std::size_t fallback = 0) const;
     ChasePose step(glm::vec3 position, glm::vec3 zoom_anchor, CourseShot shot, float fade_seconds);
     ChasePose step_shot(Shot& shot, glm::vec3 position, glm::vec3 zoom_anchor) const;
+    ChasePose shot_pose(const Shot& shot, glm::vec3 position, glm::vec3 zoom_anchor) const;
 
     const HeightField& terrain_;
     bool enhanced_;
     std::vector<Shot> shots_;
-    static constexpr std::size_t no_shot = std::size_t(-1);
-    std::size_t countdown_ = no_shot, finish_ = no_shot, selected_;
-    Shot current_{};
+    std::size_t countdown_ = no_shot, finish_ = no_shot, first_spectator_ = no_shot;
+    RailState rail_;
     ChasePose relative_shot_{};
     float fade_seconds_ = 0, fade_remaining_;
+};
+
+class ReplayPlayback;
+
+// Standalone DAT course shots. The terrain and recording positions must
+// outlive the director. Named samples and timed playback have separate shot histories.
+class RecordedDirector {
+public:
+    RecordedDirector(const HeightField& terrain, const Settings& objects, const Trajectory& path, bool enhanced);
+    bool available() const;
+    bool has_rate_cues() const;
+    ChasePose sample(double tick);
+
+    void advance_playback(ReplayPlayback& clock, std::chrono::nanoseconds elapsed, int last);
+    double playback_speed(double requested) const;
+    ChasePose playback_pose(double tick);
+    void suspend_playback(ReplayPlayback& clock);
+    void reset_playback();
+
+private:
+    using RailState = ReplayDirector::RailState;
+    static constexpr std::size_t checkpoint_stride = 64;
+
+    glm::vec3 origin(double tick) const;
+    void advance(RailState& state, double tick) const;
+    const RailState& state_at(std::size_t tick);
+
+    ReplayDirector director_;
+    std::span<const TrackPoint> points_;
+    bool playback_ready_ = false;
+    // Each checkpoint precedes its block. Only the most recently sampled
+    // block keeps every state, so reverse and nearby seeks stay cheap.
+    std::vector<RailState> checkpoints_, block_;
+    std::size_t block_index_ = 0;
 };
 
 class LiveRide;
@@ -88,6 +133,13 @@ struct LiveCamera {
     void follow(const LiveRide& ride); // One rider update, including runout.
     void refresh(const LiveRide& ride); // Same-tick view change.
     void reset(const LiveRide& ride);
+    void reset(const LiveRide& ride, const CameraVelocityHistory& history);
+    // A same-course restart retains the shared ring and publishes the reset
+    // pose until the first actor pass has finished.
+    const CameraVelocityHistory& observer_history() const { return velocity_.history(); }
+    void observe_velocity(glm::vec3 velocity);
+    void reset_observer();
+    void reset_observer(const CameraVelocityHistory& history);
     void start_review(const ReviewFrame& frame, PoseSampler& sampler);
     void follow_review(const ReviewFrame& frame, PoseSampler& sampler);
     // Replaces follow_review on a wrap cycle; the observer ring stays warm.
@@ -107,6 +159,9 @@ private:
     const HeightField& terrain_;
     CameraVelocity velocity_;
     glm::vec3 mean_velocity_{0};
+    const PoseSampler* review_marker_sampler_ = nullptr;
+    std::optional<std::size_t> review_marker_record_;
+    HeadMarkers review_markers_{};
     std::size_t initial_view_;
     bool automatic_camera_;
 };

@@ -1,5 +1,6 @@
 #include "ride_meters.hpp"
 #include "replay_readout.hpp"
+#include "ride_dispatch.hpp"
 #include "workspace.hpp"
 #include <algorithm>
 #include <array>
@@ -151,7 +152,7 @@ class MeterPictures final : public render::IRenderer {
     [[noreturn]] static void unexpected() { throw std::logic_error("Unexpected meter renderer operation"); }
 
 public:
-    struct Picture { std::string_view mesh; Pixel pixel; render::MipFilter mip; };
+    struct Picture { std::string_view mesh; Pixel pixel; render::MipFilter mip; float scroll; };
     std::vector<Picture> pictures;
 
     render::TextureHandle createTexture(const render::TextureDesc& desc) override {
@@ -167,7 +168,7 @@ public:
     void setScene(const render::SceneParams&) override {}
     void draw(const render::DrawItem& item) override {
         pictures.push_back({mesh_names_.at(item.mesh - 1), uploads_.at(item.material.baseTexture - 1),
-                            item.material.mipFilter});
+                            item.material.mipFilter, item.material.baseOffset.x});
     }
 
     render::Backend backend() const override { unexpected(); }
@@ -180,7 +181,7 @@ public:
     void setViewport(const render::Rect&) override { unexpected(); }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
     void sprite(const render::Sprite&) override { unexpected(); }
-    void endFrame() override { unexpected(); }
+    void endFrame(hr::render::FrameSync) override { unexpected(); }
     bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
     void resize(int, int) override { unexpected(); }
     void setVsync(bool) override { unexpected(); }
@@ -224,10 +225,53 @@ void authored_panels() {
           drawn[3].pixel == std::array<std::uint8_t, 4>{0x55, 0x44, 0x99, 0x77} &&
           drawn[2].mip == render::MipFilter::None && drawn[3].mip == render::MipFilter::Point,
           "The same atlas must preserve authored precision and mip policy for each panel");
-    renderer.pictures.clear();
-    meters.draw(renderer, 680, 510, 510.f / 768, 0, 0, 0, 0);
+    // Exercise the rendered ribbons using the same controller snapshot as
+    // the live HUD, not the delayed impulse or the current gesture axes.
+    RideDispatch dispatch;
+    const RideDispatchTuning tuning{3, 4, 2, .5f, 2.5f, .3f};
+    DownhillState downhill{};
+    downhill.motion.no_contact = false;
+    DownhillSettings settings{.forces = {.damping = {2, 10, .5f}}};
+    settings.finish.jump = {.4f, .5f, .04f, 250};
+    RideInputState input;
+    input.joystick = input.jump = true;
+    input.horizontal = .25f;
+    input.longitudinal = .75f;
+    const auto step = [&](int animation) {
+        return dispatch_ride(dispatch, tuning, settings, downhill, input, animation, false);
+    };
+    const auto draw = [&](const RideDispatchFrame& frame) {
+        renderer.pictures.clear();
+        meters.draw(renderer, 680, 510, 510.f / 768, 0,
+                    dispatch.charge.load_fraction, frame.first_offset, frame.second_offset);
+    };
+    const auto charged = [&] {
+        check(drawn.size() == 4 && drawn[0].mesh == "spin_left" && drawn[0].scroll == .875f &&
+              drawn[1].mesh == "flip_up" && drawn[1].scroll == .625f &&
+              drawn[2].mesh == "jump" && drawn[2].scroll == .5f && drawn[3].mesh == "frames",
+              "released or aborted jump changed the visible charge ribbons");
+    };
+    step(1);
+    for (int tick = 0; tick < 80; ++tick) step(3);
+    input.jump = false;
+    draw(step(3));
+    charged();
+    downhill.motion.no_contact = true;
+    input.horizontal = -.75f;
+    input.longitudinal = -.25f;
+    draw(step(5));
+    charged();
+    input.jump = true; // Break the charged air trick before landing readiness.
+    const auto abort = step(6);
+    check(abort.damp_rotation, "meter fixture did not enter the aborted trick path");
+    draw(abort);
+    charged();
+    downhill.motion.no_contact = input.jump = false;
+    draw(step(8));
+    charged(); // State 8 has requested riding, but state 1 has not dispatched yet.
+    draw(step(8));
     check(drawn.size() == 1 && drawn.front().mesh == "frames",
-          "Zero loads must hide previously visible strips");
+          "entry to riding must hide all three previously visible charge ribbons");
 }
 } // namespace
 

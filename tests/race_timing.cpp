@@ -7,6 +7,7 @@
 
 #include <bit>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -125,8 +126,9 @@ void splits() {
     trailing.time_out();
     trailing.step(std::array{RaceGate::checkpoint_two, RaceGate::finish});
     if (trailing.phase() != RacePhase::timed_out || trailing.elapsed_seconds() != .02f ||
-        trailing.results()[0] != .01f || trailing.results()[1] != 0 || trailing.results()[2] != 0)
-        throw std::runtime_error("Field timeout lost a real split or posted a late crossing");
+        trailing.results()[0] != .01f || trailing.results()[1] != 0 || trailing.results()[2] != 0 ||
+        trailing.after_finish_seconds() != 0)
+        throw std::runtime_error("Field timeout lost a real split or started the rider's finish runout");
 }
 
 void finish_readouts() {
@@ -157,7 +159,7 @@ struct Fixture {
     fs::path root = fs::temp_directory_path() / ("boarder-timing-" + std::to_string(std::random_device{}()));
     const std::string track = "data/levels/hill/tracks/red/";
     const std::string recording = track + "replays/replay_1.dat";
-    Fixture() {
+    explicit Fixture(std::initializer_list<unsigned> markers = {2, 5, 8}) {
         if (!fs::create_directory(root)) throw std::runtime_error("Cannot create timing fixture");
         fs::create_directories(root / track / "replays");
         fs::create_directories(root / "data/levels/other/tracks/red");
@@ -178,9 +180,9 @@ struct Fixture {
             "{\"y\",0.03,0.04,0.07,\"\",\"\",1,\"x\",0.01,0.02,0.03,\"\",\"\",0,"
             "\"z\",0.01,0.02,0.05,\"\",\"\",1}";
         std::ofstream data(root / recording, std::ios::binary);
-        for (unsigned value : {5, 10, 2, 1, 3, 4}) word(data, value);
+        for (unsigned value : {5u, 10u, 2u, 1u, unsigned(markers.size()), 4u}) word(data, value);
         data.write("x", 2);
-        for (unsigned marker : {2, 5, 8}) word(data, marker);
+        for (unsigned marker : markers) word(data, marker);
         for (int index = 0; index < 10; ++index) {
             word(data, 1);
             for (int field = 0; field < 10; ++field) word(data, 0);
@@ -226,6 +228,28 @@ void recording() {
     if (place.position != 3 || place.replay_slot != 1 || boarder::time_attack_target(table)[2] != .03f ||
         !boarder::RecordBook(game, "data/levels/other/tracks/red/resource_config.txt", {}).clocks().empty())
         throw std::runtime_error("Stored times and replay-enabled scores must rank independently");
+
+    {
+        std::fstream file(fixture.root / fixture.recording, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(24 + 2 + 4); // The middle gate slot was never written.
+        Fixture::word(file, 0);
+    }
+    const auto partial = boarder::inspect_race_timing(game, fixture.track + "resource_config.txt", fixture.recording);
+    const auto& partial_split = partial.at("comparisons").at("check_point_1");
+    if (partial_split.at("accepted_tick") != 4 || partial_split.contains("marker_minus_prediction") ||
+        partial_split.contains("marker_elapsed_ticks") || partial_split.contains("markers_match_score"))
+        throw std::runtime_error("A blank marker changed the predicted crossing or passed as a measured split");
+
+    {
+        std::fstream file(fixture.root / fixture.recording, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(24 + 2 + 4);
+        Fixture::word(file, 1); // Keep a split marker earlier than the recorded start.
+    }
+    const auto unordered = boarder::inspect_race_timing(game, fixture.track + "resource_config.txt", fixture.recording);
+    const auto& unordered_split = unordered.at("comparisons").at("check_point_1");
+    if (unordered_split.at("accepted_tick") != 4 || unordered_split.at("marker_minus_prediction") != -4 ||
+        unordered_split.contains("marker_elapsed_ticks") || unordered_split.contains("markers_match_score"))
+        throw std::runtime_error("A marker before the recorded start lost its diagnostic or became a split time");
 
     // The second checkpoint is present but the first is missing. The split
     // clock rejects it; the score entry still takes its last crossing.
@@ -280,6 +304,21 @@ void shared_marker() {
         throw std::runtime_error("An unstarted finish lost its marker or acquired a race time");
 }
 
+void finish_only_marker() {
+    const Fixture fixture({8});
+    std::ofstream(fixture.root / fixture.track / "Object_Data.txt") <<
+        "Start_Point { loc={1,0,0.5}; }; Finish_Point { loc={1,0,6.25}; };";
+    const boarder::Installation game(fixture.root);
+    const auto report = boarder::inspect_race_timing(game, fixture.track + "resource_config.txt", fixture.recording);
+    const auto& rows = report.at("comparisons");
+    if (rows.at("finish_point").at("marker_minus_prediction") != 0 ||
+        rows.at("finish_point").contains("marker_elapsed_ticks") ||
+        rows.at("start_point").contains("marker_minus_prediction") ||
+        rows.at("check_point_1").contains("marker_minus_prediction") ||
+        rows.at("check_point_2").contains("marker_minus_prediction"))
+        throw std::runtime_error("A course without checkpoints must reserve its only marker for the finish");
+}
+
 void ghost() {
     const Fixture fixture;
     const boarder::Installation game(fixture.root);
@@ -287,10 +326,11 @@ void ghost() {
     auto replay = boarder::read_trajectory_data(game.require(fixture.recording));
     const auto grid = boarder::read_terrain(game, config);
     const auto countdown = boarder::read_race_countdown(game);
-    const auto measure = [&] {
-        auto gates = boarder::read_course_gates(game.require(fixture.track + "object_data.txt"), grid);
-        return boarder::ghost_timing(gates, countdown, replay);
+    const auto read_gates = [&] {
+        return boarder::read_course_gates(game.require(fixture.track + "object_data.txt"), grid);
     };
+    const auto measure = [&] { return boarder::ghost_timing(read_gates(), countdown, replay); };
+    const auto measure_numbered = [&] { return boarder::numbered_ghost_timing(read_gates(), countdown, replay); };
     const auto timing = measure();
     if (timing.checkpoints != 2 || timing.release_tick != 2 || timing.start_tick != 2 || timing.finish_tick != 8 ||
         timing.results[0] != 0.02f || timing.results[1] != 0.03f ||
@@ -300,9 +340,10 @@ void ghost() {
         timing.delta_centiseconds(2, timing.results[2]) != 0)
         throw std::runtime_error("Ghost gap must subtract the two displayed clocks");
 
-    auto reject = [&](const char* message) {
+    auto reject = [&](const char* message, bool numbered = false) {
         try {
-            measure();
+            if (numbered) measure_numbered();
+            else measure();
         } catch (const std::runtime_error&) {
             return;
         }
@@ -310,15 +351,62 @@ void ghost() {
     };
     replay.tags.assign(replay.points.size(), 1);
     reject("Accepted an AI path as a ghost");
+    reject("Accepted an AI path in a numbered slot", true);
     replay.tags.clear();
-    replay.markers[1] = 4;
-    reject("Accepted a ghost with the wrong checkpoint marker");
-    replay.markers[1] = 5;
-    replay.markers.pop_back();
-    reject("Accepted too few markers for this course");
-    replay.markers.push_back(8);
+    replay.markers = {1, 4, 9};
+    reject("Accepted a ghost with the wrong gate markers");
+    const auto numbered = measure_numbered();
+    if (!numbered || numbered->checkpoints != timing.checkpoints || numbered->release_tick != timing.release_tick ||
+        numbered->start_tick != timing.start_tick || numbered->finish_tick != timing.finish_tick ||
+        numbered->results != timing.results)
+         throw std::runtime_error("Numbered ghost did not use measured crossings for its splits and finish");
+ 
+     replay.markers = {2, 0, 8};
+     reject("Approved a partially marked recording for native ghost promotion");
+     const auto incomplete = measure_numbered();
+     if (!incomplete || incomplete->results != timing.results)
+         throw std::runtime_error("An unset marker suppressed an otherwise playable numbered ghost's comparison");
+ 
+     replay.markers.clear();
+     const auto markerless = measure_numbered();
+     if (!markerless || markerless->results != timing.results)
+         throw std::runtime_error("A markerless numbered ghost lost its playable comparison time");
+     replay.path_tags[1] = 1;
+     reject("Accepted a tag-only AI path as a markerless numbered ghost", true);
+     replay.path_tags[1] = 0;
+ 
+     // Without its pair, the final sample remains visible in the DAT
+     // inspector but never plays as a named live ghost pose.
+     replay.markers = {2, 5, 8};
+     const auto last = replay.points.back();
+     replay.points.pop_back();
+     if (measure().finish_tick != 8 || measure_numbered())
+         throw std::runtime_error("A numbered ghost finished on an unplayed final sample");
+     replay.points.push_back(last);
+     const auto before_finish = replay.points[6];
+     replay.points[6] = {};
+     if (measure_numbered())
+         throw std::runtime_error("A numbered ghost finished beyond its zero-segment hold");
+     replay.points[6] = before_finish;
+ 
+     replay.markers = {2, 5, 11};
+    reject("Accepted a numbered ghost marker past the sample count", true);
+    replay.markers = {2, 5, 4};
+    reject("Promoted a native ghost with unordered markers");
+    const auto unordered = measure_numbered();
+    if (!unordered || unordered->start_tick != timing.start_tick || unordered->finish_tick != timing.finish_tick ||
+        unordered->results != timing.results)
+        throw std::runtime_error("Unordered markers changed a numbered ghost's measured time");
+     replay.markers.pop_back();
+     reject("Accepted too few markers for this course");
+     const auto partial_markers = measure_numbered();
+     if (!partial_markers || partial_markers->results != timing.results)
+         throw std::runtime_error("A numbered ghost's comparison time depended on its marker count");
+     replay.markers.push_back(8);
     replay.points[4].x = replay.points[5].x = 100;
     reject("Accepted a finish with a missed checkpoint");
+    if (measure_numbered())
+        throw std::runtime_error("Produced comparison times for a numbered ghost that missed a checkpoint");
     replay.points[4].x = replay.points[5].x = 1;
 
     const auto objects = fixture.root / fixture.track / "Object_Data.txt";
@@ -357,8 +445,17 @@ void ghost() {
     replay.points[1].z = 0;
     std::ofstream(objects) << endpoints;
     replay.points.resize(8);
+    replay.markers.back() = 7;
     reject("Accepted a ghost that stopped before the finish");
-}
+    if (measure_numbered())
+        throw std::runtime_error("Produced comparison times for a numbered ghost that stopped before the finish");
+     replay.markers.back() = 9;
+     reject("Accepted a malformed numbered ghost that stopped before the finish", true);
+     replay.points.resize(1);
+     replay.markers = {0, 0, 0};
+     if (measure_numbered())
+         throw std::runtime_error("A valid one-pose numbered ghost posted a finish time");
+ }
 
 // Optional: original, unmodified course data. A player may have replaced
 // the stored leaderboard without replacing the shipped ghost recording.
@@ -411,6 +508,7 @@ int main(int argc, char** argv) try {
     finish_readouts();
     recording();
     shared_marker();
+    finish_only_marker();
     ghost();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 } catch (const std::exception& error) {

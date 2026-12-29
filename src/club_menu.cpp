@@ -117,7 +117,7 @@ ClubMenu::ClubMenu(const Installation& game, MenuFont& font, MenuSprites& sprite
     files.bind("ID_CONTINUE", Action::page);
     files.bind("ID_LOAD", Action::load);
     files.bind("ID_SAVE", Action::save);
-    files.bind(downhill ? "ID_QUIT_CHAMPIONSHIP" : "ID_QUIT_OEE", Action::back);
+    files.bind(downhill ? "ID_QUIT_CHAMPIONSHIP" : "ID_QUIT_OEE", Action::quit);
 }
 
 QRectF ClubMenu::focus_bounds(int index) const {
@@ -197,20 +197,18 @@ void ClubMenu::qualification() {
 
 ClubResume resume_club(const Installation& game, MenuFont& font, MenuSprites& sprites,
                        const MenuStrings& strings, ClubSession& session, const QString& next_action) {
-    using Action = ClubMenu::Action;
+    using Target = ClubResume::Target;
     session.refresh();
-    if (next_action == "ID_QUIT_CHAMPIONSHIP" || next_action == "ID_QUIT_OEE") return {nullptr, Action::back};
+    if (next_action == "ID_QUIT_CHAMPIONSHIP") return {nullptr, Target::players};
+    // B/E 428c70 and 4335bb propagate STOP out of the entire Exhibition sequence.
+    // Practice returns normally with ID_IN_GAME_QUIT_GAME instead.
+    if (next_action == "ID_QUIT_OEE") return {nullptr, Target::home};
 
-    // B/E 43841c and 438423 rebuild the venue and standings after a transfer.
-    // Keep that page ready even when the next event is requested immediately.
+    // B/E 405dab and 40de77 return the parent club page after a race or event.
+    // Rebuild from the current profile: the Exhibition ceremony may have moved clubs (43841c).
     auto menu = std::make_unique<ClubMenu>(game, font, sprites, strings, session.player(), session.discipline());
-    auto action = Action::page;
-    if (next_action == "ID_IN_GAME_QUALIFICATION_RACE" || next_action == "ID_IN_GAME_SKIP_QUALIFICATION")
-        action = Action::race;
-    else if (next_action == "ID_IN_GAME_NEXT_EXHIBITION")
-        action = Action::compete;
-    else if (next_action == "ID_IN_GAME_NEXT_RACE")
-        menu->qualification();
-    return {std::move(menu), action};
+    const bool qualified = next_action == "ID_IN_GAME_QUALIFICATION_RACE" ||
+                           next_action == "ID_IN_GAME_SKIP_QUALIFICATION";
+    return {std::move(menu), qualified ? Target::race : Target::club};
 }
 } // namespace boarder

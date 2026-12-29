@@ -1,9 +1,12 @@
 #include "snow_field.hpp"
+#include "career.hpp"
 #include "texture_color.hpp"
 
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -202,6 +205,162 @@ void recenter() {
             high.particles()[0].position == first.position - vec3(32, 0, 0), "Horizontal bounds are not half-open");
 }
 
+void race_weather() {
+    struct Directory {
+        fs::path root;
+        Directory() {
+            auto pattern = (fs::temp_directory_path() / "boarder-race-snow-XXXXXX").string();
+            require(mkdtemp(pattern.data()), "Cannot create race snow fixture");
+            root = pattern;
+        }
+        ~Directory() { std::error_code error; fs::remove_all(root, error); }
+    } temp;
+    const auto data = temp.root / "data";
+    const auto track = data / "levels/village/tracks/easy";
+    const auto write_weather = [&](const char* name, const char* settings) {
+        const auto path = track / name;
+        fs::create_directories(path);
+        std::ofstream(path / "level_data.txt") << settings;
+    };
+    write_weather("day", "Variable {};");
+    write_weather("night", "Global_Snowing_Class { num_of_snowflakes=1; };");
+    write_weather("sunset", "Global_Snowing_Class {};");
+    write_weather("cloudy", "Global_Snowing_Class { num_of_snowflakes=5; box_size={32,16,32}; speed=.25; };");
+    std::ofstream(data / "detail_config.txt") << "amount_of_snowflakes=1;";
+    std::ofstream(data / "medium_config.txt") << "amount_of_snowflakes=.5;";
+    const Installation game(temp.root);
+    constexpr auto course = "data/levels/village/tracks/easy/resource_config.txt";
+    const HeightField flat{4, 4, 1, std::vector<float>(16, 128)};
+    require(!SnowField::race_weather(game, course, "day", flat) &&
+            !SnowField::race_weather(game, course, "night", flat),
+            "A weather without effective snowfall kept a race field");
+    const auto defaults = SnowField::race_weather(game, course, "sunset", flat);
+    require(defaults && defaults->particles().size() == 800, "Sparse snow class lost the registered count");
+    auto field = SnowField::race_weather(game, course, "cloudy", flat);
+    require(field && field->particles().size() == 2, "Race snow did not use the installed preset multiplier");
+
+    constexpr vec3 box(32, 16, 32), eye(64, 0, -16), forward(0, 0, 1);
+    std::uint32_t seed = 0xf9fd817a, expected_seed = seed;
+    const auto position = [&](vec3 low) {
+        const float z = career_random(expected_seed) / 32768.f;
+        const float y = career_random(expected_seed) / 32768.f;
+        const float x = career_random(expected_seed) / 32768.f;
+        return low + vec3(x, y, z) * box;
+    };
+    const auto first = position({48, -8, -16});
+    const auto second = position({48, -8, -16});
+    field->paint_race(eye, forward, 0, seed);
+    require(seed == expected_seed && field->particles()[0].position == first &&
+            field->particles()[1].position == second, "First race refill spent origin draws or reordered Z/Y/X");
+
+    const auto wrapped_eye = eye + vec3(32, 0, 0);
+    field->paint_race(wrapped_eye, forward, 0, seed);
+    require(seed == expected_seed && field->particles()[0].position == first + vec3(32, 0, 0) &&
+            field->particles()[1].position == second + vec3(32, 0, 0), "Box-width wrap drew random replacements");
+
+    const auto raised_eye = wrapped_eye + vec3(0, 16, 0);
+    const auto last_recycled = position({80, 8, -16});
+    const auto first_recycled = position({80, 8, -16});
+    field->paint_race(raised_eye, forward, 0, seed);
+    require(seed == expected_seed && field->particles()[0].position == first_recycled &&
+            field->particles()[1].position == last_recycled, "Race recycle did not visit the batch in reverse order");
+    field->paint_race(raised_eye, forward, 1, seed);
+    require(seed == expected_seed && field->particles()[0].position == first_recycled + vec3(0, .25f, 0),
+            "A single race cycle ignored the authored speed or spent draws without replacement");
+}
+
+void race_origin() {
+    const HeightField flat{4, 4, 1, std::vector<float>(16, 128)};
+    constexpr vec3 box(32, 16, 32), eye(0, 0, -16), forward(0, 0, 1), distant(64, 0, 0);
+    SnowField race(flat, box, 0, 1), visual(flat, box, 0, 1), origin_sequence(flat, box, 0, 2);
+    std::uint32_t seed = 9;
+    race.paint_race(eye, forward, 0, seed);
+    origin_sequence.paint(eye, forward, 0, 1);
+    require(seed == 9 && race.particles()[0].position == origin_sequence.particles()[0].position,
+            "A retained origin box took race draws or lost its initial flakes");
+    visual.paint(eye + distant, forward, 0, 1);
+    require(visual.particles()[0].position == origin_sequence.particles()[1].position + distant,
+            "Visual refill no longer advances past the discarded origin draws");
+}
+
+void cold_race_origin() {
+    const HeightField flat{4, 4, 1, std::vector<float>(16, 128)};
+    constexpr vec3 box(32, 16, 32), eye(0, 0, -16), forward(0, 0, 1);
+    // US Canyon Run cold load: srand word, first fence draw, launch, first replacement.
+    constexpr std::uint32_t cold = 0x6b33b3ed, pre_placement = 0xe4c9faed, launch = 0x0ec5eb21;
+    SnowField retained(flat, box, 0, 256);
+    auto seed = cold;
+    retained.fill_origin(seed);
+    require(seed == pre_placement &&
+            retained.particles().front().position == vec3(6.3974609375f, 6.79541015625f, -10.4716796875f) &&
+            retained.particles().back().position == vec3(9.1962890625f, 7.28076171875f, 10.7900390625f) &&
+            std::abs(retained.particles().front().ground - 128) < .0001f,
+            "Cold snow failed to cache origin terrain or spend exactly 256 Z/Y/X triples");
+
+    seed = launch; // Placement and playlist draws occurred after the origin fill.
+    retained.fill_origin(seed);
+    retained.paint_race(eye + vec3(5, 0, 0), forward, 0, seed);
+    require(seed == launch &&
+            retained.particles().front().position == vec3(6.3974609375f, 6.79541015625f, -10.4716796875f) &&
+            retained.particles()[16].position == vec3(18.3134765625f, -3.515625f, 13.8134765625f),
+            "First small race camera move reseeded the origin or failed to wrap it");
+
+    SnowField redrawn(flat, box, 0, 256);
+    seed = cold;
+    redrawn.fill_origin(seed);
+    seed = launch;
+    redrawn.paint_race(eye + vec3(64, 0, 0), forward, 0, seed);
+    require(seed == 0x9164e221 &&
+            redrawn.particles().front().position == vec3(71.8203125f, 1.0146484375f, -6.08203125f) &&
+            redrawn.particles().back().position == vec3(52.34765625f, -2.33837890625f, -10.033203125f),
+            "First large race camera move did not replace the cold particles from the launch stream");
+}
+
+void race_paint_cadence() {
+    const HeightField flat{4, 4, 1, std::vector<float>(16, 0)};
+    constexpr vec3 box(32, 16, 32), eye(64, 0, -16), forward(0, 0, 1);
+    SnowField field(flat, box, .25f, 1);
+    std::uint32_t seed = 1;
+    // One cycle crosses the initial accumulator of one and resets it to zero.
+    field.paint_race(eye, forward, 1, seed);
+    const auto first = field.particles()[0].position;
+    require(first.y == -8, "Initial race refill did not maintain the box");
+
+    // Displacements over one unit still translate, but don't enter maintenance's accumulator.
+    const auto after_first = seed;
+    field.paint_race(eye, forward, 36, seed);
+    require(field.particles()[0].position.y == 1 && seed == after_first,
+            "Stationary race Paint capped or subdivided the accumulated cycles");
+    field.paint_race(eye, forward, 4, seed);
+    require(field.particles()[0].position.y == 2 && seed == after_first,
+            "Stationary maintenance ran at accumulator equality");
+
+    // Other race systems can advance the shared stream between Paints.
+    career_random(seed);
+    const auto after_other_draw = seed;
+    field.paint_race(eye, forward, 0, seed);
+    require(field.particles()[0].position.y == 2 && seed == after_other_draw,
+            "Empty stationary Paint altered the flakes or shared stream");
+
+    const auto wrapped_eye = eye + vec3(box.x, 0, 0);
+    field.paint_race(wrapped_eye, forward, 0, seed);
+    require(field.particles()[0].position == vec3(first.x + box.x, 2, first.z) && seed == after_other_draw,
+            "An empty Paint did not wrap a one-box camera move without drawing");
+    field.paint_race(wrapped_eye, forward, 1, seed);
+    require(field.particles()[0].position.y == -8 && seed == after_other_draw,
+            "Camera maintenance cleared the accumulated fall");
+
+    const auto cut_eye = wrapped_eye + vec3(64, -32, 0);
+    auto expected_seed = after_other_draw;
+    const float z = career_random(expected_seed) / 32768.f;
+    const float y = career_random(expected_seed) / 32768.f;
+    const float x = career_random(expected_seed) / 32768.f;
+    const auto low = cut_eye + forward * (box.z / 2) - box / 2.f;
+    field.paint_race(cut_eye, forward, 0, seed);
+    require(field.particles()[0].position == low + vec3(x, y, z) * box && seed == expected_seed,
+            "A late empty Paint did not refill a cut from the current shared stream");
+}
+
 void seek() {
     const HeightField flat{4, 4, 1, std::vector<float>(16, 0)};
     SnowField field(flat, {50, 40, 50}, .03f, 512);
@@ -215,6 +374,8 @@ void seek() {
 } // namespace
 
 int main() {
-    try { detail(); corners(); lighting(); motion(); recenter(); seek(); }
-    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    try {
+        detail(); corners(); lighting(); motion(); recenter();
+        race_weather(); race_origin(); cold_race_origin(); race_paint_cadence(); seek();
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

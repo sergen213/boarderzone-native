@@ -14,7 +14,8 @@ int main() {
         {{"place", 1}, {"name", "Zed"}, {"human", false}, {"components", {1.999, 2, 3, 4.125}}, {"score", 11.124}},
         {{"place", 2}, {"name", "Ana"}, {"human", true}, {"components", {2.5, 1.5, 4, 3.124}}, {"score", 11.124}},
         {{"place", 3}, {"name", "Ivy"}, {"human", false}, {"components", {0.29, 0, 0, 0}}, {"score", 0.29}},
-        {{"place", 4}, {"name", "Lee"}, {"human", false}, {"components", {0, 0, 0, 0}}, {"score", 0}}});
+        // Imported negative fractions truncate to integer zero, never "-0".
+        {{"place", 4}, {"name", "Lee"}, {"human", false}, {"components", {-0.005, 0, 0, -0.0}}, {"score", -0.005}}});
     const EventStandings pipe(strings, Discipline::Halfpipe, results);
     using Rows = std::vector<std::vector<std::string>>;
     if (pipe.human_row != 2 || pipe.rows != Rows{{"Name", "amp", "non-rot", "rot", "tech", "total"},

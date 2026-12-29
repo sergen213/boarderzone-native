@@ -32,11 +32,13 @@ private:
     fs::path folder_;
     std::string directory_, filename_;
     unsigned revision_ = 0;
+    std::size_t pending_replay_place_ = 0;
     bool timed_;
-    bool has_live_score_ = false;
+    bool has_live_result_ = false;
     std::vector<TimeRow> times_;
     std::vector<TrickRow> scores_;
     std::array<int, 5> slots_{0, -1, -2, -3, -4};
+    void reload_times_for_merge();
     void publish(nlohmann::json& entry, const LiveRide* recording = nullptr);
 };
 } // namespace boarder

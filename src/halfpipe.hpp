@@ -22,7 +22,6 @@ struct HalfpipeRide {
     void before_turn(RideBody& body, RideVelocity& velocity, const GroundControls& controls, const RideImpulseInputs& inputs);
     glm::vec3 balance_target(glm::vec3 fallback) const;
     PipeLaunch takeoff(glm::vec3 position);
-    void landed() { forecast_.reset(); }
     void save_motion(const RideVelocity& velocity) { if (forecast_) previous_ = velocity; }
 
 private:
@@ -31,7 +30,8 @@ private:
     std::optional<glm::vec3> active_;
     RideVelocity previous_{};
     float mass_, position_gain_, velocity_gain_, positive_width_, negative_width_;
-    // The forecast starts only after a jump pulse, not when riding off a lip.
+    // G 10080bb0 suspends the forecast while grounded. Only rider start or
+    // recovery disarms it (10097ba8); a jump pulse arms it and rewinds the samples.
     std::optional<unsigned> forecast_;
     glm::vec3 torque_{};
     void predict_landing(const RideBody& body, const RideVelocity& velocity);

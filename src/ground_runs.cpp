@@ -149,12 +149,15 @@ struct StripRows {
 };
 
 void append_vertex(GroundGeometry& geometry, const GroundPoint& point, glm::vec3 position,
-                   glm::vec2 uv, std::uint32_t color) {
+                   glm::vec2 uv, unsigned weight = 256) {
     auto& vertex = geometry.vertices.emplace_back();
     vertex.position = position;
     vertex.normal = point.normal;
-    vertex.color = color;
+    vertex.color = weight == 256 ? point.color : ground_tint(point.color, weight);
     vertex.uv0 = uv;
+    // Only take skylight out of this paint's share of the prelit color.
+    // The X component belongs to the independent powder displacement.
+    vertex.uv1.y = weight / 256.f;
 }
 
 void append_quad_indices(std::vector<std::uint32_t>& indices, unsigned first, unsigned next) {
@@ -185,14 +188,14 @@ void append_ribbon(GroundGeometry& geometry, const StripRows& rows, unsigned fir
                     return pair.base == pair.overlay ? std::array<unsigned, 2>{255, 0} : pair.weights(sample);
                 };
                 const auto cw = weights(current.paint), pw = weights(previous.paint);
-                append_vertex(geometry, current, cp, {u, base.v}, ground_tint(current.color, cw[0]));
-                append_vertex(geometry, previous, pp, {u, base.v - base.dv}, ground_tint(previous.color, pw[0]));
+                append_vertex(geometry, current, cp, {u, base.v}, cw[0]);
+                append_vertex(geometry, previous, pp, {u, base.v - base.dv}, pw[0]);
                 const float overlay_u = boundary_left ? overlay.u - overlay.du : overlay.u;
-                append_vertex(geometry, current, cp, {overlay_u, overlay.v}, ground_tint(current.color, cw[1]));
-                append_vertex(geometry, previous, pp, {overlay_u, overlay.v - overlay.dv}, ground_tint(previous.color, pw[1]));
+                append_vertex(geometry, current, cp, {overlay_u, overlay.v}, cw[1]);
+                append_vertex(geometry, previous, pp, {overlay_u, overlay.v - overlay.dv}, pw[1]);
             } else {
-                append_vertex(geometry, current, cp, {u, base.v}, current.color);
-                append_vertex(geometry, previous, pp, {u, base.v - base.dv}, previous.color);
+                append_vertex(geometry, current, cp, {u, base.v});
+                append_vertex(geometry, previous, pp, {u, base.v - base.dv});
             }
             if (!boundary) {
                 base.u += base.du;

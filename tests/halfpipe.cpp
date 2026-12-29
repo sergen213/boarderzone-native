@@ -1,5 +1,7 @@
+#include "downhill.hpp"
 #include "halfpipe.hpp"
 #include "installation.hpp"
+#include "ride_surface.hpp"
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -48,12 +50,66 @@ void wall_assist(HalfpipeRide& pipe) {
     pipe.before_turn(body, velocity, {}, inputs);
     require(body.angular_momentum.x < 0 && pipe.balance_target({}) == glm::vec3(0),
             "Landing prediction must use the old wall before releasing it");
-    pipe.landed();
+    pipe.reset();
     body.position.z = 2;
     body.angular_momentum = {};
     pipe.before_turn(body, velocity, {}, inputs);
     require(std::abs(velocity.linear.z + 2) < .0001f && body.angular_momentum == glm::vec3(0),
-            "The positive edge must still center the rider after landing cancels prediction");
+            "The positive edge must center a rider with no armed forecast");
+}
+
+RideSurface flat_course(const fs::path& root) {
+    std::ofstream(root / "course.txt") <<
+        "binary_map_file=\"height.bin\"; height_map_pixel_size=16; height_map_delta_file=\"\";"
+        "material_binary_map=\"material.bin\"; material_map_scale={2,2,0}; materials_file=\"layers.txt\";";
+    std::ofstream(root / "layers.txt") << "Material_Entry{Config_Entry{material_file=\"snow.txt\";};};";
+    std::ofstream(root / "snow.txt") << "material_name=\"Snow\"; snow_depth=0;";
+    constexpr char height_grid[4 * (2 + 8 * 8)]{8,0,0,0, 8,0,0,0};
+    constexpr char uniform_material_tile[12]{1,0,0,0, 1,0,0,0};
+    std::ofstream(root / "height.bin", std::ios::binary).write(height_grid, sizeof(height_grid));
+    std::ofstream(root / "material.bin", std::ios::binary).write(uniform_material_tile, sizeof(uniform_material_tile));
+    return RideSurface(Installation(root), "course.txt");
+}
+
+void forecast_after_contact(HalfpipeRide& pipe, const RideSurface& surface) {
+    constexpr RideBasis identity{1,0,0,0,1,0,0,0,1};
+    const DownhillSettings settings{
+        {60, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, {10, 20, .5f}}, {1, 1},
+        {10, 0, 16, 0, .5f, 2, .25f, 8, 3, 6, .5f, 700, 200}, {{}, 60, 0, 0, 0}, {}};
+    DownhillState rider{};
+    rider.velocity.linear = {0,5,1};
+    rider.body = {{6,-1,6}, rider.velocity.linear * 60.f, {}, identity, identity, 1.f / 60};
+    rider.inertia = identity;
+    rider.motion.no_contact = true;
+    RideAnimation pose{};
+    pose.state = pose.entry_state = 1;
+    pose.pending_state = 12;
+    pose.heights = {1,1,1};
+    RideIntersections intersections{};
+    intersections.event.pipe = &pipe;
+
+    pipe.reset();
+    pipe.takeoff(rider.body.position);
+    pipe.save_motion({});
+    const auto landing = step_downhill(rider, settings, surface, {}, pose, intersections);
+    require(!landing.contact.no_contact && !landing.response.started_fall, "Expected a normal landing in the pipe");
+
+    // Contact suppresses torque but keeps the forecast and its sample cursor.
+    // Observe the next airborne tick after coasting off a lip without Jump.
+    RideBody edge{{6,-.5f,6}, {}, {}, identity, identity, 1.f / 60};
+    RideVelocity travel{{10,0,0}, {}};
+    RideImpulseInputs inputs{};
+    pipe.save_motion(travel);
+    pipe.before_turn(edge, travel, {}, inputs);
+    require(edge.angular_momentum == glm::vec3(0), "Landing prediction must stop while in contact");
+    inputs.airborne = true;
+    pipe.before_turn(edge, travel, {}, inputs);
+    require(edge.angular_momentum != glm::vec3(0), "Leaving the lip after landing must resume the forecast");
+
+    pipe.reset();
+    edge.angular_momentum = {};
+    pipe.before_turn(edge, travel, {}, inputs);
+    require(edge.angular_momentum == glm::vec3(0), "Restart must disarm a previous jump's forecast");
 }
 
 void marker_pairs(const fs::path& root, const HeightField& flat) {
@@ -100,10 +156,11 @@ void forecast() {
 
     // Use a flat plane away from the wall to isolate the angular impulse.
     // The initial drop reaches the plane at 1.4 s but not 1.2 s.
-    const HeightField flat{8, 8, 16, std::vector<float>(64, 0)};
-    HalfpipeRide pipe(Installation(fixture.root), "", flat, 60);
+    const auto surface = flat_course(fixture.root);
+    HalfpipeRide pipe(Installation(fixture.root), "", surface.terrain(), 60);
     wall_assist(pipe);
-    marker_pairs(fixture.root, flat);
+    forecast_after_contact(pipe, surface);
+    marker_pairs(fixture.root, surface.terrain());
     constexpr RideBasis identity{1,0,0,0,1,0,0,0,1};
     const auto impulse = [&](float y, glm::vec3 velocity) {
         RideBody body{{50,y,50}, velocity * 60.f, {}, identity, identity, 1.f / 60};

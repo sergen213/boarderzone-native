@@ -1,11 +1,11 @@
 #include "menu_results.hpp"
 #include "championship.hpp"
 #include "record_book.hpp"
+#include "score_table.hpp"
 #include <QString>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
-#include <format>
 #include <fstream>
 #include <stdexcept>
 
@@ -13,12 +13,6 @@ namespace boarder {
 namespace {
 constexpr float row_height = 40;
 std::string latin(const std::string& text) { return QString::fromStdString(text).toLatin1().toStdString(); }
-std::string points(float value) {
-    // US 45a9d2 / EU 45a8a2: truncate the widened product, multiply by
-    // the stored .01f, then format the resulting single-precision value.
-    const auto hundredths = std::trunc(double(value) * 100.);
-    return std::format("{:.6g}", float(hundredths * .01f));
-}
 
 std::vector<std::string> judge_headings(const MenuStrings& strings, bool pipe, bool ranked) {
     std::vector<std::string> row;
@@ -41,13 +35,13 @@ std::vector<std::string> judge_row(const std::string& name, bool pipe, const std
     row.reserve(4 + 2 * pipe + (place != 0));
     if (place) row.push_back(std::to_string(place));
     row.push_back(latin(name));
-    row.push_back(points(score[0]));
+    row.push_back(standings_points(score[0]));
     if (pipe) {
-        row.push_back(points(score[1]));
-        row.push_back(points(score[2]));
+        row.push_back(standings_points(score[1]));
+        row.push_back(standings_points(score[2]));
     }
-    row.push_back(points(score[3]));
-    row.push_back(points(total));
+    row.push_back(standings_points(score[3]));
+    row.push_back(standings_points(total));
     return row;
 }
 } // namespace
@@ -77,10 +71,9 @@ MenuResults::MenuResults(const Installation& game, const MenuStrings& strings, M
         } else {
             const bool pipe = course.contains("/halfpipe/");
             rows_.push_back(judge_headings(strings, pipe, true));
-            for (const auto& row : book.scores()) {
-                if (rows_.size() > 100) break;
+            const auto scores = book.scores();
+            for (const auto& row : scores.first(std::min(scores.size(), record_display_limit)))
                 rows_.push_back(judge_row(row.rider, pipe, row.components, row.total(), rows_.size()));
-            }
         }
     }
     measure(font, control);
@@ -99,8 +92,6 @@ EventStandings::EventStandings(const MenuStrings& strings, Discipline discipline
     }
 }
 
-MenuResults::MenuResults(MenuFont& font, const MenuSelectionControl& control, EventStandings standings)
-    : MenuResults(font, control, std::move(standings.rows), standings.human_row) {}
 MenuResults::MenuResults(MenuFont& font, const MenuSelectionControl& control, std::vector<Row> rows, std::size_t human_row)
     : rows_(std::move(rows)), human_row_(human_row) {
     measure(font, control);
@@ -109,23 +100,45 @@ MenuResults::MenuResults(const MenuStrings& strings) {
     rows_.push_back({strings.at("TEXT_ID_POS"), strings.at("TEXT_ID_NAME"), strings.at("TEXT_ID_POINTS")});
 }
 
-void MenuResults::add_rider(const std::string& name, int points) {
-    rows_.push_back({std::to_string(rows_.size()), latin(name), std::to_string(points)});
+void MenuResults::add_club_rider(const std::string& name, int points, std::string_view player,
+                                std::size_t rider_count, ClubColumns columns) {
+    // Both hosts (420c3e and 439007) check the player's name first, then the
+    // top before the bottom band, even when the bands overlap in a small club.
+    using Tone = MenuFont::Tone;
+    const bool numbered = columns == ClubColumns::numbered;
+    const auto place = rows_.size() + !numbered;
+    club_tones_.push_back(name == player ? Tone::club_player : place <= 3 ? Tone::club_top :
+                          rider_count - place < 3 ? Tone::club_bottom : Tone::regular);
+    if (numbered) rows_.push_back({std::to_string(place), latin(name), std::to_string(points)});
+    else rows_.push_back({latin(name), std::to_string(points)});
 }
 
-MenuResults::MenuResults(const MenuStrings& strings, MenuFont& font, const MenuSelectionControl& control,
-                         const nlohmann::json& club_ranking) : MenuResults(strings) {
-    for (const auto& rider : club_ranking)
-        add_rider(rider.at("name").get_ref<const std::string&>(), rider.at("points").get<int>());
+MenuResults::MenuResults(MenuFont& font, const MenuSelectionControl& control,
+                         const nlohmann::json& completed_round) {
+    // The ceremony's separate Ranking banner heads a list of names and points.
+    // Standings order, not an extra number column, shows the rider's place.
+    const auto& ranking = completed_round.at("ranking");
+    const auto place = completed_round.at("standing").get<std::size_t>();
+    const auto& player = ranking.at(place - 1).at("name").get_ref<const std::string&>();
+    rows_.reserve(ranking.size());
+    club_tones_.reserve(ranking.size());
+    for (const auto& rider : ranking)
+        add_club_rider(rider.at("name").get_ref<const std::string&>(), rider.at("points").get<int>(),
+                       player, ranking.size(), ClubColumns::name_and_points);
     measure(font, control);
 }
 
 MenuResults::MenuResults(const MenuStrings& strings, MenuFont& font, const MenuSelectionControl& control,
                          const Championship& profile, Discipline discipline) : MenuResults(strings) {
-    for (auto id : club_ranking(profile.career, discipline, profile.standings)) {
+    const auto ranking = club_ranking(profile.career, discipline, profile.standings);
+    rows_.reserve(ranking.size() + 1);
+    club_tones_.reserve(ranking.size() + 1);
+    club_tones_.push_back(MenuFont::Tone::regular);
+    for (auto id : ranking) {
         const auto& rider = profile.player(id);
         if (&rider == &profile.career.human) human_row_ = rows_.size();
-        add_rider(rider.name, profile.standings.points(profile.career, std::size_t(discipline), id));
+        add_club_rider(rider.name, profile.standings.points(profile.career, std::size_t(discipline), id),
+                       profile.career.human.name, ranking.size(), ClubColumns::numbered);
     }
     measure(font, control);
 }
@@ -181,8 +194,11 @@ void MenuResults::draw(QPainter& painter, const MenuFont& font, const MenuSprite
         const auto y = first + i * spacing_;
         if (y >= height_) break;
         auto pos = origin + advance(y);
+        using Tone = MenuFont::Tone;
+        const auto tone = !club_tones_.empty() ? club_tones_[i] :
+                          i != 0 && i == human_row_ ? Tone::selected : Tone::regular;
         for (std::size_t j = 0; j < widths_.size(); ++j) {
-            font.draw(painter, pos, rows_[i][j], scale, available, human_row_ != 0 && i == human_row_);
+            font.draw(painter, pos, rows_[i][j], scale, available, tone);
             pos.rx() += (widths_[j] + 30) * scale;
         }
     }

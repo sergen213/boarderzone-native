@@ -25,7 +25,7 @@ const std::string& contents(const DownhillFiles& files, const std::string& leaf)
     return file->contents;
 }
 
-void weather_variants(const DownhillFiles& files) {
+void weather_variants(const DownhillFiles& files, CourseMode mode, std::string_view directory, std::string_view ground_file) {
     std::set<std::string> sky_materials;
     std::array<glm::vec3, 4> slope_light;
     const std::array<std::string_view, 4> weathers{"day", "cloudy", "sunset", "night"};
@@ -33,8 +33,12 @@ void weather_variants(const DownhillFiles& files) {
         const auto leaf = std::string(weathers[i]) + "/level_data.txt";
         const auto level = parse_settings(leaf, contents(files, leaf));
         const auto& ground = block(level, "Ground_Mesh_Resource");
-        expect(text(ground, "ground_resource_file") == std::string(course) + "resource_config.txt",
+        expect(text(ground, "ground_resource_file") == ground_file,
                "Weather redirected the ride to a different terrain");
+        expect(halfpipe_level(level) == (mode == CourseMode::Halfpipe),
+               "Weather selects the wrong movement and cameras for this venue");
+        if (const auto* variables = find_setting(level, "Variable"))
+            expect(number(variables->children, "stadion", 0) == 0, "Weather mislabels the venue as a stadium");
         const auto& sky = block(level, "Environment_Cube");
         expect(!text(sky, "env_cube_file").empty() && sky_materials.insert(text(sky, "env_cube_mat")).second,
                "A weather has no usable or distinct sky");
@@ -42,8 +46,8 @@ void weather_variants(const DownhillFiles& files) {
         const auto& light = block(level, "Light_Class");
         const auto fog = course_fog(light);
         expect(fog.start > 100 && fog.end > 300, "Fog obscures the race corridor at riding distance");
-        const auto local_shadow = std::string(course) + std::string(weathers[i]) + "/";
-        expect(text(light, "shadow_map_file").starts_with(local_shadow), "Weather reused another level's baked light");
+        const auto local_shadow = std::string(directory) + std::string(weathers[i]) + "/shadow.qua";
+        expect(text(light, "shadow_map_file") == local_shadow, "Weather reused another level's baked light");
         const auto direction = vector3(light, "sun_direction");
         expect(direction.y < 0, "The sun must illuminate the slope from above");
         const auto ambient = vector3(light, "ambient_color") * number(light, "ambient_intensity");
@@ -112,15 +116,55 @@ void project_map(const DownhillFiles& files, const DownhillDesign& design) {
     expect(on_route.g > off_route.g + 64 && on_route.a > 200, "The projected rider is not on a readable course line");
     const auto runoff = at(x, row(design.finish() + 80));
     expect(runoff.g + 64 < on_route.g, "The race line continues past the finish into the runout");
+
+    if (design.mode == CourseMode::BigAir) {
+        const auto lip = at(x, row(design.ramp_lip));
+        const auto landing = at(x, row(design.ramp_lip + 24));
+        expect(lip.r > lip.b + 64 && lip.a > 200 && landing.b > landing.r,
+               "The amber takeoff marker must sit on the lip, not mark the landing");
+    } else if (design.mode == CourseMode::Halfpipe) {
+        const int span = design.pipe_half_width / design.spacing;
+        for (const int side : {-1, 1}) {
+            const auto wall = at(x + side * span, row(design.start + design.length / 2));
+            const auto exit = at(x + side * span, row(design.finish() - 20));
+            expect(wall.r > wall.g + 32 && wall.b > wall.r && wall.a > 200 && exit.r < wall.r - 64,
+                   "The violet walls must bracket the pipe and end before the finish");
+        }
+    }
 }
 } // namespace
 
-int main() {
-    for (int length : {384, 1024}) {
+ int main() {
+     {
+         const DownhillDesign empty{.length = -DownhillDesign::start - 256};
+         DownhillFiles files;
+         bool rejected = false;
+         try {
+             add_downhill_weather(files, empty, course);
+         } catch (const std::invalid_argument&) {
+             rejected = true;
+         }
+         expect(rejected && files.empty(), "Zero-depth terrain must not produce weather or map files");
+     }
+     for (int length : {384, 1024}) {
         const DownhillDesign design{.length = length};
         DownhillFiles files;
         add_downhill_weather(files, design, course);
-        if (length == 384) weather_variants(files);
+        if (length == 384) weather_variants(files, design.mode, course, "data/levels/test/tracks/easy/resource_config.txt");
         project_map(files, design);
     }
+    for (const auto mode : {CourseMode::BigAir, CourseMode::Halfpipe}) {
+        const auto design = DownhillDesign{.length = 384, .grade = 30, .mode = mode};
+        const bool pipe = mode == CourseMode::Halfpipe;
+        const auto directory = pipe ? "data/levels/test/halfpipe/easy/" : "data/levels/test/ramp/easy/";
+        const auto ground_file = pipe ? "data/levels/test/halfpipe/resource_config.txt"
+                                      : "data/levels/test/ramp/resource_config.txt";
+        DownhillFiles files;
+        add_downhill_weather(files, design, directory);
+        weather_variants(files, mode, directory, ground_file);
+        project_map(files, design);
+    }
+    for (const auto variables : {"Variable { stadion = 1; };", "Variable { halfpipe = 0; stadion = 1; };"})
+        expect(!halfpipe_level(parse_settings("stadium/level_data.txt", variables)),
+               "Stadium-only settings must not turn on halfpipe movement");
 }

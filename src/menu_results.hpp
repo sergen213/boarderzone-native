@@ -18,11 +18,9 @@ class MenuResults {
 public:
     MenuResults(const Installation& game, const MenuStrings& strings, MenuFont& font,
                 const MenuSelectionControl& control, const fs::path& records, std::string_view course);
-    MenuResults(const MenuStrings& strings, MenuFont& font, const MenuSelectionControl& control,
-                const nlohmann::json& club_ranking);
+    MenuResults(MenuFont& font, const MenuSelectionControl& control, const nlohmann::json& completed_round);
     MenuResults(const MenuStrings& strings, MenuFont& font, const MenuSelectionControl& control,
                 const Championship& profile, Discipline discipline);
-    MenuResults(MenuFont& font, const MenuSelectionControl& control, EventStandings standings);
     MenuResults(MenuFont& font, const MenuSelectionControl& control,
                 std::vector<std::vector<std::string>> rows, std::size_t human_row);
     void draw(QPainter& painter, const MenuFont& font, const MenuSprites& sprites,
@@ -31,10 +29,13 @@ public:
     bool scroll(int direction);
 private:
     explicit MenuResults(const MenuStrings& strings);
-    void add_rider(const std::string& name, int points);
+    enum class ClubColumns { numbered, name_and_points };
+    void add_club_rider(const std::string& name, int points, std::string_view player,
+                       std::size_t rider_count, ClubColumns columns);
     void measure(MenuFont& font, const MenuSelectionControl& control);
     using Row = std::vector<std::string>;
     std::vector<Row> rows_;
+    std::vector<MenuFont::Tone> club_tones_; // Includes the untinted heading when present.
     std::vector<float> widths_;
     float height_, spacing_;
     std::size_t visible_ = 0, offset_ = 0;

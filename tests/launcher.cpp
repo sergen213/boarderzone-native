@@ -3,6 +3,9 @@
 #include "detail_settings.hpp"
 #include "graphics_menu.hpp"
 #include "installation.hpp"
+#include "score_table.hpp"
+#include "snapshot.hpp"
+#include <QAbstractItemModel>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -14,24 +17,31 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
 #include <QSlider>
 #include <QSpinBox>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
 #include <iostream>
 
 namespace {
+using CourseLaunch = boarder::GraphicsEditor::CourseLaunch;
+
 QString original;
 QString game_directory, picked_replay, saved_replay, stale_replay;
+QString recorded_replay, exported_replay;
 QString storage_root;
 const QString village = "data/levels/village/tracks/easy/resource_config.txt";
 
@@ -71,7 +81,7 @@ bool check_original_preset(boarder::GraphicsEditor& launcher, QComboBox& detail)
     if (rider.value(rider.indexOf("--game-detail") + 1) != "very-high") return false;
     launcher.save();
     QStringList preview;
-    launcher.append_course_arguments(preview, false, false);
+    launcher.append_course_arguments(preview, CourseLaunch::Terrain);
     if (preview.value(preview.indexOf("--game-detail") + 1) != "very-high") return false;
     // Updating the Custom draft must survive a preset change from the older form.
     custom.player_shadow = true;
@@ -97,12 +107,13 @@ bool check_camera_preference(boarder::GraphicsEditor& launcher, QComboBox& camer
         boarder::apply_live_graphics(view);
         return view.camera;
     };
-    const auto replay_camera = [&](bool recording) {
+    const auto arguments = [&](CourseLaunch mode) {
         QStringList args;
-        launcher.append_course_arguments(args, false, recording);
-        return camera_argument(args);
+        launcher.append_course_arguments(args, mode);
+        return args;
     };
-    if (selected() || !camera_argument(boarder::live_graphics_arguments()).isEmpty() || replay_camera(true) != "1")
+    if (selected() || !camera_argument(boarder::live_graphics_arguments()).isEmpty() ||
+        camera_argument(arguments(CourseLaunch::Replay)) != "1")
         return false;
 
     // The existing saved label "Behind 1" is an explicit override, not Original.
@@ -115,12 +126,20 @@ bool check_camera_preference(boarder::GraphicsEditor& launcher, QComboBox& camer
 
     camera.setCurrentText("First person");
     launcher.save();
+    const auto course = arguments(CourseLaunch::CourseCameras);
+    if (!course.contains("--course-cameras") || course.contains("--camera")) return false;
+    const auto ride = arguments(CourseLaunch::Ride);
+    const auto replay = arguments(CourseLaunch::Replay);
+    const auto terrain = arguments(CourseLaunch::Terrain);
     if (selected() != 4 || camera_argument(boarder::live_graphics_arguments()) != "4" ||
-        replay_camera(true) != "4" || replay_camera(false) != "1") return false;
+        camera_argument(ride) != "4" || camera_argument(replay) != "4" || camera_argument(terrain) != "1" ||
+        ride.contains("--course-cameras") || replay.contains("--course-cameras") || terrain.contains("--course-cameras"))
+        return false;
 
     camera.setCurrentText("Original");
     launcher.save();
-    return !selected() && camera_argument(boarder::live_graphics_arguments()).isEmpty() && replay_camera(true) == "1";
+    return !selected() && camera_argument(boarder::live_graphics_arguments()).isEmpty() &&
+           camera_argument(arguments(CourseLaunch::Replay)) == "1";
 }
 
 bool check_graphics(QWidget* window) {
@@ -134,7 +153,14 @@ bool check_graphics(QWidget* window) {
     auto* width = field(launcher, "Window width");
     auto* height = field(launcher, "Window height");
     auto* rays = checkbox(launcher, "Ray-traced shadows");
+    auto* contact = checkbox(launcher, "Board contact shadows");
+    auto* powder_shadows = checkbox(launcher, "Powder cloud shadows");
     auto* bounce = checkbox(launcher, "Snow bounce lighting");
+    auto* glints = checkbox(launcher, "Sun glints on snow");
+    auto* powder_surface = checkbox(launcher, "Wobble FX snow surface");
+    auto* fine_powder = checkbox(launcher, "Fine powder");
+    if (!powder_surface || powder_surface->isChecked() ||
+        !fine_powder || fine_powder->isChecked() || fine_powder->isEnabled()) return false;
     auto* lamps = checkbox(launcher, "Course lights");
     auto* halos = checkbox(launcher, "Lamp halos");
     auto* drift = checkbox(launcher, "Drifting snow (requires crosswind)");
@@ -156,7 +182,13 @@ bool check_graphics(QWidget* window) {
         if (box->accessibleName() == "Course fog") course_fog = box;
         if (box->accessibleName() == "Light falling snow") light_snow = box;
     }
-    if (!fov || !width || !height || !preset || !filter || !aa || !rays || !bounce) return false;
+    if (!fov || !width || !height || !preset || !filter || !aa || !rays || !bounce || !glints) return false;
+    // An older Enhanced setting does not opt in to the new lighting or fine powder.
+    const auto legacy = boarder::live_graphics_arguments();
+    if (glints->isChecked() || !legacy.contains("--no-snow-glints") || !contact || contact->isChecked() ||
+        !legacy.contains("--no-contact-shadows") || !powder_shadows || powder_shadows->isChecked() ||
+        !legacy.contains("--no-powder-shadows") || legacy.contains("--powder-shadows") ||
+        !legacy.contains("--no-fine-powder") || legacy.contains("--fine-powder")) return false;
     if (!camera || !check_camera_preference(*launcher, *camera)) return false;
     if (!powder || powder->currentText() != "On" || !detail || !check_original_preset(*launcher, *detail)) return false;
     if (!fov->text().startsWith("Original")) return false;
@@ -173,10 +205,73 @@ bool check_graphics(QWidget* window) {
     for (const auto& choice : boarder::graphics_presets) {
         rays->setChecked(true);
         preset->activated(preset->findText(choice.label));
-         if (visibility->currentData().toInt() != choice.quality.visibility_width) return false;
-        if (rays->isChecked() || bounce->isChecked() != (choice.key == "cinematic")) return false;
+        if (visibility->currentData().toInt() != choice.quality.visibility_width) return false;
+        if (rays->isChecked() || bounce->isChecked() != choice.quality.snow_bounce) return false;
+        if (glints->isChecked() != (choice.key == "enhanced" || choice.key == "cinematic")) return false;
+        if (powder_shadows->isChecked() != (choice.key == "enhanced" || choice.key == "cinematic")) return false;
+        if (fine_powder->isChecked() != (choice.key == "cinematic") ||
+            fine_powder->isEnabled() != (choice.key == "enhanced" || choice.key == "cinematic")) return false;
+        if (contact->isChecked() != (choice.key == "enhanced" || choice.key == "ultra" || choice.key == "cinematic"))
+            return false;
     }
+    preset->activated(preset->findText("Enhanced"));
+    launcher->save();
+    launcher->refresh();
+    const auto enhanced = boarder::live_graphics_arguments();
+    boarder::ViewOptions network;
+    network.weather = "day";
+    boarder::apply_live_graphics(network);
+    if (!network.quality.snow_glints || !network.quality.wobble_snow || !network.quality.contact_shadows ||
+        !network.quality.powder_shadows || network.quality.fine_powder ||
+        !network.quality.fade_ghosts || !network.quality.deck_clearance) return false;
+    if (!enhanced.contains("--contact-shadows") || enhanced.contains("--no-contact-shadows") ||
+        !enhanced.contains("--powder-shadows") || enhanced.contains("--no-powder-shadows") ||
+        !enhanced.contains("--wobble-snow") || !enhanced.contains("--fade-ghosts") ||
+        !enhanced.contains("--deck-clearance")) return false;
+    contact->click();
+    if (preset->currentText() != "Custom") return false;
+    contact->click();
+    if (preset->currentText() != "Enhanced") return false;
+    powder_shadows->click();
+    if (preset->currentText() != "Custom" || !contact->isChecked() || !powder_surface->isChecked() ||
+        powder->currentText() != "On") return false;
+    powder_shadows->click();
+    if (preset->currentText() != "Enhanced") return false;
+    powder_surface->click();
+    powder->setCurrentText("Off");
+    launcher->save();
+    launcher->refresh();
+    const auto without_powder = boarder::live_graphics_arguments();
+    boarder::apply_live_graphics(network);
+    if (preset->currentText() != "Custom" || !glints->isChecked() || powder_surface->isChecked() ||
+        !contact->isEnabled() || !contact->isChecked() || !network.quality.contact_shadows || network.quality.shadows ||
+        network.quality.wobble_snow || network.powder != false || !without_powder.contains("--no-wobble-snow") ||
+        !without_powder.contains("--no-powder") || !without_powder.contains("--contact-shadows") ||
+        without_powder.contains("--shadows") || !powder_shadows->isEnabled() || !powder_shadows->isChecked() ||
+        !network.quality.powder_shadows || !without_powder.contains("--powder-shadows")) return false;
+    powder->setCurrentText("On");
+    powder_surface->click();
+    if (preset->currentText() != "Enhanced" || !enhanced.contains("--smooth-camera") ||
+        !enhanced.contains("--snow-bounce") || !enhanced.contains("--terrain-occlusion") ||
+        !enhanced.contains("--snow-glints") || enhanced.contains("--no-snow-glints") ||
+        !enhanced.contains("--tracks") || enhanced.contains("--ray-shadows")) return false;
     preset->activated(preset->findText("Cinematic"));
+    powder->setCurrentText("Off");
+    if (fine_powder->isEnabled() || !fine_powder->isChecked()) return false;
+    powder->setCurrentText("Game settings");
+    if (!fine_powder->isEnabled() || !fine_powder->isChecked()) return false;
+    powder->setCurrentText("On");
+    powder_surface->click();
+    if (fine_powder->isEnabled() || !fine_powder->isChecked()) return false;
+    powder_surface->click();
+    fine_powder->click();
+    if (preset->currentText() != "Custom") return false;
+    fine_powder->click();
+    if (preset->currentText() != "Cinematic") return false;
+    glints->click();
+    if (preset->currentText() != "Custom" || !bounce->isChecked()) return false;
+    glints->click();
+    if (preset->currentText() != "Cinematic") return false;
     bounce->click();
     if (preset->currentText() != "Custom") return false;
     bounce->click();
@@ -193,11 +288,16 @@ bool check_graphics(QWidget* window) {
     fov->setValue(76);
     launcher->save();
     const auto cinematic = boarder::live_graphics_arguments();
+    boarder::apply_live_graphics(network);
+    if (!network.quality.fine_powder || !cinematic.contains("--fine-powder") ||
+        cinematic.contains("--no-fine-powder")) return false;
     if (!cinematic.contains("--tracks") || cinematic.contains("--original-tracks")) return false;
     if (detail->currentText() != "Custom" || !cinematic.contains("--powder")) return false;
     QStringList persistent_replay;
-    launcher->append_course_arguments(persistent_replay, false, true);
-    if (!persistent_replay.contains("--tracks") || persistent_replay.contains("--original-tracks")) return false;
+    launcher->append_course_arguments(persistent_replay, CourseLaunch::Replay);
+    if (!persistent_replay.contains("--tracks") || persistent_replay.contains("--original-tracks") ||
+        !persistent_replay.contains("--snow-glints") || persistent_replay.contains("--no-snow-glints") ||
+        !persistent_replay.contains("--fine-powder") || persistent_replay.contains("--no-fine-powder")) return false;
     if (!cinematic.contains("--course-fog")) return false;
     if (!cinematic.contains("--snow-bounce") || cinematic.contains("--ray-shadows") || !cinematic.contains("--shadows"))
         return false;
@@ -212,6 +312,10 @@ bool check_graphics(QWidget* window) {
             auto* menu_tracks = dialog->findChild<QComboBox*>("boardTracks");
             auto* scale = field(dialog, "HUD scale");
             auto* ray_option = checkbox(dialog, "Ray-traced shadows");
+            auto* contact_option = checkbox(dialog, "Board contact shadows");
+            auto* powder_shadow_option = checkbox(dialog, "Powder cloud shadows");
+            auto* fine_powder_option = checkbox(dialog, "Fine powder");
+            auto* glint_option = checkbox(dialog, "Sun glints on snow");
             auto* motion = checkbox(dialog, "Reduce menu motion");
             auto* focus = checkbox(dialog, "High-contrast menu focus");
             auto* size = field(dialog, "Game menu size");
@@ -226,6 +330,9 @@ bool check_graphics(QWidget* window) {
                 !menu_tracks || menu_tracks->currentText() != "Persistent" ||
                 !original_preset || original_preset->currentText() != "Custom" ||
                 !scenery || scenery->currentText() != "450" ||
+                !contact_option || !contact_option->isChecked() || !glint_option || !glint_option->isChecked() ||
+                !powder_shadow_option || !powder_shadow_option->isChecked() ||
+                !fine_powder_option || !fine_powder_option->isChecked() || !fine_powder_option->isEnabled() ||
                 ray_option->isChecked() || !buttons || !buttons->button(action) || !motion || !focus || !size || !intro) {
                 dialog->close();
                 return;
@@ -240,6 +347,10 @@ bool check_graphics(QWidget* window) {
             motion->setChecked(true);
             focus->setChecked(true);
             ray_option->click();
+            contact_option->click();
+            glint_option->click();
+            powder_shadow_option->click();
+            fine_powder_option->click();
             edited = true;
             buttons->button(action)->click();
         });
@@ -255,31 +366,43 @@ bool check_graphics(QWidget* window) {
         if (menu.highlight_focus != (action == QDialogButtonBox::Ok) || menu.highlight_focus != menu.reduce_motion ||
             menu.size_percent != (menu.highlight_focus ? 75 : 100)) return false;
         if (rays->isChecked() != (action == QDialogButtonBox::Ok) || !bounce->isChecked()) return false;
+        if (glints->isChecked() != (action == QDialogButtonBox::Cancel) ||
+            contact->isChecked() != (action == QDialogButtonBox::Cancel) ||
+            powder_shadows->isChecked() != (action == QDialogButtonBox::Cancel) ||
+            fine_powder->isChecked() != (action == QDialogButtonBox::Cancel)) return false;
     }
+    const auto saved_glints = QSettings("boarderzone-native", "viewer").value("snowGlints");
+    if (!saved_glints.isValid() || saved_glints.toBool()) return false;
+
     launcher->save();
     QStringList replay;
-    launcher->append_course_arguments(replay, false, true);
+    launcher->append_course_arguments(replay, CourseLaunch::Replay);
      if (replay.value(replay.indexOf("--visibility-width") + 1) != "1200") return false;
     if (!replay.contains("--original-tracks") || replay.contains("--tracks") ||
         !replay.contains("--powder") || replay.contains("--hud-scale")) return false;
-    if (!replay.contains("--ray-shadows") || !replay.contains("--snow-bounce")) return false;
+    if (!replay.contains("--ray-shadows") || !replay.contains("--snow-bounce") ||
+        !replay.contains("--no-snow-glints") || replay.contains("--snow-glints") ||
+        !replay.contains("--no-contact-shadows") || replay.contains("--contact-shadows") ||
+        !replay.contains("--no-powder-shadows") || replay.contains("--powder-shadows") ||
+        !replay.contains("--no-fine-powder") || replay.contains("--fine-powder")) return false;
     if (!replay.contains("--mountain-fog") || !replay.contains("--clouds") || !replay.contains("--drifting-snow") ||
         replay.value(replay.indexOf("--wind") + 1) != "-7") return false;
     QStringList path_preview;
-    launcher->append_course_arguments(path_preview, false, false);
+    launcher->append_course_arguments(path_preview, CourseLaunch::Terrain);
     if (path_preview.contains("--tracks") || path_preview.contains("--original-tracks") ||
-        path_preview.contains("--powder")) return false;
+        path_preview.contains("--powder") || path_preview.contains("--fine-powder") ||
+        path_preview.contains("--no-fine-powder")) return false;
      if (path_preview.value(path_preview.indexOf("--visibility-width") + 1) != "1200") return false;
     const auto live = boarder::live_graphics_arguments();
     if (live.contains("--weather") || !live.contains("--original-tracks") || live.contains("--tracks") ||
         !live.contains("--powder") ||
         !live.contains("--terrain-occlusion") || !live.contains("--lamp-halos") ||
         !live.contains("--ray-shadows") || !live.contains("--snow-bounce") ||
+        !live.contains("--no-snow-glints") || live.contains("--snow-glints") ||
+        !live.contains("--no-contact-shadows") || live.contains("--contact-shadows") ||
         !live.contains("--hud-scale") || live.value(live.indexOf("--hud-scale") + 1) != "1.25" ||
         !live.contains("--fov") || live.value(live.indexOf("--fov") + 1) != "88") return false;
 
-    boarder::ViewOptions network;
-    network.weather = "day";
     boarder::apply_live_graphics(network);
     const auto& quality = network.quality;
     if (network.tracks != boarder::BoardTracks::original || network.powder != true ||
@@ -289,7 +412,8 @@ bool check_graphics(QWidget* window) {
     if (network.width != 3440 || network.height != 1440 || quality.samples != 4 || quality.anisotropy != 1 ||
         quality.light_snow != true || !quality.shadows || !quality.clear_replay_camera || !quality.smooth_rider ||
         !quality.smooth_camera || !quality.terrain_occlusion || !quality.lamp_halos ||
-        !quality.ray_shadows || !quality.snow_bounce ||
+        !quality.ray_shadows || !quality.snow_bounce || quality.snow_glints || quality.contact_shadows ||
+        quality.powder_shadows || quality.fine_powder ||
         !quality.drifting_snow || !quality.mountain_fog || !quality.clouds || network.wind != -7 ||
         !live.contains("--light-snow") || !replay.contains("--smooth-rider")) return false;
     preset->activated(preset->findText("Classic"));
@@ -313,7 +437,7 @@ bool check_graphics(QWidget* window) {
     boarder::apply_live_graphics(network);
     const auto without_halos = boarder::live_graphics_arguments();
     QStringList replay_without_halos;
-    launcher->append_course_arguments(replay_without_halos, false, true);
+    launcher->append_course_arguments(replay_without_halos, CourseLaunch::Replay);
     if (!network.lamps || network.quality.lamp_halos ||
         !without_halos.contains("--no-lamp-halos") || without_halos.contains("--lamp-halos") ||
         !replay_without_halos.contains("--no-lamp-halos")) return false;
@@ -334,7 +458,7 @@ bool check_graphics(QWidget* window) {
         !off.contains("--no-tracks") || network.powder != false || !off.contains("--no-powder") || off.contains("--powder"))
         return false;
     QStringList static_preview;
-    launcher->append_course_arguments(static_preview, false, false);
+    launcher->append_course_arguments(static_preview, CourseLaunch::Terrain);
     if (static_preview.contains("--no-tracks") || static_preview.contains("--no-powder")) return false;
     if (network.course_fog != false || !off.contains("--no-course-fog")) return false;
     if (network.snow_density != 0 || network.quality.light_snow != false || !off.contains("--no-light-snow")) return false;
@@ -368,17 +492,167 @@ bool check_graphics(QWidget* window) {
            network.tracks == boarder::BoardTracks::persistent && network.powder == true;
 }
 
+QListWidget* course_list(QWidget* window) {
+    for (auto* list : window->findChildren<QListWidget*>())
+        if (list->accessibleName() == "Courses") return list;
+    return nullptr;
+}
+
 bool select_course(QWidget* window, const QString& config) {
-    for (auto* list : window->findChildren<QListWidget*>()) {
-        if (list->accessibleName() != "Courses") continue;
-        for (int row = 0; row < list->count(); ++row) {
-            if (list->item(row)->data(Qt::UserRole).toString() == config) {
-                list->setCurrentRow(row);
-                return true;
-            }
+    auto* list = course_list(window);
+    if (!list) return false;
+    for (int row = 0; row < list->count(); ++row) {
+        if (list->item(row)->data(Qt::UserRole).toString() == config) {
+            list->setCurrentRow(row);
+            return true;
         }
     }
     return false;
+}
+
+bool click_visible(QPushButton* button) {
+    if (!button || !button->isVisible() || !button->isEnabled()) return false;
+    button->click();
+    return true;
+}
+
+bool capture(QWidget& widget, const char* path) {
+    if (widget.isVisible() && widget.grab().save(path)) {
+        std::cout << path << '\n';
+        return true;
+    }
+    std::cerr << "Could not capture " << path << '\n';
+    return false;
+}
+
+void press_key(QWidget& widget, Qt::Key key) {
+    QKeyEvent event(QEvent::KeyPress, key, Qt::NoModifier);
+    QApplication::sendEvent(&widget, &event);
+}
+
+bool tab_has_name(const QTabWidget& tabs, int index, const QString& name) {
+    const auto title = tabs.tabText(index);
+    return title == name || title.startsWith(name + ' ');
+}
+
+QWidget* next_tab(QTabWidget& tabs, const QString& name) {
+    auto* bar = tabs.tabBar();
+    bar->setFocus();
+    if (!bar->hasFocus()) return nullptr;
+    press_key(*bar, bar->layoutDirection() == Qt::RightToLeft ? Qt::Key_Left : Qt::Key_Right);
+    auto* page = tabs.currentWidget();
+    return page && page->isVisible() && tab_has_name(tabs, tabs.currentIndex(), name) ? page : nullptr;
+}
+
+bool check_gallery(QWidget& page, const char* preview_name) {
+    auto* list = page.findChild<QListWidget*>();
+    auto* preview = page.findChild<QLabel*>(preview_name);
+    if (!list || !list->isVisible() || !list->isEnabled() || list->count() < 2 ||
+        !preview || !preview->isVisible())
+        return false;
+    if (list->currentRow() < 0) list->setCurrentRow(0);
+    const int row = list->currentRow();
+    const auto name = preview->text();
+    const int next = row + 1 == list->count() ? row - 1 : row + 1;
+    list->setFocus();
+    if (!list->hasFocus()) return false;
+    press_key(*list, next > row ? Qt::Key_Down : Qt::Key_Up);
+    if (list->currentRow() != next || name.isEmpty() || preview->text().isEmpty() || preview->text() == name)
+        return false;
+    list->setCurrentRow(row);
+    return true;
+}
+
+const char* enter_catalog(QWidget& window, QLineEdit& source, QTabWidget& tabs) {
+    auto* home = window.findChild<QWidget*>("launcherHome");
+    if (!home || !home->isVisible() || source.isVisible())
+        return "A successful first import must open the launcher home";
+    auto* play = home->findChild<QPushButton*>("playGame");
+    if (!play || !play->isVisible() || !play->isEnabled())
+        return "Play Game must be available from the installed launcher home";
+    // Play Game starts a separate game process; this test only drives the launcher.
+    window.resize(960, 650);
+    if (!capture(window, "launcher-home.png")) return "Home screenshot failed";
+
+    auto* courses = course_list(&window);
+    if (!click_visible(home->findChild<QPushButton*>("browseCourses")) || home->isVisible() ||
+        !courses || !courses->isVisible() || !courses->isEnabled() ||
+        !tab_has_name(tabs, tabs.currentIndex(), "Tracks"))
+        return "Browse Courses must show the installed Tracks tab";
+    if (!capture(window, "launcher-tracks.png")) return "Tracks screenshot failed";
+    if (!next_tab(tabs, "Characters")) return "Characters must open from the keyboard";
+    return nullptr;
+}
+
+const char* check_catalog_pages(QWidget& window, QTabWidget& tabs) {
+    if (!check_gallery(*tabs.currentWidget(), "riderPreviewName"))
+        return "Characters must preview the rider selected from the keyboard";
+    if (!capture(window, "launcher-characters.png")) return "Characters screenshot failed";
+
+    auto* boards = next_tab(tabs, "Boards");
+    if (!boards || !check_gallery(*boards, "boardPreviewName"))
+        return "Boards must open from the keyboard and preview the selected board";
+    if (!capture(window, "launcher-boards.png")) return "Boards screenshot failed";
+
+    auto* resources = next_tab(tabs, "Resources");
+    auto* paths = resources ? resources->findChild<QListView*>() : nullptr;
+    auto* filter = resources ? resources->findChild<QLineEdit*>() : nullptr;
+    if (!paths || !paths->isVisible() || !paths->model() || !filter || !filter->isVisible() || !filter->isEnabled())
+        return "Resources must expose the installed paths and their filter";
+    const int count = paths->model()->rowCount();
+    const QString roster = "data/characters/player_types.txt";
+    filter->setText(roster);
+    if (count < 2 || paths->model()->rowCount() != 1 ||
+        paths->model()->index(0, 0).data().toString().compare(roster, Qt::CaseInsensitive) != 0)
+        return "The Resources filter must narrow the catalog to the matching installed path";
+    filter->clear();
+    if (paths->model()->rowCount() != count) return "Clearing the Resources filter must restore the catalog";
+    if (!capture(window, "launcher-resources.png")) return "Resources screenshot failed";
+
+    for (int index = 0; index < tabs.count(); ++index) {
+        if (!tabs.isTabVisible(index) || !tab_has_name(tabs, index, "Missing")) continue;
+        auto* missing = next_tab(tabs, "Missing");
+        auto* entries = missing ? missing->findChild<QListWidget*>() : nullptr;
+        if (!entries || !entries->isVisible() || !entries->count())
+            return "A visible Missing tab must expose its missing files";
+        if (!capture(window, "launcher-missing.png")) return "Missing screenshot failed";
+        break;
+    }
+    return nullptr;
+}
+
+const char* check_home_actions(QWidget* window, QLineEdit& source) {
+    auto* home = window->findChild<QWidget*>("launcherHome");
+    auto* browse = home->findChild<QPushButton*>("browseCourses");
+    auto* settings = home->findChild<QPushButton*>("openSettings");
+    auto* manage = home->findChild<QPushButton*>("manageData");
+    auto* back = window->findChild<QPushButton*>("launcherHomeButton");
+    auto* courses = course_list(window);
+    const QString practice = "data/levels/practice/tracks/easy/resource_config.txt";
+    if (!click_visible(back) || !click_visible(browse) || !courses->isVisible() || !select_course(window, practice))
+        return "Browse Courses must still open a selectable Tracks tab after browsing the catalog";
+
+    auto* width = field(window, "Window width");
+    if (!click_visible(back) || !home->isVisible() || courses->isVisible() ||
+        !click_visible(settings) || home->isVisible() || courses->isVisible() ||
+        !width || !width->isVisible() || !width->isEnabled())
+        return "Open Settings must show the workspace 3D settings tab";
+    if (!capture(*window, "launcher-3d-settings.png")) return "3D settings screenshot failed";
+    window->resize(720, 650);
+    if (!check_graphics(window))
+        return "Graphics changes must survive reopening without changing weather or replay settings";
+
+    if (!click_visible(back) || !home->isVisible() || !manage)
+        return "The workspace must offer a visible return to the launcher home";
+    manage->setFocus();
+    if (!click_visible(manage) || home->isVisible() || !source.isVisible() || window->focusWidget() != &source)
+        return "Manage Data must show the workspace and focus Import source";
+
+    if (!click_visible(back) || !home->isVisible() || !click_visible(browse) || home->isVisible() ||
+        !courses->isVisible() || !courses->currentItem() ||
+        courses->currentItem()->data(Qt::UserRole).toString() != practice)
+        return "Returning to Browse Courses must keep the selected installed course";
+    return nullptr;
 }
 
 bool choose_ghosts(QWidget* picker, QCheckBox* trial, QCheckBox* guide, int overlay) {
@@ -425,7 +699,78 @@ bool prepare_replays() {
         !copy("data/levels/village/tracks/easy/ai_paths/ai_path_0.dat", stale_replay)) return false;
     QSettings settings("boarderzone-native", "viewer");
     settings.setValue("localReplays/" + village, QStringList{saved_replay, stale_replay});
+
+    using namespace boarder;
+    // The previous ghost remains in round 1 after a faster ghost takes slot 0.
+    constexpr auto table = "village_tracks_easy_high_times.txt";
+    const auto records = default_installation().parent_path() / "records";
+    const auto folder = records / (game_edition(game) + "-village_tracks_easy_high_times");
+    fs::create_directories(records);
+    const TimeRow previous{"Previous run", "Night", "2001/1/1", {6.f, 12.f, 24.f}, true};
+    Snapshot first(folder, 0);
+    if (!copy("data/levels/village/tracks/easy/replays/replay_3.dat",
+              QFile::decodeName((first.directory() / "Player.dat").c_str()))) return false;
+    write_new(first.saves() / table, encode_times(std::span(&previous, 1)));
+    write_new(first.directory() / "slots.json", "[1,0,-1,-2,-3]");
+    first.publish();
+    Snapshot second(folder, 1);
+    if (!copy("data/levels/village/tracks/easy/replays/replay_0.dat",
+              QFile::decodeName((second.directory() / "Player.dat").c_str()))) return false;
+    const std::array rows{
+        TimeRow{"Time only", "Day", "2001/2/1", {2.f, 4.f, 8.f}, false},
+        TimeRow{"New run", "Day", "2001/2/1", {4.f, 8.f, 16.f}, true},
+        previous,
+    };
+    write_new(second.saves() / table, encode_times(rows));
+    write_new(second.directory() / "slots.json", "[2,1,0,-1,-2]");
+    second.publish();
+    recorded_replay = QFile::decodeName((snapshot_directory(folder, 1) / "Player.dat").c_str());
     return true;
+}
+
+bool open_recorded_trial(QWidget* window) {
+    QPushButton* button = nullptr;
+    for (auto* candidate : window->findChildren<QPushButton*>())
+        if (candidate->text() == "Records…") button = candidate;
+    if (!button || !button->isVisible() || !button->isEnabled()) return false;
+
+    bool opened = false;
+    QTimer::singleShot(0, window, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* rows = dialog->findChild<QListWidget*>();
+        QPushButton *open = nullptr, *export_dat = nullptr;
+        for (auto* action : dialog->findChildren<QPushButton*>()) {
+            if (action->text() == "Open replay") open = action;
+            if (action->text() == "Export replay DAT…") export_dat = action;
+        }
+        if (!rows || rows->count() != 3 || !open || !export_dat ||
+            open->isEnabled() || export_dat->isEnabled()) {
+            dialog->reject();
+            return;
+        }
+        rows->setCurrentRow(2);
+        if (!open->isEnabled() || !export_dat->isEnabled() || !capture(*dialog, "launcher-records.png")) {
+            dialog->reject();
+            return;
+        }
+        QTimer::singleShot(0, dialog, [dialog] {
+            if (auto* file = qobject_cast<QFileDialog*>(QApplication::activeModalWidget())) {
+                file->selectFile(exported_replay);
+                static_cast<QDialog*>(file)->accept();
+                if (file->isVisible()) file->reject();
+            }
+            QTimer::singleShot(0, dialog, [] {
+                if (auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+                    warning->reject();
+            });
+        });
+        export_dat->click();
+        opened = true;
+        open->click();
+    });
+    button->click();
+    return opened;
 }
 
 bool local_ghosts(QWidget* picker, QCheckBox* trial) {
@@ -473,7 +818,7 @@ void drive_storage() {
     const auto migrate_target = QDir(migrate_parent).filePath("BoarderZone/game");
     auto* timer = new QTimer(qApp);
     timer->setInterval(25);
-    QObject::connect(timer, &QTimer::timeout, [=, step = 0, attempts = 0]() mutable {
+    QObject::connect(timer, &QTimer::timeout, [=, step = 0, attempts = 0, chosen_language = QString{}]() mutable {
         const auto fail = [step](const char* message) {
             std::cerr << "Launcher storage step " << step << ": " << message << '\n';
             QApplication::exit(1);
@@ -489,6 +834,14 @@ void drive_storage() {
             if (line->accessibleName() == "Game data folder") destination = line;
         }
         if (!source || !destination || !source->isEnabled()) return;
+        if (step == 1) {
+            auto* home = window->findChild<QWidget*>("launcherHome");
+            if (!home || !home->isVisible() || source->isVisible() ||
+                !click_visible(home->findChild<QPushButton*>("manageData")) || home->isVisible())
+                return fail("first import did not open the launcher home or allow return to game data");
+        }
+        if (!source->isVisible() || !destination->isVisible())
+            return fail("game-data workspace is not visible");
         const auto button = [window](const QString& text) -> QPushButton* {
             for (auto* found : window->findChildren<QPushButton*>())
                 if (found->text() == text) return found;
@@ -530,11 +883,24 @@ void drive_storage() {
         auto* load = window->findChild<QPushButton*>("import");
         auto* cancel = button("&Cancel");
         auto* tools = button("&Tools");
+        auto* verify = button("&Verify");
         auto* migrate = action("Install or migrate");
         auto* open = action("Open existing");
         auto* use_default = action("Use default location");
-        if (!load || !cancel || !tools || !migrate || !open || !use_default)
+        if (!load || !cancel || !tools || !verify || !migrate || !open || !use_default)
             return fail("storage controls not found");
+        const auto game_language = [tools](const QString& text) -> QAction* {
+            for (auto* entry : tools->menu()->actions()) {
+                if (entry->text() != "&Game language") continue;
+                for (auto* choice : entry->menu()->actions())
+                    if (choice->isVisible() && choice->text() == text) return choice;
+            }
+            return nullptr;
+        };
+        const auto language_selected = [&game_language](const QString& text) {
+            const auto* choice = game_language(text);
+            return choice && choice->isChecked();
+        };
         QSettings settings("boarderzone-native", "viewer");
         const auto saved_location = settings.value("gameFolder").toString();
         const auto saved_source = settings.value("importSource").toString();
@@ -544,11 +910,20 @@ void drive_storage() {
         const auto plan_migration = [&](const QString& parent) {
             return choose([&] { migrate->trigger(); }, parent, true);
         };
+        const auto status_starts_with = [window](const QString& prefix) {
+            for (auto* label : window->findChildren<QLabel*>())
+                if (label->isVisible() && label->text().startsWith(prefix)) return true;
+            return false;
+        };
         switch (step) {
-        case 0:
+        case 0: {
             if (destination->text() != game_directory || QFileInfo::exists(disconnected) ||
                 saved_location != disconnected || source->text() != bad_archive)
                 return fail("the missing remembered drive was reused or the saved source was lost");
+            auto* report = window->findChild<QPlainTextEdit*>();
+            if (!report || !report->isVisible() || !report->toPlainText().contains(disconnected) ||
+                !report->toPlainText().contains("Open existing game folder") || tools->isEnabled())
+                return fail("startup did not explain how to recover the unavailable saved game folder");
             if (!choose([&] { button("F&older…")->click(); }, incomplete, true) || source->text() != incomplete ||
                 !choose([&] { button("&File…")->click(); }, {}, false) || source->text() != incomplete ||
                 !choose([&] { button("&File…")->click(); }, bad_archive) || source->text() != bad_archive)
@@ -559,12 +934,20 @@ void drive_storage() {
                 return fail("drop accepted an ambiguous or remote source, or rejected the original");
             load->click();
             break;
-        case 1:
+        }
+        case 1: {
             if (!is_active(game_directory) || !saved_location.isEmpty() || saved_source != original)
                 return fail("successful import did not activate the default or remember its source");
+            auto* choice = game_language("French");
+            if (!choice) choice = game_language("English");
+            if (!choice) return fail("installed menu language is unavailable");
+            choice->trigger();
+            chosen_language = choice->text();
+            if (!language_selected(chosen_language)) return fail("language choice was not applied");
             if (!choose([&] { open->trigger(); }, incomplete, true))
                 return fail("could not open the storage chooser");
             break;
+        }
         case 2:
             if (!is_active(game_directory) || !saved_location.isEmpty() || source->text() != original)
                 return fail("opening incomplete data displaced a verified game or source");
@@ -577,6 +960,7 @@ void drive_storage() {
             cancel->click();
             if (!is_active(game_directory) || source->text() != original || QFileInfo::exists(cancel_target))
                 return fail("closing a pending switch lost the active installation or source");
+            if (!language_selected(chosen_language)) return fail("cancelled migration lost the active language choice");
             if (!plan_migration(cancel_parent)) return fail("migration chooser did not reopen");
             break;
         case 4:
@@ -611,11 +995,13 @@ void drive_storage() {
             if (!is_active(migrate_target) || saved_location != migrate_target || saved_source != original ||
                 source->text() != original || !QFileInfo::exists(game_directory))
                 return fail("migration did not preserve both copies and the original source");
+            if (!language_selected("Installed default")) return fail("the previous language leaked into the new folder");
             use_default->trigger();
             break;
         case 10:
             if (!is_active(game_directory) || !saved_location.isEmpty() || source->text() != original)
                 return fail("choosing the default did not activate and remember it");
+            if (!language_selected(chosen_language)) return fail("returning to the previous folder lost its language choice");
             if (!plan_migration(migrate_parent)) return fail("storage chooser did not open for occupied target");
             break;
         case 11:
@@ -627,6 +1013,37 @@ void drive_storage() {
         case 12:
             if (!is_active(migrate_target) || saved_location != migrate_target || source->text() != original)
                 return fail("explicitly opening the verified copy did not activate and remember it");
+            if (!click_visible(verify) || source->isEnabled()) return fail("verification did not start");
+            break;
+        case 13: {
+            if (!is_active(migrate_target) || !status_starts_with("Verified "))
+                return fail("verification did not finish in the workspace");
+            timer->stop();
+            bool confirmed = false;
+            QTimer confirmation;
+            confirmation.setSingleShot(true);
+            QObject::connect(&confirmation, &QTimer::timeout, window, [&] {
+                auto* active = QApplication::activeModalWidget();
+                auto* dialog = qobject_cast<QMessageBox*>(active);
+                if (dialog && dialog->windowTitle() == "Reimport game data") {
+                    if (auto* yes = dialog->button(QMessageBox::Yes)) {
+                        confirmed = true;
+                        yes->click();
+                        return;
+                    }
+                }
+                if (active) active->close();
+            });
+            confirmation.start(0);
+            const bool clicked = click_visible(load);
+            timer->start();
+            if (!clicked || !confirmed || source->isEnabled()) return fail("reimport did not start");
+            break;
+        }
+        case 14:
+            if (!is_active(migrate_target) || !status_starts_with("Imported ") ||
+                saved_location != migrate_target || saved_source != original || source->text() != original)
+                return fail("reimport did not finish in the workspace with the existing location and source");
             return QApplication::exit(0);
         }
         ++step;
@@ -638,9 +1055,14 @@ void drive_launcher() {
     if (!storage_root.isEmpty()) return drive_storage();
     auto* timer = new QTimer(qApp);
     timer->setInterval(25);
-    QObject::connect(timer, &QTimer::timeout, [timer, step = 0, attempts = 0, checked_locks = false]() mutable {
+    QObject::connect(timer, &QTimer::timeout,
+                     [timer, step = 0, attempts = 0, entered_catalog = false,
+                      checked_home = false, checked_locks = false]() mutable {
         if (++attempts > 1600) {
-            std::cerr << "Timed out waiting for launcher stage " << step << '\n';
+            if (entered_catalog && !checked_home)
+                std::cerr << "Timed out waiting for the launcher gallery preview\n";
+            else
+                std::cerr << "Timed out waiting for launcher stage " << step << '\n';
             QApplication::exit(1);
             return;
         }
@@ -662,31 +1084,51 @@ void drive_launcher() {
         QCheckBox* arcade = nullptr;
         QCheckBox* trial = nullptr;
         QCheckBox* guide = nullptr;
+        auto* course_cameras = checkbox(window, "Course cameras");
+        if (!course_cameras) {
+            std::cerr << "Tracks must provide a Course cameras choice\n";
+            QApplication::exit(1);
+            return;
+        }
         for (auto* box : window->findChildren<QCheckBox*>()) {
             if (box->text() == "Arcade race") arcade = box;
             if (box->text() == "Time trial") trial = box;
             if (box->text() == "Guide rider") guide = box;
         }
         if (!trial || !guide || !arcade) return;
-        if (step == 0) {
+        if (step == 0 || !checked_home) {
             auto* button = window->findChild<QPushButton*>("import");
-            if (!button || !recordings || !slider) return;
-            for (auto* field : window->findChildren<QLineEdit*>())
-                if (field->accessibleName() == "Import source" && !field->isEnabled()) return;
-            timer->stop();
-            if (!check_graphics(window)) {
-                std::cerr << "Graphics changes must survive reopening without changing weather or replay settings\n";
+            QLineEdit* source = nullptr;
+            for (auto* line : window->findChildren<QLineEdit*>())
+                if (line->accessibleName() == "Import source") source = line;
+            auto* tabs = window->findChild<QTabWidget*>();
+            if (!button || !recordings || !slider || !source || !source->isEnabled() || !tabs) return;
+            const auto fail = [](const char* message) {
+                std::cerr << message << '\n';
                 QApplication::exit(1);
-                return;
+            };
+            if (step == 0) {
+                const auto startup_size = window->size();
+                window->resize(960, 650);
+                const bool welcome = source->isVisible() && button->isVisible() && !button->isEnabled() &&
+                                     !tabs->isVisible() && capture(*window, "launcher-welcome.png");
+                window->resize(startup_size);
+                if (!welcome || !drop_source(*window, {QUrl::fromLocalFile(original)}) || !click_visible(button))
+                    return fail("The uninstalled launcher must open the game-data workspace and accept an import");
+                ++step;
+            } else if (!entered_catalog) {
+                if (const auto* error = enter_catalog(*window, *source, *tabs)) return fail(error);
+                entered_catalog = true;
+            } else {
+                const auto* status = tabs->currentWidget()->findChild<QLabel*>("riderPreviewStatus");
+                if (!status || !status->isVisible()) return fail("Characters must show the rider preview status");
+                if (status->text() == "Loading preview…") return;
+                if (const auto* error = check_catalog_pages(*window, *tabs)) return fail(error);
+                timer->stop();
+                if (const auto* error = check_home_actions(window, *source)) return fail(error);
+                checked_home = true;
+                timer->start();
             }
-            timer->start();
-            if (!drop_source(*window, {QUrl::fromLocalFile(original)}) || !button->isEnabled()) {
-                QApplication::exit(1);
-                return;
-            }
-            window->resize(720, 650);
-            button->click();
-            ++step;
         } else if (step >= 15) {
             if (!recordings->isVisible() || !recordings->isEnabled()) return;
             auto* picker = window->findChild<QWidget*>("trialGhosts");
@@ -732,7 +1174,8 @@ void drive_launcher() {
                     QApplication::exit(1);
                     return;
                 }
-                if (video->isEnabled() || slider->isVisible() || trial->isVisible() || !remove->isEnabled()) {
+                if (video->isEnabled() || slider->isVisible() || trial->isVisible() ||
+                    course_cameras->isVisible() || !remove->isEnabled()) {
                     std::cerr << "Invalid local DAT offered as a playable replay\n";
                     QApplication::exit(1);
                     return;
@@ -762,7 +1205,8 @@ void drive_launcher() {
                 if (!slider->isVisible()) return;
                 const auto installed = "data/levels/village/tracks/easy/replays/replay_0.dat";
                 if (picked < 1 || recordings->currentData().toString() != picked_replay ||
-                    slider->maximum() <= 0 || !video->isEnabled() || clips->findData(picked_replay) >= 0 ||
+                    slider->maximum() <= 0 || !video->isEnabled() || !course_cameras->isVisible() ||
+                    course_cameras->isChecked() || clips->findData(picked_replay) >= 0 ||
                     comparison->findData(installed) < 1 || comparison->findData(saved_replay) < 1 ||
                     comparison->findData(picked_replay) >= 0 || !local_ghosts(picker, trial)) {
                     std::cerr << "Local overlays must use the chosen file for playback and local-only trials\n";
@@ -794,10 +1238,30 @@ void drive_launcher() {
                     QApplication::exit(1);
                     return;
                 }
-            } else {
-                if (saved < 1 || picked < 1 || stale >= 0)
+            } else if (step == 20) {
+                if (saved < 1 || picked < 1 || stale >= 0) {
                     std::cerr << "Course switch lost local replay additions or removals\n";
-                QApplication::exit(saved >= 1 && picked >= 1 && stale < 0 ? 0 : 1);
+                    QApplication::exit(1);
+                    return;
+                }
+                timer->stop();
+                if (!open_recorded_trial(window)) {
+                    std::cerr << "Records must open a saved ghost but not a time without a replay\n";
+                    QApplication::exit(1);
+                    return;
+                }
+                timer->start();
+            } else {
+                if (!slider->isVisible()) return;
+                QFile exported(exported_replay), expected(recorded_replay);
+                const bool same_replay = exported.open(QIODevice::ReadOnly) && expected.open(QIODevice::ReadOnly) &&
+                    exported.size() == expected.size() && exported.readAll() == expected.readAll();
+                const bool playable = recordings->currentData().toString() == recorded_replay &&
+                                      slider->maximum() > 0 && trial->isVisible() &&
+                                      video->isEnabled() && !remove->isEnabled();
+                if (!playable || !same_replay)
+                    std::cerr << "Opening and exporting a shifted record must use the exact saved DAT\n";
+                QApplication::exit(playable && same_replay ? 0 : 1);
                 return;
             }
             ++step;
@@ -834,7 +1298,7 @@ void drive_launcher() {
                 if (button->text() == "Practice (test)" && button->isVisible() && button->isEnabled()) practice = true;
             const int route = recordings->findData("data/levels/practice/tracks/easy/replays/guide.dat");
             if (!practice || recordings->currentIndex() != 0 || route < 1 || trial->isVisible() ||
-                !guide->isVisible() || guide->isChecked()) {
+                course_cameras->isVisible() || course_cameras->isChecked() || !guide->isVisible() || guide->isChecked()) {
                 std::cerr << "Practice must offer a guide without selecting a replay\n";
                 QApplication::exit(1);
                 return;
@@ -894,6 +1358,12 @@ void drive_launcher() {
                 }
                 if (slider->value() <= slider->maximum() / 2) return;
             } else slider->setValue(slider->maximum() / 2);
+            if (course_cameras->isVisible() != (step != 6) || course_cameras->isChecked()) {
+                std::cerr << "Course cameras must be optional on recordings only and reset across overlays\n";
+                QApplication::exit(1);
+                return;
+            }
+            if (step == 2) course_cameras->click();
             auto* picker = window->findChild<QWidget*>("trialGhosts");
             const bool numbered = step == 2 || step == 4 || step == 12;
             if (guide->isVisible() != (step == 10) || guide->isChecked() != (step == 10)) {
@@ -989,20 +1459,28 @@ int main(int argc, char** argv) {
     original = QFileInfo(QString::fromLocal8Bit(argv[storage ? 2 : 1])).absoluteFilePath();
     QTemporaryDir destination("launcher-test-XXXXXX");
     if (!destination.isValid()) return 1;
-    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, QDir(destination.path()).absolutePath());
+    const QDir root(QDir(destination.path()).absolutePath());
+    const auto config = root.filePath("config");
+    const auto data = root.filePath(storage ? "BoarderZoneData/data" : "data");
+    if (!qputenv("XDG_CONFIG_HOME", QFile::encodeName(config)) ||
+        !qputenv("XDG_CONFIG_DIRS", QFile::encodeName(config)) ||
+        !qputenv("XDG_DATA_HOME", QFile::encodeName(data)) ||
+        !qputenv("XDG_DATA_DIRS", QFile::encodeName(data)) ||
+        !qputenv("XDG_CACHE_HOME", QFile::encodeName(root.filePath("cache"))) ||
+        !qputenv("XDG_STATE_HOME", QFile::encodeName(root.filePath("state"))) ||
+        !qputenv("XDG_RUNTIME_DIR", QFile::encodeName(root.absolutePath())))
+        return 1;
+    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, config);
     QSettings settings("boarderzone-native", "viewer");
     settings.setValue("quality", "Enhanced");
     settings.setValue("marks", true);
     settings.setValue("powder", true);
     settings.setValue("replayHud", false);
     settings.setValue("weather", "Night");
-    const QDir root(QDir(destination.path()).absolutePath());
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     if (storage) {
         storage_root = root.absolutePath();
-        const auto data = root.filePath("BoarderZoneData/data");
-        if (!qputenv("XDG_DATA_HOME", QFile::encodeName(data)) || !root.mkdir("Incomplète") ||
-            !root.mkdir("Annuler") || !root.mkdir("Nouvelle destination")) return 1;
+        if (!root.mkdir("Incomplète") || !root.mkdir("Annuler") || !root.mkdir("Nouvelle destination")) return 1;
         QFile bad_media(root.filePath("Bad media.zip"));
         QFile incomplete(root.filePath("Incomplète/readme.txt"));
         if (!bad_media.open(QIODevice::WriteOnly) || bad_media.write("broken") != 6 ||
@@ -1020,5 +1498,6 @@ int main(int argc, char** argv) {
     picked_replay = root.filePath("replays/Ma descente.DAT");
     saved_replay = root.filePath("ai_paths/Ma descente.DAT");
     stale_replay = root.filePath("replays/stale.dat");
+    exported_replay = root.filePath("replays/Exported run.dat");
     return boarder::show_launcher(game_directory.toStdString(), argc, argv);
 }

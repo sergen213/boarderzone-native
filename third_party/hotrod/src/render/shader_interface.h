@@ -26,7 +26,7 @@ struct FrameUBO {
     glm::vec4 fogColor;     // w = mist layer elevation
     glm::vec4 fogParams;    // start, end, linear fog enabled, mountain fog enabled
     glm::vec4 shadowParams; // 1/size, constant bias, slope bias (light-space depth), normal offset (world units)
-    glm::ivec4 counts;      // x = point lights, y = spot lights
+    glm::ivec4 counts;      // x = point lights, y = spot lights, z = deck occluders
     glm::vec4 pointPos[kMaxPointLights];   // xyz, range
     glm::vec4 pointColor[kMaxPointLights];
     glm::vec4 tint;                        // rgb time-of-day tint of pre-lit colours, w = shadowStrength
@@ -34,8 +34,13 @@ struct FrameUBO {
     glm::vec4 spotDir[kMaxSpotLights];     // xyz normalised, cos outer
     glm::vec4 spotColor[kMaxSpotLights];   // rgb, cos inner
     glm::vec4 haze;
+    glm::vec4 snowWindow;
+    DeckOccluder decks[kMaxDeckOccluders];
+    glm::vec4 powderOrigin;
 };
-static_assert(sizeof(FrameUBO) == 3 * 64 + 8 * 16 + 32 * kMaxPointLights + 16 + 48 * kMaxSpotLights + 16);
+static_assert(sizeof(DeckOccluder) == 3 * 16);
+static_assert(sizeof(FrameUBO) == 3 * 64 + 8 * 16 + 32 * kMaxPointLights + 16 + 48 * kMaxSpotLights + 32
+                                 + 48 * kMaxDeckOccluders + 16);
 
 struct DrawUBO {
     glm::mat4 model;
@@ -48,9 +53,10 @@ struct DrawUBO {
     glm::vec4 params2;  // mipBias, minMipLevel, mipFilter (0 Linear, 1 Point, 2 None), vertexColorLit
     glm::vec2 baseOffset;
     float atInfinity;
-    float padding;
+    float snowPowder;
+    glm::vec4 snowEffects; // ribbon (1) or volume (-1), clock in ticks, then -deck half extents or (contact receiver, displacement).
 };
-static_assert(sizeof(DrawUBO) == 2 * 64 + 7 * 16);
+static_assert(sizeof(DrawUBO) == 2 * 64 + 8 * 16);
 
 struct SpritePC {
     glm::vec4 target; // width, height, alphaTest, sharp (1 = sharp-bilinear magnification)

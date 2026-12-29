@@ -25,8 +25,9 @@ private:
     MenuSelectionPage page_;
     int joined_, results_, back_, start_, ready_;
     MenuList players_;
-    bool can_start_ = false, can_ready_ = false;
+    bool can_start_ = false, can_ready_ = false, live_ = false;
     std::string address_, endpoint_, course_, rules_;
+    RaceRules race_;
     std::uint16_t port_ = 0;
     std::vector<LobbySeat> seats_;
     int local_ = -1;

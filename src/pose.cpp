@@ -99,7 +99,7 @@ Sample locate(const Sequence& animation, const Sample& current, double requested
 
 struct Bone {
     Track track;
-    std::string parent;
+    std::string name, parent;
     int parent_index;
     Transform start, end, local, global;
 
@@ -138,7 +138,8 @@ void bind_tracks(const Sequence& hierarchy, const Sequence& animation, const Bon
     bones.reserve(hierarchy.tracks.size());
     each_track(hierarchy, animation, indices, [&](std::size_t, const Track& bone, const Track& track) {
         const int parent = bone.root ? -1 : static_cast<int>(indices.at(bone.parent));
-        bones.push_back({track, std::string(bone.parent), parent, {}, {}, {}, {}});
+        // BNI 10004cf0 exposes the hierarchy spelling, not the clip's.
+        bones.push_back({track, std::string(bone.name), std::string(bone.parent), parent, {}, {}, {}, {}});
     });
 }
 
@@ -334,19 +335,21 @@ public:
 
 // Decode only the selected SKN parts. Substitute hierarchy indices once,
 // rather than parsing binary records and looking up bone names per frame.
-const media::SkinPart& skin_part(const media::Skin& skin, std::string_view name, bool helper) {
+const media::SkinPart& skin_part(const media::Skin& skin, std::string_view name) {
     const auto part = std::ranges::find(skin.parts, name, &media::SkinPart::name);
     if (part == skin.parts.end()) throw std::runtime_error("Missing SKN part: " + std::string(name));
-    if (helper && part->vertices != 1) throw std::runtime_error("Expected a single-vertex SKN helper");
     return *part;
 }
 
 std::vector<media::Influence> bind_influences(const media::Skin& skin, const media::SkinPart& part,
-                                             const BoneIndices& indices) {
+                                             const BoneIndices& indices, bool helper) {
     std::vector<media::Influence> influences;
-    influences.reserve(part.influences);
+    if (!helper || part.vertices == 1) influences.reserve(part.influences);
     for (std::uint32_t i = 0; i < part.influences; ++i) {
         auto record = part.influence(i);
+        // G 1007c93f takes only records for vertex zero. A visible skin
+        // instead uses all vertices; the SKN reader orders them by index.
+        if (helper && record.vertex != 0) break;
         const auto bone = skin.bones[record.bone];
         const auto match = indices.find(bone);
         // Stock tables include unused Dummy03/04/05 entries; only
@@ -363,9 +366,9 @@ struct BoundPart {
     std::vector<dvec3> positions;
 
     void bind(const media::Skin& skin, std::string_view name, const BoneIndices& indices, bool helper = false) {
-        const auto& part = skin_part(skin, name, helper);
-        positions.resize(part.vertices);
-        influences = bind_influences(skin, part, indices);
+        const auto& part = skin_part(skin, name);
+        positions.resize(helper ? 1 : part.vertices);
+        influences = bind_influences(skin, part, indices, helper);
     }
 
     void evaluate(const std::vector<Bone>& bones, double scale) {
@@ -446,38 +449,50 @@ json describe_skin(const RiderSkin& skin, const BoundPart& part) {
             {"positions", std::move(positions)}};
 }
 
+// HTL dispatches each assignment to a registered field in file order.
+std::string skin_setting(const Settings& settings, std::string_view name) {
+    std::string value = "not_defined";
+    for (const auto& field : settings)
+        if (field.name == name) value = text(field);
+    return value;
+}
+
 std::vector<RiderSkin> skin_levels(const Settings& settings, bool all) {
     const auto& skin = block(settings, "skin");
     constexpr std::string_view missing = "not_defined";
     // SKN-only diagnostic rigs have no HX fields and may specify just a
     // single unsuffixed part. Renderable rigs register only paired names.
-    bool has_mesh = find_setting(skin, "mesh_file") || find_setting(skin, "skin_mesh_name");
+    const auto has = [&](std::string_view name) {
+        return std::ranges::contains(skin, name, &Setting::name);
+    };
+    bool has_mesh = has("mesh_file") || has("skin_mesh_name");
     bool numbered = false;
     for (unsigned slot = 0; slot < 5; ++slot) {
         const auto suffix = "_lod" + std::to_string(slot);
-        has_mesh = has_mesh || find_setting(skin, "mesh_file" + suffix) || find_setting(skin, "skin_mesh_name" + suffix);
-        numbered = numbered || find_setting(skin, "skin_name" + suffix);
+        has_mesh = has_mesh || has("mesh_file" + suffix) || has("skin_mesh_name" + suffix);
+        numbered = numbered || has("skin_name" + suffix);
     }
     const bool single = !numbered;
     std::vector<RiderSkin> result;
     result.reserve(all && !single ? 5 : 1);
     for (unsigned slot = 0; slot < (single ? 1u : 5u); ++slot) {
         const auto suffix = single ? std::string{} : "_lod" + std::to_string(slot);
-        auto name = text(skin, "skin_name" + suffix, missing);
+        auto name = skin_setting(skin, "skin_name" + suffix);
         if (name == missing) continue;
-        auto mesh_name = text(skin, "skin_mesh_name" + suffix, missing);
+        auto mesh_name = skin_setting(skin, "skin_mesh_name" + suffix);
         if (has_mesh && mesh_name == missing) continue;
 
         // G 1008cdec..1008cecb: a partial file override replaces neither file.
-        auto file = text(skin, "skin_file" + suffix, missing);
-        auto mesh_file = text(skin, "mesh_file" + suffix, missing);
-        if (file == missing || (has_mesh && mesh_file == missing)) {
-            file = text(skin, "skin_file");
-            if (has_mesh) mesh_file = text(skin, "mesh_file");
+        auto file = skin_setting(skin, "skin_file" + suffix);
+        auto mesh_file = skin_setting(skin, "mesh_file" + suffix);
+        if (!single && (file == missing || (has_mesh && mesh_file == missing))) {
+            file = skin_setting(skin, "skin_file");
+            if (has_mesh) mesh_file = skin_setting(skin, "mesh_file");
         }
         result.push_back({slot, has_mesh ? resource_key(mesh_file) : std::string{},
                           has_mesh ? std::move(mesh_name) : std::string{},
-                          number(skin, "visible_pixel_radius" + suffix, .5f), 0, resource_key(file), std::move(name)});
+                          rider_number(skin, "visible_pixel_radius" + suffix, .5f), 0,
+                          resource_key(file), std::move(name)});
         if (!all) break;
     }
     if (result.empty()) throw std::runtime_error("No rider skin levels configured");
@@ -644,9 +659,10 @@ struct PoseSampler::Data {
             // validation before any consumer requests the point.
             const auto& skin = pending->skin;
             const auto part = std::ranges::find(skin.parts, std::string_view(helper.name), &media::SkinPart::name);
-            if (part == skin.parts.end() || part->vertices != 1) continue;
+            if (part == skin.parts.end()) continue;
             for (std::uint32_t i = 0; i < part->influences; ++i) {
                 const auto influence = part->influence(i);
+                if (influence.vertex != 0) break;
                 if (influence.weight == 0) continue;
                 const auto bone = indices.find(skin.bones[influence.bone]);
                 if (bone != indices.end()) animated[bone->second] = bone->second;
@@ -716,7 +732,7 @@ struct PoseSampler::Data {
         auto& point = helpers.at(index);
         auto& bound = point.part.influences;
         if (bound.empty())
-            bound = bind_influences(pending->skin, skin_part(pending->skin, point.name, true), indices);
+            bound = bind_influences(pending->skin, skin_part(pending->skin, point.name), indices, true);
         return bound;
     }
 
@@ -930,7 +946,7 @@ BoardFrame PoseSampler::display_board(const RideBody& body) const {
 BoardGeometry PoseSampler::board_geometry(const surrender::Mesh& mesh, const Settings& triangle_config,
                                           const BoardPlacement& placement, const ModelAxes& axes) const {
     if (mesh.positions.empty() || mesh.triangles.empty()) throw std::runtime_error("Empty board mesh");
-    const auto scale = vector3(triangle_config, "scale", glm::vec3(.01f));
+    const auto scale = board_triangle_scale(triangle_config);
     BoardGeometry board;
     auto& vertices = board.vertices;
     vertices.reserve(mesh.positions.size());
@@ -1026,7 +1042,7 @@ nlohmann::json inspect_pose(const Installation& game, std::string_view character
         result["fraction"] = pose.current.fraction;
     }
     for (const auto& bone : pose.bones) {
-        result["bones"].push_back({{"name", bone.track.name}, {"parent", bone.parent}, {"root", bone.parent_index < 0},
+        result["bones"].push_back({{"name", bone.name}, {"parent", bone.parent}, {"root", bone.parent_index < 0},
                                    {"local", bone.local.describe(pose.scale)}, {"global", bone.global.describe(pose.scale)}});
     }
     for (unsigned i = 0; i < pose.skins.size(); ++i)

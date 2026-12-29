@@ -1,6 +1,7 @@
 #include "replay_director.hpp"
 #include "live_ride.hpp"
 #include "replay_clock.hpp"
+#include "replay_transform.hpp"
 #include "review_actor.hpp"
 #include "review_clock.hpp"
 #include "ride_forces.hpp"
@@ -47,6 +48,7 @@ ReplayDirector::ReplayDirector(const HeightField& terrain, const Settings& objec
         const float range = number(settings, "camera_range_start", .5f);
         double limit = range > 1 ? double(range) * range : std::numeric_limits<float>::max();
         if (type >= 4) limit = -1; // Start and finish cameras aren't nearest-shot candidates.
+        else if (first_spectator_ == no_shot) first_spectator_ = shots_.size();
         // G 10013add–10013b27: the first exact match wins, irrespective of range.
         if (type == 4 && countdown_ == no_shot) countdown_ = shots_.size();
         if (type == 5 && finish_ == no_shot) finish_ = shots_.size();
@@ -75,40 +77,66 @@ ReplayDirector::ReplayDirector(const HeightField& terrain, const Settings& objec
 }
 
 void ReplayDirector::reset() {
-    selected_ = no_shot;
+    rail_.selected = no_shot;
     fade_remaining_ = 0;
 }
 
 float ReplayDirector::speed(float requested) const {
     // G 1000b86a..1000b879 spills only after both multiplications.
-    return selected_ == no_shot ? requested : float(double(current_.speed.value) * .01f * requested);
+    return rail_.selected == no_shot ? requested : float(double(rail_.current.speed.value) * .01f * requested);
 }
 
 void ReviewClock::change_speed(bool forward) {
     if (const auto rate = replay_detail::changed_speed(requested_, forward)) requested_ = *rate;
 }
 
+void ReviewClock::adjust_speed(bool faster, bool slower) {
+    const bool reversing = requested_ < 0;
+    if (faster) change_speed(true);
+    if (slower) {
+        // G US 101406de..10140872 (EU 1014063e..101407d2): the sign is
+        // captured before both keys. If Faster zeroed a reverse rate,
+        // the Slower zero branch sets -.1 and the original sign flips it.
+        const bool stopped_reversing = reversing && requested_ == 0;
+        change_speed(false);
+        if (stopped_reversing) requested_ = -requested_;
+    } else if (!faster && requested_ == 0) {
+        // A fresh poll takes the absolute value and treats either zero as forward.
+        requested_ = 0;
+    }
+}
+
 void ReviewClock::finish_cycle(const ReplayDirector* rail) {
     effective_ = rail ? rail->speed(requested_) : requested_;
 }
 
-float ReplayDirector::Curve::advance() {
+void ReplayDirector::Curve::advance() {
     if (remaining) {
         --remaining;
         value += increment;
     }
-    return value;
 }
 
-std::size_t ReplayDirector::select(glm::vec3 position, CourseShot requested) const {
+void ReplayDirector::Shot::advance() {
+    // G 1000b540: advance first, including the first frame after a cut.
+    if (travel_ticks) {
+        --travel_ticks;
+        position += travel;
+    }
+    zoom.advance();
+    roll.advance();
+    speed.advance();
+}
+
+std::size_t ReplayDirector::select(glm::vec3 position, CourseShot requested, std::size_t fallback) const {
     if (!available()) throw std::logic_error("No replay cameras in this course");
     if (requested == CourseShot::Countdown && countdown_ != no_shot) return countdown_;
     if (requested == CourseShot::Finish && finish_ != no_shot) return finish_;
 
     // G 10011d5a/10013b29 -> 1000ba50: spectator and missing live shots
-    // score the original anchor, even while a rail moves. First on ties
-    // or if all candidates are rejected.
-    std::size_t selected = 0;
+    // score the original anchor, even while a rail moves. First on ties,
+    // or use the caller's fallback if all candidates are rejected.
+    std::size_t selected = fallback;
     float best = std::numeric_limits<float>::max();
     for (std::size_t i = 0; i < shots_.size(); ++i) {
         const auto& shot = shots_[i];
@@ -132,17 +160,23 @@ ChasePose ReplayDirector::step_review(glm::vec3 position) {
 }
 
 ChasePose ReplayDirector::preview_review(glm::vec3 position) const {
-    auto preview = shots_[select(position, CourseShot::Spectator)];
+    const auto selected = select(position, CourseShot::Spectator);
+    auto preview = selected == rail_.selected ? rail_.current : shots_[selected];
     return step_shot(preview, position, position);
 }
 
-ChasePose ReplayDirector::step(glm::vec3 position, glm::vec3 zoom_anchor, CourseShot shot, float fade_seconds) {
-    const auto selected = select(position, shot);
-    if (selected != selected_) {
-        selected_ = selected;
-        current_ = shots_[selected];
+ReplayDirector::Shot& ReplayDirector::select_shot(RailState& rail, glm::vec3 position, CourseShot shot,
+                                                 std::size_t fallback) const {
+    const auto selected = select(position, shot, fallback);
+    if (selected != rail.selected) {
+        rail.selected = selected;
+        rail.current = shots_[selected];
     }
-    const auto pose = step_shot(current_, position, zoom_anchor);
+    return rail.current;
+}
+
+ChasePose ReplayDirector::step(glm::vec3 position, glm::vec3 zoom_anchor, CourseShot shot, float fade_seconds) {
+    const auto pose = step_shot(select_shot(rail_, position, shot), position, zoom_anchor);
     if (shot == CourseShot::Spectator) return pose;
 
     // G 10013d5f–10013e12: every override refreshes the rider-relative
@@ -152,12 +186,12 @@ ChasePose ReplayDirector::step(glm::vec3 position, glm::vec3 zoom_anchor, Course
 }
 
 ChasePose ReplayDirector::step_shot(Shot& shot, glm::vec3 position, glm::vec3 zoom_anchor) const {
-    // G 1000b540: advance first, including the first frame after a cut.
-    if (shot.travel_ticks) {
-        --shot.travel_ticks;
-        shot.position += shot.travel;
-    }
-    const double zoom = double(shot.zoom.advance()) * .01f;
+    shot.advance();
+    return shot_pose(shot, position, zoom_anchor);
+}
+
+ChasePose ReplayDirector::shot_pose(const Shot& shot, glm::vec3 position, glm::vec3 zoom_anchor) const {
+    const double zoom = double(shot.zoom.value) * .01f;
     const auto camera = shot.position;
     auto eye = glm::vec3(glm::dvec3(zoom_anchor) * double(float(zoom)) +
                          glm::dvec3(camera) * double(float(1 - zoom)));
@@ -178,8 +212,7 @@ ChasePose ReplayDirector::step_shot(Shot& shot, glm::vec3 position, glm::vec3 zo
     // G 1000b7d1..1000b81e checks only the eye. A halfpipe lip can
     // still hide the rider. Lift the enhanced view, never the rail.
     if (enhanced_) eye.y -= sightline_rise(eye, position, terrain_);
-    const float roll = float(double(shot.roll.advance()) * (1.f / 180) * -3.1415925f);
-    shot.speed.advance();
+    const float roll = float(double(shot.roll.value) * (1.f / 180) * -3.1415925f);
     const auto forward = position == eye ? glm::vec3(0, 0, 1) : unit(position - eye);
     return {eye, forward, roll};
 }
@@ -203,6 +236,103 @@ ChasePose ReplayDirector::transition(glm::vec3 position, ChasePose chase, bool a
     return {position + blend(relative_shot_.eye, chase.eye - position),
             unit(blend(relative_shot_.forward, chase.forward)),
             float(relative_shot_.roll * from + chase.roll * to)};
+}
+
+RecordedDirector::RecordedDirector(const HeightField& terrain, const Settings& objects, const Trajectory& path,
+                                   bool enhanced)
+    : director_(terrain, objects, enhanced), points_(path.points) {}
+
+bool RecordedDirector::available() const {
+    return !points_.empty() && director_.first_spectator_ != ReplayDirector::no_shot;
+}
+
+bool RecordedDirector::has_rate_cues() const {
+    return std::ranges::any_of(director_.shots_, [](const auto& shot) {
+        return shot.range_squared >= 0 && (shot.speed.value != 100 || shot.speed.increment != 0);
+    });
+}
+
+void RecordedDirector::advance_playback(ReplayPlayback& clock, std::chrono::nanoseconds elapsed, int last) {
+    // Both Windows builds run the ghost before the observer. A freshly
+    // loaded DAT starts in rider view (G 10095188); once a course shot is
+    // selected, its update at 1000b540 sets the rate for the next ghost step.
+    clock.advance(elapsed, last, [&] { return playback_speed(clock.speed); }, [&](double cursor) {
+        advance(director_.rail_, cursor);
+        playback_ready_ = true;
+    });
+}
+
+double RecordedDirector::playback_speed(double requested) const {
+    return !playback_ready_ || director_.rail_.current.speed.value == 100 ?
+        requested : director_.speed(float(requested));
+}
+
+ChasePose RecordedDirector::playback_pose(double tick) {
+    if (!playback_ready_) return sample(tick);
+    const auto position = origin(tick);
+    return director_.shot_pose(director_.rail_.current, position, position);
+}
+
+void RecordedDirector::suspend_playback(ReplayPlayback& clock) {
+    // Settle the visible fraction before changing the rate between ticks.
+    if (playback_speed(clock.speed) != clock.speed) clock.seek(clock.sample);
+    // Keep the shot, but don't publish its rate until the observer updates it again.
+    playback_ready_ = false;
+}
+
+void RecordedDirector::reset_playback() {
+    playback_ready_ = false;
+    director_.reset();
+}
+
+glm::vec3 RecordedDirector::origin(double tick) const {
+    // G 100804d0 -> 1009ef20: use the recorder's Geometry, not the rendered skin.
+    return ghost_geometry_position(points_, replay_pair(points_.size(), tick), float(tick));
+}
+
+void RecordedDirector::advance(RailState& state, double tick) const {
+    director_.select_shot(state, origin(tick), CourseShot::Spectator, director_.first_spectator_).advance();
+}
+
+const RecordedDirector::RailState& RecordedDirector::state_at(std::size_t tick) {
+    const auto block = tick / checkpoint_stride;
+    if (checkpoints_.empty()) checkpoints_.emplace_back();
+    while (checkpoints_.size() <= block) {
+        const auto last = checkpoints_.size() - 1;
+        auto state = checkpoints_.back();
+        auto next = last * checkpoint_stride;
+        if (block_index_ == last && !block_.empty()) {
+            state = block_.back();
+            next += block_.size();
+        }
+        for (const auto end = (last + 1) * checkpoint_stride; next < end; ++next) advance(state, next);
+        checkpoints_.push_back(state);
+    }
+    if (block_index_ != block) {
+        block_index_ = block;
+        block_.clear();
+    }
+    const auto first = block * checkpoint_stride;
+    while (block_.size() <= tick - first) {
+        block_.push_back(block_.empty() ? checkpoints_[block] : block_.back());
+        advance(block_.back(), first + block_.size() - 1);
+    }
+    return block_[tick - first];
+}
+
+ChasePose RecordedDirector::sample(double tick) {
+    if (!available()) throw std::logic_error("No spectator cameras for this recording");
+    tick = replay_detail::bounded_tick(points_.size(), tick);
+    const auto whole = std::size_t(tick);
+    const auto& state = state_at(whole);
+    const auto position = origin(tick);
+    if (tick == double(whole)) return director_.shot_pose(state.current, position, position);
+
+    // Preview one observer update at the interpolated actor. A fractional
+    // cut must not reset or progress the rail used by the next whole record.
+    auto preview = state;
+    auto& shot = director_.select_shot(preview, position, CourseShot::Spectator, director_.first_spectator_);
+    return director_.step_shot(shot, position, position);
 }
 
 namespace {
@@ -316,6 +446,10 @@ void LiveCamera::refresh(const LiveRide& ride) {
     aim(ride, false);
 }
 
+void LiveCamera::observe_velocity(glm::vec3 velocity) {
+    mean_velocity_ = velocity_.update(velocity);
+}
+
 void LiveCamera::select_rider_view(glm::vec3 position, bool falling) {
     // During a live fall, the active view determines the override.
     const auto next = falling ? views[active].on_fall : selected;
@@ -355,7 +489,7 @@ void LiveCamera::aim(const LiveRide& ride, bool sample_velocity) {
     const auto position = frame.display_position();
     select_rider_view(position, frame.falling);
     // G 10012210..10012238 averages published Physics velocity before either rider view.
-    if (sample_velocity) mean_velocity_ = velocity_.update(ride.published_velocity());
+    if (sample_velocity) observe_velocity(ride.published_velocity());
     if (first_person()) {
         // G 10013dc9: a full camera matrix bypasses the chase fade.
         head->update_markers([&] { return ride.head_markers(); });
@@ -373,14 +507,22 @@ void LiveCamera::aim_review(const ReviewFrame& frame, PoseSampler& sampler, bool
 
     // G 10011f3e..10011f50 only checks the fall latch on a live Player.
     select_rider_view(frame.origin, false);
-    if (advance) mean_velocity_ = velocity_.update(frame.velocity);
+    if (advance) observe_velocity(frame.velocity);
     if (!first_person()) {
         pose = chase_pose(frame.origin, advance);
         return;
     }
 
+    // G 1001281e..1001285a reads the actor's published information skin.
+    // Its animation updates on the actor's phase, not the camera's.
+    const auto record = frame.helpers;
+    if (review_marker_sampler_ != &sampler || review_marker_record_ != record) {
+        review_markers_ = sampler.head_markers(sampler.helper_animation(record));
+        review_marker_sampler_ = &sampler;
+        review_marker_record_ = record;
+    }
     const auto attached = [&](FirstPersonCamera& view) {
-        view.update_markers([&] { return sampler.recorded_head_markers(frame.pair.next); });
+        view.set_markers(review_markers_);
         return view.step(frame.origin, frame.basis, mean_velocity_, frame.airborne, terrain_);
     };
     if (advance) {
@@ -399,19 +541,35 @@ void LiveCamera::reset_views(bool use_initial_view) {
 }
 
 void LiveCamera::reset(const LiveRide& ride) {
-    // CPU and remote recovery must start without the previous run's velocity.
-    velocity_.reset();
-    mean_velocity_ = glm::vec3(0);
-    reset_views(automatic_camera_);
+    reset(ride, CameraVelocityHistory{});
+}
+
+void LiveCamera::reset(const LiveRide& ride, const CameraVelocityHistory& history) {
+    reset_observer(history);
     refresh(ride);
-    // Tick zero previews the first rail step without consuming it.
+    // A presentation preview does not consume the first rail step.
     director.reset();
 }
 
+void LiveCamera::reset_observer(const CameraVelocityHistory& history) {
+    mean_velocity_ = velocity_.restore(history);
+    reset_observer();
+}
+
+void LiveCamera::reset_observer() {
+    // G 100115e0 resets each view but leaves the shared ring consumed by
+    // G 10012238 intact. G 10010573 clears it when loading the camera list.
+    reset_views(automatic_camera_);
+    shot.reset();
+    // G 100115f4..1001164a: reset both the eye and look basis before
+    // any pre-run actor reads the observer; don't advance the new shot.
+    pose = {glm::vec3(0), glm::vec3(0, 0, 1), 0};
+}
+
 void LiveCamera::start_review(const ReviewFrame& frame, PoseSampler& sampler) {
-    velocity_.reset();
-    mean_velocity_ = glm::vec3(0);
-    // G 100115e0 reselects the default before 10094f70 chooses course shots.
+    review_marker_sampler_ = nullptr;
+    // G 100115e0 reselects the default before 10094f70 chooses course shots,
+    // but leaves the shared rider-view velocity window intact.
     reset_views(true);
     shot.reset();
     if (director.available()) shot = CourseShot::Spectator;
@@ -435,7 +593,8 @@ void LiveCamera::refresh_review(const ReviewFrame& frame, PoseSampler& sampler) 
 
 bool LiveCamera::toggle_review_view(const ReviewFrame& frame, PoseSampler& sampler) {
     if (!director.available()) return false;
-    director.reset();
+    // The US/EU mode toggle changes only the observer mode. The rail
+    // resumes if the same shot wins selection again (G 10011d98).
     if (shot == CourseShot::Spectator) shot.reset();
     else shot = CourseShot::Spectator;
     aim_review(frame, sampler, false);

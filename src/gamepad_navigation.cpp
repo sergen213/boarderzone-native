@@ -1,10 +1,12 @@
 #include "gamepad_navigation.hpp"
+#include "controller_name.hpp"
 #include "gamepad.hpp"
 #include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
 #include <QEvent>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QPointer>
 #include <QTimer>
 #include <QVariant>
@@ -12,6 +14,11 @@
 #include <utility>
 
 namespace boarder {
+QEvent::Type controller_name_request() {
+    static const auto type = static_cast<QEvent::Type>(QEvent::registerEventType());
+    return type;
+}
+
 namespace {
 constexpr auto capture_property = "capturingKeyboard";
 
@@ -66,6 +73,22 @@ class GamepadNavigation final : public QObject {
         QPointer<QWidget> target = window->focusWidget();
         if (!target || target->window() != window) target = window;
         if (!target->isVisible() || !target->isEnabled()) return;
+        if (key == SDLK_SPACE) {
+            // X normally sends Space. Only an active player-name field can
+            // claim it; the editor itself uses Space to switch letter case.
+            if (auto* field = qobject_cast<QLineEdit*>(target.data());
+                field && !field->isReadOnly() && field->property(controller_name_property).toBool()) {
+                const auto name = edit_controller_name(window, field->text(), field->maxLength());
+                if (name && target && *name != field->text()) field->setText(*name);
+                return;
+            }
+            if (target == window) {
+                QEvent request(controller_name_request());
+                request.ignore();
+                QApplication::sendEvent(window, &request);
+                if (request.isAccepted() || !target) return;
+            }
+        }
         const auto code = navigation_key(key, target);
         if (code == Qt::Key_unknown) return;
         const auto modifiers = code == Qt::Key_Backtab ? Qt::ShiftModifier : Qt::NoModifier;
@@ -86,7 +109,8 @@ class GamepadNavigation final : public QObject {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             const auto key = gamepad_.navigation(event);
-            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED ||
+                event.type == SDL_EVENT_JOYSTICK_ADDED || event.type == SDL_EVENT_JOYSTICK_REMOVED) {
                 auto* window = QApplication::activeWindow();
                 if (window) window->update();
                 if (auto* dialog = QApplication::activeModalWidget(); dialog && dialog != window) dialog->update();
@@ -142,6 +166,8 @@ class GamepadNavigation final : public QObject {
     }
 
 public:
+    bool connected() const { return gamepad_.connected(); }
+
     GamepadNavigation() : QObject(qApp) {
         // Consume held edges and hotplug even while a child has the display.
         // Never replay pending presses when the selector becomes active again.
@@ -155,9 +181,14 @@ public:
         timer_.start(16);
     }
 };
+QPointer<GamepadNavigation> navigation;
 } // namespace
 
 void install_gamepad_navigation() {
-    new GamepadNavigation;
+    navigation = new GamepadNavigation;
+}
+
+bool gamepad_connected() {
+    return navigation && navigation->connected();
 }
 } // namespace boarder

@@ -59,6 +59,8 @@ void ordered_pair() {
           "first incompatible sample was not the final column of the mixed run");
     check(corner(entire, 1, 1).color == 0xff000000 && corner(entire, 18, 1).color == 0xffdbdbdb,
           "overlay-only corner invented base coverage");
+    check(corner(entire, 1, 1).uv1.y == 0 && corner(entire, 18, 1).uv1.y == 220 / 256.f,
+          "contact shade crossed into a missing paint layer");
 
     const auto shifted = terrain.draw(1, 3);
     check(shifted.indices[2].size() == 6 && shifted.indices[17].size() == 6,
@@ -96,6 +98,7 @@ void solid_palette_and_diagonal() {
     const auto draw = terrain.draw(0, 3);
     check(draw.indices[1].size() == 18 && draw.indices[2].empty() && corner(draw, 1, 0).color == 0xffffffff,
           "solid strip changed material at an ID transition or dimmed its RGB");
+    check(corner(draw, 1, 0).uv1.y == 1, "solid strip did not receive full contact shading");
     const std::array<glm::vec3, 6> first_quad{{
         {0, 4, 2}, {0, 1, 0}, {2, 0, 2}, {2, 0, 2}, {0, 1, 0}, {2, -2, 0}
     }};

@@ -19,7 +19,7 @@ void ReviewActor::select(float cursor, ReplayPair pair) {
     const auto& path = frame.path;
     frame.cursor = cursor;
     frame.pair = pair;
-    frame.origin = interpolate_position(path.points, pair.current, pair.fraction);
+    frame.origin = ghost_geometry_position(path.points, pair, cursor);
     frame.velocity = replay_velocity(path.points, pair.current);
     const auto& basis = path.orientations;
     frame.basis = interpolate_replay_basis(basis[pair.current], basis[pair.next], pair.fraction);
@@ -33,7 +33,7 @@ void ReviewActor::select(float cursor, ReplayPair pair) {
 
 void ReviewActor::reset() {
     select(0.f, replay_pair(frame_.path.points.size(), 0.));
-    helpers_.reset();
+    frame_.helpers.reset();
     phase_ = 0;
     frame_.board_before = frame_.rig;
     frame_.helpers_before.reset();
@@ -64,14 +64,17 @@ ReviewStep ReviewActor::step(float rate, const RecoveryView& observer, bool firs
     // G 10080140: trails use previous cone/board/helper values, then the
     // observer sees current Geometry. The board advances even off camera.
     frame.board_before = frame.rig;
-    frame.helpers_before = helpers_;
+    frame.helpers_before = frame.helpers;
     frame.visible_before = frame.visible;
     frame.visible = observer.in_cone(frame.origin, 2.f);
     if (frame.visible) {
-        if (phase_ == 0) helpers_ = pair.next;
-        if (++phase_ >= (primary && first_person ? 10u : 4u)) phase_ = 0;
+        // G 10080420 shows the model on a cone re-entry before 1008eb70
+        // reads its hidden flag. The first-person camera hides it again later.
+        const bool model_hidden = primary && first_person && frame.visible_before;
+        if (phase_ == 0) frame.helpers = pair.next;
+        if (++phase_ >= (model_hidden ? 10u : 4u)) phase_ = 0;
     }
-    frame.rig = {helpers_, pair.next};
+    frame.rig = {frame.helpers, pair.next};
     return stopped ? ReviewStep::stop : ReviewStep::advanced;
 }
 } // namespace boarder

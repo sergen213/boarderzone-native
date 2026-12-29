@@ -14,9 +14,11 @@
 #include "review_recording.hpp"
 #include "trajectory.hpp"
 #include "simulation_clock.hpp"
+#include "timed_qualification.hpp"
 #include "trick_speech.hpp"
 #include "workspace.hpp"
 #include <algorithm>
+#include <bit>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -193,8 +195,22 @@ void finish_course(const Installation& game, std::string_view mode, const char* 
     RideIdentity selection{game_edition(game), session ? session->course() : config,
         session ? career_character(session->career.human) : "data/characters/akiko/plrcnf.txt",
         session ? career_board(session->career.human) : "data/boards/board_1/boardcnf.txt", "night"};
+    std::optional<std::uint32_t> load_seed;
+    if (qualify) {
+        // The private pilot needs a stable launch even for an unpinned profile.
+        load_seed = session->fixed_clock.value_or(1);
+        selection.time_qualifier = true;
+        selection.qualifier_draw = QualifierDraw{*load_seed, 0, 0};
+    } else if (session) load_seed = championship_load_seed(*session);
+    std::optional<SnowField> origin;
+    const RideLoad load{load_seed.value_or(session ? session->qualifying_placement.value_or(1) : 1),
+                        load_seed ? &origin : nullptr};
     LiveRide ride(game, selection.course, selection.player, selection.board, selection.weather, false,
-                  qualify ? RaceDistance::FirstCheckpoint : RaceDistance::Full);
+                  qualify ? RaceDistance::FirstCheckpoint : RaceDistance::Full, false, load);
+    std::optional<TimedQualification> timed;
+    if (qualify)
+        timed.emplace(game, ride, selection.course, selection.player, std::move(origin),
+                      selection.qualifier_draw->sound_phase);
     LobbyState lobby;
     std::optional<NetworkField> network;
     if (mode == "--network") {
@@ -210,12 +226,19 @@ void finish_course(const Installation& game, std::string_view mode, const char* 
     std::optional<RaceField> field;
     if (mode == "--race") {
         selection.championship_race = true;
-        field.emplace(game, *session, ride);
+        std::optional<RaceDraw> cold_draw;
+        if (load_seed) {
+            const ChampionshipMusic music{music_playlist(game, PlaylistUse::race), ride.seed_after_placement()};
+            cold_draw = RaceDraw{.seed = music.route_seed(), .last_unranked = 0, .load_seed = load_seed};
+        }
+        field.emplace(game, *session, ride, std::move(cold_draw), load.origin);
+        selection.race_draw = field->draw();
     }
     if (mode == "--arcade") {
         selection.arcade_seed = 1;
         arcade.emplace(arcade_race(game, config, selection.player, selection.board, *selection.arcade_seed));
         field.emplace(game, *arcade, ride);
+        selection.race_draw = field->draw();
     }
     std::string reference = "guide";
     if (line != "guide") {
@@ -248,9 +271,11 @@ void finish_course(const Installation& game, std::string_view mode, const char* 
             }
             network->step(input);
         } else if (field) field->step(keys, recover);
+        else if (timed) timed->step(keys, recover);
         else ride.step(keys, recover);
     }
-    recorder.finish();
+    if (timed && ride.frame().crossed_finish()) timed->project_runout();
+    recorder.finish(timed ? timed->runout_ticks() : 0);
     const auto completed = ride.report();
     std::cout << completed.dump() << std::endl;
     const auto& finish = ride.frame();
@@ -266,6 +291,33 @@ void finish_course(const Installation& game, std::string_view mode, const char* 
 }
 
 constexpr auto village_ramp = "data/levels/village/ramp/resource_config.txt";
+
+void measured_day_jump(const Installation& game) {
+    // US Village Air, Day. G 10084a14 sampled the actual Jump byte on
+    // 601..664. Debugger pauses before those polls were not input edges.
+    LiveRide ride(game, village_ramp, "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "day");
+    const auto& frame = ride.frame();
+    for (unsigned tick = 0; tick < 2400 && !frame.terminal(); ++tick) {
+        ride.step({.jump = tick >= 601 && tick < 665});
+        if (tick == 669) {
+            // G 10084abe after the impulse: position and published velocity.
+            require(frame.position == glm::vec3(std::bit_cast<float>(0x43a1aad3u), std::bit_cast<float>(0xc29a3063u),
+                                                std::bit_cast<float>(0x437e42cau)) &&
+                    ride.published_velocity() == glm::vec3(std::bit_cast<float>(0x3d7cfb9du),
+                        std::bit_cast<float>(0x41924603u), std::bit_cast<float>(0x4190ad1cu)),
+                    "Village Air takeoff drifted");
+        }
+    }
+    const auto report = ride.report();
+    const auto& hits = report.at("hits");
+    require(hits.size() == 1 && hits[0].at("samples") == 78 && hits[0].at("height") == std::bit_cast<float>(0x401105b1u) &&
+            hits[0].at("landing") == std::bit_cast<float>(0x3f7f544fu) && !hits[0].at("fell").get<bool>(),
+            "Day jump differs from the observed takeoff and landing");
+    require(frame.phase == RacePhase::finished && frame.score &&
+            frame.score->components.front() == std::bit_cast<float>(0x3f5ae6c8u) &&
+            frame.score->components.back() == std::bit_cast<float>(0x402c58e9u) &&
+            frame.score->total == std::bit_cast<float>(0x4063129bu), "Village Air posted a different grade");
+}
 
 RideActions village_air_input(unsigned tick) { return {.jump = tick >= 564 && tick < 639}; }
 
@@ -346,28 +398,31 @@ AirFinishWitness village_air(const Installation& game) {
     return witness;
 }
 
-void air_runout(const char* directory, const Installation& original, AirFinishWitness witness) {
-    require(witness.tick != 0, "The reference Air run never reached its first landing");
-    Workspace overlay(fs::temp_directory_path() / "air-runout");
+void add_air_marker(const Installation& original, const Workspace& overlay, std::string_view marker, glm::vec3 location) {
     const auto key = course_content_directory(village_ramp) + "object_data.txt";
     const auto objects = overlay.root / key;
     fs::create_directories(objects.parent_path());
-    {
-        std::ifstream input(original.require(key), std::ios::binary);
-        std::ofstream output(objects, std::ios::binary);
-        output << input.rdbuf() << std::setprecision(9) << "\nFinish_Point { loc = {"
-               << witness.gate.x << ",0," << witness.gate.z << "}; };\n";
-        require(bool(output), "Could not write the Air runout fixture");
-    }
+    std::ifstream input(original.require(key), std::ios::binary);
+    std::ofstream output(objects, std::ios::binary);
+    output << input.rdbuf() << std::setprecision(9) << '\n' << marker << " { loc = {"
+           << location.x << ',' << location.y << ',' << location.z << "}; };\n";
+    require(bool(output), "Could not write the Air marker fixture");
+}
+
+bool big_air_verdict(const TrickSpeech& request) { return request.rule.starts_with("big_air_"); }
+
+void air_runout(const char* directory, const Installation& original, AirFinishWitness witness) {
+    require(witness.tick != 0, "The reference Air run never reached its first landing");
+    Workspace overlay(fs::temp_directory_path() / "air-runout");
+    add_air_marker(original, overlay, "Finish_Point", {witness.gate.x, 0, witness.gate.z});
     const Installation game(directory, {overlay.root});
     LiveRide ride(game, village_ramp, "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "night", true);
     const auto& frame = ride.frame();
     while (frame.tick < witness.tick && !frame.terminal()) ride.step(village_air_input(frame.tick));
     const auto finish = ride.report();
-    const auto verdict = [](const TrickSpeech& request) { return request.rule.starts_with("big_air_"); };
     require(frame.phase == RacePhase::finished && ride.scene_tick() == witness.tick && frame.airborne &&
             ride.trick_caption().empty() && finish.at("hits").at(0).at("landing") == 0 &&
-            std::ranges::count_if(ride.speech(), verdict) == 1,
+            std::ranges::count_if(ride.speech(), big_air_verdict) == 1,
             "The gate did not post an airborne finish and its verdict");
 
     unsigned landings = 0;
@@ -377,7 +432,7 @@ void air_runout(const char* directory, const Installation& original, AirFinishWi
         landings += unsigned(std::ranges::count_if(ride.speech(), [](const TrickSpeech& request) {
             return request.rule.starts_with("END_");
         }));
-        require(std::ranges::none_of(ride.speech(), verdict), "Runout repeated the finish verdict");
+        require(std::ranges::none_of(ride.speech(), big_air_verdict), "Runout repeated the finish verdict");
     }
     const auto runout = ride.report();
     require(landings == 1 && ride.trick_caption() == "Air " && runout.at("hits").at(0).at("landing") > 0,
@@ -389,6 +444,31 @@ void air_runout(const char* directory, const Installation& original, AirFinishWi
     ride.save_replay(recording, "Akiko");
     require(read_replay_motion(recording).points.size() == witness.tick,
             "The recorded run included post-finish movement");
+}
+
+void air_missed_checkpoint(const char* directory, const Installation& original) {
+    Workspace overlay(fs::temp_directory_path() / "air-missed-checkpoint");
+    add_air_marker(original, overlay, "Check_Point_1", {40, 0, 350});
+    const Installation game(directory, {overlay.root});
+    LiveRide ride(game, village_ramp, "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "night");
+    const auto& frame = ride.frame();
+    while (frame.tick < 2193 && !frame.terminal()) ride.step(village_air_input(frame.tick));
+    require(frame.phase == RacePhase::missed_checkpoint && frame.checkpoints == 1 &&
+            frame.results == std::array{0.f, 0.f, 0.f} && !frame.score && !ride.report().contains("score"),
+            "Missing the Air checkpoint should leave a DNF without a published score");
+    const auto speech = ride.speech();
+    require(std::ranges::count_if(speech, big_air_verdict) == 1 &&
+            std::ranges::any_of(speech, [](const TrickSpeech& request) { return request.rule == "big_air_failure"; }),
+            "Missing the Air checkpoint should still give one Big Air verdict at the finish");
+
+    const auto crossing = ride.scene_tick();
+    constexpr unsigned dispatches = 12;
+    for (unsigned i = 0; i < dispatches; ++i) {
+        ride.ride_out({});
+        require(std::ranges::none_of(ride.speech(), big_air_verdict), "DNF runout repeated the finish verdict");
+    }
+    require(ride.scene_tick() == crossing + dispatches && frame.phase == RacePhase::missed_checkpoint && !frame.score,
+            "DNF runout should advance the scene without publishing a score");
 }
 
 void rider_contacts(const char* directory) {
@@ -412,10 +492,10 @@ void rider_contacts(const char* directory) {
     const auto& player = race.career.human;
     LiveRide human(game, race.course(), career_character(player), career_board(player), "night");
     RaceField field(game, race, human);
-    const auto& rival = field.rider(1);
     glm::vec3 after{};
     for (int repeat = 0; repeat < 2; ++repeat) {
-        if (repeat) field.restart();
+        if (repeat) field.restart(field.draw());
+        const auto& rival = field.rider(1);
         require(rival.frame().seconds_to_release == human.frame().seconds_to_release + 1.f,
                 "Championship rival lost the per-row start delay");
         const auto launch = rival.frame().velocity;
@@ -431,6 +511,49 @@ void rider_contacts(const char* directory) {
         field.step({}, false);
         if (repeat) require(human.frame().position == after, "Restart changed the post-contact path");
         after = human.frame().position;
+    }
+}
+
+void overlapping_arcade_grid(const char* directory) {
+    Workspace overlay(std::filesystem::temp_directory_path() / "overlapping-arcade-grid");
+    const auto folder = overlay.root / "data/levels/village/tracks/easy";
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "object_data.txt") <<
+        "Player_Start_Location { loc={731,0,225}; };"
+        "Player_Start_Location { loc={731,0,225}; };"
+        "Player_Start_Location { loc={731,0,225}; };"
+        "Player_Start_Location { loc={731,0,225}; };"
+        "Start_Point { loc={731,0,230}; }; Finish_Point { loc={731,0,250}; };";
+    const Installation game(directory, {overlay.root});
+    const auto character = "data/characters/akiko/plrcnf.txt";
+    auto race = arcade_race(game, "data/levels/village/tracks/easy/resource_config.txt",
+                            character, "data/boards/board_1/boardcnf.txt", 17);
+    race.opponents.resize(2);
+    LiveRide human(game, race.course, character, career_board(race.human), "night");
+    RaceField field(game, race, human);
+
+    const auto start = human.frame().position;
+    std::array<glm::vec3, 3> before{};
+    for (int tick = 0; tick < 500 && !human.frame().released; ++tick) {
+        for (std::size_t lane = 0; lane < before.size(); ++lane) {
+            const auto& ride = field.rider(lane);
+            require(!ride.frame().released && ride.frame().position == start,
+                    "Coincident Arcade riders left the grid before release");
+            before[lane] = ride.frame().velocity;
+        }
+        field.step({}, false);
+    }
+    // Pair order is (human, 2), (human, 1), (2, 1). Coincident centers
+    // choose +X; each pair sees zero published velocity even after earlier hits.
+    constexpr std::array<float, 3> sideways{1.5f, -1.5f, 0.f};
+    for (std::size_t lane = 0; lane < before.size(); ++lane) {
+        const auto& ride = field.rider(lane);
+        require(ride.frame().released && ride.frame().position == start &&
+                ride.published_velocity() == glm::vec3(0), "Arcade grid did not release before movement");
+        require(ride.report().at("rider_contacts") == 2, "Each rider must hit both other riders on release");
+        const auto change = ride.frame().velocity - before[lane];
+        require(glm::length(change - glm::vec3(sideways[lane], 0, 0)) < .0001f,
+                "The three contacts did not use grid order and the unchanged velocity snapshot");
     }
 }
 
@@ -451,6 +574,10 @@ void rival_visibility(const char* directory) {
     race.opponents.resize(2);
     LiveRide human(game, race.course, career_character(race.human), career_board(race.human), "night");
     RaceField field(game, race, human);
+    // The actor pass precedes publication of the countdown camera.
+    field.step({}, false, [](std::size_t, const LiveRide&, bool visible) {
+        require(!visible, "Grid rider visible to the initial observer at the origin");
+    });
     for (std::size_t lane = 0; lane < field.size(); ++lane) field.rider(lane).enable_review();
     std::array<bool, 3> seen{};
     field.step({}, false, [&](std::size_t lane, const LiveRide& rival, bool visible) {
@@ -573,12 +700,17 @@ void finish_lines(const char* directory) {
             missed.frame().tick == crossing.tick && missed.frame().elapsed == crossing.elapsed &&
             missed.frame().phase == RacePhase::missed_checkpoint && missed.frame().results == std::array<float, 3>{},
             "Visual runout stopped moving or changed a failed attempt's recorded outcome");
+    const auto failed = missed.report();
+    require(failed.at("timer_results").at(0) == crossing.elapsed && failed.at("results").at(0) == 0 &&
+            failed.at("after_finish_seconds").get<float>() > 2.99f,
+            "After a missed finish the raw timer lost a late split or changed the adjudicated result");
     const auto late = review.path.markers.back();
     require(late >= crossing.tick && late < review.path.points.size() &&
             review.path.points.size() == missed.scene_tick() &&
             review.path.points.back().z == missed.frame().display_position().z &&
-            missed.gate_ticks()[2] == -1 && missed.scored_times() == posted,
-            "The late checkpoint did not replace only the review marker during silent runout");
+            missed.gate_ticks()[2] == -1 && missed.scored_times() == posted &&
+            missed.posted_times() == std::array{posted[2], 0.f, posted[2]},
+            "The late checkpoint must refresh the review and host row, not the crossing");
 
     const auto replay = overlay.root / "missed.dat";
     bool refused = false;
@@ -588,9 +720,131 @@ void finish_lines(const char* directory) {
 
     missed.restart();
     const auto restart_position = missed.frame().position;
+    require(missed.posted_times() == std::array<float, 3>{}, "Late checkpoint posts survived restart");
     missed.ride_out({});
     require(!missed.frame().crossed_finish() && missed.frame().position == restart_position,
             "Restart carried the previous attempt's finish into the new ride");
+
+    // Real field runout keeps posting to the open standings table, without
+    // rewriting the actor's crossing snapshot or its v5 gate ticks.
+    RaceField late_field(game, race, missed);
+    for (int tick = 0; tick < 500 && !late_field.finish_pending(); ++tick) late_field.step_live({}, false);
+    const auto field_crossing = missed.frame();
+    const auto frozen_times = missed.scored_times();
+    const auto ticks = missed.gate_ticks();
+    const std::array frozen_ticks{ticks[0], ticks[1], ticks[2]};
+    const auto& field_path = missed.review().path;
+    require(late_field.finish_pending() && field_crossing.phase == RacePhase::missed_checkpoint &&
+            frozen_times[0] == 0 && frozen_times[2] > 0 &&
+            field_path.markers.back() == field_crossing.tick - 1,
+            "The live field did not open a runout after the missed split");
+    for (int tick = 0; tick < 300 && field_path.markers.back() < field_crossing.tick; ++tick)
+        late_field.step_live({}, false);
+    require(late_field.finish_pending() && late_field.results().empty() &&
+            field_path.markers.back() >= field_crossing.tick &&
+            missed.frame().phase == RacePhase::missed_checkpoint && missed.frame().tick == field_crossing.tick &&
+            missed.frame().elapsed == field_crossing.elapsed && missed.scored_times() == frozen_times &&
+            std::ranges::equal(missed.gate_ticks(), frozen_ticks),
+            "A real runout split closed the results early or rewrote the crossing snapshot");
+    late_field.resolve_live();
+    const auto results = late_field.results();
+    const auto row = std::ranges::find(results, late_field.human_lane(), &RaceResult::lane);
+    require(row != results.end() && row->crossed && !row->eligible && !row->synthesized[0] &&
+            row->times[0] == frozen_times[2] && row->times[2] == frozen_times[2],
+            "The missed finisher's real runout split was dropped or synthesized");
+
+    const auto check_timed_runout = [&](RacePhase expected) {
+        const auto board = career_board(race.human);
+        LiveRide projected_ride(game, race.course, character, board, "night", false, RaceDistance::FirstCheckpoint);
+        LiveRide live_ride(game, race.course, character, board, "night", false, RaceDistance::FirstCheckpoint);
+        TimedQualification projected(game, projected_ride, race.course, character, {}, 0);
+        TimedQualification live(game, live_ride, race.course, character, {}, 0);
+        for (int tick = 0; tick < 500 && !projected_ride.frame().terminal(); ++tick) {
+            projected.step({});
+            live.step({});
+        }
+        const auto crossing_report = projected_ride.report();
+        const auto split_at_crossing = projected.posted_split();
+        require(projected_ride.frame().phase == expected && live_ride.frame().phase == expected &&
+                (expected == RacePhase::missed_checkpoint ? split_at_crossing == 0 : split_at_crossing > 0),
+                "Timed runout fixture did not hit the expected crossing");
+
+        projected.project_runout();
+        while (!live.replay_due()) live.step({});
+        require(projected.posted_split() == live.posted_split() && projected.posted_split() > 0 &&
+                (split_at_crossing == 0 || projected.posted_split() == split_at_crossing),
+                "Timed projection dropped a late checkpoint or changed a valid split");
+        require(projected_ride.report() == crossing_report &&
+                projected_ride.posted_times().front() == split_at_crossing &&
+                projected.runout_ticks() == live.runout_ticks(),
+                "Timed projection changed the crossing snapshot or dispatched a different runout");
+    };
+    check_timed_runout(RacePhase::missed_checkpoint);
+    std::ofstream(folder / "object_data.txt") << markers << "Check_Point_1 { loc={731,0,225.8}; };";
+    check_timed_runout(RacePhase::finished);
+}
+
+void namesake_checkpoint_posts(const char* directory) {
+    Workspace overlay(fs::temp_directory_path() / "namesake-checkpoints");
+    const auto folder = overlay.root / "data/levels/village/tracks/easy";
+    fs::create_directories(folder);
+    // The human starts and misses the finish on the same sweep. The CPU
+    // starts ahead of those planes, crosses the split first, and shares the
+    // name with the human, whose frozen zero reaches that split in runout.
+    std::ofstream(folder / "object_data.txt") <<
+        "Player_Start_Location { loc={735,0,226}; };"
+        "Player_Start_Location { loc={731,0,225}; };"
+        "Start_Point { loc={731,0,225.1}; }; Finish_Point { loc={731,0,225.1}; };"
+        "Check_Point_1 { loc={731,0,227}; };";
+    const Installation game(directory, {overlay.root});
+    constexpr auto character = "data/characters/akiko/plrcnf.txt";
+    auto selection = arcade_race(game, "data/levels/village/tracks/easy/resource_config.txt",
+                                 character, "data/boards/board_1/boardcnf.txt", 17);
+    selection.opponents.resize(1);
+    selection.human.name = selection.opponents.front().name;
+    LiveRide human(game, selection.course, character, career_board(selection.human), "night");
+    RaceField field(game, selection, human);
+    human.enable_review();
+
+    for (const bool include_late_split : {false, true}) {
+        if (include_late_split) field.restart(field.draw());
+        const auto& rival = field.rider(1);
+        for (int tick = 0; tick < 500 && !field.finish_pending(); ++tick) field.step_live({}, false);
+        const auto crossing = human.frame();
+        const auto frozen_times = human.scored_times();
+        const auto ticks = human.gate_ticks();
+        const std::array frozen_ticks{ticks[0], ticks[1], ticks[2]};
+        require(field.finish_pending() && crossing.phase == RacePhase::missed_checkpoint &&
+                crossing.elapsed == 0 && frozen_ticks[2] < 0 && rival.gate_ticks()[2] < 0,
+                "The same-sweep finish must leave the human at zero before either split");
+
+        for (int tick = 0; tick < 300 && rival.gate_ticks()[2] < 0; ++tick) field.step_live({}, false);
+        const int first_tick = rival.gate_ticks()[2];
+        const float first_split = rival.frame().results[0], first_post = rival.scored_times()[0];
+        require(first_tick >= 0 && first_split > 0 && first_post > 0,
+                "The running namesake did not cross the split with nonzero elapsed time");
+        field.step_live({}, false);
+        const float repeated_post = rival.scored_times()[0];
+        const auto& review = human.review();
+        require(rival.gate_ticks()[2] > first_tick && repeated_post > first_post &&
+                rival.frame().results[0] == first_split && review.path.markers.back() < crossing.tick,
+                "A repeated crossing must refresh the standing without relatching the split");
+
+        if (include_late_split) {
+            for (int tick = 0; tick < 300 && review.path.markers.back() < crossing.tick; ++tick)
+                field.step_live({}, false);
+            require(review.path.markers.back() >= crossing.tick && human.frame().elapsed == 0 &&
+                    human.scored_times() == frozen_times && std::ranges::equal(human.gate_ticks(), frozen_ticks),
+                    "The late zero split did not cross the plane with the crossing snapshot still frozen");
+        }
+        require(field.finish_pending() && field.results().empty(), "Live split posting closed the field early");
+        field.end_round(RaceField::End::quit);
+        const auto rows = field.results();
+        require(rows.size() == 2 && rows[0].lane == 0 && rows[0].crossed &&
+                rows[0].times[0] == (include_late_split ? 0.f : repeated_post) &&
+                rows[1].lane == 1 && !rows[1].crossed && rows[1].times == std::array<float, 3>{},
+                "The latest namesake callback, including zero, must write the first matching row");
+    }
 }
 
 void namesake_finish(const char* directory) {
@@ -772,14 +1026,84 @@ void village_transitions(const Installation& game) {
                 "Cleared tumble direction lost the guide's clip or phase");
 }
 
+void countdown_return(const char* directory) {
+    Workspace overlay(fs::temp_directory_path() / "countdown-return");
+    const auto folder = overlay.root / "data/levels/village/tracks/easy";
+    fs::create_directories(folder);
+    std::ofstream(overlay.root / "data/detail_config.txt")
+        << "object_location_offset_x=0; object_location_offset_z=0;";
+    std::ofstream(folder / "object_data.txt") << R"(
+        Player_Start_Location { loc={731,0,225}; };
+        Start_Point { loc={731,0,230}; }; Finish_Point { loc={731,0,250}; };
+        Fence { safety_spline=1; control_points={
+            {730.8125,0,223.25},{730.875,0,223.5},{730.9375,0,223.75},{731,0,224},
+            {731.0625,0,224.25},{731.125,0,224.5},{731.1875,0,224.75},{731.25,0,225},
+            {731.3125,0,225.25},{731.375,0,225.5},{731.4375,0,225.75},{731.5,0,226}
+        }; };
+    )";
+    const Installation game(directory, {overlay.root});
+    LiveRide ride(game, "data/levels/village/tracks/easy/resource_config.txt", "data/characters/akiko/plrcnf.txt",
+                  "data/boards/board_1/boardcnf.txt", "night");
+    ride.step({});
+    const auto before = ride.frame();
+    ride.step({}, true);
+    const auto returned = ride.frame();
+    // The stationary spawn projects onto x = 731 + (z - 224) / 4.
+    require(std::abs(returned.position.x - 731.2353f) < .005f &&
+            std::abs(returned.position.z - 224.9412f) < .009f &&
+            returned.previous_display_position == before.display_position() &&
+            ride.published_velocity() == glm::vec3(0),
+            "Countdown Return did not place the stationary rider at the safety marker");
+    require(!returned.released && returned.phase == before.phase && returned.elapsed == before.elapsed &&
+            returned.tick == before.tick + 1 && returned.seconds_to_release < before.seconds_to_release,
+            "Countdown Return restarted the countdown or released the rider");
+    ride.step({});
+    require(ride.frame().position == returned.position, "Countdown Return did not hold the new position");
+
+    ride.restart();
+    const auto neutral = ride.foot_animation().pose.first.first.phase;
+    ride.step({.left = true});
+    const auto left = ride.foot_animation().pose.first.first.phase;
+    ride.step({.right = true});
+    require(left > neutral && ride.foot_animation().pose.first.first.phase == left,
+            "The first poll did not prime and hold the countdown board");
+    ride.step({.right = true}, true);
+    require(ride.foot_animation().pose.first.first.phase < neutral && !ride.frame().released,
+            "Return did not prime the board from the new held input during countdown");
+
+    const auto release = [&] {
+        ride.restart();
+        for (int tick = 0; tick < 301; ++tick) ride.step({});
+        require(ride.frame().released && ride.frame().position == before.position,
+                "Countdown fixture moved without a Return");
+    };
+    release();
+    ride.step({}, true); // Return on the first movement update (302).
+    const auto early = ride.frame();
+    release();
+    ride.step({});
+    require(ride.frame().position.z > before.position.z + .02f, "Fixture did not move far enough to advance the marker");
+    ride.step({}, true); // Return on update 303, before the next refresh at 311.
+    const auto& late = ride.frame();
+    require(std::abs(late.position.x - early.position.x) < .001f &&
+            std::abs(late.position.z - early.position.z) < .001f &&
+            late.tick == early.tick + 1 && late.phase == early.phase && late.elapsed == early.elapsed,
+            "Release restarted the marker cadence or Return changed the unarmed race clock");
+}
+
 void installed(const char* directory) {
     rider_contacts(directory);
+    overlapping_arcade_grid(directory);
     rival_visibility(directory);
     finish_lines(directory);
+    namesake_checkpoint_posts(directory);
     namesake_finish(directory);
     ordered_rider_settings(directory);
+    countdown_return(directory);
     const Installation game(directory);
+    measured_day_jump(game);
     air_runout(directory, game, village_air(game));
+    air_missed_checkpoint(directory, game);
     village_launch(game);
     village_transitions(game);
     // Same Practice course, two weather files. The third authored camera

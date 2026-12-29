@@ -19,9 +19,10 @@ enum class RiderLine { out_of_my_way, hit_by_other, victory };
 // replace the previous voice. Use the same monotonic clock for all requests.
 class RiderSounds {
 public:
-    RiderSounds(const Installation& game, std::string_view player_config, double now_seconds = 0);
+    RiderSounds(const Installation& game, std::string_view player_config, std::uint32_t& speech_seed,
+                double now_seconds = 0, SpeechClock clock = SpeechClock::steady);
     void reset(double now_seconds = 0);
-    void cancel_fall(); // Manual return resets controls, not the speech timers.
+    void cancel_fall(); // Controller reset clears fall feedback, not speech timers.
 
     // After dispatch_ride, before moving the body. Use the display position
     // from two ticks ago and the last published velocity, not live momentum.
@@ -38,11 +39,15 @@ private:
     std::string medium_hit_, hard_hit_, close_call_, medium_jump_, death_scream_, yippee_;
     Variants easy_jump_, hop_, hard_landing_, out_of_my_way_, hit_by_other_, victory_;
     float volume_;
+    const float seconds_per_tick_;
+    const double ticks_per_second_;
     double last_voice_, last_air_;
-    std::uint32_t seed_;
+    std::uint32_t& seed_;
     int previous_state_;
     bool fall_pending_;
 
+    double elapsed(double now, double last) const;
+    bool ordinary_ready(double now);
     unsigned draw(unsigned count);
     RideSoundEvent speak(const std::string& file, bool selected) const;
     RideSoundEvent ordinary(const Variants& variants, double now, bool selected);

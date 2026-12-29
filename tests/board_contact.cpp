@@ -1,6 +1,14 @@
+#include "board_config.hpp"
 #include "board_contact.hpp"
+#include "installation.hpp"
+#include "mesh_materials.hpp"
+#include "model_axes.hpp"
+#include "pose.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -107,13 +115,173 @@ void scenery() {
     const auto oblique = evaluate_board_contact(terrain, body, {}, {}, hits);
     check(oblique.probes[0].normal.x == 0x1.a20bd6p-1f, "Scenery used a different inverse-root approximation");
 }
+void authored_overrides() {
+    auto pattern = (fs::temp_directory_path() / "boarder-deck-XXXXXX").string();
+    check(mkdtemp(pattern.data()), "Cannot create deck fixture");
+    struct Directory {
+        fs::path root;
+        ~Directory() { std::error_code error; fs::remove_all(root, error); }
+    } fixture{pattern};
+    const auto& root = fixture.root;
+    fs::create_directories(root / "Data/Boards");
+    std::ofstream(root / "Data/Boards/board_types.txt") << R"(board {board_config_file="deck.txt";};)";
+    std::ofstream(root / "Deck.txt") << R"(
+        mat_file="mat.txt"; tri_file="tri.txt"; TRI_FILE="ignored.txt";
+        rotate_x=1; rotate_y=2; rotate_z=3; y_offset=4; y_offset=-.25;
+        norm_friction_scale=.5; dir_friction_scale=2; speed_compesation_scale=3;
+    )";
+    std::ofstream(root / "Mat.txt");
+    std::ofstream(root / "Selected.hx");
+    std::ofstream(root / "Tri.txt") << R"(
+        HX_FILE="ignored.hx"; hx_file="superseded.hx"; hx_file="Selected.hx";
+        SCALE={99,99,99}; scale={1,1,1}; scale={2,3,4};
+        hx_mesh_name_lod0="superseded"; hx_mesh_name_lod0="not_defined";
+        hx_mesh_name_lod7="distant"; hx_mesh_name_lod3="deck";
+    )";
+    const Installation game(root);
+    const BoardConfig deck(game, "Deck.txt");
+    check(deck.triangle_file == "tri.txt" && deck.material_file == "mat.txt" &&
+          deck.placement.rotation == glm::vec3(1, 2, 3) && deck.placement.y_offset == -.25f &&
+          deck.friction.normal_scale == .5f && deck.friction.direction_scale == 2 && deck.speed_scale == 3,
+          "Board registration ignored an independent placement or force setting");
+    const auto triangle = read_settings(game.require(deck.triangle_file));
+    check(board_triangle_scale(triangle) == glm::vec3(2, 3, 4), "Scale did not take the last exact assignment");
+    const auto lod = first_board_mesh(triangle);
+    check(lod.index == 3 && lod.name == "deck", "Leading empty slots did not inherit the first authored mesh");
+
+    const auto active = inspect_installation(game, CatalogChecks::ActiveConfigs);
+    check(!active.invalid_configs.contains("tri.txt") &&
+          !std::ranges::contains(active.missing, std::string_view("ignored.hx")) &&
+          !std::ranges::contains(active.missing, std::string_view("superseded.hx")),
+          "Installation checked a superseded or unregistered board HX reference");
+    std::ofstream(root / "Tri.txt") << R"(
+        HX_FILE="Selected.hx"; SCALE={2,3,4}; hx_mesh_name_lod0="deck";
+    )";
+    const auto missing = inspect_installation(game, CatalogChecks::ActiveConfigs);
+    check(missing.invalid_configs.at("tri.txt") == "Missing board setting: hx_file",
+          "An unregistered HX_FILE variant hid the missing exact source");
+    check(board_triangle_scale(read_settings(game.require(deck.triangle_file))) == glm::vec3(.01f),
+          "An unregistered SCALE variant displaced the original scale default");
+}
+
+struct DeckMeasures {
+    glm::vec3 akiko_tip;
+    glm::vec2 akiko_extent, mike_extent;
+};
+
+// From the authored HX corner indices and transforms, resource axes,
+// board placement and each rider's scale. Both discs have identical data.
+constexpr DeckMeasures stylus{{.00141805f, -.02693762f, .68145153f},
+                              {.16385309f, .68145153f}, {.15054290f, .60870398f}};
+constexpr DeckMeasures twister{{.00000039f, -.02732713f, .68145153f},
+                               {.15618766f, .68145153f}, {.14350015f, .60870398f}};
+constexpr DeckMeasures pro{{.00141805f, -.02732714f, .68145153f},
+                           {.16385309f, .68145153f}, {.15054290f, .60870398f}};
+constexpr DeckMeasures frs{{.00000041f, -.03165252f, .67350119f},
+                           {.15618766f, .67350119f}, {.14350015f, .60160237f}};
+
+struct StockDeck {
+    unsigned id;
+    std::string_view mesh_base, texture_base;
+    DeckMeasures measures;
+};
+constexpr StockDeck selectable[] = {
+    {1, "rossignol_stylus162", "rossignol_stylus162", stylus},
+    {2, "rossignol_twister", "rossignol_twister", twister},
+    {3, "rossignol_pro154", "rossignol_pro154", pro},
+    {4, "salomon_frs160", "salomon_frs160", frs},
+    {5, "salomon_franck153", "salomon_franck153", frs},
+    {8, "nidecker_babspro159", "nidecker_babspro159", frs},
+    {10, "nidecker_summit162", "nidecker_summit162", frs},
+    {11, "asboard_axelp161", "asnowboard_axelp161", twister},
+    {12, "asnowboard_feline150", "asnowboard_feline150", frs},
+    {13, "arbor_d62koa", "arbord62", frs},
+};
+
+void deck_contact_boundary(const HeightField& terrain, const BoardGeometry& geometry) {
+    // The pitched graphic nose penetrates the flat snow. The shorter
+    // physical front probe is exactly at the surface, not at the nose.
+    constexpr RideBasis nose_down{1, 0, 0, 0, 0, 1, 0, -1, 0};
+    constexpr glm::vec3 attachment{4, -.42f, 4};
+    RideBody body{};
+    body.position = {4, -.5f, 4};
+    body.rotation = identity;
+    const auto heights = board_probe_heights(body, attachment, nose_down);
+    check(attachment.y + geometry.vertices.front().z > .2, "Deck nose did not reach beyond the front probe");
+    const glm::vec3 separating{0, -1, 0};
+    const auto touch = evaluate_board_contact(terrain, body, heights, separating);
+    check(!touch.no_contact && touch.probes[1].source == ContactSource::terrain &&
+          touch.probes[1].position.y == 0 && touch.probes[1].position.z == 4.f + .42f &&
+          !touch.probes[1].corrected && touch.probes[0].source == ContactSource::none &&
+          touch.probes[2].source == ContactSource::none && touch.probes[3].source == ContactSource::none,
+          "Pitched front probe did not make its fixed, separating boundary contact");
+    body.position.y = std::nextafter(body.position.y, -1.f);
+    check(evaluate_board_contact(terrain, body, heights, separating).no_contact,
+          "The fixed front probe must clear when the body moves one float above the boundary");
+}
+
+void stock_decks(const Installation& game) {
+    const auto catalog = inspect_installation(game);
+    check(catalog.boards.size() == std::size(selectable), "Unexpected number of selectable retail decks");
+    const ModelAxes axes(game);
+    const PoseSampler akiko(game, "data/characters/akiko/plrcnf.txt", "data/characters/bone_player_1/turn_base.skl");
+    const PoseSampler mike(game, "data/characters/mike/plrcnf.txt", "data/characters/bone_player_2/turn_base.skl");
+    const HeightField terrain{8, 8, 1, std::vector<float>(64, 0)};
+    for (std::size_t i = 0; i < std::size(selectable); ++i) {
+        const auto& expected = selectable[i];
+        const auto directory = "data/boards/board_" + std::to_string(expected.id) + '/';
+        try {
+            check(catalog.boards[i] == directory + "boardcnf.txt", "Unexpected selectable retail deck ID");
+            const BoardConfig config(game, catalog.boards[i]);
+            check(resource_key(config.material_file) == directory + "board_mat.txt" &&
+                  resource_key(config.triangle_file) == directory + "board_tri.txt" &&
+                  config.placement.rotation == glm::vec3(0, -1.570796f, 0) && config.placement.y_offset == 0 &&
+                  config.friction.normal_scale == 1 && config.friction.direction_scale == 1 && config.speed_scale == 1,
+                  "Board config did not retain its authored paths, placement and multipliers");
+            const BoardAsset asset(game, config);
+            check(resource_key(board_triangle_hx_file(asset.triangle)) ==
+                      directory + std::string(expected.mesh_base) + ".hx" &&
+                  asset.slot.index == 0 && asset.slot.name == std::string(expected.mesh_base) + "_lod0",
+                  "Wrong deck database or model");
+            const auto& mesh = asset.mesh();
+            check(mesh.positions.size() == 40 && mesh.triangles.size() == 76 &&
+                  std::ranges::all_of(mesh.material_ids, [](auto id) { return id == 0; }) &&
+                  asset.database.material_names.at(0) == "envi.tga",
+                  "The HX deck or its embedded material key changed");
+            const MeshMaterials materials(asset.database, mesh, asset.materials, 16);
+            const auto* selected = materials.find(0);
+            check(selected && resource_key(text(*selected, "texture")) ==
+                      directory + std::string(expected.texture_base) + ".tga" &&
+                  resource_key(environment_texture(*selected)) == "testdata/envi_soft.tga",
+                  "The authored material override did not replace the embedded HX key");
+            texture_file(game, text(*selected, "texture"));
+            texture_file(game, environment_texture(*selected));
+
+            const auto deck = akiko.board_geometry(mesh, asset.triangle, config.placement, axes);
+            const auto& tip = deck.vertices.front();
+            check(close(tip.x, expected.measures.akiko_tip.x) && close(tip.y, expected.measures.akiko_tip.y) &&
+                  close(tip.z, expected.measures.akiko_tip.z) &&
+                  close(deck.half_extent.x, expected.measures.akiko_extent.x) &&
+                  close(deck.half_extent.y, expected.measures.akiko_extent.y),
+                  "Authored deck orientation or positive X/Z maximum changed");
+            const auto extents = mike.board_half_extent(game, config);
+            check(close(extents.x, expected.measures.mike_extent.x) && close(extents.y, expected.measures.mike_extent.y),
+                  "Deck did not inherit the second rider's distinct scale");
+            deck_contact_boundary(terrain, deck);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(directory + ": " + error.what());
+        }
+    }
+}
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     offsets();
     flat_surface();
     curved_surface();
     scenery();
+    authored_overrides();
+    for (int i = 1; i < argc; ++i) stock_decks(Installation(argv[i]));
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

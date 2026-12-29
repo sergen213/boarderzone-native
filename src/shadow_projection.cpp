@@ -110,7 +110,7 @@ ShadowPlacement ShadowPlacement::recorded(const Trajectory& path, ReplayPair pai
 std::array<glm::vec3, 4> ShadowPlacement::place(std::span<glm::vec3> markers, const BoardFrame& board,
                                               glm::vec2 half_extent) const {
     for (auto& marker : markers) marker = basis * marker;
-    return board_shadow_offsets(board, half_extent, origin);
+    return board_shadow_offsets(board, half_extent, board_origin);
 }
 
 glm::vec3 stream_shadow_receiver(const HeightField& grid, glm::vec3 point, glm::vec3 toward_light) {

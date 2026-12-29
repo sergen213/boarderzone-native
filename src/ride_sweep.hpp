@@ -1,13 +1,24 @@
 #pragma once
 #include "ride_forces.hpp"
 #include "ride_sound_event.hpp"
+#include <cstddef>
+#include <optional>
 
 namespace boarder {
+// A presentation observation from the accepted triangle on an authored tree.
+// Crown bounds are fitted visual geometry, not the collision broad phase.
+struct TreeImpact {
+    std::size_t placement;
+    glm::vec3 position, crown_low, crown_high;
+    float approach_speed; // normal component of the incoming velocity, metres per second
+};
+
 // The collision mesh query returns a local lever and an unnormalized world normal.
 struct SweepHit {
     float fraction;
     glm::vec3 normal, local_offset;
     RideSoundEvent collision_sound{};
+    std::optional<TreeImpact> tree_impact{};
 };
 struct SweepImpact {
     glm::vec3 impulse, local_velocity_change;

@@ -329,8 +329,13 @@ json verify_replay(const Installation& game, std::string_view course_config, std
     report["markers"] = replay.markers;
     if (replay.markers.size() == 3) {
         const auto start = replay.markers.front();
-        report["marker_estimate"] = {{"first_split_seconds", (replay.markers[1] - start) / hz},
-                                     {"finish_seconds", (replay.markers[2] - start) / hz}};
+        const auto estimate = [start](std::uint32_t boundary) -> json {
+            // An untouched slot or a crossing before the recorded start
+            // belongs in the raw table, not an elapsed-time estimate.
+            return start != 0 && boundary >= start ? json((boundary - start) / hz) : json(nullptr);
+        };
+        report["marker_estimate"] = {{"first_split_seconds", estimate(replay.markers[1])},
+                                     {"finish_seconds", estimate(replay.markers[2])}};
     }
     report["course_estimate"] = measure_replay_gates(game.require(directory + "object_data.txt"), grid, replay);
     report["cursor_checks"] = check_playback(static_cast<int>(replay.points.size() - 1));

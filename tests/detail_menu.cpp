@@ -1,11 +1,14 @@
 #include "detail_menu.hpp"
+#include "detail_arguments.hpp"
 #include "detail_settings.hpp"
+#include "graphics_menu.hpp"
 #include "scenery_detail.hpp"
 #include <QApplication>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <algorithm>
 #include <iostream>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -16,6 +19,14 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::logic_error(message);
 }
 
+auto effects(const CourseQuality& quality) {
+    return std::tie(quality.textures, quality.visibility_width, quality.ground_detail, quality.enable_fog,
+                    quality.enable_texturing, quality.snowflake_amount, quality.snowflakes_lit, quality.player_lit,
+                    quality.player_shadow, quality.player_trail, quality.player_snow_particles,
+                    quality.volumetric_shadows, quality.ai_lit, quality.ai_trail, quality.ai_shadow,
+                    quality.ai_particles, quality.system_resource_mipmaps);
+}
+
 void check_installation(const fs::path& root) {
     Installation game(root);
     const auto strings = menu_strings(game);
@@ -23,12 +34,18 @@ void check_installation(const fs::path& root) {
     MenuFont font(game, {});
     QSettings preferences("boarderzone-native", "viewer");
     OriginalGraphics initial;
-    initial.preset = GameDetail::high;
-    initial.resolution = TextureResolution::medium;
+    initial.preset = GameDetail::custom;
+    initial.resolution = TextureResolution::high;
     initial.depth = TextureDepth::true_color;
     save_original_graphics(preferences, initial);
     preferences.sync();
     const auto saved = [] { return read_original_graphics(QSettings("boarderzone-native", "viewer")); };
+    const auto course = [&] {
+        const auto args = live_graphics_arguments();
+        const auto detail = args.indexOf("--game-detail");
+        if (detail < 0 || detail + 1 == args.size()) throw std::logic_error("Ride has no graphics detail");
+        return original_course_quality(game, parse_detail_argument(args.at(detail + 1).toStdString()));
+    };
     DetailMenu menu(game, font, sprites, strings, preferences);
     const auto index = [&](std::string_view id) {
         const auto& controls = menu.page().controls;
@@ -44,25 +61,48 @@ void check_installation(const fs::path& root) {
     };
     constexpr auto configure = "ID_OPTIONS_GRAPHICS_ADVANCED";
     constexpr auto custom = "ID_GRAPHICS_QUALITY_SELECTION_CUSTOM";
-    choose("ID_GRAPHICS_QUALITY_SELECTION_LOW");
-    require(menu.focus_bounds(index(configure)).isEmpty() && menu.choose(index(configure)) == Action::update,
-            "Low preset allowed custom edits");
-    require(original_course_quality(game, menu.settings()).preset == GameDetail::low, "Low preset did not reach course");
-    const auto custom_point = menu.focus_bounds(index(custom)).center();
-    require(menu.hit(custom_point) == index(custom) && menu.choose(menu.hit(custom_point)) == Action::refocus &&
-            menu.initial_focus() == index(configure), "Clicking Custom did not move focus to Configure");
-    require(menu.hit(custom_point) == index(custom), "The focus change moved the Custom hit target");
-    require(menu.choose(menu.initial_focus()) == Action::page, "Enter after clicking Custom did not open Configure");
-    const auto defaults = original_course_quality(game, menu.settings());
+    constexpr struct Preset {
+        std::string_view id, resolution_id;
+        GameDetail value;
+    } presets[] = {
+        {"ID_GRAPHICS_QUALITY_SELECTION_STANDARD", "ID_TEXTURE_RESOLUTION_SELECTION_LOW", GameDetail::standard},
+        {"ID_GRAPHICS_QUALITY_SELECTION_HIGH", "ID_TEXTURE_RESOLUTION_SELECTION_MEDIUM", GameDetail::high},
+        {"ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH", "ID_TEXTURE_RESOLUTION_SELECTION_MEDIUM", GameDetail::very_high},
+        {"ID_GRAPHICS_QUALITY_SELECTION_LOW", "ID_TEXTURE_RESOLUTION_SELECTION_VERY_LOW", GameDetail::low},
+    };
+    for (const auto& preset : presets) {
+        choose(preset.id);
+        require(menu.focus_bounds(index(configure)).isEmpty() && menu.choose(index(configure)) == Action::update,
+                "Named preset allowed custom edits");
+        const auto active = course();
+        require(active.preset == preset.value, "Named preset did not reach the course");
+        const auto custom_point = menu.focus_bounds(index(custom)).center();
+        require(menu.hit(custom_point) == index(custom) && menu.choose(menu.hit(custom_point)) == Action::refocus &&
+                menu.initial_focus() == index(configure), "Clicking Custom did not move focus to Configure");
+        require(menu.hit(custom_point) == index(custom), "The focus change moved the Custom hit target");
+        require(menu.choose(menu.initial_focus()) == Action::page, "Enter after clicking Custom did not open Configure");
+        const auto inherited = course();
+        require(inherited.preset == GameDetail::custom && effects(inherited) == effects(active),
+                "The course lost settings on switching from a named preset to Custom");
+        const auto selection = saved();
+        require(menu.initial_focus() == index(preset.resolution_id), "Configure did not focus the inherited resolution");
+        choose(preset.resolution_id);
+        choose("ID_TEXTURE_DEPTH_SELECTION_16_BPP");
+        require(menu.settings() == selection && saved() == selection,
+                "Clicking inherited texture choices changed the active settings");
+        if (preset.value != GameDetail::low) require(menu.back() == Action::page, "Cannot return to Graphics");
+    }
+    const auto defaults = course();
+    require(defaults.textures == TextureChoice{TextureResolution::very_low, TextureDepth::high_color} &&
+            defaults.visibility_width == 200 && !defaults.player_shadow && !defaults.snowflakes_lit &&
+            !defaults.player_snow_particles, "Low settings were not retained by Custom");
     auto expected = menu.settings();
-    choose("ID_TEXTURE_RESOLUTION_SELECTION_MEDIUM");
-    choose("ID_TEXTURE_DEPTH_SELECTION_24_BPP");
     const int compressed = index("ID_TEXTURE_DEPTH_SELECTION_COMPRESSED");
     require(menu.focus_bounds(compressed).isEmpty() && menu.choose(compressed) == Action::update &&
-            menu.settings() == expected && saved() == initial, "Unchanged or unavailable choices wrote the draft");
+            menu.settings() == expected && saved() == expected, "An unavailable choice changed the active settings");
     constexpr std::pair<std::string_view, TextureResolution> resolutions[] = {
-        {"ID_TEXTURE_RESOLUTION_SELECTION_VERY_LOW", TextureResolution::very_low},
         {"ID_TEXTURE_RESOLUTION_SELECTION_LOW", TextureResolution::low},
+        {"ID_TEXTURE_RESOLUTION_SELECTION_VERY_LOW", TextureResolution::very_low},
         {"ID_TEXTURE_RESOLUTION_SELECTION_MEDIUM", TextureResolution::medium},
         {"ID_TEXTURE_RESOLUTION_SELECTION_HIGH", TextureResolution::high},
     };
@@ -71,7 +111,7 @@ void check_installation(const fs::path& root) {
         expected.resolution = value;
         const auto persisted = saved();
         require(persisted == expected && original_course_quality(game, persisted).textures ==
-                TextureChoice{value, TextureDepth::true_color}, "Resolution was not saved independently");
+                TextureChoice{value, TextureDepth::high_color}, "Resolution was not saved independently");
     }
     constexpr std::pair<std::string_view, TextureDepth> depths[] = {
         {"ID_TEXTURE_DEPTH_SELECTION_8_BPP", TextureDepth::indexed},
@@ -101,9 +141,11 @@ void check_installation(const fs::path& root) {
             choose(id);
             expected.*setting = enabled;
             const auto persisted = saved();
-            const auto applied = original_course_quality(game, persisted);
+            const auto applied = course();
             require(persisted == expected && applied.*quality == enabled &&
                     applied.player_snow_particles == defaults.player_snow_particles &&
+                    applied.snowflake_amount == defaults.snowflake_amount &&
+                    applied.visibility_width == defaults.visibility_width &&
                     applied.enable_fog == defaults.enable_fog, "Checkbox did not save only its own flag");
         }
     }
@@ -115,16 +157,17 @@ void check_installation(const fs::path& root) {
     require(menu.navigate(custom_focus, 0, 1) == index(configure), "Configure unreachable by keyboard");
     require(choose(configure) == Action::page && menu.back() == Action::page &&
             menu.initial_focus() == index(configure), "Keyboard Back did not restore Configure focus");
-    choose("ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH");
-    require(saved() == draft, "Preset-only selection was saved before leaving the page");
-    require(choose("ID_DISPLAY_AND_EFFECTS") == Action::modern && saved() == menu.settings(),
-            "Opening native display controls did not save the pending preset");
+    require(choose("ID_DISPLAY_AND_EFFECTS") == Action::modern && saved() == draft,
+            "Opening native display controls changed original detail");
+    const auto configured = course();
     DetailMenu reopened(game, font, sprites, strings, preferences);
-    require(reopened.initial_focus() == index("ID_GRAPHICS_QUALITY_SELECTION_VERY_HIGH"), "Wrong preset after reopening");
-    require(reopened.choose(index(custom)) == Action::refocus && reopened.initial_focus() == index(configure),
-            "Selecting Custom by keyboard did not focus Configure");
-    require(reopened.settings() == draft && reopened.back() == Action::back && saved() == draft,
-            "Backing out of Custom lost the saved draft or pending preset");
+    require(reopened.initial_focus() == index(custom), "Reopening Graphics lost the Custom selection");
+    require(reopened.choose(index(configure)) == Action::page && reopened.settings() == draft &&
+            reopened.back() == Action::page && reopened.back() == Action::back && saved() == draft,
+            "Reopening Custom lost the inherited base or configured choices");
+    const auto after_reopen = course();
+    require(after_reopen.preset == GameDetail::custom && effects(after_reopen) == effects(configured),
+            "Reopening Graphics changed the course settings");
 }
 } // namespace
 

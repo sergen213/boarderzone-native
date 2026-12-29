@@ -48,7 +48,8 @@ public:
     // Create and switch to an independent downhill variant in this overlay.
     void create_track(std::string id);
     void create_downhill(std::string id, const DownhillDesign& design);
-    void validate() const;
+    // Reuse the checked index when inspecting other resources for the same play or save.
+    Installation validate() const;
     void save();
     void reload();
     // Autosave is opt-in. A previous session's recovery must be restored
@@ -72,7 +73,7 @@ private:
     void validate(const Installation& current) const;
     friend void append_ai_route(const CourseProject& course, std::string_view expected_key,
                                 std::span<const AiRoutePoint> points);
-    void publish_track(std::string id, auto stage_course);
+    void publish_track(std::string id, CourseMode mode, auto stage_course);
     struct Recovery {
         std::string name, bytes;
         bool operator==(const Recovery&) const = default;

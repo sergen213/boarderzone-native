@@ -1,7 +1,8 @@
 #include "race_timing.hpp"
 #include "installation.hpp"
-#include "record_book.hpp"
-#include "save_data.hpp"
+ #include "record_book.hpp"
+ #include "replay_clock.hpp"
+ #include "save_data.hpp"
 #include "path_report.hpp"
 #include "trajectory.hpp"
 #include "world_config.hpp"
@@ -110,7 +111,8 @@ void RaceTiming::step(std::span<const RaceGate> gates) {
     // G 10084c02/13 calls 1007f6e0 then 100a50d0, after gate dispatch and
     // recording. Each addition stores a float, not a tick count divided by 100.
     if (phase_ == RacePhase::running) elapsed_ += 0.01f;
-    if (race_ended(phase_)) after_finish_ += 0.01f;
+    // G 1007f6fb tests the rider's runout flag, not the host's race-end state.
+    if (phase_ == RacePhase::finished || phase_ == RacePhase::missed_checkpoint) after_finish_ += 0.01f;
     countdown_time_ += 0.01f;
 }
 
@@ -135,7 +137,6 @@ std::vector<TimeAttackRecord> score_records(const json& rows) {
 json score_reference(const Installation& game, std::string_view directory, std::string_view name,
                      const std::string& rider) {
     if (name.size() != 12 || !name.starts_with("replay_") || name[7] < '0' || name[7] > '4') return nullptr;
-    if (!directory.contains("/tracks/")) return nullptr;
     const auto file = game.files().find("saved_data/" + score_filename(directory));
     if (file == game.files().end()) return nullptr;
     const unsigned slot = name[7] - '0';
@@ -173,10 +174,17 @@ struct CountdownStats {
     int motion = -1;
 };
 
+enum class GhostTimingInput { full_recording, numbered_playback };
+
 TimingRun run_timing(std::span<const CourseGate> gates, RaceCountdown countdown,
-                     const Trajectory& replay, CountdownStats* stats = nullptr) {
-    if (!replay.tags.empty() || replay.path_tags[0] || replay.points.size() < 2)
+                     const Trajectory& replay, CountdownStats* stats = nullptr,
+                     GhostTimingInput input = GhostTimingInput::full_recording) {
+    const bool numbered = input == GhostTimingInput::numbered_playback;
+    if (!replay.tags.empty() || replay.path_tags != std::array<unsigned, 3>{} ||
+        replay.points.empty() || (!numbered && replay.points.size() < 2))
         throw std::runtime_error("Race timing requires a v5 recording with movement intervals");
+    std::optional<LiveGhostClock> playback;
+    if (numbered) playback.emplace(replay.points);
     unsigned checkpoints = 0;
     for (const auto& gate : gates)
         if (gate.stage < 3) checkpoints = std::max(checkpoints, unsigned(gate.stage));
@@ -188,9 +196,12 @@ TimingRun run_timing(std::span<const CourseGate> gates, RaceCountdown countdown,
     };
     // G 1008453f/55 seeds both positions from the same physics pose.
     // The first sample is our spawn estimate until movement is released.
-    auto older = position(0), previous = older;
-    for (std::size_t tick = 0; tick < replay.points.size(); ++tick) {
-        const auto current = position(tick);
+     auto older = position(0), previous = older;
+     for (std::size_t tick = 0; tick < replay.points.size(); ++tick) {
+         // G 1009ebb8..1009ecea holds the replay cursor at a missing
+         // segment or zero start. Its held pose is not a timed sample.
+         if (playback && !playback->sample_at(tick)) break;
+         const auto current = position(tick);
         if (stats) {
             stats->ready += timing.ready_visible();
             stats->go += timing.go_visible();
@@ -253,6 +264,7 @@ json compare(const Trajectory& replay, const TimingRun& run, const json& score) 
     const auto& events = run.events;
     const auto checkpoints = run.checkpoints;
     const bool matching_slots = replay.markers.size() == checkpoints + 1;
+    const int start_marker = matching_slots ? int(replay.markers.front()) : 0;
     for (unsigned index = 0; index < events.size(); ++index) {
         const auto& event = events[index];
         auto& row = comparisons[course_gate_names[index]];
@@ -261,8 +273,11 @@ json compare(const Trajectory& replay, const TimingRun& run, const json& score) 
         const auto stage = static_cast<RaceGate>(index);
         const unsigned slot = stage == RaceGate::finish ? checkpoints : index;
         const auto& predicted = run.markers[slot];
-        const bool marker = matching_slots && predicted.tick >= 0 && predicted.gate == stage;
-        const int boundary = marker ? int(replay.markers[slot]) : 0;
+        // Reports include both checkpoint rows even on courses with fewer
+        // gates. Only the last writer of an actual DAT slot owns its value.
+        const bool owns_slot = matching_slots && slot <= checkpoints && predicted.tick >= 0 && predicted.gate == stage;
+        const int boundary = owns_slot ? int(replay.markers[slot]) : 0;
+        const bool marker = owns_slot && (boundary != 0 || predicted.tick == 0);
         if (marker) {
             row["marker_minus_prediction"] = boundary - predicted.tick;
             if (event.accepted >= 0) row["marker_minus_tick"] = boundary - event.accepted;
@@ -271,34 +286,37 @@ json compare(const Trajectory& replay, const TimingRun& run, const json& score) 
         const bool timed = event.accepted >= 0 && events.front().accepted >= 0;
         const int elapsed = event.accepted - events.front().accepted;
         if (timed) row["elapsed_ticks"] = elapsed;
-        const bool marker_timed = marker && checkpoints && events.front().accepted >= 0 &&
-                                  predicted.tick >= events.front().accepted;
-        if (marker_timed) row["marker_elapsed_ticks"] = boundary - int(replay.markers[0]);
+        const bool marker_timed = marker && checkpoints && start_marker > 0 && boundary >= start_marker &&
+                                  events.front().accepted >= 0 && predicted.tick >= events.front().accepted;
+        if (marker_timed) row["marker_elapsed_ticks"] = boundary - start_marker;
         if (event.score_centiseconds >= 0) row["predicted_score_centiseconds"] = event.score_centiseconds;
         if (score.is_null()) continue;
         const auto seconds = score.at("seconds").at(index - 1).get<double>();
         if (event.score_centiseconds >= 0)
             row["prediction_matches_score"] = event.score_centiseconds / 100.0 == seconds;
         if (timed) row["ticks_match_score"] = elapsed / 100.0 == seconds;
-        if (marker_timed) row["markers_match_score"] = (boundary - int(replay.markers[0])) / 100.0 == seconds;
+        if (marker_timed) row["markers_match_score"] = (boundary - start_marker) / 100.0 == seconds;
     }
     return comparisons;
 }
-} // namespace
 
-int GhostTiming::delta_centiseconds(unsigned index, float player_seconds) const {
-    return centiseconds(player_seconds) - centiseconds(results.at(index));
-}
-
-GhostTiming ghost_timing(std::span<const CourseGate> gates, RaceCountdown countdown, const Trajectory& replay) {
-    const auto run = run_timing(gates, countdown, replay);
-    if (run.timer.phase() != RacePhase::finished || run.timer.elapsed_seconds() == 0)
-        throw std::runtime_error("Ghost did not complete all course gates");
-    if (replay.markers.size() != run.checkpoints + 1)
-        throw std::runtime_error("Ghost marker count does not match the course gates");
-    for (unsigned index = 0; index <= run.checkpoints; ++index)
-        if (replay.markers[index] != unsigned(run.markers[index].tick))
-            throw std::runtime_error("Ghost markers do not match the course gate crossings");
+ std::optional<GhostTiming> measure_ghost(std::span<const CourseGate> gates, RaceCountdown countdown,
+                                         const Trajectory& replay, GhostTimingInput input) {
+     const auto run = run_timing(gates, countdown, replay, nullptr, input);
+     const bool timed_finish = run.timer.phase() == RacePhase::finished && run.timer.elapsed_seconds() > 0;
+     const bool require_match = input == GhostTimingInput::full_recording;
+     if (!timed_finish && require_match)
+         throw std::runtime_error("Ghost did not complete all course gates");
+     if (require_match && replay.markers.size() != run.checkpoints + 1)
+         throw std::runtime_error("Ghost marker count does not match the course gates");
+     if (!valid_replay_markers(replay.markers, replay.points.size()) ||
+         (require_match && (replay.markers.size() > replay.points.size() || !std::ranges::is_sorted(replay.markers))))
+         throw std::runtime_error("Invalid ghost markers");
+     if (!timed_finish) return std::nullopt;
+     if (require_match)
+        for (unsigned index = 0; index <= run.checkpoints; ++index)
+            if (replay.markers[index] != unsigned(run.markers[index].tick))
+                throw std::runtime_error("Ghost markers do not match the course gate crossings");
 
     GhostTiming ghost;
     ghost.checkpoints = run.checkpoints;
@@ -308,6 +326,22 @@ GhostTiming ghost_timing(std::span<const CourseGate> gates, RaceCountdown countd
     ghost.finish_tick = unsigned(run.events.back().accepted);
     return ghost;
 }
+} // namespace
+
+int GhostTiming::delta_centiseconds(unsigned index, float player_seconds) const {
+    return centiseconds(player_seconds) - centiseconds(results.at(index));
+}
+
+ GhostTiming ghost_timing(std::span<const CourseGate> gates, RaceCountdown countdown, const Trajectory& replay) {
+     return measure_ghost(gates, countdown, replay, GhostTimingInput::full_recording).value();
+ }
+ 
+ std::optional<GhostTiming> numbered_ghost_timing(std::span<const CourseGate> gates, RaceCountdown countdown,
+                                                 const Trajectory& replay) {
+     // G 1007ae8d/1007b514 loads and rewinds configured slots without matching their markers to course gates.
+     // G 1007fd30/40 do not post a finish or splits; this is only a native comparison.
+     return measure_ghost(gates, countdown, replay, GhostTimingInput::numbered_playback);
+ }
 
 json inspect_race_timing(const Installation& game, std::string_view course_config, std::string_view recording) {
     const auto config = resource_key(course_config), file = resource_key(recording);
@@ -321,7 +355,8 @@ json inspect_race_timing(const Installation& game, std::string_view course_confi
     const auto gates = read_course_gates(game.require(directory + "object_data.txt"), read_terrain(game, config));
     const auto run = run_timing(gates, read_race_countdown(game), replay, &stats);
     auto estimate = timer_estimate(run, stats);
-    auto score = score_reference(game, directory, std::string_view(file).substr(prefix.size()), replay.rider);
+    auto score = course_mode(config) == CourseMode::Downhill
+        ? score_reference(game, directory, std::string_view(file).substr(prefix.size()), replay.rider) : json(nullptr);
     auto comparisons = compare(replay, run, score);
     return {{"config", config}, {"recording", file}, {"sample_hz", 100}, {"samples", replay.points.size()},
             {"basis", "Downhill timing applied to v5 positions as physics samples. Assumes a single-rider "

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "cue_sheet.hpp"
 #include "installation.hpp"
 
 #include <array>
@@ -23,14 +24,17 @@ AuSamples read_au(std::string_view bytes);
 
 enum class SoundGroup { effects, voices, music };
 struct SoundEntry {
-    std::string_view key; // Borrows an Installation key or a MusicDirectory filename.
+    std::string_view key; // Borrows an installation key, custom filename or numbered disc track.
     SoundGroup group;
     std::string label;
     float volume = 1;
     int music_rate = 0; // No override: use the ADP filename convention.
     bool tracks = false, halfpipe = false;
+    bool music_stereo = true;
+    CueRange cd_audio{}; // Nonempty only for an explicitly selected BIN/CUE track.
 };
 // Race lists keep missing songs as empty keys so their positions still count.
+// For these slots the label is the configured resource path, if any.
 enum class PlaylistUse { browser, race };
 std::vector<SoundEntry> music_playlist(const Installation& game, PlaylistUse use);
 std::vector<SoundEntry> sound_catalog(const Installation& game);
@@ -38,13 +42,17 @@ std::vector<SoundEntry> sound_catalog(const Installation& game);
 // User filenames never enter the installation's case-folded resource index.
 class MusicDirectory {
 public:
-    explicit MusicDirectory(const fs::path& directory);
+    explicit MusicDirectory(const fs::path& folder_or_sheet);
     std::vector<SoundEntry> playlist() const &;
     std::vector<SoundEntry> playlist() const && = delete;
     const fs::path& require(std::string_view filename) const;
     std::size_t skipped() const { return skipped_; }
 private:
-    std::map<std::string, fs::path, std::less<>> files_;
+    struct Song {
+        fs::path file;
+        CueRange cd_audio{};
+    };
+    std::map<std::string, Song, std::less<>> files_;
     std::size_t skipped_ = 0;
 };
 
@@ -76,6 +84,7 @@ class SoundPlayback {
 public:
     SoundPlayback(const fs::path& file, SoundGroup group, int music_rate = 0);
     SoundPlayback(const fs::path& file, AdpLayout layout, int music_rate);
+    SoundPlayback(const fs::path& file, const SoundEntry& entry);
     ~SoundPlayback();
     bool update(float gain, bool repeat);
     // Suspend a started stream. Do not feed it again until resumed.

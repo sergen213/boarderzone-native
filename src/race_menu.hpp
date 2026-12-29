@@ -3,13 +3,16 @@
 #include "unlocks.hpp"
 #include <QStringList>
 #include <memory>
+#include <optional>
 #include <span>
 
 class QKeyEvent;
 class QSettings;
+class QWidget;
 namespace boarder {
 struct Championship;
 struct NetworkOptions;
+struct RaceRules;
 enum class Discipline;
 class MenuModel;
 class MenuResults;
@@ -25,7 +28,7 @@ class RaceMenu {
 public:
     RaceMenu(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
              const MenuStrings& strings, std::string_view action, bool modded,
-             std::span<const std::string> profile_names = {});
+             std::span<const std::string> profile_names = {}, std::optional<std::string>* saved_text = nullptr);
     RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
              const Championship& profile, Discipline discipline);
     ~RaceMenu();
@@ -35,14 +38,17 @@ public:
     int hit(QPointF point) const;
     QRectF focus_bounds(int index) const { return items_[index].bounds.united(items_[index].plate_bounds); }
     int navigate(int from, int dx, int dy) const;
-    enum class KeyAction { pass, update, typed };
-    KeyAction edit(QKeyEvent& event);
+    bool focused_name_field(int index) const;
+    enum class KeyAction { pass, update, typed, typed_and_pass };
+    KeyAction edit(QKeyEvent& event, int focus = -1);
+    KeyAction edit_controller_focused_name(QWidget* parent, int focus);
     // back returns to the preceding menu; stop cancels the entire sequence.
     enum class Action { update, page, back, play, stop };
     Action choose(int index);
     Action back();
     QStringList arguments() const;
     RaceLoading loading() const;
+    void select_network_course(const RaceRules& rules);
     void network_choices(NetworkOptions& options) const;
     NewPlayer new_player() const;
     void draw(QPainter& painter, int focus, double seconds, bool reduce_motion) const;
@@ -59,9 +65,12 @@ private:
     std::vector<MenuSelectionPage> pages_;
     std::size_t step_ = 0;
     std::string event_, name_;
+    std::string local_text_;
+    std::string* field_text_ = nullptr; // Latin-1 editor buffer, separate from the UTF-8 race name.
     fs::path records_;
-    bool editing_ = false, name_edited_ = false;
+    bool editing_ = false, arcade_text_published_ = false, course_only_ = false;
     std::vector<std::string> boards_, reserved_names_;
+    std::string unavailable_fitted_board_;
     std::size_t character_ = 0, board_ = 0;
     mutable double quality_start_ = -1;
     std::unique_ptr<MenuModel> model_;
@@ -78,12 +87,14 @@ private:
     std::vector<Item> items_;
     bool equipment() const;
     bool network() const;
-    void save_choices(QSettings& prefs) const;
     std::string_view forward_id(std::size_t page_index) const;
     void load_page(std::string_view id);
     void load_equipment(const QSettings& prefs, std::string_view rider, std::string_view board);
     std::string course() const;
     std::string player() const;
+    KeyAction edit_focused_name(QKeyEvent& event, int focus);
+    void publish_focused_name(int focus, bool changed);
+    KeyAction publish_profile_name(const QString& candidate);
     void prepare(std::size_t page_index) { prepare(page_index, board_); }
     void prepare(std::size_t page_index, std::size_t board_index);
     void select();

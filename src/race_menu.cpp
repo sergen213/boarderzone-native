@@ -1,6 +1,7 @@
 #include "race_menu.hpp"
 #include "arcade.hpp"
 #include "championship.hpp"
+#include "controller_name.hpp"
 #include "menu_keys.hpp"
 #include "menu_model.hpp"
 #include "menu_results.hpp"
@@ -32,6 +33,7 @@ constexpr auto attack = "ID_ARCADE_TIME_ATTACK_SEQUENCE";
 constexpr auto race = "ID_ARCADE_RACE_SEQUENCE";
 constexpr auto half_pipe = "ID_ARCADE_HALF_PIPE_SEQUENCE";
 constexpr auto stadium_ramp = "ID_ARCADE_STADIUM_RAMP_SEQUENCE";
+constexpr auto arcade_player_name = "ID_ARCADE_PLAYER_NAME";
 constexpr auto host = "ID_MULTIPLAYER_NETWORK_RACE_START_GAME_SEQUENCE";
 constexpr auto join = "ID_MULTIPLAYER_NETWORK_RACE_JOIN_GAME_SEQUENCE";
 constexpr auto network_name = "ID_NET_PLAYER_NAME";
@@ -102,15 +104,24 @@ bool interactive(const MenuSelectionControl& control) {
 }
 
 bool name_field(std::string_view id) {
-    return id == "ID_ARCADE_PLAYER_NAME" || id == profile_name || id == network_name;
+    return id == arcade_player_name || id == profile_name || id == network_name;
 }
 
+// Both editions' UIT editor checks the shared mask (10032aec) and caps
+// the field at nine columns (10018053, 1001857c, 10018873).
 bool editable_player_name(std::string_view label) {
-    // Both editions' UIT editor (10018053, 1001857c, 10018873) limits the
-    // line to nine bytes and checks the mask at 10032aec before appending.
-    constexpr std::string_view allowed = "0123456789-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                         "\xe5\xe4\xf6\xc5\xc4\xd6., ";
-     return label.size() <= authored_name_limit && label.find_first_not_of(allowed) == label.npos;
+    return label.size() <= authored_name_limit && label.find_first_not_of(authored_name_chars) == label.npos;
+}
+
+void append_name(std::string& label, const QString& text) {
+    for (const auto ch : text) {
+        if (label.size() >= authored_name_limit) break;
+        if (const auto byte = ch.toLatin1(); authored_name_chars.contains(byte)) label.push_back(byte);
+    }
+}
+
+bool direction_key(int key) {
+    return key == Qt::Key_Left || key == Qt::Key_Right || key == Qt::Key_Up || key == Qt::Key_Down;
 }
 
 std::string board_config(const std::string& id) {
@@ -204,6 +215,11 @@ void RaceMenu::load_equipment(const QSettings& prefs, std::string_view rider, st
     if (const auto it = std::ranges::find(playable_riders, rider); it != playable_riders.end())
         character_ = it - playable_riders.begin();
     if (const auto it = std::ranges::find(boards_, board); it != boards_.end()) board_ = it - boards_.begin();
+    else if (equipment()) {
+        // The fitted board and the selector's current item are independent.
+        // A fallback preview does not fit another board until an arrow is used.
+        unavailable_fitted_board_ = board;
+    }
     prepare(0);
 }
 
@@ -222,7 +238,7 @@ RaceMenu::RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprite
 
 RaceMenu::RaceMenu(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
                    const MenuStrings& strings, std::string_view action, bool modded,
-                   std::span<const std::string> profile_names)
+                   std::span<const std::string> profile_names, std::optional<std::string>* saved_text)
     : RaceMenu(game, font, sprites, strings, action, menu_unlocks(game, root)) {
     auto steps = menu_sequence(game, action);
     if (event_ == hall) {
@@ -296,16 +312,44 @@ RaceMenu::RaceMenu(const Installation& game, const fs::path& root, MenuFont& fon
             const auto saved = prefs.value("name");
             name_ = saved.isValid() ? saved.toString().toStdString() : arcade_name(game, "");
         }
+        if (network() || event_ == race || event_ == attack || event_ == half_pipe || event_ == stadium_ramp) {
+            if (saved_text && *saved_text) {
+                field_text_ = &saved_text->value();
+                if (network()) name_ = QString::fromLatin1(field_text_->data(), field_text_->size()).toStdString();
+            } else {
+                field_text_ = saved_text ? &saved_text->emplace() : &local_text_;
+                // Preserve existing network identities, including longer native
+                // nicknames. UIT 10018d00 replays Arcade text through the editor.
+                if (network()) *field_text_ = latin(name_);
+                else append_name(*field_text_, QString::fromStdString(name_));
+            }
+        }
     }
     auto rider = prefs.value("character").toString().toStdString();
     auto board = prefs.value("board").toString().toStdString();
-    if (event_ == create_player || network()) {
-        if (rider.empty()) rider = choices_.character;
-        if (board.empty()) board = board_config(choices_.board);
-    }
+    if (rider.empty()) rider = choices_.character;
+    if (board.empty()) board = board_config(choices_.board);
     load_equipment(prefs, rider, board);
 }
 RaceMenu::~RaceMenu() = default;
+
+void RaceMenu::select_network_course(const RaceRules& rules) {
+    if (event_ != host) throw std::logic_error("Only a host can select the network course");
+    if (!valid_race_course(rules.course) || !std::ranges::contains(daytimes, rules.weather))
+        throw std::logic_error("Invalid network course selection");
+    // Both editions put environment, difficulty and weather on the final
+    // host setup page. Reuse that page without starting another rider setup.
+    const std::string_view path = rules.course;
+    constexpr auto venue = std::string_view("data/levels/").size();
+    const auto tracks = path.find("/tracks/", venue);
+    const auto difficulty = tracks + std::string_view("/tracks/").size();
+    choices_.environment = path.substr(venue, tracks - venue);
+    choices_.difficulty = path.substr(difficulty, path.find('/', difficulty) - difficulty);
+    choices_.weather = rules.weather;
+    pages_.erase(pages_.begin(), pages_.end() - 1);
+    course_only_ = true;
+    prepare(0);
+}
 
 bool RaceMenu::animated() const {
     return model_ || (results_ && results_->scrolling());
@@ -375,12 +419,19 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
             item.label_offset = {offset.x, offset.y};
         } else if (c.id == "TEXT_ID_CHARACTER_NAME")
             item.text = character_display_name(game_, playable_riders[character_]);
-        else if (c.id == "TEXT_ID_CHARACTER_INFO") item.text = description(game_.require(directory(character_path) + "info_english.txt"));
-        else if (c.id == "TEXT_ID_BOARD_INFO") item.text = description(game_.require(directory(boards_[board_index]) + "info.txt"));
+        else if (c.id == "TEXT_ID_CHARACTER_INFO") {
+            const auto& files = game_.files();
+            const auto bio = files.find(directory(character_path) + "info_" + menu_language(game_) + ".txt");
+            // BoarderZ 457d00 / Supreme 457be0 return the rider key on a missing
+            // biography, without trying another language.
+            if (bio == files.end()) item.text = playable_riders[character_];
+            else item.text = description(bio->second);
+        } else if (c.id == "TEXT_ID_BOARD_INFO") item.text = description(game_.require(directory(boards_[board_index]) + "info.txt"));
         else if (c.id.starts_with(ghost_text)) {
             if (!book) book.emplace(game_, course(), records_);
             item.text = ghost_label(c.id, *book);
-        } else if (name_field(c.id)) item.text = latin(name_);
+        } else if (field_text_ && (c.id == arcade_player_name || c.id == network_name)) item.text = *field_text_;
+        else if (name_field(c.id)) item.text = latin(name_);
         else if (c.kind == "Menu_Button" && c.id != credits) item.text.clear();
         if (interactive(c)) {
             const auto& sprite = sprites_.at(c.mesh);
@@ -395,8 +446,9 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
                 const auto offset = vector3(offsets_, c.kind == "Menu_Check_Box" ? "check_box_label_offset" :
                     c.kind == "Menu_Radio_Button" ? "radio_button_label_offset" : "button_label_offset");
                 item.label_offset = {offset.x, offset.y};
-                item.bounds = sprite.bounds(position);
-                if (c.kind == "Menu_Check_Box") item.bounds.setWidth(c.id == guide ? 338 : 570);
+                // UIT 100194a0 tests the ordinary renderer's inner region.
+                // The separate ghost record captions do not enlarge it.
+                item.bounds = c.kind == "Menu_Check_Box" ? mesh_bounds(sprite, position) : sprite.bounds(position);
             }
         }
         font_.include(item.text);
@@ -426,7 +478,7 @@ void RaceMenu::select() {
         // against the player index and the AI roster by disabling Forward.
         if (event_ == create_player && !step_ && c.id == next)
             item.enabled = !name_.empty() && !std::ranges::contains(reserved_names_, name_);
-        if (network() && !step_ && c.id == next) item.enabled = valid_race_name(name_);
+        if (network() && !course_only_ && !step_ && c.id == next) item.enabled = valid_race_name(name_);
         const auto [option, index] = race_option(c);
         switch (option) {
         case Option::unknown:
@@ -470,14 +522,83 @@ int RaceMenu::navigate(int from, int dx, int dy) const {
     });
 }
 
-RaceMenu::KeyAction RaceMenu::edit(QKeyEvent& event) {
+bool RaceMenu::focused_name_field(int index) const {
+    return field_text_ && index >= 0 && page().controls[index].id == (network() ? network_name : arcade_player_name);
+}
+
+RaceMenu::KeyAction RaceMenu::edit_focused_name(QKeyEvent& event, int focus) {
+    auto& label = *field_text_;
+    const auto previous_size = label.size();
+    if (event.key() == Qt::Key_Backspace) {
+        if (!label.empty()) label.pop_back();
+    } else {
+        append_name(label, event.text());
+    }
+    publish_focused_name(focus, label.size() != previous_size);
+    // UIT 10018f60 calls the typing hook even for rejected bytes. Arrows
+    // also continue to the normal UI_Menu shortcut; Enter and Escape do
+    // not close the focused field in either edition.
+    return direction_key(event.key()) ? KeyAction::typed_and_pass : KeyAction::typed;
+}
+
+void RaceMenu::publish_focused_name(int focus, bool changed) {
+    const auto& label = *field_text_;
+    if (changed) {
+        font_.include(label);
+        items_[focus].text = label;
+        if (network()) {
+            // US 444ed0 / EU 444ec0 publish the literal draft, including
+            // an empty string. Only an admissible peer name enables Forward.
+            name_ = QString::fromLatin1(label.data(), label.size()).toStdString();
+            select();
+        }
+    }
+    // Main_Menu 1000f8f0 publishes after every press, not only successful
+    // edits. US 444ca0/447c30, EU 444c90/447c20 keep the field's empty text
+    // but set the race name to Your Name. Leaving setup does not undo it.
+    if (!network() && (changed || !arcade_text_published_)) {
+        arcade_text_published_ = true;
+        const auto value = label.empty() ? QStringLiteral("Your Name") :
+                                           QString::fromLatin1(label.data(), label.size());
+        if (auto name = value.toStdString(); name != name_) {
+            name_ = std::move(name);
+            QSettings("boarderzone-native", "viewer").setValue("originalMenu/name", value);
+        }
+    }
+}
+
+RaceMenu::KeyAction RaceMenu::edit_controller_focused_name(QWidget* parent, int focus) {
+    if (focus < 0 || std::size_t(focus) >= items_.size() || !items_[focus].enabled) return KeyAction::pass;
+    const auto& control = page().controls[focus];
+    if (control.kind != "Menu_Text_Field") return KeyAction::pass;
+    const bool buffered = focused_name_field(focus);
+    if (!buffered && (event_ != create_player || control.id != profile_name)) return KeyAction::pass;
+
+    const auto result = edit_controller_name(parent, buffered ? QString::fromLatin1(field_text_->data(), field_text_->size())
+                                                               : QString::fromStdString(name_), authored_name_limit);
+    if (!result) return KeyAction::update;
+    if (!buffered) {
+        // Keep the profile row ready for physical typing after Apply.
+        // An arrow still leaves text entry and moves focus normally.
+        editing_ = true;
+        return publish_profile_name(*result);
+    }
+
+    auto label = result->toLatin1().toStdString();
+    const bool changed = label != *field_text_;
+    if (changed) *field_text_ = std::move(label);
+    publish_focused_name(focus, changed);
+    return changed ? KeyAction::typed : KeyAction::update;
+}
+
+RaceMenu::KeyAction RaceMenu::edit(QKeyEvent& event, int focus) {
     if (results_ && (event.key() == Qt::Key_Up || event.key() == Qt::Key_Down))
         return results_->scroll(event.key() == Qt::Key_Up ? -1 : 1) ? KeyAction::update : KeyAction::pass;
+    if (focused_name_field(focus)) return edit_focused_name(event, focus);
     if (!editing_) return KeyAction::pass;
     // UIT::Text_Field receives characters, but does not consume the
     // directional shortcuts dispatched afterwards by UI_Menu.
-    if (event.key() == Qt::Key_Left || event.key() == Qt::Key_Right ||
-        event.key() == Qt::Key_Up || event.key() == Qt::Key_Down) {
+    if (direction_key(event.key())) {
         editing_ = false;
         return KeyAction::pass;
     }
@@ -485,26 +606,22 @@ RaceMenu::KeyAction RaceMenu::edit(QKeyEvent& event) {
         editing_ = false;
         return KeyAction::update;
     }
-     auto candidate = QString::fromStdString(name_);
-     if (event.key() == Qt::Key_Backspace) candidate.chop(1);
-     else {
-         candidate += event.text();
-         // The authored network field uses UIT's nine-column editor (10018053,
-         // 10018873). Each allowed Latin-1 character occupies one column, even
-         // if it takes two UTF-8 bytes. Keep longer saved nicknames usable and
-         // let the player shorten them rather than silently changing identity.
-         if (network() && candidate.size() > authored_name_limit) return KeyAction::update;
-     }
-     auto value = candidate.toStdString();
+    auto candidate = QString::fromStdString(name_);
+    if (event.key() == Qt::Key_Backspace) candidate.chop(1);
+    else candidate += event.text();
+    return publish_profile_name(candidate);
+}
+
+RaceMenu::KeyAction RaceMenu::publish_profile_name(const QString& candidate) {
+    auto value = candidate.toStdString();
     if (value == name_) return KeyAction::update;
     const auto label = candidate.toLatin1().toStdString();
-    if (event_ == create_player ? editable_player_name(label) : value.empty() || valid_race_name(value)) {
+    if (editable_player_name(label)) {
         font_.include(label);
         name_ = std::move(value);
-        name_edited_ = true;
         for (std::size_t i = 0; i < items_.size(); ++i)
             if (name_field(page().controls[i].id)) items_[i].text = label;
-        if (event_ == create_player || network()) select();
+        select();
         return KeyAction::typed;
     }
     return KeyAction::update;
@@ -515,7 +632,8 @@ RaceMenu::Action RaceMenu::back() {
     // US 44769c..4477d5 / EU -10h updates the active Championship or OEE
     // rider before ID_BACK, so leaving by keyboard also keeps the change.
     if (equipment()) return Action::play;
-    if (network() && std::ranges::contains(page().controls, stop, &MenuSelectionControl::id)) return Action::stop;
+    if (network() && std::ranges::contains(page().controls, stop, &MenuSelectionControl::id))
+        return Action::stop;
     if (!step_) return Action::back;
     prepare(event_ == hall ? 0 : step_ - 1);
     return Action::page;
@@ -523,8 +641,8 @@ RaceMenu::Action RaceMenu::back() {
 RaceMenu::Action RaceMenu::choose(int index) {
     const auto& c = page().controls.at(index);
     if (!items_[index].enabled) return Action::update;
-    editing_ = name_field(c.id);
-    if (c.id == stop && network()) return Action::stop;
+    editing_ = c.id == profile_name;
+    if (c.id == stop && network()) return back();
     if (c.id == previous) return back();
     if (c.id == credits) {
         prepare(2);
@@ -534,15 +652,18 @@ RaceMenu::Action RaceMenu::choose(int index) {
         if (event_ == hall) {
             if (step_) return Action::back;
             prepare(1);
-            QSettings prefs("boarderzone-native", "viewer");
-            prefs.setValue("originalMenu/environment", QString::fromStdString(choices_.environment));
-            prefs.setValue("originalMenu/hallTrack", choices_.hall_track);
             return Action::page;
         }
         if (step_ + 1 == pages_.size()) return Action::play;
         prepare(step_ + 1);
         return Action::page;
     }
+    // Original Select callbacks publish the selected field immediately.
+    // Never save a whole page on Back: Practice has no course selector,
+    // and Hall of Fame does not own the race difficulty.
+    const auto publish = [&](const char* key, const QVariant& value) {
+        if (!network()) QSettings("boarderzone-native", "viewer").setValue(key, value);
+    };
     if (c.kind == "Prev_Next_Button") {
         const auto advance = [&](std::size_t index, std::size_t count) {
             return (index + (c.direction ? 1 : count - 1)) % count;
@@ -550,10 +671,14 @@ RaceMenu::Action RaceMenu::choose(int index) {
         if (c.item_type == "Character") {
             character_ = advance(character_, playable_riders.size());
             prepare(step_);
+            if (!equipment()) publish("originalMenu/character", QString::fromLatin1(playable_riders[character_].data()));
         } else {
             // 1000dd14..1000dd4a wraps and skips unavailable entries.
             const auto selected = advance(board_, boards_.size());
             if (selected != board_) prepare(step_, selected);
+            else if (unavailable_fitted_board_.empty()) return Action::update;
+            unavailable_fitted_board_.clear();
+            if (!equipment()) publish("originalMenu/board", QString::fromStdString(boards_[board_]));
         }
         return Action::update;
     }
@@ -562,37 +687,45 @@ RaceMenu::Action RaceMenu::choose(int index) {
     case Option::environment:
         choices_.environment = environments[ordinal];
         if (c.kind != "Track_Radio_Button") prepare(step_);
+        publish("originalMenu/environment", QString::fromStdString(choices_.environment));
         break;
-    case Option::track: choices_.difficulty = difficulties[ordinal]; break;
-    case Option::hall_track: choices_.hall_track = ordinal; break;
-    case Option::daytime: choices_.weather = daytimes[ordinal]; break;
-    case Option::stance: choices_.goofy = ordinal != 0; break;
-    case Option::ghost: choices_.ghosts ^= 1u << ordinal; break;
-    case Option::guide: choices_.guide = !choices_.guide; break;
+    case Option::track:
+        choices_.difficulty = difficulties[ordinal];
+        publish("originalMenu/difficulty", QString::fromStdString(choices_.difficulty));
+        break;
+    case Option::hall_track:
+        choices_.hall_track = ordinal;
+        publish("originalMenu/hallTrack", choices_.hall_track);
+        break;
+    case Option::daytime:
+        choices_.weather = daytimes[ordinal];
+        publish("originalMenu/weather", QString::fromStdString(choices_.weather));
+        break;
+    case Option::stance:
+        choices_.goofy = ordinal != 0;
+        publish("originalMenu/goofy", choices_.goofy);
+        break;
+    case Option::ghost:
+        choices_.ghosts ^= 1u << ordinal;
+        publish("originalMenu/ghosts", choices_.ghosts);
+        break;
+    case Option::guide:
+        choices_.guide = !choices_.guide;
+        publish("originalMenu/guide", choices_.guide);
+        break;
     case Option::unknown:
-    case Option::other: break;
+    case Option::other: return Action::update;
     }
     select();
     return Action::update;
 }
 
 NewPlayer RaceMenu::new_player() const {
-    return {name_, player(), boards_[board_], choices_.goofy};
-}
-
-void RaceMenu::save_choices(QSettings& prefs) const {
-    if (event_ != join) {
-        prefs.setValue("environment", QString::fromStdString(choices_.environment));
-        prefs.setValue("difficulty", QString::fromStdString(choices_.difficulty));
-        prefs.setValue("weather", QString::fromStdString(choices_.weather));
-    }
-    prefs.setValue("character", QString::fromLatin1(playable_riders[character_].data()));
-    prefs.setValue("board", QString::fromStdString(boards_[board_]));
-    prefs.setValue("goofy", choices_.goofy);
+    return {name_, player(), unavailable_fitted_board_.empty() ? boards_[board_] : unavailable_fitted_board_, choices_.goofy};
 }
 
 void RaceMenu::network_choices(NetworkOptions& options) const {
-    if (!network() || step_ + 1 != pages_.size() || !valid_race_name(name_))
+    if (!network() || step_ + 1 != pages_.size() || (!course_only_ && !valid_race_name(name_)))
         throw std::logic_error("Incomplete network race selection");
     if (event_ == host) {
         const auto config = course();
@@ -601,10 +734,18 @@ void RaceMenu::network_choices(NetworkOptions& options) const {
         options.rules.course = config;
         options.rules.weather = choices_.weather;
     }
+    if (course_only_) return;
     options.rider = {name_, player(), boards_[board_], choices_.goofy};
     QSettings prefs("boarderzone-native", "viewer");
     prefs.beginGroup("originalMenu/network");
-    save_choices(prefs);
+    if (event_ == host) {
+        prefs.setValue("environment", QString::fromStdString(choices_.environment));
+        prefs.setValue("difficulty", QString::fromStdString(choices_.difficulty));
+        prefs.setValue("weather", QString::fromStdString(choices_.weather));
+    }
+    prefs.setValue("character", QString::fromLatin1(playable_riders[character_].data()));
+    prefs.setValue("board", QString::fromStdString(boards_[board_]));
+    prefs.setValue("goofy", choices_.goofy);
     prefs.setValue(event_ == host ? "hostName" : "guestName", QString::fromStdString(name_));
 }
 
@@ -626,33 +767,20 @@ QStringList RaceMenu::arguments() const {
     const auto config = course();
     if (!course_unlocked(unlocks_, config)) throw std::runtime_error("Choose an unlocked track");
     game_.require(config);
-    QSettings prefs("boarderzone-native", "viewer");
-    prefs.beginGroup("originalMenu");
-    save_choices(prefs);
-    prefs.setValue("ghosts", choices_.ghosts);
-    prefs.setValue("guide", choices_.guide);
     QStringList args{"--play-course", QString::fromStdString(config), "--rider", QString::fromStdString(player()),
                      QString::fromStdString(boards_[board_]), "--weather", QString::fromStdString(choices_.weather)};
     if (event_ != practice) {
-        // US 447c30 / EU 447c20 use "Your Name" for a cleared editor.
-        // An unchanged empty save bypasses that setter; 41887e uses the character.
+        // A cleared editor already published "Your Name"; 41887e uses the
+        // character only when the race setting itself is still empty.
         const auto name = !name_.empty() ? QString::fromStdString(name_) :
-                          name_edited_ ? QStringLiteral("Your Name") :
-                                         QString::fromLatin1(playable_riders[character_].data());
-        if (name_edited_) prefs.setValue("name", name);
+                                           QString::fromLatin1(playable_riders[character_].data());
         args << "--name" << name;
     }
     if (!records_.empty()) args << "--record-book" << QFile::decodeName(records_.c_str());
     if (choices_.goofy) args << "--goofy";
     if (event_ == race) args << "--arcade";
-    else if (choices_.guide && game_.files().contains(course_content_directory(config) + "replays/guide.dat")) args << "--guide";
-    if (event_ == attack) {
-        args << "--time-attack";
-        const RecordBook book(game_, config, records_);
-        for (unsigned slot = 0; slot < 5; ++slot)
-            if ((choices_.ghosts & (1u << slot)) && book.has_ghost(game_, slot))
-                args << "--compare" << QString::fromStdString(course_content_directory(config) + "replays/replay_" + std::to_string(slot) + ".dat");
-    }
+    else if (choices_.guide) args << "--menu-guide";
+    if (event_ == attack) args << "--time-attack" << "--menu-ghosts" << QString::number(choices_.ghosts);
     return args;
 }
 

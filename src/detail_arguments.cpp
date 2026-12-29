@@ -54,6 +54,12 @@ void parse_override(OriginalGraphics& graphics, std::string_view item) {
         if (field.has_value()) throw std::runtime_error("Duplicate graphics detail: " + std::string(key));
         field = parse_choice(key, value, choices);
     };
+    if (key == "base") {
+        assign(graphics.custom_base, presets);
+        if (graphics.custom_base == GameDetail::installed || graphics.custom_base == GameDetail::custom)
+            throw std::runtime_error("Graphics detail base must be a named preset");
+        return;
+    }
     if (key == "resolution") return assign(graphics.resolution, resolutions);
     if (key == "depth") return assign(graphics.depth, depths);
     for (const auto& flag : flags)
@@ -72,6 +78,7 @@ std::string detail_argument(const OriginalGraphics& graphics) {
         result += '=';
         result += name_of(*field, choices);
     };
+    append("base", graphics.custom_base, presets);
     append("resolution", graphics.resolution, resolutions);
     append("depth", graphics.depth, depths);
     for (const auto& flag : flags) append(flag.name, graphics.*flag.value, switches);
@@ -83,7 +90,7 @@ OriginalGraphics parse_detail_argument(std::string_view argument) {
     auto comma = argument.find(',');
     graphics.preset = parse_choice("preset", argument.substr(0, comma), presets);
     if (comma != std::string_view::npos && graphics.preset != GameDetail::custom)
-        throw std::runtime_error("Graphics detail overrides require custom");
+        throw std::runtime_error("Graphics detail base and overrides require custom");
     while (comma != std::string_view::npos) {
         argument.remove_prefix(comma + 1);
         comma = argument.find(',');

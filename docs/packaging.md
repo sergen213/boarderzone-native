@@ -46,25 +46,31 @@ build/boarderzone-native --help
 
 For a debugger, use `-B build-debug -DCMAKE_BUILD_TYPE=Debug`; for optimized development with symbols, use `-B build-dev -DCMAKE_BUILD_TYPE=RelWithDebInfo`. Substitute the same directory in subsequent commands. For an ordinary per-user installation, run `cmake --install build --prefix "$HOME/.local"` and ensure `$HOME/.local/bin` is on the desktop session's `PATH`. The launcher, desktop entry and scalable icon install under `bin`, `share/applications` and `share/icons/hicolor/scalable/apps` respectively. No per-user installation is needed to build either portable package.
 
+A normal game import in a current source build registers **Boarder Zone Native** for the current user. See [Starting from the Applications menu](import.md#starting-from-the-applications-menu) for the installation paths, updating a shortcut and opting out with `--portable`.
+
 ## Linux preview download
 
-The [0.2.0 development preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.2.0) requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Both the AppImage and the portable archive use your system libraries; the local packaging recipe below builds a different AppImage with bundled dependencies. Install `qt6-base qt6-wayland qt6-svg ttf-dejavu sdl3 libarchive unshield openssl vulkan-icd-loader` and a suitable graphics driver.
+The [0.3.0 test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.3.0) requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Both the AppImage and the portable archive use your system libraries; the local packaging recipe below builds a different AppImage with bundled dependencies. Install `qt6-base qt6-wayland qt6-svg ttf-dejavu sdl3 libarchive unshield openssl vulkan-icd-loader` and a suitable graphics driver.
 
 Download either package and `SHA256SUMS` to the same folder, then run `sha256sum --check --ignore-missing SHA256SUMS`. To use the AppImage, mark it executable and run it:
 
 ```sh
-chmod +x BoarderZone-Native-0.2.0-x86_64.AppImage
-./BoarderZone-Native-0.2.0-x86_64.AppImage
+chmod +x BoarderZone-Native-0.3.0-x86_64.AppImage
+./BoarderZone-Native-0.3.0-x86_64.AppImage
 ```
 
 If FUSE is unavailable or you prefer the portable archive:
 
 ```sh
-tar --zstd -xf BoarderZone-Native-0.2.0-x86_64.tar.zst
-./BoarderZone-Native-0.2.0-x86_64/AppRun
+tar --zstd -xf BoarderZone-Native-0.3.0-x86_64.tar.zst
+./BoarderZone-Native-0.3.0-x86_64/AppRun
 ```
 
-Supply your own media in the importer. On other systems, use the matching source archive and build locally instead of replacing system libraries.
+Supply your own media in the importer. A normal import adds an Applications menu shortcut. It uses an installed copy of the AppImage or the extracted archive's own `AppRun`; you can remove the AppImage download but must keep the extracted folder in place. To update the shortcut from the new build without copying your game again, use **Game data → Storage → Install application shortcut**.
+
+The archive does not turn on portable storage by itself. Add `--portable` to either launch command each time to skip shortcut installation and keep data, settings and cache in `BoarderZoneData` beside the AppImage or `AppRun`. For an older extracted archive, back up any `usr/bin/BoarderZoneData` and move it beside `AppRun` before launching; the application does not move or merge it. See [import and storage](import.md).
+
+On other systems, use the matching source archive and build locally instead of replacing system libraries.
 
 ## Offline packaging on Arch Linux
 

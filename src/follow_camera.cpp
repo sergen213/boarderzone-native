@@ -1,4 +1,5 @@
 #include "follow_camera.hpp"
+#include "replay_clock.hpp"
 #include "ride_forces.hpp"
 #include "ride_surface.hpp"
 #include <algorithm>
@@ -69,21 +70,6 @@ float sightline_rise(glm::vec3 eye, glm::vec3 rider, const HeightField& ground) 
     return rise;
 }
 
-ChasePose frame_rider(glm::vec3 eye, glm::vec3 rider, const HeightField& ground, const glm::mat4& projection) {
-    // Fit the same 1.3-unit envelope as the rider broad phase. The limiting
-    // half-angle is vertical on wide displays and horizontal on narrow ones.
-    const float cotangent = std::max(projection[0][0], projection[1][1]);
-    const float minimum = 1.3f * std::sqrt(1.f + cotangent * cotangent);
-    auto offset = eye - rider;
-    if (offset.x * offset.x + offset.z * offset.z < 1e-6f) offset = -downhill;
-    // Do not start below the target: lifting over a ridge must never shrink
-    // the distance used for the fit.
-    offset.y = std::min(offset.y, 0.f);
-    eye = rider + offset * std::max(1.f, minimum / glm::length(offset));
-    eye.y -= sightline_rise(eye, rider, ground);
-    return {eye, glm::normalize(rider - eye), 0};
-}
-
 // G 100109c0 seeds each camera before reading its block. Missing filter
 // coefficients take the current sample in full, not the preceding view's history.
 ChaseCamera::ChaseCamera(const Settings& camera, float distance)
@@ -111,8 +97,20 @@ CameraVelocity::CameraVelocity(const Settings& observer) {
 }
 
 void CameraVelocity::reset() {
-    velocities_.clear();
-    cursor_ = 0;
+    history_.samples.clear();
+    history_.next = 0;
+}
+
+glm::vec3 CameraVelocity::restore(const CameraVelocityHistory& history) {
+    const auto count = history.samples.size();
+    if (count > window_size_ ||
+        (count < window_size_ || count == 0 ? history.next != count : history.next >= count) ||
+        std::ranges::any_of(history.samples, [](glm::vec3 v) {
+            return !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z);
+        }))
+        throw std::runtime_error("Invalid camera velocity history");
+    history_ = history;
+    return average();
 }
 
 void ChaseCamera::reset() {
@@ -122,18 +120,20 @@ void ChaseCamera::reset() {
 }
 
 glm::vec3 CameraVelocity::update(glm::vec3 velocity) {
-    // G 100142d0: sum in physical slot order, including initially zero
-    // slots in the divisor. A rolling sum would drift over a long race.
-    glm::vec3 mean(0);
-    if (window_size_) {
-        if (velocities_.size() < window_size_) velocities_.push_back(velocity);
-        else velocities_[cursor_] = velocity;
-        if (++cursor_ == window_size_) cursor_ = 0;
-        for (const auto& sample : velocities_) mean += sample;
-        mean = glm::vec3(glm::dvec3(mean) * (1.0 / window_size_));
-    }
+    if (!window_size_) return glm::vec3(0);
+    if (history_.samples.size() < window_size_) history_.samples.push_back(velocity);
+    else history_.samples[history_.next] = velocity;
+    if (++history_.next == window_size_) history_.next = 0;
+    return average();
+}
 
-    return mean;
+glm::vec3 CameraVelocity::average() const {
+    if (history_.samples.empty()) return glm::vec3(0);
+    // G 100142d0: sum in physical slot order, including initially zero
+    // slots in the divisor. Rotating the slots can change float rounding.
+    glm::vec3 sum(0);
+    for (const auto& sample : history_.samples) sum += sample;
+    return glm::vec3(glm::dvec3(sum) * (1.0 / window_size_));
 }
 
 glm::vec3 ChaseCamera::direction(glm::vec3 mean) {
@@ -263,23 +263,26 @@ RecordedChaseCamera::RecordedChaseCamera(const Trajectory& recording, PoseSample
 }
 
 ChasePose RecordedChaseCamera::sample(double at) {
-    if (!std::isfinite(at)) throw std::runtime_error("Invalid chase camera sample");
-    at = std::clamp(at, 0.0, double(points_.size() - 1));
-    const auto index = std::size_t(at);
-    const float fraction = float(at - index);
-    if (next_ > index + 2) {
+    // Use the same stored cursor as the Classic rider pose. At an exact
+    // odd tick the recorder's pair ends on the tick instead of starting
+    // there; neither form should advance the camera beyond that tick.
+    const auto pair = replay_pair(points_.size(), at);
+    const auto first = pair.fraction == 1 ? pair.next : pair.current;
+    const auto last = pair.fraction == 0 ? first : pair.next;
+    if (next_ > first + 2) {
         velocity_.reset();
         std::visit([](auto& camera) { camera.reset(); }, camera_);
         next_ = 0;
     }
-    while (next_ <= index + (fraction > 0)) {
+    while (next_ <= last) {
         const auto& point = points_[next_];
         const glm::vec3 position(point.x, point.y, point.z);
         const auto mean_velocity = velocity_.update(replay_velocity(points_, next_));
         previous_ = current_;
         if (auto* head = std::get_if<FirstPersonCamera>(&camera_)) {
-            // G 10080236 -> 1009f3de copies the target record, not the
-            // current motion sample. Never read the trailing unused slot.
+            // G 10080140 -> 1009f300 fetches the target record, not the
+            // current motion sample. G 1008d6e0 publishes it at phase zero;
+            // G 1008eb70 advances the hidden model's ten-tick phase.
             head->update_markers([&] {
                 return sampler_->recorded_head_markers(std::min(next_ + 1, points_.size() - 1));
             });
@@ -289,12 +292,18 @@ ChasePose RecordedChaseCamera::sample(double at) {
         }
         ++next_;
     }
-    if (fraction == 0) return next_ == index + 1 ? current_ : previous_;
+    // An exact seek (including an Enhanced hold) uses its complete pose.
+    // A recent fractional preview may already have cached the following pose.
+    if (first == last) return next_ == first + 1 ? current_ : previous_;
+    const float fraction = pair.fraction;
     // An inverted rider can cross the signed angle seam within one tick.
     auto roll = glm::mix(previous_.roll, current_.roll, fraction);
     if (first_person() && std::abs(current_.roll - previous_.roll) > glm::pi<float>())
         roll = previous_.roll + std::remainder(current_.roll - previous_.roll, glm::two_pi<float>()) * fraction;
+    const auto forward = glm::mix(previous_.forward, current_.forward, fraction);
+    // An exact reversal has no blended bearing at its midpoint. Hold the
+    // preceding bearing there rather than submit a non-finite view matrix.
     return {glm::mix(previous_.eye, current_.eye, fraction),
-            glm::normalize(glm::mix(previous_.forward, current_.forward, fraction)), roll};
+            forward == glm::vec3(0) ? previous_.forward : glm::normalize(forward), roll};
 }
 } // namespace boarder

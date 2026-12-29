@@ -1,3 +1,4 @@
+#include "controller_name.hpp"
 #include "gamepad_navigation.hpp"
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
@@ -8,12 +9,15 @@
 #include <QDialog>
 #include <QEventLoop>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPointer>
 #include <QPushButton>
 #include <QTimer>
 #include <QVariant>
 #include <QVBoxLayout>
+#include <exception>
 #include <iostream>
 #include <stdexcept>
 
@@ -31,14 +35,15 @@ class VirtualPad {
     SDL_Joystick* joystick_;
 
 public:
-    VirtualPad() {
+    explicit VirtualPad(SDL_JoystickType type = SDL_JOYSTICK_TYPE_GAMEPAD) {
+        const bool mapped = type == SDL_JOYSTICK_TYPE_GAMEPAD;
         SDL_VirtualJoystickDesc desc{};
         SDL_INIT_INTERFACE(&desc);
-        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.type = type;
         desc.vendor_id = 0xffff;
-        desc.product_id = 0xb02e;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.product_id = mapped ? 0xb02e : 0xb02f;
+        desc.naxes = mapped ? SDL_GAMEPAD_AXIS_COUNT : 2;
+        desc.nbuttons = mapped ? SDL_GAMEPAD_BUTTON_COUNT : 2;
         id_ = SDL_AttachVirtualJoystick(&desc);
         check_sdl(id_ != 0);
         joystick_ = SDL_OpenJoystick(id_);
@@ -50,12 +55,24 @@ public:
 
     ~VirtualPad() {
         SDL_CloseJoystick(joystick_);
-        SDL_DetachVirtualJoystick(id_);
+        if (id_) SDL_DetachVirtualJoystick(id_);
+    }
+
+    bool mapped() const { return SDL_IsGamepad(id_); }
+
+    void detach() {
+        check_sdl(SDL_DetachVirtualJoystick(id_));
+        id_ = 0;
     }
 
     void button(SDL_GamepadButton code, bool down) const {
         check_sdl(SDL_SetJoystickVirtualButton(joystick_, code, down));
         SDL_UpdateJoysticks();
+    }
+
+    void tap(SDL_GamepadButton code) const {
+        button(code, true);
+        button(code, false);
     }
 
     void stick(Sint16 value) const {
@@ -65,21 +82,132 @@ public:
 };
 
 template <class Condition>
-void await(Condition condition, const char* message) {
+void await(Condition condition, const char* message, int timeout_ms = 1500) {
     if (condition()) return;
     QEventLoop loop;
     QTimer observe;
     QObject::connect(&observe, &QTimer::timeout, &loop, [&] {
         if (condition()) loop.quit();
     });
-    QTimer::singleShot(1500, &loop, &QEventLoop::quit);
+    const QPointer<QWidget> initial_modal = QApplication::activeModalWidget();
+    bool timed_out = false;
+    QTimer timeout;
+    QObject::connect(&timeout, &QTimer::timeout, &loop, [&] {
+        timed_out = true;
+        // Quitting this loop alone cannot unwind a dialog that opened a
+        // nested exec() in the middle of a controller command.
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            dialog && dialog != initial_modal.data())
+            dialog->reject();
+        loop.quit();
+    });
+    timeout.start(timeout_ms);
     observe.start(1);
     loop.exec();
-    require(condition(), message);
+    require(!timed_out && condition(), message);
+}
+
+class KeyDeliveries final : public QObject {
+    const QWidget& window_;
+    int count_ = 0;
+
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
+            const auto* target = qobject_cast<QWidget*>(watched);
+            if (target && target->window() == &window_) ++count_;
+        }
+        return false;
+    }
+
+public:
+    explicit KeyDeliveries(const QWidget& window) : window_(window) { qApp->installEventFilter(this); }
+    int count() const { return count_; }
+};
+
+template <class Script>
+void drive_name_editor(const VirtualPad& pad, Script script) {
+    bool complete = false;
+    std::exception_ptr failure;
+    QTimer driver;
+    QObject::connect(&driver, &QTimer::timeout, &driver, [&] {
+        auto* modal = QApplication::activeModalWidget();
+        if (!modal) return;
+        driver.stop();
+        try {
+            auto* editor = qobject_cast<QDialog*>(modal);
+            require(editor && editor->objectName() == "controllerNameEditor",
+                    "X opened a different modal instead of the player-name editor");
+            editor->activateWindow();
+            await([&] { return QApplication::activeWindow() == editor; },
+                  "The controller name editor was not active");
+            auto* draft = editor->findChild<QLabel*>("controllerNameDraft");
+            require(draft, "The controller name editor did not show the draft");
+            KeyDeliveries keys(*editor);
+            const auto tap = [&](SDL_GamepadButton button) {
+                const auto before = keys.count();
+                pad.tap(button);
+                await([&] { return keys.count() > before; },
+                      "A virtual controller command did not reach the name editor");
+            };
+            script(*draft, tap);
+        } catch (...) {
+            failure = std::current_exception();
+            modal->close();
+        }
+        complete = true;
+    });
+    driver.start(1);
+    pad.tap(SDL_GAMEPAD_BUTTON_WEST);
+    await([&] { return complete && !QApplication::activeModalWidget(); },
+          "X did not open the controller name editor or the editor did not close", 3500);
+    if (failure) std::rethrow_exception(failure);
+}
+
+void controller_player_name(QDialog& menu, QLineEdit& name, const VirtualPad& pad) {
+    name.setProperty(boarder::controller_name_property, true);
+    name.setMaxLength(3);
+    name.setText("Hi");
+    KeyDeliveries parent_keys(menu);
+    drive_name_editor(pad, [&](const QLabel& draft, const auto& tap) {
+        require(draft.text() == "Hi", "X changed the initial draft");
+        tap(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        require(draft.text().isEmpty(), "LB did not clear the draft");
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        require(draft.text() == "A", "A did not type the initially selected uppercase A");
+        tap(SDL_GAMEPAD_BUTTON_WEST);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        require(draft.text() == "Aa", "X did not switch the selected A to lowercase");
+        tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        require(draft.text() == "Aab", "D-pad Right did not select lowercase b");
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        require(draft.text() == "Aab", "The draft exceeded the focused field's maximum length");
+        tap(SDL_GAMEPAD_BUTTON_NORTH);
+        require(draft.text() == "Aa", "Y did not delete the last character");
+        require(name.text() == "Hi", "Draft edits reached the field before RB applied them");
+        tap(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+    });
+    menu.activateWindow();
+    await([&] { return menu.isActiveWindow() && name.hasFocus(); },
+          "The accepted edit did not return focus to the player name");
+    require(name.text() == "Aa", "RB did not apply the mixed-case draft");
+    require(parent_keys.count() == 0, "Opening or accepting the edit leaked a key into the parent menu");
+
+    const auto original = QStringLiteral(" \u00c5.o ");
+    name.setMaxLength(8);
+    name.setText(original);
+    drive_name_editor(pad, [&](const QLabel& draft, const auto& tap) {
+        require(draft.text() == original, "The draft did not preserve the exact original name");
+        tap(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        require(draft.text() == "A", "The second edit did not start at uppercase A");
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+    });
+    require(name.text() == original, "B changed the exact original name");
+    require(parent_keys.count() == 0, "Canceling the edit leaked a key into the parent menu");
 }
 
 void virtual_menu() {
-    const VirtualPad pad;
     boarder::install_gamepad_navigation();
     QDialog menu;
     QVBoxLayout layout(&menu);
@@ -101,9 +229,18 @@ void virtual_menu() {
     await([&] { return menu.isActiveWindow() && riders.hasFocus() &&
                        QApplication::applicationState() == Qt::ApplicationActive; },
           "No active Qt menu for virtual controller input");
+    require(!boarder::gamepad_connected(), "The Qt menu reported a controller before hotplug");
+    VirtualPad raw(SDL_JOYSTICK_TYPE_FLIGHT_STICK);
+    require(!raw.mapped(), "The virtual raw joystick unexpectedly has a gamepad mapping");
+    await(boarder::gamepad_connected, "The Qt menu did not see the raw joystick attach");
 
+    VirtualPad pad;
+    // Let the menu consume the attachment before injecting a fresh edge.
+    await([] { return !SDL_HasEvent(SDL_EVENT_JOYSTICK_ADDED) && !SDL_HasEvent(SDL_EVENT_GAMEPAD_ADDED); },
+          "The running menu did not consume the mapped pad's attachment");
     pad.button(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
-    await([&] { return riders.currentRow() == 2; }, "D-pad did not move selection up");
+    await([&] { return riders.currentRow() == 2; },
+          "A mapped pad hotplugged into the running menu did not take over from the raw joystick");
     pad.stick(24000);
     await([&] { return riders.currentRow() == 3; }, "Stick did not move selection down");
     pad.stick(26500);
@@ -149,10 +286,15 @@ void virtual_menu() {
     await([&] { return name.text() != "Rider"; }, "Fresh backspace did not reach the name editor");
     require(name.text() == "Ride", "Name editor received an extra backspace");
     pad.button(SDL_GAMEPAD_BUTTON_NORTH, false);
+    pad.tap(SDL_GAMEPAD_BUTTON_WEST);
+    await([&] { return name.text() == "Ride "; }, "X did not remain Space in a non-opt-in field");
 
+    controller_player_name(menu, name, pad);
+    const auto edited_name = name.text();
     QDialog capture(&menu);
     QVBoxLayout capture_layout(&capture);
     QLineEdit binding;
+    binding.setProperty(boarder::controller_name_property, true);
     capture_layout.addWidget(&binding);
     capture.setProperty("capturingKeyboard", true);
     capture.setModal(true);
@@ -163,18 +305,42 @@ void virtual_menu() {
           "No active keyboard capture dialog");
     QKeyEvent keyboard(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, "a");
     QApplication::sendEvent(&binding, &keyboard);
+    pad.button(SDL_GAMEPAD_BUTTON_WEST, true);
     pad.button(SDL_GAMEPAD_BUTTON_NORTH, true);
     pad.button(SDL_GAMEPAD_BUTTON_EAST, true);
     await([&] { return !capture.isVisible(); }, "Gamepad cancel did not dismiss keyboard capture");
     require(binding.text() == "a", "The gamepad edited keyboard capture instead of leaving it to the keyboard");
-    require(name.text() == "Ride", "Keyboard capture did not isolate the covered menu");
+    require(name.text() == edited_name, "Keyboard capture did not isolate the covered menu");
+
+    menu.activateWindow();
+    riders.setFocus();
+    await([&] { return menu.isActiveWindow() && riders.hasFocus(); },
+          "The rider list did not regain focus after keyboard capture");
+    const int row = riders.currentRow();
+    pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+    await([&] { return riders.currentRow() == row + 1; }, "The attached pad stopped navigating after capture");
+    pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+    pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+    pad.detach();
+    await(boarder::gamepad_connected, "Removing the mapped pad did not restore the still-connected raw joystick");
+    raw.detach();
+    await([] { return !boarder::gamepad_connected(); }, "The Qt menu kept reporting a controller after the last removal");
+
+    // A fresh action on the replacement is an event-loop barrier for the
+    // queued press from the disconnected pad.
+    const VirtualPad replacement;
+    await(boarder::gamepad_connected, "The Qt menu did not see the replacement gamepad");
+    require(riders.currentRow() == row + 1, "Disconnect delivered an extra rider selection");
+    replacement.button(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
+    await([&] { return riders.currentRow() == row; }, "The replacement pad did not navigate exactly once");
 }
 } // namespace
 
 int main(int argc, char** argv) try {
-    // Match only our virtual HID and do not bring up an SDL video driver.
+    // Match only our virtual devices and do not bring up an SDL video driver.
     check_sdl(SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_OVERRIDE));
-    check_sdl(SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0xffff/0xb02e", SDL_HINT_OVERRIDE));
+    check_sdl(SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
+                                    "0xffff/0xb02e,0xffff/0xb02f", SDL_HINT_OVERRIDE));
     check_sdl(SDL_Init(SDL_INIT_GAMEPAD));
     {
         QApplication application(argc, argv);

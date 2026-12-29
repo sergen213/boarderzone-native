@@ -4,6 +4,7 @@
 #include "save_data.hpp"
 #include "world_config.hpp"
 #include <algorithm>
+#include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -45,9 +46,9 @@ std::array<float, 5> course_rival_ratings(const Installation& game, std::string_
     const auto path = course_content_directory(course) + "ai_ratings.txt";
     std::array<float, 5> ratings;
     const auto file = game.files().find(path);
-    if (file == game.files().end()) {
-        // Both hosts bind defaults before attempting to open the course file.
-        std::cerr << "Missing rival ratings: " << path << "; using defaults\n";
+    if (file == game.files().end() || !std::ifstream(file->second, std::ios::binary)) {
+        // B/E 418cf4..418d0f: a failed open leaves all five bound defaults.
+        std::cerr << "Cannot open rival ratings: " << path << "; using defaults\n";
         ratings.fill(1.f);
         return ratings;
     }

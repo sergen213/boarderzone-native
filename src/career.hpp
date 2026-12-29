@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -37,11 +38,25 @@ inline unsigned career_random(std::uint32_t& seed) {
     return (seed >> 16) & 32767u;
 }
 
+struct WindowsPlayerSlot { int slot; std::string name; };
+struct WindowsPlayerIndex {
+    std::filesystem::path directory;
+    std::vector<WindowsPlayerSlot> players;
+};
+WindowsPlayerIndex read_windows_player_index(const Installation& game);
+
+// Shared by opponent-field builds in a menu session, not by saved careers.
+struct CareerRosterCursor { std::size_t next_board = 0; };
+
 Career create_career(const Installation& game, std::string name, std::string character,
-                     std::string board, std::uint32_t& seed);
+                     std::string board, std::uint32_t& seed, CareerRosterCursor* cursor = nullptr);
+// Initialize a player already registered in the Windows index, without a saved roster.
+Career start_indexed_career(const Installation& game, std::string name, std::uint32_t& seed,
+                            CareerRosterCursor* cursor = nullptr);
 Career read_career(const std::filesystem::path& file);
 Career read_legacy_native_career(const std::filesystem::path& file);
-std::string encode_career(const Career& career);
+enum class CareerFormat { NativeSnapshot, Windows005 };
+std::string encode_career(const Career& career, CareerFormat format = CareerFormat::NativeSnapshot);
 std::string encode_player_index(const std::vector<std::pair<int, std::string>>& slots);
 
 // Opponent indices; the human occupies the index just past the last opponent.

@@ -1,4 +1,5 @@
 #include "ride_surface.hpp"
+#include "course_materials.hpp"
 #include "ride_forces.hpp"
 #include <algorithm>
 #include "world_config.hpp"
@@ -133,15 +134,6 @@ glm::vec3 ride_surface_normal(const HeightField& grid, float x, float z) {
     return collision_surface<CollisionQuery::normal>(grid, x, z);
 }
 
-namespace {
-const fs::path& binary_map(const Installation& game, const Settings& settings) {
-    const auto path = text(settings, "material_binary_map", "");
-    if (path.empty()) throw std::runtime_error("Cannot sample this course: no material_binary_map");
-    return game.require(path);
-}
-
-} // namespace
-
 unsigned material_index(double position, float reciprocal, unsigned samples) {
     // G 1009bd30: multiply a float world coordinate by the stored reciprocal
     // extent, then the integer sample count. Round to float before FISTP.
@@ -164,18 +156,15 @@ json factors(const RideFactors& f) {
 } // namespace
 
 RideSurface::RideSurface(const Installation& game, std::string_view config)
-    : RideSurface(game, config, read_settings(game.require(config))) {}
+    : RideSurface(game, config, CourseMaterials(game, read_settings(game.require(config)))) {}
 
-RideSurface::RideSurface(const Installation& game, std::string_view config, const Settings& settings)
-    : grid_(read_terrain(game, config)), map_(binary_map(game, settings)),
+RideSurface::RideSurface(const Installation& game, std::string_view config, const CourseMaterials& palette)
+    : grid_(read_terrain(game, config)), map_(palette.load(game, grid_)),
       inverse_width_(1.f / (grid_.columns * grid_.spacing)),
       inverse_depth_(1.f / (grid_.rows * grid_.spacing)) {
-    const auto scale = ground_material_scale(settings);
-    if (map_.columns() != grid_.columns * scale.x || map_.rows() != grid_.rows * scale.y)
-        throw std::runtime_error("Ground material map dimensions do not match terrain: " + std::string(config));
-    for (const auto& entry : read_settings(game.require(text(settings, "materials_file")))) {
-        if (resource_key(entry.name) != "material_entry") continue;
-        auto file = resource_key(ground_material_file(block(entry.children, "Config_Entry")));
+    materials_.reserve(palette.configs.size());
+    for (const auto& config_file : palette.configs) {
+        auto file = resource_key(config_file);
         const auto fields = read_settings(game.require(file));
         // G 100c2f0c–100c31c7: each material starts with its own registered defaults.
         RideMaterial material{std::move(file), ground_material_name(fields), {1, 1, 1, 0}, 0, .4f, .1f};
@@ -190,7 +179,6 @@ RideSurface::RideSurface(const Installation& game, std::string_view config, cons
         }
         materials_.push_back(std::move(material));
     }
-    if (materials_.empty() || materials_.size() > 16) throw std::runtime_error("Invalid ground material count");
 }
 
 const RideMaterial& RideSurface::material(unsigned id) const {

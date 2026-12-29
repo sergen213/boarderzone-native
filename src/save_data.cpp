@@ -57,12 +57,13 @@ class Reader {
     const fs::path& file_;
     std::string_view remaining_;
     SaveLiteralMode mode_;
+    std::string_view whitespace_ = " \t\r\n";
 
     [[noreturn]] void fail(const char* reason) const {
         throw std::runtime_error(file_.string() + ": " + reason);
     }
     void space() {
-        remaining_.remove_prefix(std::min(remaining_.size(), remaining_.find_first_not_of(" \t\r\n")));
+        remaining_.remove_prefix(std::min(remaining_.size(), remaining_.find_first_not_of(whitespace_)));
     }
     bool consume(char c) {
         space();
@@ -73,11 +74,16 @@ class Reader {
     void expect(char c) {
         if (!consume(c)) fail("Missing save data delimiter");
     }
-    void version() {
+    void version(bool windows_index) {
         space();
-        if (remaining_.size() < 4 || !remaining_.starts_with("005") ||
-            !std::string_view(" \t\r\n").contains(remaining_[3]))
-            fail("Expected save version 005");
+        constexpr auto reason = "Expected save version 005";
+        if (remaining_.size() < 4 || !whitespace_.contains(remaining_[3])) fail(reason);
+        const auto token = remaining_.substr(0, 3);
+        if (token != "005") {
+            if (windows_index && token >= "000" && token <= "004")
+                throw UnsupportedSaveIndexVersion(file_.string() + ": " + reason);
+            fail(reason);
+        }
         remaining_.remove_prefix(3);
     }
     char escaped_byte() {
@@ -176,15 +182,19 @@ public:
     json inspect(std::string_view key) {
         json report;
         const auto slot = slot_file(key);
+        const bool player_index = key == "saved_players.txt";
+        const bool windows_text = mode_ == SaveLiteralMode::Windows && (slot || player_index);
+        // Formatted extraction and Grandma Match skip the classic ASCII whitespace.
+        if (windows_text) whitespace_ = " \t\r\n\v\f";
         if (slot) {
-            version();
+            version(false);
             expect('{');
             report = {{"format", "Championship save"}, {"version", "005"}, {"slot", *slot}};
             report["human"] = player(true);
             expect('}');
             report["cpu_players"] = list([&] { return player(false); });
-        } else if (key == "saved_players.txt") {
-            version();
+        } else if (player_index) {
+            version(windows_text);
             report = {{"format", "Saved players"}, {"version", "005"}};
             std::set<std::int32_t> slots;
             report["players"] = list([&] {
@@ -217,9 +227,9 @@ public:
             });
         }
         space();
-        // The numbered file opens in Windows text mode (US 44eb33, EU 44eb23).
+        // Both opens are in text mode: US 44c94e / 44eb33, EU 44c93e / 44eb23.
         // Ctrl-Z is EOF, but it cannot stand in for a missing field or delimiter.
-        if (!remaining_.empty() && !(slot && mode_ == SaveLiteralMode::Windows && remaining_.starts_with('\x1a')))
+        if (!remaining_.empty() && !(windows_text && remaining_.starts_with('\x1a')))
             fail("Trailing save data");
         return report;
     }

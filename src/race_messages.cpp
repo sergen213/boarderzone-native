@@ -30,16 +30,21 @@ bool valid_race_course(std::string_view course) {
            std::ranges::contains(tracks, course.substr(split));
 }
 
+bool valid_race_weather(std::string_view weather) {
+    constexpr std::string_view choices[] = {"day", "night", "cloudy", "sunset"};
+    return std::ranges::contains(choices, weather);
+}
+
 namespace {
 // IDs are independent of the order of alternatives in RaceMessage.
 enum class Kind : std::uint8_t {
     Join = 1, Lobby = 2, Ready = 3, Load = 4, Loaded = 5, Start = 6,
     Input = 7, Field = 8, Check = 9, Done = 10, Error = 11,
-    PauseVote = 12, PauseState = 13, PauseHeartbeat = 14
+    PauseVote = 12, PauseState = 13, PauseHeartbeat = 14, LiveLobby = 15, LiveReady = 16
 };
 enum class Device : std::uint8_t { Keyboard = 0, Stick = 1, Mouse = 2 };
 static_assert(race_protocol <= 255 && max_race_players == 8);
-constexpr unsigned round_limit = 20, tick_limit = 120000;
+constexpr unsigned scheduled_round_limit = 20, tick_limit = 120000;
 
 void require(bool valid, const char* reason) {
     if (!valid) throw std::runtime_error(reason);
@@ -63,26 +68,31 @@ void check_rider(const Racer& rider) {
     require(config_key(rider.board, "data/boards/", "/boardcnf.txt"), "Invalid race board");
 }
 
-void check_lobby(const RaceRules& rules, std::size_t count, unsigned local_lane) {
+void check_lobby(const LobbyState& lobby, std::size_t count) {
+    const auto& rules = lobby.rules;
     check_edition(rules.edition);
     require(valid_race_course(rules.course), "Unsupported race course");
-    constexpr std::string_view weather[] = {"day", "night", "cloudy", "sunset"};
-    require(std::ranges::contains(weather, rules.weather), "Unsupported race weather");
+    require(valid_race_weather(rules.weather), "Unsupported race weather");
     require(rules.capacity >= 2 && rules.capacity <= max_race_players, "Invalid race capacity");
-    require(rules.rounds >= 1 && rules.rounds <= round_limit, "Invalid race rounds");
+    require(rules.rounds >= 1 && rules.rounds <= (lobby.revision ? 1 : scheduled_round_limit),
+            "Invalid race rounds");
     require(rules.ticks >= 1 && rules.ticks <= tick_limit, "Invalid race duration");
-    require(count <= rules.capacity && local_lane < count, "Invalid race seats");
+    require(count <= rules.capacity && lobby.local_lane < count, "Invalid race seats");
+    require(lobby.completed_rounds == 0 || lobby.completed_rounds < lobby.revision, "Invalid completed race count");
 }
 
-void check_names(const std::vector<LobbySeat>& seats) {
-    for (std::size_t i = 1; i < seats.size(); ++i)
+void check_seats(const LobbyState& lobby) {
+    const auto& seats = lobby.seats;
+    for (std::size_t i = 0; i < seats.size(); ++i) {
+        require(lobby.completed_rounds != 0 || seats[i].points == 0, "Race points require completed rounds");
         for (std::size_t j = 0; j < i; ++j)
             require(seats[i].rider.name != seats[j].rider.name, "Duplicate race name");
+    }
 }
 
-unsigned checked_round(unsigned round) {
-    require(round < round_limit, "Invalid race round");
-    return round;
+unsigned checked_revision(unsigned revision) {
+    require(revision != 0, "Invalid live lobby revision");
+    return revision;
 }
 
 unsigned checked_tick(unsigned tick) {
@@ -151,10 +161,11 @@ struct Writer {
         rider(join.rider);
     }
     void operator()(const LobbyState& lobby) {
-        header(Kind::Lobby);
+        const bool live = lobby.revision != 0;
+        header(live ? Kind::LiveLobby : Kind::Lobby);
         const auto& rules = lobby.rules;
-        check_lobby(rules, lobby.seats.size(), lobby.local_lane);
-        check_names(lobby.seats);
+        check_lobby(lobby, lobby.seats.size());
+        check_seats(lobby);
         text(rules.edition);
         text(rules.course);
         text(rules.weather);
@@ -163,12 +174,21 @@ struct Writer {
         word(rules.ticks);
         byte(static_cast<unsigned>(lobby.seats.size()));
         byte(lobby.local_lane);
+        if (live) {
+            word(lobby.revision);
+            word(lobby.completed_rounds);
+        }
         for (const auto& seat : lobby.seats) {
             rider(seat.rider);
             byte(seat.ready);
+            if (live) word(seat.points);
         }
     }
-    void operator()(SetReady ready) { header(Kind::Ready); byte(ready.ready); }
+    void operator()(SetReady ready) {
+        header(ready.revision ? Kind::LiveReady : Kind::Ready);
+        byte(ready.ready);
+        if (ready.revision) word(ready.revision);
+    }
     void operator()(LoadRace) { header(Kind::Load); }
     void operator()(RaceLoaded loaded) { header(Kind::Loaded); word(loaded.checksum); }
     void operator()(RaceStart) { header(Kind::Start); }
@@ -193,18 +213,18 @@ struct Writer {
     }
     void operator()(PauseVote vote) {
         header(Kind::PauseVote);
-        word(checked_round(vote.round));
+        word(vote.round);
         byte(vote.paused);
     }
     void operator()(PauseState state) {
         header(Kind::PauseState);
-        word(checked_round(state.round));
+        word(state.round);
         word(checked_tick(state.tick));
         byte(state.paused);
     }
     void operator()(PauseHeartbeat heartbeat) {
         header(Kind::PauseHeartbeat);
-        word(checked_round(heartbeat.round));
+        word(heartbeat.round);
     }
 };
 
@@ -262,23 +282,31 @@ struct Reader {
     }
     RaceMessage message() {
         require(byte() == race_protocol, "Unsupported race protocol");
-        switch (static_cast<Kind>(byte())) {
+        const auto kind = static_cast<Kind>(byte());
+        switch (kind) {
         case Kind::Join: {
             JoinRace join{text(), rider()};
             check_edition(join.edition);
             return join;
         }
-        case Kind::Lobby: {
+        case Kind::Lobby:
+        case Kind::LiveLobby: {
             LobbyState lobby{{text(), text(), text(), byte(), byte(), word()}, {}, 0};
             const auto count = byte();
             lobby.local_lane = byte();
-            check_lobby(lobby.rules, count, lobby.local_lane);
+            const bool live = kind == Kind::LiveLobby;
+            if (live) {
+                lobby.revision = checked_revision(word());
+                lobby.completed_rounds = word();
+            }
+            check_lobby(lobby, count);
             lobby.seats.reserve(count);
-            for (unsigned i = 0; i < count; ++i) lobby.seats.push_back({rider(), flag()});
-            check_names(lobby.seats);
+            for (unsigned i = 0; i < count; ++i) lobby.seats.push_back({rider(), flag(), live ? word() : 0});
+            check_seats(lobby);
             return lobby;
         }
         case Kind::Ready: return SetReady{flag()};
+        case Kind::LiveReady: return SetReady{flag(), checked_revision(word())};
         case Kind::Load: return LoadRace{};
         case Kind::Loaded: return RaceLoaded{word()};
         case Kind::Start: return RaceStart{};
@@ -295,9 +323,9 @@ struct Reader {
             check_reason(error.reason);
             return error;
         }
-        case Kind::PauseVote: return PauseVote{checked_round(word()), flag()};
-        case Kind::PauseState: return PauseState{checked_round(word()), checked_tick(word()), flag()};
-        case Kind::PauseHeartbeat: return PauseHeartbeat{checked_round(word())};
+        case Kind::PauseVote: return PauseVote{word(), flag()};
+        case Kind::PauseState: return PauseState{word(), checked_tick(word()), flag()};
+        case Kind::PauseHeartbeat: return PauseHeartbeat{word()};
         }
         throw std::runtime_error("Unknown race message");
     }

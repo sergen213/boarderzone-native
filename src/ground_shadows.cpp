@@ -23,7 +23,7 @@ std::uint32_t receiver_index(float position, float inverse_spacing, std::uint32_
 }
 
 std::optional<ShadowBake> GroundShadows::begin_bake(const HeightField& grid, glm::vec3 towards_sun) {
-    if (!missing_ || !depth_.empty()) return std::nullopt;
+    if (!bake_allowed_ || !depth_.empty()) return std::nullopt;
     const auto count = std::uint64_t(width_) * height_;
     if (!count || count > max_shadow_samples) throw std::runtime_error("Invalid generated shadow map dimensions");
     depth_.resize(count);
@@ -77,13 +77,16 @@ GroundShadows read_ground_shadows(const Installation& game, const HeightField& g
 
     // G 10047cb7..10047d50 clears both absent and incompatible maps. Enter's
     // second probe (1004b8a0) checks only whether the file opens, not its header.
-    // Replace the original output stream (1004b5d0) with an in-memory bake.
+    // The original output stream (1004b5d0) must open before casting.
+    // Keep its missing-parent gate without writing to the installation.
     const auto entry = game.files().find(name);
     std::ifstream file;
     if (entry != game.files().end()) file.open(entry->second, std::ios::binary);
     if (!file.is_open()) {
         warnings.insert("Missing baked ground shadows: " + name);
-        shadows.missing_ = true;
+        const auto slash = name.rfind('/');
+        const auto parent = slash == name.npos ? std::string_view{} : std::string_view(name).substr(0, slash);
+        shadows.bake_allowed_ = game.contains_directory(parent);
         return shadows;
     }
     // G 10047cd4 checks the version before reading dimensions. Require each

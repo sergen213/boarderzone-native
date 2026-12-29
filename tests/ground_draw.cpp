@@ -1,4 +1,7 @@
 #include "ground_draw.hpp"
+#include "ground_visibility.hpp"
+#include "snow_interaction.hpp"
+#include "world.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -11,6 +14,38 @@ void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+class GroundUploads : public render::IRenderer {
+    [[noreturn]] static void unexpected() { throw std::runtime_error("Ground prepare used a non-mesh renderer operation"); }
+public:
+    render::MeshHandle createMesh(const render::MeshDesc&) override { return ++last_; }
+    void updateMesh(render::MeshHandle, std::span<const render::Vertex>, std::span<const std::uint32_t>) override {}
+    render::Backend backend() const override { unexpected(); }
+    const render::Capabilities& capabilities() const override { unexpected(); }
+    render::TextureHandle createTexture(const render::TextureDesc&) override { unexpected(); }
+    void updateTexture(render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
+    void destroyTexture(render::TextureHandle) override { unexpected(); }
+    void destroyMesh(render::MeshHandle) override { unexpected(); }
+    bool beginFrame(const glm::vec4&) override { unexpected(); }
+    void setViewport(const render::Rect&) override { unexpected(); }
+    void setScene(const render::SceneParams&) override { unexpected(); }
+    void draw(const render::DrawItem&) override { unexpected(); }
+    void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
+    void sprite(const render::Sprite&) override { unexpected(); }
+    void endFrame(render::FrameSync) override { unexpected(); }
+    bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
+    void resize(int, int) override { unexpected(); }
+    void setVsync(bool) override { unexpected(); }
+    render::FrameStats stats() const override { unexpected(); }
+    render::RendererProfile profile() const override { unexpected(); }
+    bool deviceLost() const override { unexpected(); }
+
+private:
+    render::MeshHandle last_ = 0;
+};
+class SnowFieldUploads final : public GroundUploads {
+public:
+    render::TextureHandle createTexture(const render::TextureDesc&) override { return 1; }
+};
 void raw_row_budget() {
     GroundSurface surface{};
     surface.levels[0].columns = 8;
@@ -35,7 +70,7 @@ void custom_rows() {
     glm::mat4 clip(1);
     clip[0][0] = clip[1][1] = clip[2][2] = .01f;
     GroundGeometry geometry;
-    const auto emit = [&](unsigned row) {
+    const auto slab_area = [&](unsigned row) {
         const auto slab = clip_ground_slab(surface, band, row, {5, -20, 4}, clip);
         check(slab.has_value(), "A fractional terrain slab lost its cells");
         const auto before = geometry.indices[0].size();
@@ -49,16 +84,108 @@ void custom_rows() {
         }
         return twice_area * .5f;
     };
-    check(emit(0) == 100.f && emit(1) == 75.f,
+    check(slab_area(0) == 100.f && slab_area(1) == 75.f,
           "Adjacent 8-unit scans overlapped or dropped cells on a 2.5-unit lattice");
     const GroundBand wide{0, {{0, -992, 8}}};
     check(!clip_ground_slab(surface, wide, 0, {}, clip), "Fractional raw width bypassed the sample limit");
 }
-} // namespace
 
+void prepared_powder_contact() {
+    GroundDraw ground;
+    GroundUploads renderer;
+    CourseScene scene;
+    auto& surface = scene.ground_surface;
+    surface.step = 2.5f;
+    surface.palette[0].powder = 1.f;
+    surface.levels[0] = {16, 16, std::vector<GroundPoint>(17 * 17, {0, {0, -1, 0}, 0xffffffffu, {0, 0, 255, 0}}), {}};
+    for (unsigned z = 0; z < 17; ++z) {
+        for (unsigned x = 7; x < 17; ++x) surface.levels[0].points[z * 17 + x].paint = {0, 1, 48, 207};
+    }
+    scene.snow_field = 1;
+    scene.snow_bounds = {13, 13, 18, 18};
+    scene.lighting.snowWindow = {8, 8, 1.f / 16.f, .2f};
+    constexpr glm::vec3 eye(16, -20, 16);
+    constexpr glm::vec2 snow(14.f, 15.5f), mixed(18.75f, 15.5f);
+    glm::mat4 view(1), clip(1);
+    view[1][1] = view[2][2] = -1;
+    clip[0][0] = clip[1][1] = clip[2][2] = .01f;
+    const GroundVisibility full(64, {}, eye, view, glm::mat4(1));
+    const GroundVisibility reordered(64, {26, 34, 1}, eye, view, glm::mat4(1));
+
+    check(ground.powder_weight(snow) == 0, "Contact existed before ground preparation");
+    ground.prepare(renderer, scene, full, eye, clip);
+    check(ground.powder_weight(snow) == 1 && ground.powder_weight({12.5f, snow.y}) == 0,
+          "Visible snow did not report full interior and pinned edge weights");
+    check(ground.powder_weight(mixed) == 0, "A snow ribbon with a nonpowder overlay deformed under contact");
+    check(ground.powder_weight({11.25f, snow.y}) == 0, "An unrefined near surface reported powder contact");
+
+    surface.palette[1].powder = 1.f;
+    ground.prepare(renderer, scene, reordered, eye, clip);
+    check(ground.powder_weight(snow) == 1 && ground.powder_weight(mixed) == 1,
+          "Reordering bands lost the visible powder strip or its newly eligible paint");
+    surface.palette[1].void_surface = true;
+    ground.prepare(renderer, scene, reordered, eye, clip);
+    check(ground.powder_weight(snow) == 1 && ground.powder_weight(mixed) == 0,
+          "A void overlay shared the preceding frame's powder contact");
+
+    glm::mat4 vertical(1);
+    vertical[1][1] = vertical[2][2] = 0;
+    vertical[1][2] = -1;
+    vertical[2][1] = 1;
+    ground.prepare(renderer, scene, GroundVisibility(64, {26, 34, 1}, eye, vertical, glm::mat4(1)), eye, clip);
+    check(ground.powder_weight(snow) == 0, "An absent near band exposed a retained upload");
+    ground.prepare(renderer, scene, reordered, eye, clip);
+    check(ground.powder_weight(snow) == 1, "The returning near band did not restore its contact");
+    scene.snow_field = 0;
+    ground.prepare(renderer, scene, reordered, eye, clip);
+    check(ground.powder_weight(snow) == 0, "Disabling Wobble reused the previous patch's contact");
+}
+void signed_powder_rise() {
+    SnowInteraction interaction;
+    CourseScene scene{};
+    SnowFieldUploads renderer;
+    constexpr int side = PowderField::size, middle = side / 2;
+    constexpr float spacing = PowderField::extent / side;
+    const glm::vec2 center(18.f, -8.f), low = center - PowderField::extent * .5f;
+    const auto texel = [&](int x, int z) { return low + (glm::vec2(x, z) + .5f) * spacing; };
+    const auto close = [](float a, float b) { return std::abs(a - b) < 1e-6f; };
+
+    interaction.prepare(scene, renderer, center, 100, 0, 0, [&](PowderField& field) {
+        field.press({texel(0, middle), texel(210, middle), .16f, 1.f, 0.f, 1.f, 100});
+    });
+    const auto bed = texel(middle, middle);
+    check(close(interaction.rise(bed), -.20f) && interaction.settle(bed) == .065f,
+          "A fully pressed texel did not retain the signed bed and the capped deck settle");
+    const glm::vec2 faded(low.x + PowderField::extent * .09f, bed.y);
+    check(close(interaction.rise(faded), -.10f), "The midpoint of the shader border fade did not halve the bed depth");
+    check(interaction.rise(texel(3, middle)) == 0 && interaction.rise(texel(-1, middle)) == 0,
+          "A pressed bed displaced the terrain at or beyond the faded window edge");
+
+    const auto pixels = interaction.pixels();
+    const auto red = [&](int x, int z) { return int(pixels[(z * side + x) * 4]); };
+    bool checked_ridge = false;
+    for (int z = middle; z < middle + 16; ++z) {
+        const int a = red(middle, z), b = red(middle + 1, z);
+        const int c = red(middle, z + 1), d = red(middle + 1, z + 1);
+        const float average = (a + b + c + d) * .25f;
+        if (a <= 128 || average <= 128.f || average == float(a)) continue;
+        const auto corner = texel(middle, z) + spacing * .5f;
+        check(close(interaction.rise(corner), .20f * (average - 128.f) / 127.f),
+              "The raised rim did not bilinearly sample the texel-centred bytes before decoding");
+        checked_ridge = true;
+        break;
+    }
+    check(checked_ridge, "The sweep did not expose a raised rim with a measurable interpolation");
+    check(interaction.rise(texel(middle, middle + 32)) == 0, "Neutral snow did not decode to zero rise");
+    interaction.prepare(scene, renderer, center, 101, 0, 0, [](PowderField&) {});
+    check(interaction.rise(bed) == 0, "An inactive tile kept the previous bed displacement");
+}
+} // namespace
 int main() try {
     raw_row_budget();
     custom_rows();
+    prepared_powder_contact();
+    signed_powder_rise();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

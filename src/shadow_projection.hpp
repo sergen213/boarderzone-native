@@ -41,16 +41,18 @@ std::vector<ShadowLink> resolve_shadow_links(std::span<const ShadowMarker> marke
 // Index among observer distance bands, before clamping to available assets.
 std::size_t shadow_distance_band(glm::vec3 eye, glm::vec3 rider, std::span<const float> squared_limits);
 
-// Corners run in perimeter order, relative to the projection origin.
+// Corners run in perimeter order, relative to the supplied rider origin.
 std::array<glm::vec3, 4> board_shadow_offsets(const BoardFrame& board, glm::vec2 half_extent, glm::vec3 rider);
 
 struct ShadowPlacement {
     glm::vec3 origin;
     glm::mat3 basis;
+    // G 1008f270 rebases the published board at Geometry t=1; the live
+    // projection origin comes from Paint t=0 instead (G 10087fab).
+    glm::vec3 board_origin = origin;
 
     static ShadowPlacement recorded(const Trajectory& path, ReplayPair pair);
-    // Turn the rig markers into world-axis offsets. The contact board is
-    // already in world space; only rebase its corners to this origin.
+    // Rotate the raw rig markers and rebase the published board corners.
     std::array<glm::vec3, 4> place(std::span<glm::vec3> markers, const BoardFrame& board,
                                   glm::vec2 half_extent) const;
 };

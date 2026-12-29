@@ -1,11 +1,13 @@
 #include "track_validation.hpp"
 #include "course_project.hpp"
+#include "halfpipe.hpp"
 #include "path_report.hpp"
 #include "path_summary.hpp"
 #include "race_timing.hpp"
 #include "ride_recovery.hpp"
 #include "ride_surface.hpp"
 #include "trajectory.hpp"
+#include "trick_judge.hpp"
 #include "world_config.hpp"
 
 #include <QDialog>
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <glm/geometric.hpp>
 #include <optional>
 #include <stdexcept>
 
@@ -39,6 +42,94 @@ struct Report {
         catch (const std::runtime_error& e) { error(resource + ": " + QString::fromUtf8(e.what())); }
     }
 };
+
+bool judged_course(CourseMode mode) {
+    return mode == CourseMode::BigAir || mode == CourseMode::Halfpipe;
+}
+
+void pipe_walls(Report& report, const Installation& game, const std::string& key, const HeightField& grid) {
+    const auto objects = read_settings(game.require(key));
+    std::array<glm::vec3, 4> points;
+    unsigned count = 0;
+    for (const auto& object : objects) {
+        if (object.name != "Fixplane_Point") continue;
+        if (count < points.size()) {
+            const auto position = [&](std::string_view name) { return vector3(object.children, name, glm::vec3(0)); };
+            points[count] = position("loc") + position("offset");
+        }
+        ++count;
+    }
+    // The ride consumes the first two complete pairs in file order and seeds
+    // absent pairs with dummy unit segments. Do not count those as usable lips.
+    if ((count & 0xfffeu) < points.size())
+        throw std::runtime_error("Place four Fixplane_Point markers in order: two endpoints for each wall.");
+
+    const auto wall = [&](unsigned first) {
+        try {
+            return PipeWall(points[first], points[first + 1]);
+        } catch (const std::runtime_error&) {
+            throw std::runtime_error("Fixplane_Point markers " + std::to_string(first + 1) + " and " +
+                                     std::to_string(first + 2) + " must have distinct finite X/Z positions.");
+        }
+    };
+    const auto a = wall(0);
+    const auto b = wall(2);
+    const auto side = [](const PipeWall& line, glm::vec3 point) {
+        return glm::dot(glm::dvec3(line.normal), glm::dvec3(point) - glm::dvec3(line.begin));
+    };
+    const auto straddles = [](double first, double last) {
+        return (first <= 0 && last >= 0) || (last <= 0 && first >= 0);
+    };
+    const auto a0 = side(a, b.begin), a1 = side(a, b.end);
+    const auto b0 = side(b, a.begin), b1 = side(b, a.end);
+    if (straddles(a0, a1) && straddles(b0, b1))
+        throw std::runtime_error("Fixplane_Point pairs touch, cross, or lie on the same line. Place one along each lip.");
+    if (a0 + a1 < 0 || b0 + b1 < 0)
+        report.warn("Object_Data.txt: Fixplane_Point wall faces away from the pipe. Reverse the endpoints of the outward-facing pair.");
+
+    const auto off_terrain = [&](const PipeWall& lip) {
+        return std::min(lip.begin.x, lip.end.x) > grid.columns * double(grid.spacing) ||
+               std::min(lip.begin.z, lip.end.z) > grid.rows * double(grid.spacing) ||
+               std::max(lip.begin.x, lip.end.x) < 0 || std::max(lip.begin.z, lip.end.z) < 0;
+    };
+    if (off_terrain(a) || off_terrain(b))
+        throw std::runtime_error("A Fixplane_Point wall is outside the ride terrain. Move both wall pairs to the pipe lips.");
+}
+
+void check_trick_course(Report& report, const Installation& game, std::string_view course, const HeightField* grid = nullptr) {
+    const auto mode = course_mode(course);
+    if (!judged_course(mode)) return;
+    const auto directory = course_content_directory(course);
+    const auto judge = directory + "judge.txt";
+    report.check(QString::fromStdString(judge), [&] {
+        if (!game.files().contains(judge)) throw std::runtime_error("Add Judge.txt to configure trick scoring.");
+        read_trick_judge(game, course);
+    });
+
+    const auto& files = game.files();
+    bool needs_walls = mode == CourseMode::Halfpipe;
+    bool has_weather = false;
+    for (auto it = files.lower_bound(directory); it != files.end() && it->first.starts_with(directory); ++it) {
+        const auto leaf = std::string_view(it->first).substr(directory.size());
+        if (!leaf.ends_with("/level_data.txt") || leaf.find('/') != leaf.rfind('/')) continue;
+        has_weather = true;
+        report.check(QString::fromStdString(it->first), [&] {
+            const bool enabled = halfpipe_level(read_settings(it->second));
+            if (mode == CourseMode::Halfpipe && !enabled)
+                throw std::runtime_error("Set halfpipe = 1 in the Variable block to enable wall-assisted jumps and scoring.");
+            needs_walls |= enabled;
+        });
+    }
+    if (!has_weather)
+        report.error(QString::fromStdString(directory) + ": Add a weather directory containing Level_Data.txt.");
+    if (needs_walls) {
+        const auto object_data = directory + "object_data.txt";
+        report.check(QString::fromStdString(object_data), [&] {
+            if (grid) pipe_walls(report, game, object_data, *grid);
+            else pipe_walls(report, game, object_data, read_terrain(game, course));
+        });
+    }
+}
 
 class TrackChecks {
     Report& report_;
@@ -278,11 +369,11 @@ public:
 
     void run(std::string_view weather) {
         report_.info("Terrain X/Z from (0, 0) to " + xz(grid_.columns * double(grid_.spacing), grid_.rows * double(grid_.spacing)));
+        check_trick_course(report_, game_, course_, &grid_);
         const auto level = directory_ + std::string(weather) + "/level_data.txt";
         report_.check(QString::fromStdString(level), [&] {
             const auto fields = read_settings(game_.require(level));
-            if (const auto* variables = find_setting(fields, "Variable"))
-                number(variables->children, "halfpipe", 0);
+            if (!judged_course(mode_)) halfpipe_level(fields);
             for (const auto& entry : fields) {
                 const auto ground = text(entry.children, "ground_resource_file", "");
                 if (!ground.empty()) game_.require(ground);
@@ -300,11 +391,18 @@ public:
 };
 } // namespace
 
+void validate_trick_course(const Installation& game, std::string_view course) {
+    Report report;
+    check_trick_course(report, game, course);
+    if (report.errors)
+        throw std::runtime_error("Fix these trick course files before Play:\n" + report.failures.toStdString());
+}
+
 void show_track_validation(QWidget* parent, const CourseProject& project, std::string_view weather) {
     Report report;
     const auto& course = project.course();
     report.check(QString::fromStdString(course), [&] {
-        const auto game = project.current_installation();
+        const auto game = project.validate();
         std::optional<RideSurface> surface;
         if (course_mode(course) != CourseMode::Preview)
             report.check("Ride surface and materials", [&] { surface.emplace(game, course); });

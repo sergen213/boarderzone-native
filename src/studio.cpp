@@ -67,7 +67,7 @@ class Studio final : public QDialog {
     QLabel* status_ = new QLabel(this);
     QPushButton *save_, *undo_, *redo_, *preview_, *clone_, *edit_, *insert_, *remove_;
     QPushButton *terrain_, *materials_, *routes_, *audio_, *play_, *record_route_, *transform_;
-    QPushButton *create_, *downhill_, *open_, *assets_, *checks_;
+    QPushButton *create_, *from_scratch_, *open_, *assets_, *checks_;
     QProcess viewer_;
     Preview preview_mode_ = Preview::scenery;
 
@@ -110,22 +110,24 @@ class Studio final : public QDialog {
     void update_state(const QString& message = {}) {
         const bool dirty = course_.dirty();
         const auto mode = course_mode(course_.course());
+        const bool ready = !dirty && viewer_.state() == QProcess::NotRunning;
+        const bool downhill = ready && mode == CourseMode::Downhill;
         setWindowModified(dirty);
         undo_->setEnabled(course_.can_undo());
         redo_->setEnabled(course_.can_redo());
         save_->setEnabled(dirty);
-        preview_->setEnabled(!dirty && viewer_.state() == QProcess::NotRunning);
-        terrain_->setEnabled(preview_->isEnabled());
-        materials_->setEnabled(preview_->isEnabled());
-        play_->setEnabled(preview_->isEnabled() && mode != CourseMode::Preview);
-        record_route_->setEnabled(preview_->isEnabled() && mode == CourseMode::Downhill);
-        routes_->setEnabled(preview_->isEnabled());
-        audio_->setEnabled(preview_->isEnabled());
-        open_->setEnabled(preview_->isEnabled());
-        create_->setEnabled(preview_->isEnabled() && mode == CourseMode::Downhill);
-        downhill_->setEnabled(preview_->isEnabled());
-        assets_->setEnabled(preview_->isEnabled());
-        checks_->setEnabled(preview_->isEnabled());
+        preview_->setEnabled(ready);
+        terrain_->setEnabled(ready);
+        materials_->setEnabled(ready);
+        play_->setEnabled(ready && mode != CourseMode::Preview);
+        record_route_->setEnabled(downhill);
+        routes_->setEnabled(downhill);
+        audio_->setEnabled(ready);
+        open_->setEnabled(ready);
+        create_->setEnabled(downhill);
+        from_scratch_->setEnabled(ready);
+        assets_->setEnabled(ready);
+        checks_->setEnabled(ready);
         status_->setText(!message.isEmpty() ? message : dirty ? tr("Unsaved edits · Save before preview") :
                          course_.has_overlay() ? tr("Viewing saved project") : tr("Original course · No saved edits"));
     }
@@ -136,7 +138,8 @@ class Studio final : public QDialog {
         update_state();
     }
     void preview(Preview mode) {
-        course_.validate();
+        if (mode == Preview::ride) validate_trick_course(course_.validate(), course_.course());
+        else course_.validate();
         QStringList arguments{"--game-dir", QString::fromStdString(course_.root().string())};
         if (mode == Preview::record)
             arguments << "--record-ai-path" << QString::fromStdString(course_.project().string());
@@ -278,23 +281,42 @@ class Studio final : public QDialog {
         search_->clear();
         rebuild(0, 0);
     }
-    void new_downhill() {
-        const DownhillDesign defaults;
+    void new_course() {
         QDialog dialog(this);
-        dialog.setWindowTitle(tr("New downhill from scratch"));
+        dialog.setWindowTitle(tr("New course from scratch"));
         auto* form = new QFormLayout(&dialog);
         auto* id = new QLineEdit(&dialog);
         id->setPlaceholderText(tr("Letters, digits, _ or -"));
         form->addRow(tr("&Level ID"), id);
+        auto* mode = new QComboBox(&dialog);
+        mode->addItem(tr("Downhill"), int(CourseMode::Downhill));
+        mode->addItem(tr("Big Air"), int(CourseMode::BigAir));
+        mode->addItem(tr("Halfpipe"), int(CourseMode::Halfpipe));
+        form->addRow(tr("&Event"), mode);
         auto* length = new QComboBox(&dialog);
         for (const int units : {384, 640, 1024}) length->addItem(tr("%1 units").arg(units), units);
-        length->setCurrentIndex(length->findData(defaults.length));
         form->addRow(tr("&Run length"), length);
         auto* grade = new QSpinBox(&dialog);
         grade->setRange(25, 45);
-        grade->setValue(defaults.grade);
         grade->setSuffix(tr("%"));
         form->addRow(tr("&Grade"), grade);
+        auto* hint = new QLabel(&dialog);
+        hint->setWordWrap(true);
+        form->addRow(hint);
+        const auto selected_mode = [mode] { return static_cast<CourseMode>(mode->currentData().toInt()); };
+        const auto reset_design = [selected_mode, length, grade, hint] {
+            const DownhillDesign defaults;
+            const bool downhill = selected_mode() == CourseMode::Downhill;
+            length->setCurrentIndex(length->findData(downhill ? defaults.length : DownhillDesign::trick_length));
+            grade->setValue(downhill ? defaults.grade : DownhillDesign::trick_grade);
+            length->setEnabled(downhill);
+            grade->setEnabled(downhill);
+            hint->setText(downhill
+                ? tr("Use Landscape and Materials to edit the slope, and AI routes to edit opponent paths.")
+                : tr("Starting length and grade are fixed. Shape the venue in Landscape and paint snow in Materials."));
+        };
+        connect(mode, &QComboBox::currentIndexChanged, &dialog, reset_design);
+        reset_design();
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
         auto* create = buttons->button(QDialogButtonBox::Ok);
         create->setText(tr("Create"));
@@ -307,7 +329,8 @@ class Studio final : public QDialog {
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         id->setFocus();
         if (dialog.exec() != QDialog::Accepted) return;
-        course_.create_downhill(id->text().trimmed().toStdString(), {length->currentData().toInt(), grade->value()});
+        course_.create_downhill(id->text().trimmed().toStdString(),
+                                {length->currentData().toInt(), grade->value(), selected_mode()});
         track_switched();
     }
     void switch_track(bool create) {
@@ -459,7 +482,7 @@ public:
         project_bar->addWidget(paths_, 1);
         open_ = button(project_bar, tr("Open track…"), [this] { switch_track(false); });
         create_ = button(project_bar, tr("New track…"), [this] { switch_track(true); });
-        downhill_ = button(project_bar, tr("New downhill…"), [this] { new_downhill(); });
+        from_scratch_ = button(project_bar, tr("From scratch…"), [this] { new_course(); });
         auto* tools = new QHBoxLayout;
         layout->addLayout(tools);
         undo_ = button(tools, tr("Undo"), [this] { course_.undo(); after_change(); }, QKeySequence::Undo);
@@ -473,7 +496,6 @@ public:
         audio_ = button(maps, tr("Surface sounds…"), [this] { edit_map(edit_material_audio); });
         maps->addStretch();
         checks_ = button(maps, tr("Check track…"), [this] {
-            course_.validate();
             show_track_validation(this, course_, weather_->currentText().toStdString());
         });
         tools->addStretch();

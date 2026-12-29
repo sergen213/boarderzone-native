@@ -1,6 +1,8 @@
 #include "championship_menu.hpp"
 #include "championship.hpp"
 #include "club_event.hpp"
+#include "controller_name.hpp"
+#include "launcher_workspace.hpp"
 #include "menu_progress.hpp"
 #include "player_profiles.hpp"
 #include "roster_items.hpp"
@@ -57,12 +59,14 @@ public:
     ChampionshipMenu(QWidget* parent, const fs::path& root)
         : QDialog(parent), root_(fs::canonical(root)), game_(root_) {
         setWindowTitle("Championship");
-        resize(600, 430);
+        resize(760, 540);
 
-        auto* layout = new QVBoxLayout(this);
+        auto* layout = tool_.layout();
+        tool_.load(game_);
         auto* setup = new QHBoxLayout;
         name_->setPlaceholderText("Player name");
         name_->setAccessibleName("Player name");
+        name_->setProperty(controller_name_property, true);
         setup->addWidget(name_, 1);
         setup->addWidget(new QLabel("Rider"));
         rider_->setAccessibleName("Rider");
@@ -157,13 +161,13 @@ public:
                 return;
             }
             const auto discipline = static_cast<Discipline>(discipline_->currentIndex());
-            const auto [message, next_action] = finish_club_event(this, game_, discipline, output);
+            const auto [message, next_action] = finish_club_event(this, discipline, output);
             if (!load(pending_)) return;
             result_->setText(message);
             if (next_action == "ID_IN_GAME_QUALIFICATION_RACE" || next_action == "ID_IN_GAME_SKIP_QUALIFICATION")
                 run("race");
             else if (next_action == "ID_IN_GAME_NEXT_EXHIBITION")
-                run(exhibition() + "-event");
+                race_->setFocus();
             else if (next_action == "ID_IN_GAME_NEXT_RACE")
                 qualifier_->setFocus();
             else if (next_action == "ID_QUIT_CHAMPIONSHIP" || next_action == "ID_QUIT_OEE")
@@ -284,10 +288,17 @@ private:
     }
 
     void copy_profile() {
-        bool ok = false;
-        const auto player = QInputDialog::getText(this, "Copy championship and Exhibition progress",
-            "Player name for the new profile:", QLineEdit::Normal, {}, &ok).trimmed();
-        if (!ok) return;
+        QString player;
+        {
+            QInputDialog dialog(this);
+            dialog.setWindowTitle("Copy championship and Exhibition progress");
+            dialog.setLabelText("Player name for the new profile:");
+            dialog.setInputMode(QInputDialog::TextInput);
+            if (auto* name = dialog.findChild<QLineEdit*>())
+                name->setProperty(controller_name_property, true);
+            if (dialog.exec() != QDialog::Accepted) return;
+            player = dialog.textValue().trimmed();
+        }
         try {
             check_name(player);
             const auto directory = new_folder(display_path(current_.parent_path()) + '/');
@@ -304,11 +315,16 @@ private:
             const auto directory = new_folder(display_path(current_.parent_path()) + '/',
                                               "Name a NEW Windows save export folder");
             if (directory.empty()) return;
-            export_championship(game_, root_, current_, directory, state_.at("revision").get<unsigned>());
+            export_championship(game_, root_, current_, directory, menu_promotions(root_),
+                                state_.at("revision").get<unsigned>());
             QMessageBox::information(this, "Windows save exported",
-                "Saved_Data contains this player in slot 0, opponents and unlocks. "
-                "The Windows format omits qualifying results and native save history. "
-                "Keep your original files separate; this is not a merged player list.");
+                "Saved_Data contains your player in slot 0,\n"
+                "opponents and unlocks. Keep it separate from\n"
+                "your original saves; this is not a merge.\n\n"
+                "Windows rounds opponent ratings to six significant digits.\n"
+                "Windows saves do not keep the starting grid,\n"
+                "race lighting, random sequence or native save history.\n"
+                "Use Resume folder to continue your native game.");
         } catch (const std::exception& error) {
             failure(QString::fromUtf8(error.what()));
         }
@@ -395,7 +411,7 @@ private:
         try {
             auto profile = profiles_.read(directory);
             profile.recover_unlocks(game_);
-            apply_promotions(*profile.unlocks, root_);
+            menu_promotions(root_).apply(*profile.unlocks);
             if (directory == current_ && profile.career.human.standings[0].club > state_.at("club").get<int>())
                 refresh_boards();
             state_ = profile.summary();
@@ -435,6 +451,7 @@ private:
 
     const fs::path root_, home_ = default_installation().parent_path() / "championships";
     const Installation game_;
+    LauncherTool tool_{this};
     const PlayerProfiles profiles_{game_, root_};
     fs::path current_, pending_;
     QProcess child_;

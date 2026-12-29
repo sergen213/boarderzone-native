@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 namespace {
+using boarder::parse_audio_cue_sheet;
 using boarder::parse_cue_sheet;
 using namespace std::string_view_literals;
 
@@ -52,6 +53,60 @@ void layouts() {
     range = synthetic.range(376 * 2352);
     require(range.offset == 149 * 2352 && range.size == 226 * 2352 && range.logical_size == 226 * 2048,
             "Counted synthetic gaps as stored frames");
+}
+
+void audio_layouts() {
+    const auto mixed = parse_audio_cue_sheet(
+        "FILE \"Mixed Disc.bin\" BINARY\nTRACK 01 AUDIO\nFLAGS dcp\n"
+        "INDEX 00 00:00:01\nINDEX 01 00:00:03\nINDEX 02 00:00:05\n"
+        "TRACK 02 MODE1/2352\nINDEX 00 00:00:08\nINDEX 01 00:00:10\n"
+        "TRACK 03 AUDIO\nPREGAP 00:02:00\nINDEX 01 00:00:14\nPOSTGAP 00:03:00\n"
+        "TRACK 04 AUDIO\nINDEX 01 00:00:20\nINDEX 02 00:00:22\n"
+        "FILE encore.bin BINARY\nTRACK 05 AUDIO\nINDEX 01 00:00:01\n");
+    require(mixed.size() == 4, "Mixed-disc playlist included data or omitted audio");
+    require(mixed[0].number == 1 && mixed[1].number == 3 && mixed[2].number == 4 && mixed[3].number == 5 &&
+            mixed[0].filename == "Mixed Disc.bin" && mixed[3].filename == "encore.bin",
+            "Audio playlist lost disc numbers or changed the BIN name");
+
+    constexpr auto frame = 2352ULL;
+    auto check_range = [](boarder::CueRange range, std::uint64_t offset, std::uint64_t size, const char* reason) {
+        require(range.offset == offset && range.size == size && range.logical_size == size, reason);
+    };
+    check_range(mixed[0].range(25 * frame), 3 * frame, 5 * frame,
+                "Included recorded pregap or the following data track in PCM");
+    check_range(mixed[1].range(25 * frame), 14 * frame, 6 * frame,
+                "Included synthetic gaps or the next song in PCM");
+    check_range(mixed[2].range(25 * frame), 20 * frame, 5 * frame,
+                "Used a different BIN's index instead of EOF");
+    check_range(mixed[3].range(2 * frame), frame, frame, "Used disc-relative offsets for a sibling BIN");
+    reject([&] { mixed[0].range(22 * frame); }, "Accepted a later subindex at EOF");
+    reject([&] { mixed[2].range(25 * frame + 1); }, "Accepted a partial PCM sector");
+    reject([&] { mixed[3].range(frame); }, "Accepted an empty audio track");
+
+    const auto single = parse_audio_cue_sheet("FILE audio.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00");
+    constexpr auto large_bin = frame * (1ULL << 22);
+    require(single.size() == 1, "Audio-only CUE requires a data track");
+    check_range(single[0].range(large_bin), 0, large_bin, "Truncated a large PCM range");
+}
+
+void bad_audio_sheets() {
+    reject([] {
+        parse_audio_cue_sheet("FILE data.bin BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00");
+    }, "Accepted a data-only sheet for playback");
+    for (auto flags : {"PRE", "DCP 4ch", "UNKNOWN"}) {
+        const auto sheet = std::string(
+            "FILE data.bin BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n"
+            "FILE audio.bin BINARY\nTRACK 02 AUDIO\nFLAGS ") + flags + "\nINDEX 01 00:00:00";
+        reject([&] { parse_audio_cue_sheet(sheet); }, "Accepted unsupported audio playback flags");
+        require(parse_cue_sheet(sheet).filename == "data.bin", "Ignored audio flags blocked the game import");
+    }
+    reject([] {
+        parse_audio_cue_sheet("FILE ../audio.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00");
+    }, "Accepted a non-sibling audio filename");
+    reject([] {
+        parse_audio_cue_sheet("FILE mixed.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n"
+                              "TRACK 02 MODE1/2048\nINDEX 01 00:00:01");
+    }, "Allowed incompatible frame sizes in a mixed BIN");
 }
 
 void bad_sheets() {
@@ -127,7 +182,7 @@ void frames() {
 } // namespace
 
 int main() {
-    try { layouts(); bad_sheets(); frames(); }
+    try { layouts(); audio_layouts(); bad_audio_sheets(); bad_sheets(); frames(); }
     catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

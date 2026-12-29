@@ -455,9 +455,9 @@ void sparse_rig(const Fixture& fixture) {
     reject([&] { grab(3); }, "Missing animation handle: trick2");
     fixture.save("bones.txt", R"(sequence_data {
         seq { handle="trick0"; filename="first.skl"; };
-        seq { handle="trick0"; filename="other.skl"; };
+        seq { filename="other.skl"; };
     };)");
-    reject([&] { grab(1); }, "Duplicate animation handle");
+    reject([&] { grab(1); }, "Duplicate animation handle: trick0");
     fixture.save("bones.txt", R"(sequence_data {
         seq { handle="trick0"; filename="first.skl"; break_point=broken; };
     };)");
@@ -510,7 +510,8 @@ void exercise(const Fixture& fixture) {
     helpers.part("point_lfoot", 1); helpers.influence(2, 1, 0);
     helpers.part("point_board_triangle", 1); helpers.influence(2, 1, -1);
     helpers.part("point_rfoot", 1); helpers.influence(2, -1, 0);
-    helpers.part("point_probe", 1); helpers.influence(1, 0, 0);
+    // The extra vertex is not an information point and must not contribute.
+    helpers.part("point_probe", 2); helpers.influence(1, 0, 0); helpers.influence(0, 100, 100, 1, 1);
     fixture.save("helpers.skn", helpers.finish());
 
     File replay;
@@ -555,6 +556,7 @@ void exercise(const Fixture& fixture) {
     const double angle = 2 * std::atan(1 / (3 * std::sqrt(2.) + 1));
     const double c = std::cos(angle), s = std::sin(angle);
     const auto& hand = sample.at("bones").at(1);
+    check(hand.at("name") == "hand", "Raw keys changed the hierarchy's bone spelling");
     point(hand.at("local").at("position"), 1, 0, 0);
     point(hand.at("global").at("position"), 1.75 + c, s, 0);
     point(sample.at("lods").at(0).at("positions").at(0), 1.75 + 1.25*c, 1.25*s, 0);
@@ -777,13 +779,14 @@ void exercise(const Fixture& fixture) {
         skin {
             mesh_file = "base.hx"; skin_file = "body.skn";
             skin_name_lod0 = "missing_mesh";
-            skin_mesh_name_lod1 = "near_mesh"; skin_name_lod1 = "body";
-            skin_file_lod1 = "absent.skn"; visible_pixel_radius_lod1 = 90;
+            skin_mesh_name_lod1 = "near_mesh"; skin_name_lod1 = "not_defined"; skin_name_lod1 = "body";
+            skin_file_lod1 = "absent.skn"; visible_pixel_radius_lod1 = 10; visible_pixel_radius_lod1 = 90;
             skin_mesh_name_lod2 = "missing_skin"; skin_name_lod2 = "not_defined";
             skin_mesh_name_lod3 = "mid_mesh"; skin_name_lod3 = "arm";
             mesh_file_lod3 = "ignored.hx"; skin_file_lod3 = "not_defined";
             skin_mesh_name_lod4 = "far_mesh"; skin_name_lod4 = "coarse";
-            mesh_file_lod4 = "other.hx"; skin_file_lod4 = "coarse.skn"; visible_pixel_radius_lod4 = 2;
+            mesh_file_lod4 = "other.hx"; skin_file_lod4 = "absent.skn"; skin_file_lod4 = "coarse.skn";
+            visible_pixel_radius_lod4 = 2;
         };
     )");
     boarder::PoseSampler sparse(game, "rider.txt", std::vector{only});

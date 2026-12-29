@@ -6,10 +6,10 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 
 namespace boarder {
-namespace {
 QImage menu_texture(const Installation& game, const std::string& key, int limit) {
     QImage image;
     decode_tga(game.require(key), [&](int width, int height) -> std::span<std::uint8_t> {
@@ -20,6 +20,8 @@ QImage menu_texture(const Installation& game, const std::string& key, int limit)
     });
     return image;
 }
+
+namespace {
 float cross(glm::vec2 a, glm::vec2 b) { return a.x * b.y - a.y * b.x; }
 struct MenuPlaneMaterial {
     QImage texture;
@@ -382,39 +384,75 @@ float MenuFont::width(std::string_view text) const {
     for (const unsigned char code : text) advance += metrics_.advance(code);
     return advance;
 }
-const QImage& MenuFont::Glyph::selected_image() const {
-    if (!selected.isNull()) return selected;
-    // Main_Menu 10015340: modulate the original RGBA glyph, retaining its shading.
-    selected = image.copy();
-    for (int y = 0; y < selected.height(); ++y) {
-        auto* pixel = selected.scanLine(y);
-        for (int x = 0; x < selected.width(); ++x, pixel += 4) {
-            pixel[0] = (pixel[0] * 19 + 10) / 20;
-            pixel[1] = (pixel[1] * 4 + 2) / 5;
-            pixel[2] = (pixel[2] + 2) / 4;
-        }
+const QImage& MenuFont::Glyph::for_tone(Tone tone) const {
+    if (tone == Tone::regular) return image;
+    const auto slot = static_cast<std::size_t>(tone) - 1;
+    auto& result = tinted[slot];
+    if (!result.isNull()) return result;
+    // Main_Menu 10015340 modulates the glyph without changing alpha.
+    // The two hosts supply these club colors in 420a79–420ad1 and 438e24–438e85.
+    constexpr std::array<std::array<float, 3>, 4> modulation{{
+        {{.95f, .8f, .25f}}, {{.937f, .6235f, .003f}}, {{.8f, 1.f, .8f}}, {{1.f, .8f, .8f}}
+    }};
+    const auto& rgb = modulation[slot];
+    result = image.copy();
+    for (int y = 0; y < result.height(); ++y) {
+        auto* pixel = result.scanLine(y);
+        for (int x = 0; x < result.width(); ++x, pixel += 4)
+            for (std::size_t channel = 0; channel < rgb.size(); ++channel)
+                pixel[channel] = static_cast<uchar>(std::lround(pixel[channel] * rgb[channel]));
     }
-    return selected;
+    return result;
 }
-QImage race_loading_picture(const Installation& game, MenuFont& font, const RaceLoading& loading) {
-    const auto course = course_content_directory(loading.course);
+namespace {
+QImage make_loading_page() {
     QImage page(1024, 768, QImage::Format_ARGB32);
     if (page.isNull()) throw std::runtime_error("Cannot allocate the race loading screen");
     page.fill(Qt::black);
-    QPainter painter(&page);
+    return page;
+}
+
+void draw_loading_tiles(QPainter& painter, const Installation& game,
+                        std::optional<std::string_view> course_directory) {
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
     // G 100da3e0 and 100dafe0: files run across each row, even though
     // the original node array stores columns. Each tile has its own fallback.
+    // No course requests all general tiles; an empty race directory still checks the root.
     for (int slot = 0; slot < 12; ++slot) {
         const auto name = "load" + std::to_string(slot) + ".tga";
-        auto key = course + name;
-        if (!game.files().contains(key)) key = "data/general/loading/" + name;
-        if (!game.files().contains(key)) continue;
+        std::string key;
+        if (course_directory) {
+            key.reserve(course_directory->size() + 1 + name.size());
+            key = *course_directory;
+            if (!key.empty() && !key.ends_with('/')) key += '/';
+            key += name;
+        }
+        if (!course_directory || !game.files().contains(key)) {
+            key = "data/general/loading/" + name;
+            if (course_directory && !game.files().contains(key)) continue;
+        }
         const auto image = menu_texture(game, key, 1024);
         const double u = image.width() / 256., v = image.height() / 256.;
         painter.drawImage(QRectF(256 * (slot % 4), 256 * (slot / 4), 256, 256),
                           image, QRectF(u, v, 254 * u, 254 * v));
     }
+}
+} // namespace
+
+QImage loading_backdrop(const Installation& game, std::string_view course_directory) {
+    auto page = make_loading_page();
+    {
+        QPainter painter(&page);
+        draw_loading_tiles(painter, game, course_directory.empty() ? std::nullopt : std::optional{course_directory});
+    }
+    return page;
+}
+
+QImage race_loading_picture(const Installation& game, MenuFont& font, const RaceLoading& loading) {
+    const auto course = course_content_directory(loading.course);
+    auto page = make_loading_page();
+    QPainter painter(&page);
+    draw_loading_tiles(painter, game, std::string_view(course));
     font.include(loading.location);
     font.include(loading.event);
     font.draw(painter, {200, 250}, loading.location, 1.2f, 824);
@@ -430,18 +468,22 @@ void MenuFont::draw_button(QPainter& painter, QRectF bounds, QPointF offset, std
 }
 void MenuFont::draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available,
                     bool selected) const {
-    if (text.empty()) return;
-    if (const float length = width(text); length > 0) scale = std::min(scale, available / length);
-    draw_run(painter, position, text, scale, selected);
+    draw(painter, position, text, scale, available, selected ? Tone::selected : Tone::regular);
 }
 
-void MenuFont::draw_run(QPainter& painter, QPointF position, std::string_view text, float scale, bool selected) const {
+void MenuFont::draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available,
+                    Tone tone) const {
+    if (text.empty()) return;
+    if (const float length = width(text); length > 0) scale = std::min(scale, available / length);
+    draw_run(painter, position, text, scale, tone);
+}
+
+void MenuFont::draw_run(QPainter& painter, QPointF position, std::string_view text, float scale, Tone tone) const {
     // The texture resolution is independent of the DAT plane. CHS widths
     // advance the pen, not the edges of the overlapping glyph images.
     QRectF cell(position, QSizeF(metrics_.cell_width, metrics_.cell_height) * double(scale));
     for (const unsigned char code : text) {
-        const auto& glyph = glyphs_.at(code);
-        painter.drawImage(cell, selected ? glyph.selected_image() : glyph.image);
+        painter.drawImage(cell, glyphs_.at(code).for_tone(tone));
         cell.translate(metrics_.advance(code) * scale, 0);
     }
 }
@@ -498,7 +540,7 @@ void MenuFont::draw_text_shower(QPainter& painter, std::string_view text, const 
         if (line.empty()) return;
         auto pen = origin;
         for (const auto& word : line) {
-            draw_run(painter, pen, word.text, scale, false);
+            draw_run(painter, pen, word.text, scale, Tone::regular);
             pen.rx() += word.width + gap;
         }
 

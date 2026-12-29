@@ -6,6 +6,7 @@
 #include <QImage>
 #include <QPainter>
 #include <QTimer>
+#include <array>
 #include <cstdint>
 
 namespace boarder {
@@ -93,15 +94,19 @@ public:
     void draw(QPainter& painter, int index) const { draw(painter, {index, index, 0}); }
 };
 class MenuFont {
+public:
+    enum class Tone { regular, selected, club_player, club_top, club_bottom };
+
+private:
     struct Glyph {
         QImage image;
-        mutable QImage selected;
-        const QImage& selected_image() const;
+        mutable std::array<QImage, static_cast<std::size_t>(Tone::club_bottom)> tinted;
+        const QImage& for_tone(Tone tone) const;
     };
     std::map<unsigned char, Glyph> glyphs_;
     const Installation& game_;
     FrnkFont metrics_;
-    void draw_run(QPainter& painter, QPointF position, std::string_view text, float scale, bool selected) const;
+    void draw_run(QPainter& painter, QPointF position, std::string_view text, float scale, Tone tone) const;
 public:
     MenuFont(const Installation& game, const std::map<std::string, MenuPage>& pages);
     void include(std::string_view label);
@@ -109,7 +114,10 @@ public:
     void draw_button(QPainter& painter, QRectF bounds, QPointF offset, std::string_view label) const;
     void draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available,
               bool selected = false) const;
+    void draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available, Tone tone) const;
     void draw_text_shower(QPainter& painter, std::string_view text, const MenuSelectionControl& control) const;
 };
+QImage menu_texture(const Installation& game, const std::string& key, int limit);
+QImage loading_backdrop(const Installation& game, std::string_view course_directory = {});
 QImage race_loading_picture(const Installation& game, MenuFont& font, const RaceLoading& loading);
 } // namespace boarder

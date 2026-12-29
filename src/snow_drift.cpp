@@ -4,6 +4,7 @@
 #include "world_config.hpp"
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <stdexcept>
 
 namespace boarder {
@@ -81,13 +82,20 @@ unsigned SnowDrift::draw(render::IRenderer& renderer, const render::SceneParams&
             const auto projected = clip * glm::vec4(center, 1);
             if (std::abs(projected.x) > projected.w || std::abs(projected.y) > projected.w ||
                 std::abs(projected.z) > projected.w) continue;
-            const float distance = glm::distance(center, eye);
+            const glm::vec3 sight(dx, center.y - eye.y, dz);
+            const float distance = glm::length(sight);
             const float fade = std::min({1.f, (distance - 8.f) / 6.f, (horizon - distance) / 16.f});
             if (fade <= 0) continue;
 
-            // Stretch across the wind in screen space, following the grade at
-            // both tips. Fade out at breaks in the slope rather than bridging air.
-            const float swell = .75f + .25f * float(std::sin(seconds * 1.7 + 6.2831853 * fraction(24)));
+            // Long gust lanes move with the cells, staying coherent through
+            // a camera move or seek. The gust period divides the travel wrap.
+            constexpr unsigned gust_period = repeat / 16;
+            constexpr float gust_angle = 2.f * std::numbers::pi_v<float> / gust_period;
+            const float lane = float((unsigned(x) + 3u * unsigned(z)) % gust_period);
+            const float swell = .75f + .25f * std::sin(gust_angle * (lane + .5f * fraction(24)));
+
+            // Stretch along the projected wind, following the grade at both
+            // tips. Fade out at breaks in the slope rather than bridging air.
             const auto spread = right * ((.75f + .65f * fraction(16)) * (1 + strength * std::abs(right.x)));
             auto left = center - spread, right_tip = center + spread;
             const float powder = std::min({snow, softness(left), softness(right_tip)});
@@ -104,9 +112,12 @@ unsigned SnowDrift::draw(render::IRenderer& renderer, const render::SceneParams&
             quad[1].position = right_tip + rise;
             quad[2].position = left;
             quad[3].position = right_tip;
-            // Suspended snow catches light from above as well as the lamps.
-            // A ground-lit puff alone nearly disappears over blue night snow.
-            const auto light = particle_light(camera, center) + .6f * camera.sun.color;
+            // Preserve sky and local lamps. Only boost the directional light
+            // when it passes through the veil towards the eye, not when it
+            // illuminates the snow from behind the camera.
+            const float toward = std::max(0.f, glm::dot(sight, -camera.sun.direction) / distance);
+            const float forward = toward * toward;
+            const auto light = particle_light(camera, center) + (.6f * forward * forward) * camera.sun.color;
             const auto color = particle_color(light, opacity);
             for (unsigned i = 0; i < 4; ++i) quad[i].color = color;
             ++count;

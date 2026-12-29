@@ -53,6 +53,7 @@ public:
     explicit RideAnimator(const RiderConfig& config);
     explicit RideAnimator(const RidePoseTuning& tuning);
     void reset(bool reversed = false);
+    void reset(bool reversed, const DownhillState& ride, float steering);
     int state() const { return active_; }
     bool allows_foot_probes() const { return foot_probes_; }
     const ReplayAnimation& current() const { return frame_; }
@@ -90,9 +91,10 @@ private:
     unsigned clip_ = 0;
     Pair outgoing_{};
 
+    void prime_normal(bool reversed, float steering, float speed, float support_force);
     void enter(int label, const RidePoseInput& input, const DownhillState& ride);
     Pair pair(int label) const;
-    bool normal(const RidePoseInput& input, const DownhillState& ride);
+    bool normal(const RidePoseInput& input, float speed, float support_force);
     void trick(int requested);
     void fall(const DownhillState& ride, const DownhillResult& result);
     bool advance(const RidePoseInput& input, const DownhillState& ride, const DownhillResult& result);

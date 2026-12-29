@@ -145,6 +145,22 @@ void missed_finish() {
         crossing.holding || crossing.gap || crossing.current.value().text(buffer) != "00:12:00" ||
         crossing.target.value().seconds != 10 || crossing.countdown != -2 || !crossing.overdue)
         throw std::runtime_error("A missed finish must drop the split hold and gap, not the live clock");
+
+    // A late checkpoint refills the timer with the stopped elapsed time,
+    // not the finish slot. The last published digits can precede the finish
+    // if the finish and the late checkpoint were in the same paint batch.
+    const auto late = hud_times(time_attack, 12, {12, 0, 0}, 2, true, targets, 0, &previous);
+    const auto later = hud_times(time_attack, 12, {12, 12, 0}, 2, true, targets, 0, &previous);
+    if (!late.holding || late.current.value().text(buffer) != "00:08:75" ||
+        late.target.value().seconds != 20 || late.gap.value().text(buffer) != "-00:20:00" || late.overdue ||
+        !later.holding || later.current.value().text(buffer) != "00:08:75" ||
+        later.target.value().text(buffer) != "01:00:00" || later.gap.value().text(buffer) != "-01:00:00")
+        throw std::runtime_error("Late splits must advance the comparison without showing a valid finish");
+
+    const auto qualifier = hud_times(first_checkpoint, 12, {12, 0, 0}, 2, true, targets, 0, &previous);
+    if (qualifier.holding || qualifier.current.value().text(buffer) != "00:12:00" ||
+        qualifier.target.value().seconds != 10 || qualifier.gap.value().text(buffer) != "+00:02:00")
+        throw std::runtime_error("A late qualification split must still compare against the first target");
 }
 
 void countdown() {

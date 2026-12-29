@@ -230,15 +230,31 @@ bool CourseQuality::enable_mipmaps(std::span<const Setting> level) const {
 }
 
 CourseQuality original_course_quality(const Installation& game, const OriginalGraphics& options) {
-    // G 100cd2fc–100cd7d1 reads both files into the same config. HTL
-    // 10001950 replaces only the named keys. Custom skips the second file.
+    // G 100cd2fc–100cd7d1 reads both files into the same config; HTL
+    // 10001950 replaces only the named keys. Custom can retain a named
+    // preset's settings before applying individual changes.
     CourseQuality result;
     if (const auto file = game.files().find("data/general/system_classes.txt"); file != game.files().end())
         result.system_resource_mipmaps = resource_handler_mipmaps(read_settings(file->second));
     result.preset = options.preset == GameDetail::installed ? installed_preset(game) : options.preset;
     if (const auto file = game.files().find(detail_file); file != game.files().end())
         load_quality(file->second, result);
-    if (result.preset == GameDetail::custom) {
+    const auto base = options.preset == GameDetail::custom ? options.custom_base.value_or(GameDetail::installed) :
+        result.preset == GameDetail::custom ? GameDetail::installed : result.preset;
+    if (base != GameDetail::installed) {
+        const auto path = preset_file(base);
+        // Retain the installed fallback when converting an implicit preset that
+        // had no file. Explicit named selections still require the preset file.
+        if (options.preset == base || game.files().contains(path)) {
+            // B 4434b0 / E 4434a0 set both texture choices before Load_Settings.
+            result.textures.depth = TextureDepth::high_color;
+            if (base == GameDetail::low) result.textures.resolution = TextureResolution::very_low;
+            else if (base == GameDetail::standard) result.textures.resolution = TextureResolution::low;
+            else result.textures.resolution = TextureResolution::medium;
+            load_quality(game.require(path), result);
+        }
+    }
+    if (options.preset == GameDetail::custom) {
         result.textures.resolution = options.resolution.value_or(result.textures.resolution);
         result.textures.depth = options.depth.value_or(result.textures.depth);
         result.player_shadow = options.player_shadow.value_or(result.player_shadow);
@@ -246,17 +262,6 @@ CourseQuality original_course_quality(const Installation& game, const OriginalGr
         result.player_lit = options.player_lit.value_or(result.player_lit);
         result.volumetric_shadows = options.volumetric_shadows.value_or(result.volumetric_shadows);
         result.snowflakes_lit = options.snowflakes_lit.value_or(result.snowflakes_lit);
-    } else {
-        // G 100cd7bf / EU 100cd734 skip a missing installed preset without
-        // touching any detail fields. Explicit native requests still require it.
-        const auto path = preset_file(result.preset);
-        if (options.preset == GameDetail::installed && !game.files().contains(path)) return result;
-        // B 4434b0 / E 4434a0 set both texture choices before Load_Settings.
-        result.textures.depth = TextureDepth::high_color;
-        if (result.preset == GameDetail::low) result.textures.resolution = TextureResolution::very_low;
-        else if (result.preset == GameDetail::standard) result.textures.resolution = TextureResolution::low;
-        else result.textures.resolution = TextureResolution::medium;
-        load_quality(game.require(path), result);
     }
     return result;
 }

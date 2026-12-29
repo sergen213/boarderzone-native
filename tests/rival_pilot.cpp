@@ -81,6 +81,14 @@ struct Fixture {
         save(8, opening);
         opening[0].tag = 3;
         save(9, opening);
+        auto late_markers = straight;
+        // Keep the approach from learning at the advanced cursor and
+        // overwriting the first jump's parameter before it is selected.
+        for (auto& point : late_markers) point.parameter = 25;
+        late_markers[24] = {2, 10, 88, 1};
+        late_markers[25].tag = 3;
+        late_markers[26] = {2, 10, 96, 1};
+        save(10, late_markers);
     }
 };
 
@@ -92,7 +100,7 @@ struct Run {
     std::uint32_t seed = 4;
     explicit Run(const Installation& game, unsigned route = 0, PathStatistics initial = {})
         : path(game, course, route, initial), pilot(game, path) {}
-    void restart() { path.restart(); pilot.restart(); }
+    void restart() { path.restart(); pilot.restart(path); }
     RivalCommand tick(RecoveryView view = {}, float elapsed = 0) { return pilot.drive(flat, frame, {}, view, seed, elapsed); }
 };
 
@@ -225,8 +233,23 @@ void shared_limits(const Installation& game) {
     separate.frame = behind;
     check(!separate.tick().brake, "Learned speeds leaked into another grid");
     leader.restart();
-    follower.restart();
+    follower.restart(leader.path);
     check(!follow().brake, "Restart did not restore the original route parameters");
+}
+
+void rebind_path(const Installation& game) {
+    Run run(game);
+    RivalPath jump_path(game, course, 1);
+    run.frame.position.z = -3;
+    run.frame.speed = 8;
+    run.tick({}, 3.5f); // Advance the old cursor to 1 on a route without jumps.
+
+    run.pilot.restart(jump_path);
+    run.frame.position.z = -8;
+    run.frame.speed = 5;
+    check(run.tick({}, 1.25f).keys.jump && jump_path.statistics.seconds == 1.25f &&
+          run.path.statistics.seconds == 3.5f,
+          "Rebound pilot missed the new path's opening jump or still updated the old path");
 }
 
 void shared_statistics(const Installation& game) {
@@ -320,17 +343,109 @@ void jump_and_trick(const Installation& game) {
     check(run.tick().keys.jump, "Advanced the cursor at t == 1");
     run.frame.position.z = -3;
     check(!run.tick().keys.jump, "Did not release after crossing the jump marker");
-    run.frame.state = 6;
-    const auto trick = run.tick();
-    run.frame.state = 7;
-    check(trick.keys.trick && trick.keys.horizontal == 1 && trick.keys.longitudinal == 1 &&
-          run.tick().keys.trick && run.seed == 0xea170ae9u, "Trick choice did not persist for states 6/7");
-    run.frame.state = 1;
-    const auto landed = run.tick();
-    check(!landed.keys.trick && !landed.keys.horizontal && !landed.keys.longitudinal, "Trick survived landing");
+
+    // Cold US Village Easy trace, race seed F9FD817A. Supply the state at
+    // each selector entry, not the race's intervening RNG schedule.
+    constexpr struct GrabChoice {
+        std::uint32_t before, after;
+        bool modifier;
+    } choices[]{
+        {0x0efc6350u, 0xc5e9a1e5u, true},  // Lane 1, step 1248: 0782, 401F, 45E9
+        {0xadfffcd0u, 0x0aea7165u, false}, // Lane 5, step 1752: 6BBD, 679B, 0AEA
+    };
+    for (const auto& choice : choices) {
+        const auto matches = [&choice](const RideInputState& keys) {
+            return keys.horizontal == 1 && keys.longitudinal == 1 && keys.trick == choice.modifier;
+        };
+        run.seed = choice.before;
+        run.frame.state = 6;
+        check(matches(run.tick().keys) && run.seed == choice.after,
+              "Airborne input must use the third word for the grab modifier and keep both axes at +1");
+        run.frame.state = 7;
+        check(matches(run.tick().keys) && run.seed == choice.after,
+              "Airborne input must retain the chosen axes and modifier without another draw");
+
+        run.frame.state = 8;
+        const auto landing = run.tick();
+        check(!landing.keys.trick && !landing.keys.horizontal && !landing.keys.longitudinal,
+              "Landing steering must clear the trick button and both trick axes");
+    }
     run.restart();
+    run.frame.state = 1;
     run.frame.position = {10, 0, -8};
-    check(run.tick().keys.jump, "Restart failed to restore the opening span and its jump marker");
+    const auto restarted = run.tick();
+    check(restarted.keys.jump && !restarted.keys.horizontal && !restarted.keys.longitudinal && !restarted.keys.trick,
+          "Restart must restore the opening jump and reset both raw axes");
+}
+
+void late_route_markers(const Installation& game) {
+    Run run(game, 10);
+    const RecoveryView distant{{10, 0, -100}};
+    const auto drive_at = [&](float z, float time = 0) {
+        run.frame.position.z = z;
+        return run.tick(distant, time);
+    };
+    for (std::size_t i = 1; i <= 23; ++i)
+        drive_at(run.path.track.points[i].z + .5f);
+
+    run.frame.speed = 20;
+    check(drive_at(84.5f).keys.jump, "Missed the first late jump");
+    const auto release = drive_at(88.5f);
+    check(!release.keys.jump && !release.simplify, "Reaching the marker must release the jump in the obstacle window");
+    check(!drive_at(92).keys.jump, "Selected the next jump before passing the old marker");
+    check(!drive_at(92.5f).keys.jump, "Charged the next jump on the marker-scan tick");
+    const auto charge = drive_at(92.5f);
+    check(charge.keys.jump && !charge.simplify, "The intervening obstacle hid the next jump or allowed simplified collisions");
+    check(!drive_at(96.5f).keys.jump, "Did not release the last jump on reaching its marker");
+    check(!drive_at(100.5f).simplify, "Crossing the jump discarded the obstacle from the old steering span");
+    const auto past_markers = drive_at(100.5f);
+    check(past_markers.simplify && !past_markers.keys.jump,
+          "Passing the last marker must restore simplified collisions without selecting a new jump");
+
+    run.frame.speed = 8;
+    run.frame.position.x = 9.5f;
+    drive_at(104.5f);
+    check(drive_at(108).keys.steering > 0, "Stopped steering at the last active span's exact endpoint");
+    const auto crossing = drive_at(108.5f);
+    check(crossing.keys.steering > 0 && crossing.keys.crouch && crossing.keys.push,
+          "Skipped the last steering update when crossing into the coasting span");
+    const auto coasting = drive_at(108.5f, 30);
+    check(coasting.keys.steering == 0 && coasting.keys.crouch && coasting.keys.push &&
+          run.path.statistics.seconds == 30 && !run.path.published,
+          "Coasting must clear only steering, update the clock and not post a finish");
+    run.frame.terminal = true;
+    const auto finished = drive_at(109, 31);
+    check(finished.keys.steering == -1 && !finished.keys.crouch && !finished.keys.push &&
+          run.path.published && run.path.published->seconds == 31,
+          "The finish latch must still take effect when the pilot is already coasting");
+}
+
+void finished_opponent(const Installation& game) {
+    Run finished(game);
+    finished.frame.position = {9, 0, -6};
+    finished.frame.state = 6;
+    finished.frame.reversed = true;
+    finished.seed = 0x0efc6350u;
+    check(finished.tick().keys.trick, "Airborne setup did not select the alternate grab");
+
+    const auto seed = finished.seed;
+    finished.frame.terminal = true;
+    const auto runout = finished.tick({}, 31);
+    check(runout.keys.steering == -1 && runout.keys.horizontal == 1 && runout.keys.longitudinal == 1 &&
+          !runout.keys.trick && finished.seed == seed && finished.pilot.can_collide(),
+          "Finishing in switch stance lost the held gesture, redrew it or disabled rider contact");
+
+    Run following(game);
+    following.frame.speed = 8;
+    following.frame.velocity = {0, 0, 8};
+    const RecoveryView distant{{10, 0, -100}};
+    check(following.tick(distant).keys.steering == 0, "The unobstructed line must stay straight");
+    // A slower rider two metres ahead and one metre left still affects the
+    // passing turn after finishing (US 1012c014, EU 1012bf74).
+    const auto passing = following.pilot.drive(flat, following.frame, {&finished.frame, 1}, distant, following.seed, 31);
+    check(near(passing.keys.steering, .12f * std::exp(-2.5f)) && passing.simplify &&
+          !following.tick(distant).simplify,
+          "A finished rival no longer steered the unfinished rider or restored its scenery contacts");
 }
 
 void collision_range(const Installation& game) {
@@ -430,6 +545,20 @@ void recovery(const Installation& game) {
     check(!RecoveryView{{}, {0, -.8f, .6f}}.protects({6.302518f, 0, 2}),
           "Rounding depth before projection hid a rider just outside the cone");
 
+    Run grazing(game);
+    grazing.frame.position.z = 120;
+    for (int i = 0; i < 16; ++i) grazing.tick();
+    // Both positions are within 30 m of the observer above the course.
+    // At the first, cross-multiplication rounds to equality.
+    const RecoveryView grazing_view{{0, -0x1.d97a0cp3f, 0}};
+    grazing.frame.position = {0x1.3d5b74p1f, 0, 8};
+    for (int i = 0; i < 200; ++i) grazing.tick(grazing_view);
+    check(!grazing.tick(grazing_view).teleport, "Warped a stalled rival just inside the observer cone");
+    grazing.frame.position.x = 0x1.3d5b76p1f;
+    const auto exposed = grazing.tick(grazing_view);
+    check(exposed.teleport && exposed.teleport->position == glm::vec3(10, 2, 60),
+          "Did not warp immediately after the stalled rival left the observer cone");
+
     auto stall = [](Run& rival, int cursor, glm::vec3 position) {
         rival.frame.position.z = 120;
         for (int i = 0; i < cursor; ++i) rival.tick();
@@ -506,6 +635,25 @@ void recovery(const Installation& game) {
     Run boundary(game);
     const auto last = stall(boundary, 28, {10, 0, 104});
     check(last && last->position.z == 108, "Recovery rejected the last eligible nearest point");
+    // The last legal warp puts the cursor in the coasting span. The
+    // route-end return precedes the cooldown decrement in both originals.
+    boundary.frame.position = last->position;
+    boundary.frame.falling = true;
+    boundary.frame.state = 7;
+    const RecoveryView watching_tail{{10, 2, 100}};
+    const auto tail_seed = boundary.seed;
+    for (int tick = 1; tick <= 501; ++tick) {
+        const auto coast = boundary.tick(watching_tail, tick * .01f);
+        const bool hidden = tick % 25 < 13;
+        check(coast.keys.steering == 0 && !coast.teleport && !boundary.pilot.can_collide(),
+              "Coasting during a fall must not repeat recovery or enable rider contacts");
+        check(coast.blink_hidden == hidden && coast.pose_hidden == hidden,
+              "Coasting during a fall must keep blinking in view");
+    }
+    check(boundary.seed == tail_seed && boundary.path.statistics.seconds == 501 * .01f &&
+          boundary.path.statistics.teleports == 1 && !boundary.path.published,
+          "A fall in the coasting span must update the clock without choosing a trick or posting a finish");
+
     Run end(game);
     check(!stall(end, 28, {10, 0, 108}) && end.path.statistics.teleports == 0,
           "Performed or charged a warp with fewer than four points left");
@@ -539,9 +687,12 @@ int main(int argc, char** argv) {
         steering_and_speed(game);
         unordered_turns(game);
         shared_limits(game);
+        rebind_path(game);
         shared_statistics(game);
         projection_and_limits(game);
         jump_and_trick(game);
+        late_route_markers(game);
+        finished_opponent(game);
         collision_range(game);
         crowded_field(game);
         recovery(game);

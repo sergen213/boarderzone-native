@@ -1,8 +1,11 @@
 #include "ride_script.hpp"
+#include "camera_history_json.hpp"
 #include "race_link.hpp"
+#include "ride_audio.hpp"
 #include "simulation_clock.hpp"
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -17,7 +20,18 @@ constexpr unsigned max_tick = 1'000'000;
 constexpr std::size_t command_buffer = 512, header_buffer = 4096;
 constexpr unsigned tick_hz = std::chrono::seconds{1} / SimulationClock::tick;
 // Network recordings follow the protocol's simulation version.
-constexpr unsigned solo_simulation = 12, field_simulation = 22;
+constexpr unsigned solo_simulation = 15, arcade_simulation = 29, championship_simulation = 30;
+constexpr unsigned qualifier_simulation = 31, cold_championship_simulation = 32;
+constexpr unsigned indexed_arcade_simulation = 33, indexed_championship_simulation = 34;
+constexpr unsigned indexed_cold_championship_simulation = 35;
+constexpr unsigned reference_arcade_simulation = 36, reference_championship_simulation = 37;
+constexpr unsigned reference_cold_championship_simulation = 38;
+constexpr unsigned max_qualifier_runout = 321, max_sound_index_phase = 3;
+constexpr char qualifier_mode[] = "time_qualifier", qualifier_seed[] = "qualifier_load_seed";
+constexpr char qualifier_phase[] = "qualifier_sound_phase", qualifier_runout[] = "qualifier_runout_ticks";
+constexpr char draw_seed[] = "race_draw_seed", draw_guard[] = "race_draw_last_unranked";
+constexpr char draw_sound_phase[] = "race_draw_sound_phase", draw_load_seed[] = "race_load_seed";
+constexpr char draw_sound_indices[] = "race_sound_indices";
 
 struct Action {
     std::string_view name;
@@ -44,7 +58,41 @@ json parse_row(std::string_view line, std::size_t number) {
     return row;
 }
 
+unsigned simulation_version(const RideIdentity& id, const std::optional<RaceDraw>& draw) {
+    if (id.time_qualifier) return qualifier_simulation;
+    if (id.network) return race_protocol;
+    const bool reference = draw && draw->speech_clock == SpeechClock::reference;
+    const bool indexed = draw && draw->sound_indices != SoundIndexPhases{};
+    if (id.championship_race) {
+        if (draw && draw->load_seed)
+            return reference ? reference_cold_championship_simulation :
+                   indexed ? indexed_cold_championship_simulation : cold_championship_simulation;
+        return reference ? reference_championship_simulation :
+               indexed ? indexed_championship_simulation : championship_simulation;
+    }
+    if (id.arcade_seed)
+        return reference ? reference_arcade_simulation : indexed ? indexed_arcade_simulation : arcade_simulation;
+    return solo_simulation;
+}
+
+void check_draw(const RideIdentity& id, const std::optional<RaceDraw>& draw) {
+    if (id.championship_race && !draw)
+        throw std::runtime_error("Championship recordings require the pre-route race launch draw");
+    if (draw && !id.arcade_seed && !id.championship_race)
+        throw std::runtime_error("A launch draw requires an Arcade or Championship race");
+    if (draw && draw->load_seed && !id.championship_race)
+        throw std::runtime_error("A race load seed requires a Championship race");
+    if (draw && draw->sound_phase >= RideAudioClock::calls_per_dispatch)
+        throw std::runtime_error(std::string("Invalid ride recording field: ") + draw_sound_phase);
+    if (draw && std::ranges::any_of(draw->sound_indices, [](auto phase) { return phase > max_sound_index_phase; }))
+        throw std::runtime_error(std::string("Invalid ride recording field: ") + draw_sound_indices);
+}
+
 void check_identity(const RideIdentity& id) {
+    if (id.time_qualifier && (id.arcade_seed || id.network || id.championship_race || id.race_draw))
+        throw std::runtime_error("Conflicting race modes for Time qualification recording");
+    if (id.qualifier_draw && !id.time_qualifier)
+        throw std::runtime_error("A qualifier launch draw requires Time qualification");
     if (id.championship_race && (id.arcade_seed || id.network))
         throw std::runtime_error("Conflicting race modes for ride recording");
     if (id.network && (id.arcade_seed || id.network->players < 2 || id.network->players > max_race_players ||
@@ -60,6 +108,8 @@ void check_identity(const RideIdentity& id) {
 struct RecordingHeader {
     unsigned version, ticks;
     std::size_t events;
+    std::optional<RaceDraw> draw;
+    std::optional<QualifierDraw> qualifier;
 };
 
 unsigned recording_version(std::span<const RideCommand> commands) {
@@ -71,9 +121,9 @@ unsigned recording_version(std::span<const RideCommand> commands) {
     return version;
 }
 
-json header(const RideIdentity& id, RecordingHeader recording) {
-    const bool opponents = id.arcade_seed || id.championship_race;
-    const auto simulation = id.network ? race_protocol : opponents ? field_simulation : solo_simulation;
+// The Time qualifier mode marker is serialized separately as the first field.
+json header_fields(const RideIdentity& id, const RecordingHeader& recording) {
+    const auto simulation = simulation_version(id, recording.draw);
     json metadata{{"format", "boarderzone-ride"}, {"version", recording.version},
                   {"simulation_version", simulation},
                   {"tick_hz", tick_hz}, {"edition", id.edition}, {"course", id.course}, {"player", id.player},
@@ -85,29 +135,94 @@ json header(const RideIdentity& id, RecordingHeader recording) {
         metadata["network_players"] = id.network->players;
     }
     if (id.goofy) metadata["goofy"] = true;
+    if (recording.qualifier) {
+        metadata[qualifier_seed] = recording.qualifier->load_seed;
+        metadata[qualifier_phase] = recording.qualifier->sound_phase;
+        metadata[qualifier_runout] = recording.qualifier->runout_ticks;
+    }
+    if (recording.draw) {
+        metadata[draw_seed] = recording.draw->seed;
+        metadata[draw_guard] = recording.draw->last_unranked;
+        if (recording.draw->sound_phase) metadata[draw_sound_phase] = recording.draw->sound_phase;
+        if (recording.draw->load_seed) metadata[draw_load_seed] = *recording.draw->load_seed;
+        if (recording.draw->speech_clock == SpeechClock::reference ||
+            recording.draw->sound_indices != SoundIndexPhases{})
+            metadata[draw_sound_indices] = recording.draw->sound_indices;
+        write_camera_history(metadata, recording.draw->observer);
+    }
     return metadata;
 }
 
-RecordingHeader parse_header(const json& row, const RideIdentity& id) {
+RecordingHeader parse_header(const json& row, const RideIdentity& id, bool read_draw, bool read_qualifier) {
     check_identity(id);
-    const auto unsigned_field = [&](const char* key, unsigned limit) {
+    const auto mode = row.find(qualifier_mode);
+    if (id.time_qualifier ? mode == row.end() || !mode->is_boolean() || !mode->get<bool>() : mode != row.end())
+        throw std::runtime_error("Incompatible Time qualification mode for ride recording");
+    const auto unsigned_field = [&](const char* key, auto limit) {
         const auto it = row.find(key);
         if (it == row.end() || !it->is_number_unsigned() || *it > limit)
             throw std::runtime_error(std::string("Invalid ride recording field: ") + key);
-        return it->get<unsigned>();
+        return it->get<decltype(limit)>();
     };
-    const auto version = unsigned_field("version", 3);
+    const auto version = unsigned_field("version", 3u);
     if (!version) throw std::runtime_error("Invalid ride recording version");
+    const auto simulation = unsigned_field("simulation_version", std::numeric_limits<unsigned>::max());
     const auto ticks = unsigned_field("ticks", max_tick + 1);
-    const RecordingHeader recording{version, ticks, unsigned_field("events", ticks)};
-    const auto expected = header(id, recording);
+    std::optional<RaceDraw> draw;
+    if (row.contains(draw_seed) || row.contains(draw_guard) || row.contains(draw_sound_phase) ||
+        row.contains(draw_load_seed) || row.contains(draw_sound_indices)) {
+        draw = RaceDraw{unsigned_field(draw_seed, std::numeric_limits<std::uint32_t>::max()),
+                        unsigned_field(draw_guard, std::numeric_limits<unsigned>::max())};
+        // Exact header equality below checks the inferred clock against the mode,
+        // load seed and required phase encoding. Omitted legacy phases are zero.
+        const bool reference = id.arcade_seed ? simulation == reference_arcade_simulation :
+            id.championship_race && (simulation == reference_championship_simulation ||
+                                     simulation == reference_cold_championship_simulation);
+        draw->speech_clock = reference ? SpeechClock::reference : SpeechClock::steady;
+        auto& indices = draw->sound_indices;
+        indices = {};
+        if (const auto phases = row.find(draw_sound_indices); phases != row.end()) {
+            const auto invalid = [] {
+                return std::runtime_error(std::string("Invalid ride recording field: ") + draw_sound_indices);
+            };
+            if (!phases->is_array() || phases->size() != indices.size()) throw invalid();
+            for (std::size_t lane = 0; lane < indices.size(); ++lane) {
+                const auto& phase = (*phases)[lane];
+                if (!phase.is_number_unsigned() || phase > max_sound_index_phase) throw invalid();
+                indices[lane] = phase.get<unsigned char>();
+            }
+        }
+        if (row.contains(draw_load_seed))
+            draw->load_seed = unsigned_field(draw_load_seed, std::numeric_limits<std::uint32_t>::max());
+        if (row.contains(draw_sound_phase))
+            draw->sound_phase = unsigned_field(draw_sound_phase, std::numeric_limits<unsigned>::max());
+        draw->observer = read_camera_history(row);
+    }
+    check_draw(id, draw);
+    if (draw && !read_draw && !id.race_draw)
+        throw std::runtime_error("Playback must use the recorded race launch draw");
+    if (id.race_draw && id.race_draw != draw)
+        throw std::runtime_error("Incompatible race launch draw for ride recording");
+    std::optional<QualifierDraw> qualifier;
+    if (id.time_qualifier) {
+        qualifier = QualifierDraw{unsigned_field(qualifier_seed, std::numeric_limits<std::uint32_t>::max()),
+                                 unsigned_field(qualifier_phase, RideAudioClock::calls_per_dispatch - 1),
+                                 unsigned_field(qualifier_runout, max_qualifier_runout)};
+        if (!read_qualifier && !id.qualifier_draw)
+            throw std::runtime_error("Playback must use the recorded qualifier launch draw");
+        if (id.qualifier_draw && id.qualifier_draw != qualifier)
+            throw std::runtime_error("Incompatible qualifier launch draw for ride recording");
+    }
+    RecordingHeader recording{version, ticks, unsigned_field("events", ticks), std::move(draw), qualifier};
+    const auto expected = header_fields(id, recording);
     for (const auto& [key, value] : expected.items()) {
         const auto it = row.find(key);
         // JSON numeric equality alone also accepts 1.0 in place of an integer version.
         if (it == row.end() || it->type() != value.type() || *it != value)
             throw std::runtime_error("Missing or incompatible ride recording field: " + key);
     }
-    if (row.size() != expected.size()) throw std::runtime_error("Unexpected ride recording fields");
+    if (row.size() != expected.size() + id.time_qualifier)
+        throw std::runtime_error("Unexpected ride recording fields");
     return recording;
 }
 
@@ -180,7 +295,9 @@ void write_command(std::ostream& output, const RideCommand& command) {
 }
 } // namespace
 
-std::vector<RideCommand> read_ride_script(const fs::path& file, const RideIdentity& identity) {
+std::vector<RideCommand> read_ride_script(const fs::path& file, const RideIdentity& identity,
+                                          std::optional<RaceDraw>* draw, bool* recorded,
+                                          std::optional<QualifierDraw>* qualifier_draw) {
     if (file.native().contains('\0') || !fs::is_regular_file(fs::symlink_status(file)))
         throw std::runtime_error("Expected a regular ride script: " + file.string());
     std::ifstream stream(file, std::ios::binary);
@@ -194,7 +311,7 @@ std::vector<RideCommand> read_ride_script(const fs::path& file, const RideIdenti
         const auto length = std::size_t(stream.gcount()) - !stream.eof();
         const auto row = parse_row({line, length}, ++number);
         if (number == 1 && !row.contains("tick")) {
-            recording = parse_header(row, identity);
+            recording = parse_header(row, identity, draw != nullptr, qualifier_draw != nullptr);
             continue;
         }
         if (length >= command_buffer) throw std::runtime_error("Oversized ride event");
@@ -211,6 +328,9 @@ std::vector<RideCommand> read_ride_script(const fs::path& file, const RideIdenti
         throw std::runtime_error("Ride recording version does not match the recorded input devices");
     // An empty span means live input, not a recording with no changes.
     if (changes.empty()) changes.push_back({});
+    if (draw) *draw = recording ? std::move(recording->draw) : std::nullopt;
+    if (recorded) *recorded = recording.has_value();
+    if (qualifier_draw) *qualifier_draw = recording ? recording->qualifier : std::nullopt;
     return changes;
 }
 
@@ -232,6 +352,11 @@ void RideScriptCursor::reset() {
 RideRecorder::RideRecorder(fs::path file, const RideIdentity& identity)
     : file_(std::move(file)), identity_(identity) {
     check_identity(identity_);
+    check_draw(identity_, identity_.race_draw);
+    if (identity_.time_qualifier &&
+        (!identity_.qualifier_draw || identity_.qualifier_draw->runout_ticks != 0 ||
+         identity_.qualifier_draw->sound_phase >= RideAudioClock::calls_per_dispatch))
+        throw std::runtime_error("Time qualification recording requires a valid launch draw and zero initial runout");
     if (!file_.has_filename() || file_.native().contains('\0') || fs::exists(fs::symlink_status(file_)) ||
         (file_.has_parent_path() && !fs::is_directory(file_.parent_path())))
         throw std::runtime_error("Select a new ride recording filename: " + file_.string());
@@ -246,17 +371,28 @@ void RideRecorder::record(unsigned tick, RideActions keys, bool recover) {
     next_tick_ = tick + 1;
 }
 
-void RideRecorder::reset() {
+void RideRecorder::reset(std::optional<RaceDraw> draw) {
+    // Rerolling the grid does not reload the course.
+    if (draw && !draw->load_seed && identity_.race_draw) draw->load_seed = identity_.race_draw->load_seed;
+    check_draw(identity_, draw);
+    identity_.race_draw = std::move(draw);
     changes_.clear();
     next_tick_ = 0;
 }
 
-void RideRecorder::finish() const {
-    const auto metadata = header(identity_, {recording_version(changes_), next_tick_, changes_.size()}).dump();
-    if (metadata.size() >= header_buffer) throw std::runtime_error("Ride recording names are too long");
+void RideRecorder::finish(unsigned runout_ticks) const {
+    if (runout_ticks > max_qualifier_runout || (runout_ticks && !identity_.time_qualifier))
+        throw std::runtime_error("Invalid Time qualification runout for ride recording");
+    auto qualifier = identity_.qualifier_draw;
+    if (qualifier) qualifier->runout_ticks = runout_ticks;
+    const auto metadata = header_fields(identity_, {recording_version(changes_), next_tick_, changes_.size(),
+                                                    identity_.race_draw, qualifier}).dump();
+    const std::string_view prefix = qualifier ? R"({"time_qualifier":true,)" : "{";
+    if (prefix.size() + metadata.size() - 1 >= header_buffer)
+        throw std::runtime_error("Ride recording header is too long");
     std::ofstream output(file_, std::ios::binary | std::ios::noreplace);
     if (!output) throw std::runtime_error("Cannot create new ride recording: " + file_.string());
-    output << metadata << '\n';
+    output << prefix << std::string_view(metadata).substr(1) << '\n';
     for (const auto& command : changes_) write_command(output, command);
     output.close();
     if (!output) throw std::runtime_error("Failed writing ride recording: " + file_.string());

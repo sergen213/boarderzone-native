@@ -1,9 +1,11 @@
 #include "follow_camera.hpp"
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -86,16 +88,52 @@ void check_velocity() {
     check(near(step({0,8,0}).forward, {1,0,0}), "Vertical motion discarded last safe direction");
 }
 
-void check_observer_settings() {
-    struct Directory {
-        fs::path root;
-        Directory() {
-            auto pattern = (fs::temp_directory_path() / "boarder-camera-XXXXXX").string();
-            if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create camera fixture");
-            root = pattern;
+void check_velocity_restore() {
+    const Settings settings{{"velocity_filter", ".045", {}}};
+    CameraVelocity ring(settings);
+    for (const float x : {0.f, 0.f, 3.f, 0.f, 1e20f, -1e20f}) ring.update({x,0,0});
+
+    CameraVelocity restored(settings);
+    check(restored.restore(ring.history()) == glm::vec3(.75f,0,0) &&
+          restored.update({7,0,0}) == glm::vec3(1.75f,0,0) &&
+          restored.update({1,0,0}) == glm::vec3(2,0,0),
+          "Velocity restore lost physical summation order or the next overwrite");
+
+    const auto rejects = [&](const CameraVelocityHistory& history) {
+        try {
+            restored.restore(history);
+        } catch (const std::runtime_error&) {
+            return true;
         }
-        ~Directory() { std::error_code error; fs::remove_all(root, error); }
-    } fixture;
+        return false;
+    };
+    check(rejects({std::vector<glm::vec3>(5, glm::vec3(0)), 0}) &&
+          rejects({{glm::vec3(0)}, 0}) &&
+          rejects({std::vector<glm::vec3>(4, glm::vec3(0)), 4}) &&
+          rejects({{glm::vec3(std::numeric_limits<float>::infinity())}, 1}),
+          "Velocity restore accepted an invalid filter snapshot");
+}
+
+struct CameraFixture {
+    fs::path root;
+    CameraFixture() {
+        auto pattern = (fs::temp_directory_path() / "boarder-camera-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create camera fixture");
+        root = pattern;
+    }
+    ~CameraFixture() { std::error_code error; fs::remove_all(root, error); }
+
+    void save(std::string_view path, std::string_view bytes) const {
+        const auto file = root / path;
+        fs::create_directories(file.parent_path());
+        std::ofstream output(file, std::ios::binary);
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output << bytes;
+    }
+};
+
+void check_observer_settings() {
+    const CameraFixture fixture;
     const auto turn = [](const Installation& game) {
         CameraVelocity velocity(read_observer_settings(game));
         ChaseCamera camera(behind);
@@ -105,9 +143,9 @@ void check_observer_settings() {
     check(near(turn(Installation(fixture.root)), glm::normalize(glm::vec3(1,0,1))),
           "Missing observer configuration did not keep the default velocity history");
 
-    const auto file = fixture.root / "Data/General/Observer_Config.txt";
-    fs::create_directories(file.parent_path());
-    std::ofstream(file) << "velocity_filter = .015;";
+    constexpr auto config = "Data/General/Observer_Config.txt";
+    const auto file = fixture.root / config;
+    fixture.save(config, "velocity_filter = .015;");
     const Installation game(fixture.root);
     check(near(turn(game), {1,0,0}), "Authored velocity history did not override the defaults");
 
@@ -226,12 +264,145 @@ void check_recording() {
     check(camera.sample(1.25).eye == between.eye && camera.sample(4).eye == end.eye,
           "Rewinding did not rebuild deterministic history");
 }
+
+void make_head_rig(const CameraFixture& fixture) {
+    fixture.save("data/characters/player_types.txt", R"(
+        player { player_config_file="rider.txt"; bone_config_file="bones.txt"; mesh_config_file="skin.txt"; };
+    )");
+    fixture.save("rider.txt", "uniform_scale=1;");
+    fixture.save("skin.txt", R"(skin { skin_file="head.skn"; skin_name="body"; };)");
+    constexpr std::array handles{"point_lfoot", "point_rfoot", "point_board_triangle",
+                                 "point_head", "point_lshoulder", "point_rshoulder", "point_spine3"};
+    std::string rig = R"(
+        bone_config { def_skl="head.skl"; info_skin="head.skn"; };
+        sequence_data { seq { handle="canting_down0"; filename="head.skl"; }; };
+        info_skin {
+    )";
+    for (std::string_view handle : handles)
+        rig += "skin_point { handle=\"" + std::string(handle) + "\"; };";
+    fixture.save("bones.txt", rig + "};");
+
+    std::string asset;
+    const auto word = [&](std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) asset.push_back(static_cast<char>(value >> (8 * i)));
+    };
+    const auto number = [&](float value) { word(std::bit_cast<std::uint32_t>(value)); };
+    const auto name = [&](std::string_view value) { asset += value; asset.push_back('\0'); };
+    const auto finish = [&](std::string_view path) {
+        name("SIGN"); name("SIGN"); fixture.save(path, asset); asset.clear();
+    };
+    name("BONE"); word(1); number(1);
+    name("SIGN"); name("root"); name("scene"); word(2); word(1);
+    for (float time : {0.f, 1.f}) {
+        number(time);
+        for (unsigned i = 0; i < 6; ++i) number(0);
+    }
+    finish("head.skl");
+
+    name("SKIN"); word(handles.size() + 1); word(1);
+    word(0); name("root");
+    const auto point = [&](std::string_view label, glm::vec3 offset) {
+        name("SIGN"); name(label); word(1);
+        word(0); number(offset.x); number(offset.y); number(offset.z); number(1); word(0);
+    };
+    point("body", {});
+    constexpr std::array<glm::vec3, handles.size()> offsets{{
+        {-1,0,1}, {1,0,1}, {0,0,-1}, {.375f,-.75f,.25f}, {-.2f,-.4f,.1f}, {.2f,-.4f,-.1f}, {0,-.3f,0}
+    }};
+    for (std::size_t i = 0; i < handles.size(); ++i) point(handles[i], offsets[i]);
+    finish("head.skn");
+}
+
+void check_recorded_head_seek() {
+    const CameraFixture fixture;
+    make_head_rig(fixture);
+    const Installation game(fixture.root);
+    constexpr std::size_t count = 24;
+    std::vector<ReplayAnimation> frames(count);
+    // The scene reflection changes the raw markers without changing root motion.
+    // At a refresh tick, the target clip differs from the current clip.
+    for (const auto tick : {1, 10, 21}) frames[tick].flip_output_z = true;
+    PoseSampler sampler(game, "rider.txt", std::move(frames));
+    Trajectory track;
+    track.no_contact.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        track.points.push_back({i >= 10 && i <= 20 ? 32.f : 1.f, 2.f, 1.f + float(i) / 8.f});
+        track.orientations.push_back(i < 10 ? glm::mat3(.8f,.6f,0, -.6f,.8f,0, 0,0,1) :
+            i <= 20 ? glm::mat3(0,0,-1, 0,1,0, 1,0,0) : glm::mat3(1));
+    }
+    const Settings head{{"filter_coef_observer", "{.5,.5,.5}", {}}, {"filter_coef_target", "{.25,.25,.25}", {}}};
+    const Settings observer{{"velocity_filter", ".035", {}}};
+    FirstPersonCamera reference(head);
+    CameraVelocity velocity(observer);
+    std::array<ChasePose, count> expected;
+    const std::array markers{sampler.recorded_head_markers(1), sampler.recorded_head_markers(11),
+                             sampler.recorded_head_markers(21)};
+    check(!near(markers[0].head, markers[1].head), "Fixture does not distinguish held and refreshed markers");
+    for (std::size_t i = 0; i < count; ++i) {
+        reference.set_markers(markers[i / 10]);
+        const auto& p = track.points[i];
+        expected[i] = reference.step({p.x,p.y,p.z}, track.orientations[i],
+                                     velocity.update(replay_velocity(track.points, i)), false, flat);
+    }
+
+    RecordedChaseCamera camera(track, sampler, flat, head, observer);
+    const auto check_tick = [&](std::size_t i) {
+        const auto pose = camera.sample(double(i));
+        const auto& want = expected[i];
+        check(pose.eye == want.eye && pose.forward == want.forward && pose.roll == want.roll,
+              "Recorded head seek changed the named tick's root, bearing, bank, or marker phase");
+    };
+    const auto check_midpoint = [&](std::size_t i) {
+        const auto pose = camera.sample(double(i) + .5);
+        check(near(pose.eye, glm::mix(expected[i].eye, expected[i + 1].eye, .5f)),
+              "Classic recorded head stopped blending a fractional camera sample");
+    };
+    for (const auto cut : {9u, 20u}) {
+        check_midpoint(cut - 1);
+        check_tick(cut);       // Enhanced presents this exact tick throughout the cut.
+        check_midpoint(cut);  // Classic preview samples across the cut.
+        check_tick(cut);       // Recover the complete held pose after previewing the far side.
+        check_tick(cut + 1);
+        check_midpoint(cut + 1);
+        check_tick(cut);       // Both cached poses are now after the requested tick.
+        check_tick(cut + 1);
+    }
+    check_tick(count - 1);
+    for (const auto cut : {20u, 9u}) {
+        check_tick(cut + 1);
+        check_tick(cut);
+        check_tick(cut - 1);
+        check_midpoint(cut);
+        check_tick(cut + 1);
+    }
+}
+
+void check_recorded_reversal() {
+    const std::array<TrackPoint, 4> points{{{0,0,0}, {0,0,.1f}, {0,0,0}, {0,0,.1f}}};
+    RecordedChaseCamera camera(points, flat, behind, {{"velocity_filter", ".011", {}}});
+    const auto before = camera.sample(1);
+    const auto after = camera.sample(2);
+    check(before.forward.z < -.99f && after.forward.z > .99f, "One-tick camera reversal lost a bearing");
+
+    // Just above halfway in double, but exactly halfway at the recorder's
+    // binary32 cursor. The adjacent views' directions cancel at that sample.
+    constexpr double cursor = 1.5 + 0x1p-24;
+    (void)camera.sample(3);
+    const auto midpoint = camera.sample(cursor);
+    check(near(midpoint.eye, glm::mix(before.eye, after.eye, .5f)) &&
+          near(midpoint.forward, before.forward), "Recorded reversal did not hold a finite midpoint bearing");
+    (void)camera.sample(0);
+    const auto again = camera.sample(1.5);
+    check(again.eye == midpoint.eye && again.forward == midpoint.forward && again.roll == midpoint.roll,
+          "Recorded reversal depended on seek order");
+}
 } // namespace
 
 int main() {
     try {
-        check_velocity(); check_observer_settings(); check_filters(); check_reversal(); check_geometry();
-        check_view_matrix(); check_recording(); check_first_person(); check_sparse_camera();
+        check_velocity(); check_velocity_restore(); check_observer_settings(); check_filters(); check_reversal(); check_geometry();
+        check_view_matrix(); check_recording(); check_recorded_reversal(); check_first_person(); check_sparse_camera();
+        check_recorded_head_seek();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

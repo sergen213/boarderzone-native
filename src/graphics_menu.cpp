@@ -8,6 +8,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
 #include <QSettings>
@@ -87,17 +88,28 @@ Graphics read_graphics(const QSettings& settings) {
     const int visibility = settings.value("visibilityWidth", 0).toInt();
     const auto light_snow = settings.value("lightSnow");
     const GraphicsQuality quality{
-        factor("anisotropy", baseline.anisotropy, 16), factor("msaa", 1, 4),
-        light_snow.toString().isEmpty() ? baseline.light_snow : std::optional(light_snow.toBool()),
-        settings.value("replayClearance", baseline.clear_replay_camera).toBool(),
-        settings.value("smoothRider", baseline.smooth_rider).toBool(),
-        settings.value("shadows", false).toBool(), settings.value("smoothCamera", false).toBool(),
-        settings.value("terrainOcclusion", false).toBool(),
-        settings.value("lampHalos", baseline.lamp_halos).toBool(),
-        settings.value("rayShadows", false).toBool(), settings.value("snowBounce", false).toBool(),
-        settings.value("driftingSnow", false).toBool(), settings.value("clouds", false).toBool(),
-        settings.value("mountainFog", false).toBool(),
-        std::ranges::find(visibility_widths, visibility) != visibility_widths.end() ? visibility : 0};
+        .anisotropy = factor("anisotropy", baseline.anisotropy, 16),
+        .samples = factor("msaa", 1, 4),
+        .light_snow = light_snow.toString().isEmpty() ? baseline.light_snow : std::optional(light_snow.toBool()),
+        .clear_replay_camera = settings.value("replayClearance", baseline.clear_replay_camera).toBool(),
+        .smooth_rider = settings.value("smoothRider", baseline.smooth_rider).toBool(),
+        .shadows = settings.value("shadows", false).toBool(),
+        .contact_shadows = settings.value("contactShadows", false).toBool(),
+        .powder_shadows = settings.value("powderShadows", false).toBool(),
+        .smooth_camera = settings.value("smoothCamera", false).toBool(),
+        .terrain_occlusion = settings.value("terrainOcclusion", false).toBool(),
+        .lamp_halos = settings.value("lampHalos", baseline.lamp_halos).toBool(),
+        .ray_shadows = settings.value("rayShadows", false).toBool(),
+        .snow_bounce = settings.value("snowBounce", false).toBool(),
+        .snow_glints = settings.value("snowGlints", false).toBool(),
+        .drifting_snow = settings.value("driftingSnow", false).toBool(),
+        .clouds = settings.value("clouds", false).toBool(),
+        .mountain_fog = settings.value("mountainFog", false).toBool(),
+        .wobble_snow = settings.value("wobbleSnow", false).toBool(),
+        .fine_powder = settings.value("finePowder", false).toBool(),
+        .deck_clearance = settings.value("deckClearance", false).toBool(),
+        .fade_ghosts = settings.value("fadeGhosts", false).toBool(),
+        .visibility_width = std::ranges::find(visibility_widths, visibility) != visibility_widths.end() ? visibility : 0};
     return {index("renderer", renderers), index("camera", cameras), index("courseFog", override_choices),
             width_setting.read(settings), height_setting.read(settings), quality,
             fov.read(settings), density.read(settings), haze.read(settings), sunlight.read(settings),
@@ -117,11 +129,14 @@ void append_detail(QStringList& args, const OriginalGraphics& original) {
         args << "--game-detail" << QString::fromStdString(detail_argument(original));
 }
 
-void append_course(QStringList& args, const Graphics& graphics, bool live, bool show_hud, bool board_motion) {
+void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::CourseLaunch mode, bool show_hud) {
+    using CourseLaunch = GraphicsEditor::CourseLaunch;
+    const bool board_motion = mode != CourseLaunch::Terrain;
     append_renderer(args, graphics.renderer, graphics.width, graphics.height, graphics.quality);
     append_detail(args, graphics.original);
+    if (mode == CourseLaunch::CourseCameras) args << "--course-cameras";
     // The viewer keeps camera 1 by default; a static preview has no rider.
-    if (graphics.camera || !live)
+    else if (graphics.camera || mode != CourseLaunch::Ride)
         args << "--camera" << QString::number(!graphics.camera || (!board_motion && graphics.camera == 4) ? 1 : graphics.camera);
     args << "--wind" << QString::number(graphics.crosswind)
          << "--fov" << (graphics.vertical_fov == original_lens ? "original" : QString::number(graphics.vertical_fov))
@@ -131,12 +146,18 @@ void append_course(QStringList& args, const Graphics& graphics, bool live, bool 
     if (!graphics.lamps) args << "--no-lamps";
     args << "--sunlight" << QString::number(graphics.light);
     if (graphics.quality.shadows) args << "--shadows";
+    args << (graphics.quality.contact_shadows ? "--contact-shadows" : "--no-contact-shadows");
+    args << (graphics.quality.powder_shadows ? "--powder-shadows" : "--no-powder-shadows");
     if (graphics.quality.smooth_camera) args << "--smooth-camera";
     if (const auto lit = graphics.quality.light_snow) args << (*lit ? "--light-snow" : "--no-light-snow");
     if (graphics.quality.terrain_occlusion) args << "--terrain-occlusion";
     args << (graphics.quality.lamp_halos ? "--lamp-halos" : "--no-lamp-halos");
     if (graphics.quality.ray_shadows) args << "--ray-shadows";
     if (graphics.quality.snow_bounce) args << "--snow-bounce";
+    args << (graphics.quality.snow_glints ? "--snow-glints" : "--no-snow-glints");
+    args << (graphics.quality.wobble_snow ? "--wobble-snow" : "--no-wobble-snow");
+    if (graphics.quality.deck_clearance) args << "--deck-clearance";
+    if (graphics.quality.fade_ghosts) args << "--fade-ghosts";
     if (graphics.quality.drifting_snow) args << "--drifting-snow";
     if (graphics.quality.clouds) args << "--clouds";
     if (graphics.quality.mountain_fog) args << "--mountain-fog";
@@ -146,6 +167,7 @@ void append_course(QStringList& args, const Graphics& graphics, bool live, bool 
         if (graphics.tracks == BoardTracks::persistent) args << "--tracks";
         if (graphics.tracks == BoardTracks::off) args << "--no-tracks";
         if (graphics.powder) args << (*graphics.powder ? "--powder" : "--no-powder");
+        args << (graphics.quality.fine_powder ? "--fine-powder" : "--no-fine-powder");
     }
     if (graphics.quality.clear_replay_camera) args << "--replay-clearance";
     if (graphics.quality.smooth_rider) args << "--smooth-rider";
@@ -177,8 +199,15 @@ struct GraphicsEditor::Form final : QWidget {
     QCheckBox* snow = new QCheckBox("Snowfall");
     QCheckBox* lamps = new QCheckBox("Course lights");
     QCheckBox* shadows = new QCheckBox("Dynamic shadows");
+    QCheckBox* contact_shadows = new QCheckBox("Board contact shadows");
+    QCheckBox* powder_shadows = new QCheckBox("Powder cloud shadows");
+    QCheckBox* fine_powder = new QCheckBox("Fine powder");
     QCheckBox* ray_shadows = new QCheckBox("Ray-traced shadows");
     QCheckBox* snow_bounce = new QCheckBox("Snow bounce lighting");
+    QCheckBox* snow_glints = new QCheckBox("Sun glints on snow");
+    QCheckBox* wobble_snow = new QCheckBox("Wobble FX snow surface");
+    QCheckBox* deck_clearance = new QCheckBox("Keep the board above the visible snow");
+    QCheckBox* fade_ghosts = new QCheckBox("Fade ghosts that obscure your rider");
     QCheckBox* drifting_snow = new QCheckBox("Drifting snow (requires crosswind)");
     QCheckBox* clouds = new QCheckBox("Moving clouds");
     QCheckBox* mountain_fog = new QCheckBox("Mountain fog");
@@ -271,7 +300,15 @@ struct GraphicsEditor::Form final : QWidget {
                                        "Otherwise the game uses shadow maps. Dynamic shadows work without ray tracing.");
         shadow_help->setWordWrap(true);
         layout->addRow(shadow_help);
+        contact_shadows->setToolTip("Soft ambient shading beneath the board, independent of dynamic shadows and snow effects.");
+        layout->addRow(contact_shadows);
+        wobble_snow->setToolTip("Carve wind-shaped snow, kick up powder and collect snow on the deck. "
+                                "Course markings and riding physics stay unchanged.");
+        layout->addRow(wobble_snow);
+        layout->addRow(deck_clearance);
+        layout->addRow(fade_ghosts);
         layout->addRow(snow_bounce);
+        layout->addRow(snow_glints);
         layout->addRow(smooth);
         layout->addRow(clear_replay_camera);
         layout->addRow(smooth_rider);
@@ -283,11 +320,21 @@ struct GraphicsEditor::Form final : QWidget {
         tracks->addItems(track_choices);
         tracks->setObjectName("boardTracks");
         tracks->setAccessibleName("Board tracks");
-        tracks->setToolTip("Original leaves a short trail behind the board. Persistent keeps tracks for the run.");
+        tracks->setToolTip("Game settings uses Persistent with Wobble FX snow. Original leaves short marks. "
+                           "Persistent carves the snow and pushes it aside.");
         layout->addRow("Board tracks", tracks);
         powder->addItems({"Game settings", "On", "Off"});
         powder->setAccessibleName("Board spray and landing powder");
+        powder->setToolTip("Game settings turns on spray, landing plumes and board coating with Wobble FX snow.");
         layout->addRow("Board spray and powder", powder);
+        powder_shadows->setToolTip("Board spray casts shadows on Wobble FX snow only in direct sunlight.");
+        fine_powder->setToolTip("Uses a finer powder simulation at higher CPU cost. "
+                                "Requires Wobble FX snow and board spray.");
+        auto* powder_quality = new QHBoxLayout;
+        powder_quality->addWidget(powder_shadows);
+        powder_quality->addWidget(fine_powder);
+        powder_quality->addStretch();
+        layout->addRow(powder_quality);
         auto* board_help = new QLabel("Choose Game settings to follow the original graphics preset. "
                                       "Off disables the effect even if the game enables it.");
         board_help->setWordWrap(true);
@@ -312,9 +359,16 @@ struct GraphicsEditor::Form final : QWidget {
         });
         for (auto* box : {filtering, antialiasing, visibility, light_snow})
             connect(box, &QComboBox::currentIndexChanged, this, &Form::match_preset);
-        for (auto* box : {clear_replay_camera, smooth_rider, shadows, smooth, occlusion, halos,
-                          ray_shadows, snow_bounce, drifting_snow, clouds, mountain_fog})
+        for (auto* box : {clear_replay_camera, smooth_rider, shadows, contact_shadows, powder_shadows,
+                          smooth, occlusion, halos, ray_shadows, snow_bounce, snow_glints, drifting_snow, clouds, mountain_fog,
+                          wobble_snow, fine_powder, deck_clearance, fade_ghosts})
             connect(box, &QCheckBox::toggled, this, &Form::match_preset);
+        const auto enable_fine_powder = [this] {
+            fine_powder->setEnabled(wobble_snow->isChecked() && override_values[powder->currentIndex()] != false);
+        };
+        connect(wobble_snow, &QCheckBox::toggled, this, enable_fine_powder);
+        connect(powder, &QComboBox::currentIndexChanged, this, enable_fine_powder);
+        enable_fine_powder();
 
         QString help = "Modern presets leave window size, weather and field of view unchanged. "
                        "Automatic tries Vulkan first, then OpenGL.";
@@ -350,12 +404,28 @@ struct GraphicsEditor::Form final : QWidget {
     }
 
     GraphicsQuality quality() const {
-        return {1 << filtering->currentIndex(), 1 << antialiasing->currentIndex(),
-                override_values[light_snow->currentIndex()], clear_replay_camera->isChecked(), smooth_rider->isChecked(),
-                shadows->isChecked(), smooth->isChecked(), occlusion->isChecked(), halos->isChecked(),
-                ray_shadows->isChecked(), snow_bounce->isChecked(),
-                 drifting_snow->isChecked(), clouds->isChecked(), mountain_fog->isChecked(),
-                visibility->currentData().toInt()};
+        return {.anisotropy = 1 << filtering->currentIndex(),
+                .samples = 1 << antialiasing->currentIndex(),
+                .light_snow = override_values[light_snow->currentIndex()],
+                .clear_replay_camera = clear_replay_camera->isChecked(),
+                .smooth_rider = smooth_rider->isChecked(),
+                .shadows = shadows->isChecked(),
+                .contact_shadows = contact_shadows->isChecked(),
+                .powder_shadows = powder_shadows->isChecked(),
+                .smooth_camera = smooth->isChecked(),
+                .terrain_occlusion = occlusion->isChecked(),
+                .lamp_halos = halos->isChecked(),
+                .ray_shadows = ray_shadows->isChecked(),
+                .snow_bounce = snow_bounce->isChecked(),
+                .snow_glints = snow_glints->isChecked(),
+                .drifting_snow = drifting_snow->isChecked(),
+                .clouds = clouds->isChecked(),
+                .mountain_fog = mountain_fog->isChecked(),
+                .wobble_snow = wobble_snow->isChecked(),
+                .fine_powder = fine_powder->isChecked(),
+                .deck_clearance = deck_clearance->isChecked(),
+                .fade_ghosts = fade_ghosts->isChecked(),
+                .visibility_width = visibility->currentData().toInt()};
     }
 
     void match_preset() {
@@ -370,11 +440,18 @@ struct GraphicsEditor::Form final : QWidget {
         clear_replay_camera->setChecked(value.clear_replay_camera);
         smooth_rider->setChecked(value.smooth_rider);
         shadows->setChecked(value.shadows);
+        contact_shadows->setChecked(value.contact_shadows);
+        powder_shadows->setChecked(value.powder_shadows);
         smooth->setChecked(value.smooth_camera);
         occlusion->setChecked(value.terrain_occlusion);
         halos->setChecked(value.lamp_halos);
         ray_shadows->setChecked(value.ray_shadows);
         snow_bounce->setChecked(value.snow_bounce);
+        snow_glints->setChecked(value.snow_glints);
+        wobble_snow->setChecked(value.wobble_snow);
+        fine_powder->setChecked(value.fine_powder);
+        deck_clearance->setChecked(value.deck_clearance);
+        fade_ghosts->setChecked(value.fade_ghosts);
         drifting_snow->setChecked(value.drifting_snow);
         clouds->setChecked(value.clouds);
         mountain_fog->setChecked(value.mountain_fog);
@@ -460,11 +537,18 @@ void GraphicsEditor::save() {
     settings.setValue("snow", form_->snow->isChecked());
     settings.setValue("lamps", form_->lamps->isChecked());
     settings.setValue("shadows", form_->shadows->isChecked());
+    settings.setValue("contactShadows", quality.contact_shadows);
+    settings.setValue("powderShadows", quality.powder_shadows);
     settings.setValue("smoothCamera", form_->smooth->isChecked());
     settings.setValue("terrainOcclusion", form_->occlusion->isChecked());
     settings.setValue("lampHalos", form_->halos->isChecked());
     settings.setValue("rayShadows", quality.ray_shadows);
     settings.setValue("snowBounce", quality.snow_bounce);
+    settings.setValue("snowGlints", quality.snow_glints);
+    settings.setValue("wobbleSnow", quality.wobble_snow);
+    settings.setValue("finePowder", quality.fine_powder);
+    settings.setValue("deckClearance", quality.deck_clearance);
+    settings.setValue("fadeGhosts", quality.fade_ghosts);
     settings.setValue("driftingSnow", quality.drifting_snow);
     settings.setValue("clouds", quality.clouds);
     settings.setValue("mountainFog", quality.mountain_fog);
@@ -485,8 +569,10 @@ void GraphicsEditor::append_rider_arguments(QStringList& arguments) const {
     append_detail(arguments, form_->selected_detail());
 }
 
-void GraphicsEditor::append_course_arguments(QStringList& arguments, bool live, bool replay) const {
-    append_course(arguments, form_->saved, live, live || (replay && form_->replay_hud->isChecked()), live || replay);
+void GraphicsEditor::append_course_arguments(QStringList& arguments, CourseLaunch mode) const {
+    const bool show_hud = mode == CourseLaunch::Ride ||
+                          (mode != CourseLaunch::Terrain && form_->replay_hud->isChecked());
+    append_course(arguments, form_->saved, mode, show_hud);
 }
 
 bool GraphicsEditor::record_ride() const {
@@ -518,7 +604,7 @@ void show_graphics_menu(QWidget* parent) {
 
 QStringList live_graphics_arguments() {
     QStringList args;
-    append_course(args, read_graphics(QSettings("boarderzone-native", "viewer")), true, true, true);
+    append_course(args, read_graphics(QSettings("boarderzone-native", "viewer")), GraphicsEditor::CourseLaunch::Ride, true);
     return args;
 }
 

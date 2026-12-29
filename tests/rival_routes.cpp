@@ -197,14 +197,23 @@ void synthetic() {
     if (rival_routes(Installation(files.root), course, slowest, seed) != std::vector<RivalRoute>{{2, 100}})
         throw std::runtime_error("Trailing default time omitted before truncation");
     std::ofstream(files.summary) << "0 100 0\n1 100 0\n2 200 0\n";
+    const Installation grid(files.root);
+    RivalRouteHistory history;
     seed = 1;
     constexpr std::array pair{0.5f, 0.25f};
     // First fallback draws 0 (rejected), then 2. The second CPU takes a
     // ranked hit on this same path, changing the value seen by both riders.
-    if (rival_routes(Installation(files.root), course, pair, seed) !=
+    if (rival_routes(grid, course, pair, seed, &history) !=
             std::vector<RivalRoute>{{2, 100, {200, 0}}, {2, 100, {200, 0}}} ||
         seed != 3403800452u)
         throw std::runtime_error("Fallback anti-repeat or shared path bucket differs");
+
+    // On the next grid, reject 2 twice before picking 1. The slot reload
+    // must not forget the original manager's last fallback ordinal.
+    constexpr std::array unranked{0.5f};
+    if (rival_routes(grid, course, unranked, seed, &history) != std::vector<RivalRoute>{{1, 0, {100, 0}}} ||
+        seed != 1766988168u)
+        throw std::runtime_error("Grid reload lost the previous unranked route");
 
     // In the opposite order, target 98 ranks route 2 first. Target 54
     // misses and draws (7040 >> 6) % 3 = 2. Only unranked draws update
@@ -219,8 +228,7 @@ void synthetic() {
     // A new grid reloads path slots. The same unranked route has no
     // handicap until a ranked rider selects it in this grid.
     seed = 7;
-    constexpr std::array unranked{0.5f};
-    if (rival_routes(Installation(files.root), course, unranked, seed) != std::vector<RivalRoute>{{2, 0, {200, 0}}} ||
+    if (rival_routes(grid, course, unranked, seed, &history) != std::vector<RivalRoute>{{2, 0, {200, 0}}} ||
         seed != 3289278137u)
         throw std::runtime_error("Unranked route inherited a previous grid's handicap");
 
@@ -261,12 +269,26 @@ void synthetic() {
 }
 
 void installed(const fs::path& root) {
+    const Installation stock(root);
     constexpr std::array ratings{1.f, 0.5f, 0.f, 0.5f};
     std::uint32_t seed = 1;
-    const auto selected = rival_routes(Installation(root), course, ratings, seed);
+    const auto selected = rival_routes(stock, course, ratings, seed);
     if (selected != std::vector<RivalRoute>{{23, 0, {112.746f, 3}}, {22, 51, {126.099f, 1}},
                                             {26, 94, {137.084f, 6}}, {0, 55, {127.019f, 35}}} || seed != 1924036713u)
         throw std::runtime_error("Unexpected Village Easy rival paths");
+
+    if (game_edition(stock) == "Boarder Zone") {
+        // Original US Arcade Race, Village Easy: CRT state immediately
+        // before the first target draw. The first target (50) selects nearby
+        // bucket 51; the next three use the same path from bucket 100.
+        seed = 0xbe1d65fcu;
+        constexpr std::array arcade_ratings{0.5f, 0.f, 0.f, 0.f, 1.f};
+        const RivalRoute slow{28, 100, {138.563f, 14}};
+        if (rival_routes(stock, course, arcade_ratings, seed) !=
+                std::vector<RivalRoute>{{22, 51, {126.099f, 1}}, slow, slow, slow, {23, 0, {112.746f, 3}}} ||
+            seed != 0xafe11edeu)
+            throw std::runtime_error("Village Easy Arcade grid differs from original US route draws");
+    }
 
     // Remove only the private overlay's first path after indexing.
     Fixture overlay;
@@ -284,17 +306,26 @@ void installed(const fs::path& root) {
     if (field.size() != 2 || !field.active(0) || field.active(1) || field.rank() != 1 ||
         human.frame().tick != 1 || field.report().at("riders").at(1).at("active") != false)
         throw std::runtime_error("Missing route spawned a rider or removed its result lane");
+
+    // Undo the movement and weather draws from the spawn check above.
+    // With no routes to choose, both scoring paths now start at the recorded seed.
+    field.restart(field.draw());
     field.end_round(RaceField::End::quit);
     const auto raw = field.results();
     if (raw.size() != 2 || raw[1].name != race.opponents.front().name || raw[1].crossed ||
         raw[1].times != std::array<float, 3>{} || raw[1].eligible)
         throw std::runtime_error("Quit invented clocks for an unspawned rival");
     field.restart();
+    if (field.draw().seed != 1)
+        throw std::runtime_error("Quit consumed a scoring draw before the retry");
     field.end_round(RaceField::End::scored);
     const auto scored = field.results();
     if (scored.size() != 2 || scored[0].lane != 1 || scored[0].crossed || !scored[0].eligible ||
         scored[0].times != std::array{81.f, 168.f, 252.f} || scored[1].lane != 0)
         throw std::runtime_error("Scoring lost the unspawned rival or consumed route draws");
+    field.restart();
+    if (field.draw().seed != 0x18be873au)
+        throw std::runtime_error("Retry did not start after the three retirement scoring draws");
 }
 } // namespace
 

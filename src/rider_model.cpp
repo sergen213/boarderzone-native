@@ -1,6 +1,8 @@
 #include "rider_model.hpp"
 #include "world.hpp"
 #include "board_config.hpp"
+#include "board_snow_map.hpp"
+#include "ground_draw.hpp"
 #include "live_ride.hpp"
 #include "rider_detail.hpp"
 #include "rider_faces.hpp"
@@ -45,6 +47,58 @@ glm::mat4 board_matrix(const BoardFrame& board) {
     return {{r[0], r[3], r[6], 0}, {r[1], r[4], r[7], 0}, {r[2], r[5], r[8], 0}, {board.position, 1}};
 }
 
+template<class T, class Supported>
+bool supported_blend(const ReplayBlend<T>& blend, const Supported& supported) {
+    return (blend.second_weight == 1.f || supported(blend.first)) &&
+           (blend.second_weight == 0.f || supported(blend.second));
+}
+
+bool grounded_animation(const ReplayAnimation& animation) {
+    // Only the known riding, landing and standing/start-push clips support
+    // clearance. A v5 contact byte alone cannot distinguish a slide on the
+    // deck from a body hit; the captured review has the same limitation.
+    const auto grounded_clip = [](ReplayClip clip) {
+        const auto handle = clip.handle();
+        return handle.starts_with("canting_") || handle.starts_with("landing") ||
+               handle == "stance_simple" || handle == "start_push";
+    };
+    return supported_blend(animation.pose, [&](const auto& pair) {
+        return supported_blend(pair, grounded_clip);
+    });
+}
+
+bool replay_clearance_contact(const Trajectory& path, ReplayPair pair, const PoseSampler& rig, const glm::mat4& model) {
+    const auto points = std::span(path.points);
+    // Reviews can redirect a secondary with a signed extrapolation weight.
+    // Local +Y points down; only an upright body is a clearance candidate.
+    constexpr float upright = .5f;
+    if (path.no_contact.size() != points.size() || pair.next >= points.size() ||
+        pair.current > pair.next || pair.next - pair.current > 1 ||
+        !(pair.fraction >= 0.f && pair.fraction <= 1.f) || !(model[1].y > upright))
+        return false;
+    const auto valid = [&](std::size_t index) {
+        const auto p = points[index];
+        return playable_replay_position(p) && (p.x != 0.f || p.y != 0.f || p.z != 0.f);
+    };
+    const auto grounded = [&](std::size_t index) {
+        return path.no_contact[index] == 0 && valid(index) && path.orientations[index][1].y > upright &&
+               grounded_animation(rig.recorded_animation(index));
+    };
+    if (!grounded(pair.current) || (pair.next != pair.current && !grounded(pair.next))) return false;
+
+    // No recovery marker is stored. Reject even sustained movement above the
+    // camera's one-metre discontinuity threshold: clearance need not infer why
+    // the deck moved that far. At exact named ticks guard both sides of a cut.
+    const auto continuous = [&](std::size_t first) {
+        const auto a = points[first], b = points[first + 1];
+        const glm::vec3 delta{b.x - a.x, b.y - a.y, b.z - a.z};
+        return glm::dot(delta, delta) <= 1.f;
+    };
+    return (pair.current == 0 || (valid(pair.current - 1) && continuous(pair.current - 1))) &&
+           (pair.next == pair.current || continuous(pair.current)) &&
+           (pair.next + 1 == points.size() || (valid(pair.next + 1) && continuous(pair.next)));
+}
+
 struct Geometry {
     std::vector<render::Vertex> vertices;
     RiderFaces faces;
@@ -79,6 +133,10 @@ struct Geometry {
     }
 };
 
+std::uint8_t snow_coat_byte(float amount) {
+    return static_cast<std::uint8_t>(std::clamp(amount / BoardSnowMap::max_amount, 0.f, 1.f) * 255.f + .5f);
+}
+
 // One mesh upload and one contiguous draw range per material. On course
 // even a rigid board has changing vertex colors.
 class ModelMesh {
@@ -88,12 +146,45 @@ class ModelMesh {
         ReflectionPass reflection;
     };
     std::vector<Group> draws_;
+    struct SnowTexture {
+        render::TextureHandle handle = 0;
+        std::array<std::uint8_t, 4 * BoardSnowMap::width * BoardSnowMap::height> rgba{};
+
+        SnowTexture() {
+            for (std::size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+        }
+
+        bool pack(const BoardSnowMap& map) {
+            bool changed = false;
+            std::size_t i = 0;
+            for (const auto& cell : map.cells) {
+                const auto top = snow_coat_byte(cell.x);
+                const auto sole = snow_coat_byte(cell.y);
+                changed |= rgba[i] != top || rgba[i + 1] != sole;
+                rgba[i] = top;
+                rgba[i + 1] = sole;
+                i += 4;
+            }
+            return changed;
+        }
+    };
+    std::unique_ptr<SnowTexture> snow_texture_;
+
+    void bind_snow_coat(render::TextureHandle texture, glm::vec2 half_extent) {
+        for (auto& draw : draws_) {
+            draw.material.snowField = texture;
+            draw.material.snowCoatHalfExtent = half_extent;
+        }
+    }
+
 public:
     explicit ModelMesh(render::IRenderer& renderer) : renderer_(renderer) {}
     ModelMesh(const ModelMesh&) = delete;
     ModelMesh& operator=(const ModelMesh&) = delete;
     ~ModelMesh() {
-        if (handle_ && !renderer_.deviceLost()) renderer_.destroyMesh(handle_);
+        if (renderer_.deviceLost()) return;
+        if (snow_texture_ && snow_texture_->handle) renderer_.destroyTexture(snow_texture_->handle);
+        if (handle_) renderer_.destroyMesh(handle_);
     }
 
     void load(const surrender::Database& database, const surrender::Mesh& mesh, const Settings& materials,
@@ -147,6 +238,17 @@ public:
             if (surface.source_vertex[i] == unused) surface.source_vertex[i] = i;
     }
 
+    SceneryBounds opaque_bounds(const Geometry& geometry) const {
+        SceneryBounds bounds;
+        for (const auto& draw : draws_) {
+            if (draw.material.blend != render::BlendMode::Opaque && draw.material.blend != render::BlendMode::AlphaTest)
+                continue;
+            for (const auto index : std::span(geometry.faces.indices).subspan(draw.firstIndex, draw.indexCount))
+                bounds.include(geometry.vertices[index].position);
+        }
+        return bounds;
+    }
+
     void upload(const Geometry& geometry, bool dynamic, const std::string& name) {
         handle_ = renderer_.createMesh({.vertices = geometry.vertices, .indices = geometry.faces.indices,
                                         .dynamic = dynamic, .debugName = name});
@@ -157,14 +259,41 @@ public:
         if (!handle_) upload(geometry, true, "Rider skin");
         else renderer_.updateMesh(handle_, geometry.vertices, geometry.faces.indices);
     }
+    void clear_snow_coat() {
+        if (snow_texture_) bind_snow_coat(0, glm::vec2(0.f));
+    }
+
+    void set_snow_coat(const BoardSnowMap& map, glm::vec2 half_extent) {
+        if (snow_coat_byte(map.amount()) == 0) {
+            clear_snow_coat();
+            return;
+        }
+        if (!snow_texture_) snow_texture_ = std::make_unique<SnowTexture>();
+        auto& texture = *snow_texture_;
+        const bool changed = texture.pack(map);
+        if (!texture.handle) {
+            texture.handle = renderer_.createTexture({
+                .width = BoardSnowMap::width, .height = BoardSnowMap::height,
+                .filter = render::Filter::Linear, .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp,
+                .generateMips = false, .pixels = texture.rgba, .debugName = "Board snow coating", .streaming = true,
+            });
+            if (!texture.handle) throw std::runtime_error("Cannot upload board snow coating");
+        } else if (changed) {
+            renderer_.updateTexture(texture.handle, texture.rgba);
+        }
+        bind_snow_coat(texture.handle, half_extent);
+    }
+
     void set_ghost_color(glm::vec4 color) {
+        clear_snow_coat();
         for (auto& draw : draws_) {
             draw.material.color = color;
             draw.material.blend = render::BlendMode::AlphaBlend;
             draw.material.depthWrite = false;
         }
     }
-    void draw(const glm::mat4& model, const Geometry& geometry, LightOcclusion* occlusion) {
+    void draw(const glm::mat4& model, const Geometry& geometry, LightOcclusion* occlusion,
+              std::optional<float> opacity_scale = {}) {
         SceneryBounds bounds;
         if (occlusion) {
             occlusion->mesh(handle_, geometry.vertices, geometry.faces.indices, true);
@@ -174,9 +303,20 @@ public:
         for (auto& draw : draws_) {
             draw.mesh = handle_;
             draw.model = model;
-            renderer_.draw(draw);
+            const float opacity = opacity_scale.value_or(1.f);
+            const bool hide_coat = opacity_scale && draw.material.snowCoatHalfExtent.x > 0.f;
+            if (opacity == 1.f && !hide_coat) renderer_.draw(draw);
+            else {
+                render::DrawItem faded = draw;
+                faded.material.color.a *= opacity;
+                if (hide_coat) {
+                    faded.material.snowField = 0;
+                    faded.material.snowCoatHalfExtent = glm::vec2(0.f);
+                }
+                renderer_.draw(faded);
+            }
             if (occlusion) occlusion->submit(draw, bounds.center(), glm::length(bounds.high - bounds.center()));
-            if (draw.reflection.texture) draw.reflection.submit(renderer_, draw);
+            if (draw.reflection.texture) draw.reflection.submit(renderer_, draw, opacity);
         }
     }
 };
@@ -201,8 +341,36 @@ struct RiderModel::Data {
     glm::mat4 placement{1}, attachment;
     glm::mat4 axes = skeleton_axes;
     std::optional<glm::mat4> remote_deck_world;
+    const CourseScene* clearance_scene = nullptr;
+    float powder_settle = 0;
+    struct DeckBounds {
+        vec3 center;
+        glm::vec2 half_extent;
+    };
+    std::optional<DeckBounds> opaque_deck;
+    bool course_pose_ready = false;
+    struct Clearance {
+        const GroundDraw* ground = nullptr;
+        std::uint64_t revision = 0;
+        vec3 eye{0.f};
+        bool operator==(const Clearance&) const = default;
+    };
+    struct DrawPose {
+        glm::mat4 body, board;
+    };
+    struct PendingDraw {
+        DrawPose pose;
+        Clearance clearance;
+    };
+    std::optional<PendingDraw> pending_draw;
     double preview_time = -1;
-    std::optional<ReplayPair> replay_pose;
+    std::size_t preview_replay_count = 0;
+    std::optional<RecordedPreviewPose> preview_recorded_pose;
+    struct PreparedReplay {
+        const PoseSampler* rig;
+        ReplayPair pair;
+    };
+    std::optional<PreparedReplay> replay_pose;
     const bool on_course;
     const bool live_light;
     const bool review_light = false;
@@ -279,6 +447,13 @@ struct RiderModel::Data {
         if (turn_deck) geometry.turn_for_goofy();
         // The late Goofy turn moves the mesh but retains its baked colors.
         if (!bake_light || turn_deck) deck.deform(geometry.vertices, false);
+        if (on_course && !ghost) {
+            const auto bounds = board.opaque_bounds(deck);
+            if (bounds.high.x > bounds.low.x && bounds.high.z > bounds.low.z) {
+                const glm::vec3 half = (bounds.high - bounds.low) * .5f;
+                opaque_deck = DeckBounds{bounds.center(), {half.x, half.z}};
+            }
+        }
         board.upload(deck, live_light || review_light, mesh.name);
         if (!on_course) deck = {};
     }
@@ -296,6 +471,8 @@ struct RiderModel::Data {
     void set_ghost_color(glm::vec4 tint) {
         for (auto& body : bodies) if (body) body->mesh.set_ghost_color(tint);
         board.set_ghost_color(tint);
+        opaque_deck.reset();
+        pending_draw.reset();
     }
 
     bool shade(const CourseScene& scene, Geometry& geometry, const RiderLightPose& pose, const glm::mat3& mesh_axes,
@@ -347,6 +524,8 @@ struct RiderModel::Data {
             return shade(scene, geometry, light_pose, mesh_axes, coefficients, true);
         };
         placement = model;
+        course_pose_ready = true;
+        pending_draw.reset();
         if (active) {
             auto& body = *bodies[*active];
             light_geometry(body.skin, glm::mat3(axes), {});
@@ -359,20 +538,84 @@ struct RiderModel::Data {
 
     void prepare_recorded(PoseSampler& rig, ReplayPair pair, const CourseScene& scene, const glm::mat4& model,
                           const RiderLightPose& light_pose, bool placed_light) {
-        const auto level = detail.select(scene.projection_pixels, light_pose.origin - scene.lighting.cameraPosition);
-        const bool pose_changed = !replay_pose || replay_pose->current != pair.current || replay_pose->next != pair.next ||
-                                  replay_pose->fraction != pair.fraction || level != active || !rig.has_sampled_replay(pair);
+        remote_deck_world.reset();
+        const auto level = detail.select(scene.projection_pixels, light_pose.origin, scene.lighting.cameraPosition);
+        const bool pose_changed = !replay_pose || replay_pose->rig != &rig || replay_pose->pair.current != pair.current ||
+                                  replay_pose->pair.next != pair.next || replay_pose->pair.fraction != pair.fraction ||
+                                  level != active || !rig.has_sampled_replay(pair);
         if (!pose_changed && model == placement) return;
         if (pose_changed) update(rig.sample_replay(pair, level), level);
         prepare_course(scene, model, light_pose, placed_light);
-        replay_pose = pair;
+        replay_pose = PreparedReplay{&rig, pair};
     }
 
-    std::optional<unsigned> draw(LightOcclusion* occlusion) {
+    void set_replay_clearance(const Trajectory& path, ReplayPair pair, const PoseSampler& rig,
+                              const CourseScene& scene, bool visible_grounded = true) {
+        // Eligibility can change without moving or deforming the deck. The
+        // actual lift still uses the current, prepared terrain at draw time.
+        clearance_scene = scene.display_ground && !ghost && visible_grounded &&
+                          replay_clearance_contact(path, pair, rig, placement) ? &scene : nullptr;
+        pending_draw.reset();
+    }
+
+    Clearance clearance() const {
+        const auto* ground = clearance_scene ? clearance_scene->display_ground : nullptr;
+        return ground ? Clearance{ground, ground->prepared_revision(), clearance_scene->lighting.cameraPosition}
+                      : Clearance{};
+    }
+
+    DrawPose resolve_draw(const Clearance& support, bool opaque) const {
+        DrawPose pose;
+        pose.body = placement * axes;
+        pose.board = remote_deck_world ? *remote_deck_world : pose.body * attachment;
+        if (support.ground) {
+            const auto source = std::span(deck.vertices).first(deck.faces.normals.size());
+            const float lift = support.ground->deck_lift(source, pose.board, support.eye);
+            pose.body[3].y -= lift;
+            pose.board[3].y -= lift;
+        }
+        if (opaque && powder_settle > 0.f) {
+            pose.body[3].y += powder_settle;
+            pose.board[3].y += powder_settle;
+        }
+        return pose;
+    }
+
+    std::optional<render::DeckOccluder> deck_occluder() {
+        if (!opaque_deck || !course_pose_ready) return {};
+        const auto support = clearance();
+        // Hand the exact supported pose to the next draw. A new terrain
+        // preparation invalidates it even if the rider didn't need a new pose.
+        if (!pending_draw || pending_draw->clearance != support)
+            pending_draw = PendingDraw{resolve_draw(support, true), support};
+        const auto& model = pending_draw->pose.board;
+        const auto center = vec3(model * vec4(opaque_deck->center, 1.f));
+        const vec3 x(model[0]), y(model[1]), z(model[2]);
+        const float sx = glm::length(x), sy = glm::length(y), sz = glm::length(z);
+        if (!(sx > 0.f && sy > 0.f && sz > 0.f)) return {};
+        const vec3 across = x / sx, along = z / sz;
+        if (!(std::abs(glm::dot(glm::cross(across, along), y / sy)) > 1e-6f)) return {};
+
+        const auto half_extent = opaque_deck->half_extent * glm::vec2(sx, sz);
+        const float reach = glm::length(half_extent) + .5f;
+        const float reach2 = reach * reach;
+        if (!fits_vertex(dvec3(center)) || !(half_extent.x > 0.f && half_extent.y > 0.f) || !std::isfinite(reach2))
+            return {};
+        return render::DeckOccluder{vec4(center, reach2), vec4(across, half_extent.x), vec4(along, half_extent.y)};
+    }
+
+    std::optional<unsigned> draw(LightOcclusion* occlusion, std::optional<float> ghost_opacity = {}) {
         if (ghost) occlusion = nullptr;
-        const auto world = placement * axes;
-        if (active) bodies[*active]->mesh.draw(world, bodies[*active]->skin, occlusion);
-        board.draw(remote_deck_world ? *remote_deck_world : world * attachment, deck, occlusion);
+        const auto support = ghost_opacity ? Clearance{} : clearance();
+        const auto submit = [&](const DrawPose& pose) {
+            if (active) bodies[*active]->mesh.draw(pose.body, bodies[*active]->skin, occlusion, ghost_opacity);
+            board.draw(pose.board, deck, occlusion, ghost_opacity);
+        };
+        if (pending_draw && !ghost_opacity && pending_draw->clearance == support)
+            submit(pending_draw->pose);
+        else
+            submit(resolve_draw(support, !ghost_opacity));
+        pending_draw.reset();
         if (active) return bodies[*active]->slot;
         return {};
     }
@@ -380,7 +623,10 @@ struct RiderModel::Data {
 
 RiderModel::RiderModel(const Installation& game, render::IRenderer& renderer, TextureLibrary& textures,
                        std::string_view player_config, std::string_view animation_file, std::string_view board_config)
-    : data_(std::make_unique<Data>(game, renderer, textures, player_config, animation_file, board_config, nullptr, 1.f)) {}
+    : data_(std::make_unique<Data>(game, renderer, textures, player_config, animation_file, board_config, nullptr, 1.f)) {
+    if (resource_key(animation_file).ends_with(".dat"))
+        data_->preview_replay_count = static_cast<std::size_t>(std::llround(duration() * 100.0));
+}
 
 RiderModel::RiderModel(const CourseSource& source, const CourseScene& scene, std::string_view player_config,
                        std::string_view board_config, std::vector<ReplayAnimation> animations, glm::vec4 tint)
@@ -398,20 +644,59 @@ PoseSampler& RiderModel::recorded_sampler() { return data_->sampler.value(); }
 glm::vec2 RiderModel::board_half_extent() const { return data_->board_half_extent; }
 bool RiderModel::uses_live_lighting() const { return data_->live_light; }
 
+void RiderModel::set_board_snow_coat(const CourseScene& scene, const BoardSnowMap& map) {
+    const auto extent = data_->board_half_extent;
+    if (scene.wobble_snow && data_->on_course && !data_->ghost && extent.x > 0.f && extent.y > 0.f)
+        data_->board.set_snow_coat(map, extent);
+    else
+        data_->board.clear_snow_coat();
+}
+
+void RiderModel::set_powder_settle(float depth) {
+    data_->powder_settle = data_->on_course && !data_->ghost ? std::max(0.f, depth) : 0.f;
+    data_->pending_draw.reset();
+}
+
 void RiderModel::replace_ghost(const Installation& game, std::vector<ReplayAnimation> animations, glm::vec4 tint) {
     const std::string player(data_->sampler->player_config());
     data_->sampler.emplace(game, player, std::move(animations));
     data_->replay_pose.reset();
+    data_->clearance_scene = nullptr;
     data_->set_ghost_color(tint);
 }
 
-void RiderModel::prepare_preview(double seconds) {
+std::optional<RecordedPreviewPose> RiderModel::prepare_preview(double seconds) {
     if (!std::isfinite(seconds)) throw std::runtime_error("Pose time must be finite");
+    data_->course_pose_ready = false;
+    data_->pending_draw.reset();
+    data_->replay_pose.reset();
     const double time = std::clamp(seconds, 0.0, duration());
-    if (time == data_->preview_time) return;
-    data_->update(data_->sampler->sample(time), 0);
-    data_->bodies[0]->mesh.update(data_->bodies[0]->skin);
-    data_->preview_time = time;
+    auto& body = *data_->bodies[0];
+    if (data_->preview_replay_count) {
+        const auto pair = named_pair(data_->preview_replay_count, time * 100.0);
+        if (const auto& previous = data_->preview_recorded_pose;
+            previous && previous->pair.current == pair.current && previous->pair.next == pair.next &&
+            previous->pair.fraction == pair.fraction) return previous;
+
+        // Use the course pose (including the leg solver), but not the
+        // recorded position, course orientation, or an initial deck turn.
+        const auto pose = data_->sampler->sample_replay(pair);
+        data_->axes = skeleton_to_recording(pose.flip_z);
+        data_->attachment = board_matrix(pose);
+        if (pose.flip_z) data_->attachment = reversed_attachment(data_->attachment, data_->longitudinal_offset);
+        data_->active = 0;
+        body.skin.deform(pose.positions, pose.flip_z);
+        body.mesh.update(body.skin);
+        data_->preview_recorded_pose = RecordedPreviewPose{pair, pose.flip_z};
+        return data_->preview_recorded_pose;
+    }
+
+    if (time != data_->preview_time) {
+        data_->update(data_->sampler->sample(time), 0);
+        body.mesh.update(body.skin);
+        data_->preview_time = time;
+    }
+    return {};
 }
 
 void RiderModel::prepare(const Trajectory& path, ReplayPair pair, const CourseScene& scene, const glm::mat4& model,
@@ -419,34 +704,46 @@ void RiderModel::prepare(const Trajectory& path, ReplayPair pair, const CourseSc
     // G 100803e4, 1008de5e: the next record selects the skin even when
     // the interpolated location and the camera are exactly on the first.
     const auto light_pose = RiderLightPose::destination(path, pair, smooth_rider);
-    data_->prepare_recorded(*data_->sampler, pair, scene, model, light_pose, data_->live_light);
+    auto& rig = *data_->sampler;
+    data_->prepare_recorded(rig, pair, scene, model, light_pose, data_->live_light);
+    data_->set_replay_clearance(path, pair, rig, scene);
 }
 
 void RiderModel::prepare_review(PoseSampler& rig, const ReviewFrame& frame, const CourseScene& scene) {
     const auto light_pose = RiderLightPose::destination(frame.path, frame.pair);
-    glm::mat4 world(light_pose.basis);
-    world[3] = glm::vec4(frame.origin, 1);
+    // Only the visible rider and board use the animation transform.
+    // Review Geometry keeps its own placement for the cone and effects.
+    const auto world = replay_transform(frame.path, frame.pair, false);
     data_->prepare_recorded(rig, frame.pair, scene, world, light_pose, data_->review_light);
+    data_->set_replay_clearance(frame.path, frame.pair, rig, scene, frame.visible && !frame.airborne);
 }
 
 void RiderModel::prepare(LiveRide& ride, const CourseScene& scene) {
     const auto& state = ride.frame();
+    data_->clearance_scene = scene.display_ground && !data_->ghost && !state.airborne && !state.falling ? &scene : nullptr;
+    data_->remote_deck_world.reset();
+    // Race Paint passes zero to G 10084c50 → 1008dcd0. The prior
+    // capture supplies translation and leg adjustments, but the newest
+    // one supplies orientation, animation, lighting and detail selection.
     const RiderLightPose light_pose{state.display_position(), glm::mat3(state.rotation)};
     glm::mat4 world(state.rotation);
-    world[3] = glm::vec4(light_pose.origin, 1);
-    const auto level = data_->detail.select(scene.projection_pixels, light_pose.origin - scene.lighting.cameraPosition);
+    world[3] = glm::vec4(ride.draw_origin(), 1);
+    const auto level = data_->detail.select(scene.projection_pixels, light_pose.origin, scene.lighting.cameraPosition);
     data_->replay_pose.reset();
-    data_->update(ride.pose(level), level);
+    data_->update(ride.draw_pose(level), level);
     data_->prepare_course(scene, world, light_pose, data_->live_light);
 }
 
 bool RiderModel::prepare_remote(PoseSampler& display_rig, const RemoteRider& rider, const CourseScene& scene) {
+    data_->clearance_scene = nullptr;
+    data_->pending_draw.reset();
     // G 10082f50 gates node updates on the newest timestamp, not on the
     // pair required for prediction. Recovery leaves prepared nodes in place.
     if (rider.has_sample() && rider.visible_for_presentation()) {
+        data_->replay_pose.reset();
         const auto& body = rider.body();
         const RiderLightPose light_pose{body.position, rider.geometry_basis()};
-        const auto level = data_->detail.select(scene.projection_pixels, body.position - scene.lighting.cameraPosition);
+        const auto level = data_->detail.select(scene.projection_pixels, body.position, scene.lighting.cameraPosition);
         glm::mat4 world(light_pose.basis);
         world[3] = glm::vec4(body.position, 1);
         // G 10082f76 draws the same current record twice with a zero blend.
@@ -461,5 +758,12 @@ bool RiderModel::prepare_remote(PoseSampler& display_rig, const RemoteRider& rid
     return data_->remote_deck_world.has_value();
 }
 
+std::optional<hr::render::DeckOccluder> RiderModel::deck_occluder() const { return data_->deck_occluder(); }
 std::optional<unsigned> RiderModel::draw(LightOcclusion* occlusion) const { return data_->draw(occlusion); }
+std::optional<unsigned> RiderModel::draw_ghost(float opacity_scale) const {
+    return data_->draw(nullptr, opacity_scale);
+}
+
+glm::vec3 RiderModel::display_origin() const { return glm::vec3(data_->placement[3]); }
+
 } // namespace boarder

@@ -29,8 +29,8 @@ for backend in opengl vulkan; do
          (.builds | has("pipeline_cache_hits") | not) end)' "$prefix-sequential.json" >/dev/null
     jq -e --arg backend "$backend" '.renderer == $backend and .sample == 1800.5 and .visible_objects > 0 and
         .visible_terrain > 0 and .sky_draws > 0 and .active_lamps > 0 and .snowflakes > 0 and
-        .powder_particles > 0 and .smooth_camera and .visible_trace_segments > 300 and
-        .riders_submitted == 2 and .hud.elapsed_ticks == 1393.5 and .hud.centiseconds == 1393 and
+        .powder_particles > 0 and (.powder_shadows | not) and .smooth_camera and .visible_trace_segments > 300 and
+        .riders_submitted == 2 and .contact_boards == 1 and .hud.elapsed_ticks == 1393.5 and .hud.centiseconds == 1393 and
         .hud.speed_kmh > 0' "$prefix.json" >/dev/null
     # A constant framebuffer would otherwise compare perfectly.
     magick identify -format '%[fx:standard_deviation]\n' "$prefix.png" | awk '$1 > 0.02 {valid=1} END {exit !valid}'
@@ -39,6 +39,102 @@ for backend in opengl vulkan; do
     magick "$prefix.png" "$prefix-empty.png" -compose difference -composite \
         -colorspace gray -threshold 3% -format '%[fx:mean]\n' info: | awk '$1 > .001 {visible=1} END {exit !visible}'
     printf '%s: seek and successive frames agree\n' "$backend"
+    # Course shots follow the same recording and HUD, not the chase filter.
+    # A cut or a partial rail tick must not depend on the last painted frame.
+    shots=("${with_rider[@]}" --renderer="$backend" --course-cameras)
+    "$program" "${shots[@]}" --sample 1800.5 --dump-frame "$prefix-rail.png" >"$prefix-rail.json"
+    "$program" "${shots[@]}" --sample 1798.5 --benchmark 3 \
+        --dump-frame "$prefix-rail-step.png" >"$prefix-rail-step.json"
+    cmp "$prefix-rail.png" "$prefix-rail-step.png"
+    jq -se '.[0].camera_eye != .[1].camera_eye and .[0].hud == .[1].hud and
+        (.[1:] | all(.[]; .course_cameras and (.chase_camera or .smooth_camera or .first_person | not)
+            and .riders_submitted == 2) and
+            (map({sample, camera_eye, camera_forward, roll_radians, hud}) | .[0] == .[1]))' \
+        "$prefix.json" "$prefix-rail.json" "$prefix-rail-step.json" >/dev/null
+    printf '%s: course cameras agree on direct and sequential playback\n' "$backend"
+    # Replay_3 moves 31 metres in a single step. The first-person eye
+    # must not travel through the mountain or report the warp as speed.
+    recovery=("${with_rider[@]}" --renderer="$backend" --recording "$course/replays/replay_3.dat" --camera 4)
+    for tick in 8308 8308.5 8309.5; do
+        "$program" "${recovery[@]}" --sample "$tick" --dump-frame "$prefix-cut-$tick.png" >"$prefix-cut-$tick.json"
+    done
+    jq -se 'all(.[]; .first_person) and (.[0].camera_eye == .[1].camera_eye) and
+        (.[0].camera_forward == .[1].camera_forward) and .[2].camera_eye != .[1].camera_eye and
+        (.[1].hud.elapsed_ticks - .[0].hud.elapsed_ticks == 0.5) and
+        (.[0].hud | has("speed_kmh") | not) and (.[1].hud | has("speed_kmh") | not) and
+        .[2].hud.speed_kmh > 0 and .[2].hud.speed_kmh < 100' \
+        "$prefix-cut-8308.json" "$prefix-cut-8308.5.json" "$prefix-cut-8309.5.json" >/dev/null
+    printf '%s: recovery holds the eye without stopping the clock\n' "$backend"
+    # Replay_0 returns to ground at 8738. Exercise both the held-in-place
+    # cut and the moving cloud, independently of each other and of snowfall.
+    landing=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"
+             --headless --weather day --width 768 --height 432 --camera 3 --distance 2.4 --fov 62
+             --rider data/characters/akiko/plrcnf.txt data/boards/board_1/boardcnf.txt --enhanced --no-snow)
+    for mode in both pressed clean; do
+        switches=()
+        if [[ $mode != both ]]; then switches+=(--no-powder); fi
+        if [[ $mode == clean ]]; then switches+=(--no-tracks); fi
+        "$program" "${landing[@]}" --sample 8746.5 "${switches[@]}" \
+            --dump-frame "$prefix-$mode.png" >"$prefix-$mode.json"
+    done
+    # Keep the spray itself identical. Only snow under the sunward path
+    # through its density field should grow darker.
+    "$program" "${landing[@]}" --sample 8746.5 --no-powder-shadows \
+        --dump-frame "$prefix-unshaded.png" >"$prefix-unshaded.json"
+    jq -se '.[0].powder_shadows and (.[1].powder_shadows | not) and
+        (.[2].powder_shadows | not) and .[1].powder_volume and
+        (map({powder_clumps, board_snow_mean, snow_trench_mm, snow_rim_mm}) | .[0] == .[1])' \
+        "$prefix-both.json" "$prefix-unshaded.json" "$prefix-pressed.json" >/dev/null
+    magick "$prefix-unshaded.png" "$prefix-both.png" -compose MinusSrc -composite \
+        -colorspace gray -threshold 1% -format '%[fx:mean]\n' info: | awk '$1 > .00001 && $1 < .05 {local=1} END {exit !local}'
+    # Hold the cut still. Skylight should change locally below the deck,
+    # not across the course or below the translucent comparison rider.
+    "$program" "${landing[@]}" --sample 8746.5 --no-powder --no-contact-shadows \
+        --dump-frame "$prefix-open.png" >"$prefix-open.json"
+    jq -se '.[0].contact_boards == 1 and .[1].contact_boards == 0 and
+        (map({snow_trench_mm, snow_rim_mm, board_settle_mm}) | .[0] == .[1])' \
+        "$prefix-pressed.json" "$prefix-open.json" >/dev/null
+    magick "$prefix-pressed.png" "$prefix-open.png" -compose difference -composite \
+        -colorspace gray -threshold 1% -format '%[fx:mean]\n' info: | awk '$1 > .00001 && $1 < .05 {local=1} END {exit !local}'
+    # The local rider's hard landing fills more than one 16-bit quad batch.
+    # Exercise the upper vertices, not just the scattered clumps near the board.
+    jq -e '.powder_mist * 4 > 65535' "$prefix-both.json" >/dev/null
+    # The base picks up more powder than the exposed face on this landing.
+    # A uniform coat or swapped deck axes must not pass on clump counts alone.
+    jq -e '.powder_clumps > 0 and .powder_volume and .snow_contact_cells > 0 and
+        .board_snow_mean.top >= 0 and .board_snow_mean.sole > .board_snow_mean.top and
+        .board_snow_coat > .board_snow_mean.sole' "$prefix-both.json" >/dev/null
+    jq -e '(.powder_volume | not) and .powder_clumps == 0 and .board_snow_coat == 0 and
+        .snow_trench_mm > 0 and .snow_rim_mm > 0' \
+        "$prefix-pressed.json" >/dev/null
+    jq -e '.snow_contact_cells == 0 and .powder_particles == 0' "$prefix-clean.json" >/dev/null
+    for mode in both clean; do
+        magick "$prefix-$mode.png" "$prefix-pressed.png" -compose difference -composite \
+            -colorspace gray -threshold 2% -format '%[fx:mean]\n' info: | awk '$1 > .0001 {visible=1} END {exit !visible}'
+    done
+    "$program" "${landing[@]}" --sample 8736.5 --benchmark 11 --dump-frame "$prefix-touchdown.png" >"$prefix-touchdown.json"
+    jq -se 'map({board_snow_mean, board_snow_coat, powder_mist, powder_clumps}) | .[0] == .[1]' \
+        "$prefix-both.json" "$prefix-touchdown.json" >/dev/null
+    cmp "$prefix-both.png" "$prefix-touchdown.png"
+    printf '%s: carved surface, touchdown cloud and direct seek agree\n' "$backend"
+    # Facets stay fixed on the snow instead of drawing new random points
+    # every frame. The same patch in daylight must actually reflect light.
+    sun=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"
+         --headless --weather day --width 768 --height 432 --camera 3 --distance 1.45 --fov 60
+         --enhanced --no-snow --tracks)
+    "$program" "${sun[@]}" --sample 8770.5 --dump-frame "$prefix-sun.png" >"$prefix-sun.json"
+    "$program" "${sun[@]}" --sample 8768.5 --benchmark 3 --dump-frame "$prefix-sun-seek.png" >/dev/null
+    cmp "$prefix-sun.png" "$prefix-sun-seek.png"
+    "$program" "${sun[@]}" --sample 8770.5 --no-snow-glints --dump-frame "$prefix-matte.png" >/dev/null
+    jq -e '.wobble_snow and .submitted_glints > 0 and .contact_boards == 0' "$prefix-sun.json" >/dev/null
+    # Hold glints and tracks fixed. The surface itself must change, not
+    # just a few sparkles or the line behind the rider.
+    "$program" "${sun[@]}" --sample 8770.5 --no-wobble-snow --dump-frame "$prefix-flat.png" >"$prefix-flat.json"
+    jq -e '.wobble_snow == false and .submitted_glints > 0' "$prefix-flat.json" >/dev/null
+    magick "$prefix-sun.png" "$prefix-flat.png" -compose difference -composite \
+        -colorspace gray -threshold 2% -format '%[fx:mean]\n' info: | awk '$1 > .05 {visible=1} END {exit !visible}'
+    magick "$prefix-sun.png" "$prefix-matte.png" -compose difference -composite \
+        -colorspace gray -format '%[fx:maxima]\n' info: | awk '$1 > .02 {visible=1} END {exit !visible}'
     # No snowfall: wind can move loose snow, but calm air must leave the
     # same picture as disabling ground drift altogether.
     dry=(--game-dir "$game" --view-course "$course/resource_config.txt" --weather night
@@ -109,7 +205,7 @@ jq -se '
 jq -se 'map({last_frame_draws, uploads, triangles}) | .[0] == .[1]' \
     "$work/opengl-sequential.json" "$work/vulkan-sequential.json" >/dev/null
 # Catch divergent camera, texture or lighting paths. This does not assert Windows parity.
-for suffix in '' -shadow; do
+for suffix in '' -rail -shadow -sun -both -unshaded -pressed; do
     jq -se 'map({width, height, sample, near_clip, far_clip, requested_msaa, requested_anisotropy,
                  dynamic_shadows, draw_calls, triangles}) | .[0] == .[1]' \
         "$work/opengl$suffix.json" "$work/vulkan$suffix.json" >/dev/null

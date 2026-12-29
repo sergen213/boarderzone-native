@@ -295,8 +295,11 @@ std::string_view RideMenu::activate() {
     return action;
 }
 
-std::string_view RideMenu::input(const SDL_Event& event, int width, int height) {
+std::string_view RideMenu::input(const SDL_Event& event, glm::ivec2 window_size, glm::ivec2 drawable_size) {
     if (!visible_) return {};
+    const auto pixels = [&](float x, float y) {
+        return glm::vec2(x, y) * (glm::vec2(drawable_size) / glm::vec2(window_size));
+    };
     if (event.type == SDL_EVENT_KEY_UP) {
         if (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_BACKSPACE) back_released_ = true;
     } else if (event.type == SDL_EVENT_KEY_DOWN) {
@@ -337,10 +340,13 @@ std::string_view RideMenu::input(const SDL_Event& event, int width, int height) 
             focus(next);
             break;
         }
+        // Main_Menu 10019f70: Control, Return and Space trigger the focused control on press.
+        case SDLK_LCTRL: case SDLK_RCTRL:
+        case SDLK_SPACE:
         case SDLK_RETURN: case SDLK_KP_ENTER: return activate();
         }
     } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
-        const int index = hit({event.motion.x, event.motion.y}, Canvas(width, height));
+        const int index = hit(pixels(event.motion.x, event.motion.y), Canvas(drawable_size.x, drawable_size.y));
         if (index >= 0 && index != focus_) focus(index);
         else if (press_ != Press::idle)
             // UIT 100113f0/100113d0 raises on exit and lowers again on entry if still armed.
@@ -348,8 +354,8 @@ std::string_view RideMenu::input(const SDL_Event& event, int width, int height) 
     } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
                event.button.button == SDL_BUTTON_LEFT) {
         // UIT 100018d0 generates command edges only from pointer button zero.
-        const Canvas canvas(width, height);
-        const glm::vec2 point(event.button.x, event.button.y);
+        const Canvas canvas(drawable_size.x, drawable_size.y);
+        const auto point = pixels(event.button.x, event.button.y);
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
             if (press_ != Press::idle) return {};
             // UIT 1001a890 tries the active leaf first, then performs a depth pick.

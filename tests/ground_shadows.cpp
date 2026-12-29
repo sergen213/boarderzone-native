@@ -32,8 +32,9 @@ struct Fixture {
         for (int byte : bytes) output.put(static_cast<char>(byte));
     }
 
-    boarder::GroundShadows load(std::set<std::string>& warnings, const boarder::HeightField& field = grid) const {
-        return boarder::read_ground_shadows(boarder::Installation(root), field, "shade", warnings);
+    boarder::GroundShadows load(std::set<std::string>& warnings, const boarder::HeightField& field = grid,
+                               const std::string& resource = "shade") const {
+        return boarder::read_ground_shadows(boarder::Installation(root), field, resource, warnings);
     }
 };
 
@@ -47,16 +48,16 @@ void edges(const boarder::GroundShadows& shadows) {
 
 const glm::vec3 towards_sun{.6f, -.8f, 0};
 
-void unavailable(const Fixture& fixture, bool missing) {
+void unavailable(const Fixture& fixture, bool should_bake, const std::string& resource = "shade") {
     std::set<std::string> warnings;
-    auto shadows = fixture.load(warnings);
+    auto shadows = fixture.load(warnings, grid, resource);
     if (warnings.empty() || shadows.visibility(0, 0) != 1 || shadows.visibility(2, 5) != 1)
         throw std::runtime_error("Unavailable shadows did not warn and clear the expected grid");
     edges(shadows);
     if (shadows.generated()) throw std::runtime_error("Reported a generated grid before baking");
     auto bake = shadows.begin_bake(grid, {0, -1, 0});
-    if (bake.has_value() != missing || shadows.generated() != missing || shadows.begin_bake(grid, towards_sun))
-        throw std::runtime_error("Only a missing map should produce a single shadow writer");
+    if (bake.has_value() != should_bake || shadows.generated() != should_bake || shadows.begin_bake(grid, towards_sun))
+        throw std::runtime_error("Only a missing map with an existing parent should produce a shadow writer");
     if (shadows.visibility(0, 0) != 1 || shadows.visibility(2, 5) != 1)
         throw std::runtime_error("New shadow grid did not start clear");
     if (bake) {
@@ -68,6 +69,19 @@ void unavailable(const Fixture& fixture, bool missing) {
             throw std::runtime_error("Generated shadows did not reach the expected in-memory sample");
     }
     edges(shadows);
+}
+
+void missing_parent(const Fixture& fixture) {
+    const auto course = fixture.root / "COURSE";
+    fs::create_directory(course);
+    const std::string resource = "course\\morning\\shade";
+    unavailable(fixture, false, resource);
+
+    const auto parent = course / "MoRNiNg";
+    fs::create_directory(parent);
+    unavailable(fixture, true, resource);
+    if (!fs::is_empty(parent))
+        throw std::runtime_error("Generated a shadow file in the installation");
 }
 
 void reciprocal_spacing(const Fixture& fixture) {
@@ -176,6 +190,7 @@ int main() try {
     unavailable(fixture, true);
     oversized_missing(fixture);
     if (!fs::is_empty(fixture.root)) throw std::runtime_error("Generated missing shadows in the installation");
+    missing_parent(fixture);
     reciprocal_spacing(fixture);
     fixture.write({2, 3, 4}, {255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255});
     unavailable(fixture, false);

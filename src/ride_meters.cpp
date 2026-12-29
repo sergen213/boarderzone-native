@@ -12,7 +12,9 @@ namespace boarder {
 RideMeterOffsets ride_meter_offsets(float jump, float spin, float flip) {
     // Both editions G 100455fd..100457fb. The player getters at 100850d0,
     // 10085150 and 10085160 expose load (+00), flip (+68), then spin (+64).
-    // Neither pending impulse nor elapsed time fades a released load here.
+    // The controller retains these loads through a charged jump, even
+    // when 100969af aborts the trick into state 8. Entry to state 1 clears
+    // the axes and load timer (1009626c..72); nothing fades them here.
     // Visibility uses the unrounded half-load. Direction uses the stored
     // float (100456a8, 1004577f), so even a half-load rounded to -0 is
     // visible on the positive strip. Unordered comparisons hide the strip.

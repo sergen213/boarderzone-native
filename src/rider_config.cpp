@@ -34,13 +34,13 @@ float rider_reference_speed(const Settings& general) {
 }
 
 RiderSequences rider_sequences(const Settings& rig) {
-    // G 1007d320 reads every seq into the same object. Even a non-trick
-    // row can supply the next trick's break point or filename.
+    // G 1007d3a9 reads into the same configuration before 1007d3b5
+    // checks its handle. Omitting a later handle reuses it and is a duplicate.
     RiderSequences sequences;
     RiderSequence current;
+    std::string handle;
     for (const auto& row : block(rig, "sequence_data")) {
         if (row.name != "seq") continue;
-        std::string handle;
         for (const auto& field : row.children) {
             if (field.name == "handle") handle = text(field);
             else if (field.name == "filename") current.filename = text(field);
@@ -48,7 +48,7 @@ RiderSequences rider_sequences(const Settings& rig) {
         }
         if (handle.empty()) throw std::runtime_error("Missing animation handle in sequence_data");
         if (current.filename.empty()) throw std::runtime_error("Missing animation filename for " + handle);
-        const auto [entry, inserted] = sequences.try_emplace(std::move(handle), current);
+        const auto [entry, inserted] = sequences.try_emplace(handle, current);
         if (!inserted) throw std::runtime_error("Duplicate animation handle: " + entry->first);
     }
     return sequences;

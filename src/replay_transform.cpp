@@ -12,6 +12,14 @@ double cursor(std::size_t count, double sample) {
     if (!count || !std::isfinite(sample)) throw std::runtime_error("Invalid recorded position sample");
     return replay_display_tick(std::clamp(sample, 0.0, double(count - 1)));
 }
+
+glm::vec3 blend_position(const TrackPoint& start, const TrackPoint& end, float remaining, float fraction) {
+    // HTL 100058a0 keeps both products on the x87 stack until after their sum.
+    const auto blend = [=](float from, float to) {
+        return float(double(to) * fraction + double(from) * remaining);
+    };
+    return {blend(start.x, end.x), blend(start.y, end.y), blend(start.z, end.z)};
+}
 } // namespace
 
 glm::mat3 interpolate_replay_basis(const glm::mat3& start, const glm::mat3& end, float fraction) {
@@ -25,14 +33,17 @@ glm::mat3 interpolate_replay_basis(const glm::mat3& start, const glm::mat3& end,
 glm::vec3 interpolate_position(std::span<const TrackPoint> points, std::size_t index, float fraction) {
     const auto& start = points[index];
     if (fraction == 0) return {start.x, start.y, start.z};
-    const auto& end = points[index + 1];
-    // G 1008de05 and 1009ef91 store the complementary weight as float.
-    // HTL 100058a0 keeps both products on the x87 stack until after their sum.
-    const float remaining = 1.f - fraction;
-    const auto blend = [=](float from, float to) {
-        return float(double(to) * fraction + double(from) * remaining);
-    };
-    return {blend(start.x, end.x), blend(start.y, end.y), blend(start.z, end.z)};
+    // G 100803c8 passes a stored float to the draw call; 1008de05 spills its complement.
+    return blend_position(start, points[index + 1], 1.f - fraction, fraction);
+}
+
+glm::vec3 ghost_geometry_position(std::span<const TrackPoint> points, ReplayPair pair, float cursor) {
+    const auto& start = points[pair.current];
+    const double weight = double(cursor) - double(pair.current);
+    if (pair.current == pair.next || weight == 0) return {start.x, start.y, start.z};
+    // G 1009ef75 stores the weight without popping it. Subtract it from one
+    // before rounding the complement at 1009ef91, independently of the draw.
+    return blend_position(start, points[pair.next], float(1.0 - weight), float(weight));
 }
 
 glm::vec3 position_at(std::span<const TrackPoint> points, double sample) {

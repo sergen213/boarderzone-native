@@ -16,7 +16,7 @@ DownhillState start_downhill(const HeightField& terrain, const RideStart& start)
     motion.no_contact = start.no_contact;
     motion.clearance = float(ride_surface_height(terrain, p.x, p.z) - p.y);
     motion.previous_clearance = motion.clearance;
-    return {start.body, start.velocity, start.inertia, motion, {}};
+    return {start.body, start.velocity, start.inertia, motion, {}, true};
 }
 
 DownhillResult step_downhill(DownhillState& state, const DownhillSettings& settings, const RideSurface& surface,
@@ -60,11 +60,15 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     auto* scene = intersections.scene;
     std::optional<SweepHit> computed;
     if (scene) {
-        const auto shape = ride_hull(body, scene->board);
-        computed = sweep_ride_objects(previous, scene->previous_shape, body, shape, velocity.linear, scene->objects,
+        // G 100985f6..10098634 seeds both hull banks before the first
+        // integration after placement. The trial still moves that hull.
+        const auto shape = ride_hull(state.first_step_after_placement ? previous : body, scene->board);
+        const auto& previous_shape = state.first_step_after_placement ? shape : scene->previous_shape;
+        computed = sweep_ride_objects(previous, previous_shape, body, shape, velocity.linear, scene->objects,
                                       &scene->obstacle_cache);
         scene->previous_shape = shape;
     }
+    state.first_step_after_placement = false;
     // G 10099521 caps the sweep at one pass. The residual step goes
     // straight to board probes and later hull separation, not another hit.
     const auto* hit = scene ? (computed ? &*computed : nullptr) : first_sweep_hit(velocity.linear, intersections.solids);
@@ -82,10 +86,8 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     // G 1009a0d2 and 1009aca9: signal a fall even in the air. Landing
     // observes the incoming basis and direction before momentum reduction.
     if (event.tricks && (controls.falling || contact.probes[3].corrected)) event.tricks->fall();
-    if (airborne && !contact.no_contact) {
-        if (event.pipe) event.pipe->landed();
-        if (event.tricks) event.tricks->landing(forward_projection(body.rotation, travel_direction(velocity.linear)));
-    }
+    if (airborne && !contact.no_contact && event.tricks)
+        event.tricks->landing(forward_projection(body.rotation, travel_direction(velocity.linear)));
     const auto target = event.pipe ? event.pipe->balance_target(animation.balance_target) : animation.balance_target;
     const ContactResponseInputs response_input{state.inertia, mass, material.blended.friction_factor, animation.suppress_drag,
                                                target, heights, airborne, seconds};
@@ -114,6 +116,6 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     finish_ride(body, velocity, previous.position, state.motion, terrain, contact, settings.finish, animation.jump, event);
     return {contact, response, previous.position, reaction, impact, seconds, push,
             controls.falling || response.started_fall, input, scenery, hit ? hit->collision_sound : RideSoundEvent{},
-            selected_scene_radius};
+            selected_scene_radius, computed ? computed->tree_impact : std::nullopt};
 }
 } // namespace boarder

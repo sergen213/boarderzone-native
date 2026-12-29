@@ -189,11 +189,13 @@ void graphics_settings() {
             "partial custom controls lost detail settings or affected AI");
 
     options.resolution = TextureResolution::high;
+    options.custom_base = GameDetail::high;
     options.preset = GameDetail::installed;
     std::ofstream(defaults) << "default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_CUSTOM\";\n";
     quality = original_course_quality(Installation(temp.root), options);
-    require(quality.preset == GameDetail::custom && quality.textures.resolution == TextureResolution::high &&
-            quality.player_trail && !quality.player_lit, "installed custom ignored overrides");
+    require(quality.preset == GameDetail::custom &&
+            quality.textures == TextureChoice{TextureResolution::low, TextureDepth::true_color} &&
+            !quality.player_trail && quality.player_lit, "Installed Custom picked up inactive native preferences");
 
     struct Preset {
         GameDetail selection;
@@ -209,7 +211,8 @@ void graphics_settings() {
         {GameDetail::very_high, "VERY_HIGH", "very_high_config.txt", 4, TextureResolution::medium},
     };
     for (const auto& preset : presets) {
-        std::ofstream(data / preset.file) << "ground_detail = " << preset.ground << ";\nplayer_snow_particles = 1;\n";
+        std::ofstream(data / preset.file) << "ground_detail = " << preset.ground << ";\nplayer_snow_particles = 1;\n"
+                                             "enable_fog = 1;\nenable_texturing = 0;\nai_particles = 0;\n";
         options.preset = preset.selection;
         quality = original_course_quality(Installation(temp.root), options);
         require(quality.preset == preset.selection && quality.ground_detail == preset.ground &&
@@ -217,6 +220,13 @@ void graphics_settings() {
                 quality.visibility_width == 432 && quality.player_snow_particles && !quality.player_trail &&
                 quality.player_lit && quality.player_shadow && !quality.volumetric_shadows && quality.snowflakes_lit,
                 "named preset mixed in custom controls or discarded inherited fields");
+        const auto custom = original_course_quality(Installation(temp.root),
+            {.preset = GameDetail::custom, .custom_base = preset.selection, .player_trail = true});
+        require(custom.preset == GameDetail::custom && custom.textures == quality.textures &&
+                custom.ground_detail == preset.ground && custom.visibility_width == 432 &&
+                custom.enable_fog && !custom.enable_texturing && !custom.ai_particles &&
+                custom.player_snow_particles && custom.player_trail,
+                "Custom discarded hidden base settings when overriding a single control");
         std::ofstream(defaults) << "default_gfx_quality = \"ID_GRAPHICS_QUALITY_SELECTION_" << preset.name << "\";\n";
         options.preset = GameDetail::installed;
         const auto installed = original_course_quality(Installation(temp.root), options);
@@ -511,7 +521,7 @@ public:
     void draw(const render::DrawItem&) override { unexpected(); }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
     void sprite(const render::Sprite&) override { unexpected(); }
-    void endFrame() override { unexpected(); }
+    void endFrame(hr::render::FrameSync) override { unexpected(); }
     bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
     void resize(int, int) override { unexpected(); }
     void setVsync(bool) override { unexpected(); }
@@ -763,6 +773,51 @@ void live_caster_faces() {
     build_scenery(source, scene);
     require(depth[2 * width + 6] == 255, "A valid live polygon did not cast");
     require(depth[6 * width + 13] == 0, "A live polygon discarded during model conversion still cast");
+}
+
+void hidden_marker_casters() {
+    Directory fixture;
+    const auto data = fixture.root / "data";
+    fs::create_directories(data / "general/day");
+    std::ofstream(data / "general/system_classes.txt") << "resource_handler { object_default_x_angle=0; }";
+    std::ofstream(data / "general/day/object_classes.txt");
+    std::ofstream(data / "general/object_classes.txt")
+        << "Player_Start_Location_Class {trimesh_file=\"data/marker.txt\"; material_file=\"data/marker_mat.txt\";}\n"
+           "Camera_Class {editor_trimesh_file=\"data/marker.txt\"; editor_material_file=\"data/marker_mat.txt\";}\n"
+           "Start_Point_Class {trimesh_file=\"data/marker.txt\"; material_file=\"data/marker_mat.txt\";}\n";
+    std::ofstream(data / "marker.txt") << "hx_file=\"data/marker.hx\"; hx_mesh_name_lod0=\"v\"; scale={1,1,1};";
+    std::ofstream(data / "marker_mat.txt") << "material { material_name=\"frame.tga\"; material_type=\"normal\"; }";
+    std::ofstream(data / "object_data.txt")
+        << "Player_Start_Location {loc={12,150,8}; offset={0,-4,0}; uniform_scale=2;"
+           "quat={0,{0,1,0}}; melt_height=2; level_inclusion_mask=0;}\n"
+           "Camera {loc={20,150,14}; offset={4,-4,6}; quat={0,{0,1,0}}; melt_height=2; level_inclusion_mask=0;}\n"
+           "Start_Point {loc={12,0,20}; offset={0,-4,0};}\n";
+    constexpr std::array<surrender::Position, 3> positions{{{0,0,0}, {0,0,4}, {4,0,0}}};
+    write_plane(data / "marker.hx", positions);
+
+    const Installation game(fixture.root);
+    constexpr unsigned size = 32;
+    const HeightField grid{size, size, 2, std::vector<float>(size * size)};
+    SceneryUploads renderer;
+    TextureLibrary textures(game, renderer);
+    CourseSource source{game, grid, "data/", "", "day", {}, textures, renderer};
+    std::array<std::uint8_t, size * size> depth{};
+    ShadowBake bake(grid, vec3(0,-1,0), size, size, depth);
+    source.shadow_bake = &bake;
+    CourseScene scene;
+    scene.shadow_triangles.emplace();
+    build_scenery(source, scene);
+    require(depth[4 * size + 2] == 255, "The hidden rider start must cast with its authored rotation and scale");
+    require(depth[10 * size + 14] == 255, "The hidden camera must cast with its offset but not its authored rotation");
+    require(depth[10 * size + 6] == 0, "The timing start is not an editor mesh caster");
+    require(scene.objects.empty() && scene.shadow_triangles->empty() && renderer.mesh_colors.empty(),
+            "Editor markers must stay absent from visible and ray-traced scenery");
+
+    fs::remove(data / "marker.hx");
+    source.shadow_bake = nullptr;
+    CourseScene supplied_map;
+    build_scenery(source, supplied_map);
+    require(supplied_map.warnings.empty(), "Editor geometry was opened even though no map was being baked");
 }
 
 void fence_batch_order() {
@@ -1031,6 +1086,6 @@ void placed_alignment() {
 }
 
 int main() {
-    try { scenery_paint_clock(); shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); baked_patches(); levels(); attachment_frames(); facing(); placed_alignment(); mesh_material_cutouts(); baked_level_lighting(); live_caster_faces(); fence_batch_order(); fence_lamps(); }
+    try { scenery_paint_clock(); shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); baked_patches(); levels(); attachment_frames(); facing(); placed_alignment(); mesh_material_cutouts(); baked_level_lighting(); live_caster_faces(); hidden_marker_casters(); fence_batch_order(); fence_lamps(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

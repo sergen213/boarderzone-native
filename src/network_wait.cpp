@@ -33,11 +33,11 @@ NetworkWait::NetworkWait(const Installation& game, MenuFont& font, MenuSprites& 
     auto& ready = page_.controls.emplace_back();
     ready.kind = "Menu_Button";
     ready.id = "ID_NETWORK_READY";
-    ready.mesh = "item_button";
+    ready.mesh = setup.host ? "command_button" : "item_button";
     ready.label = "Ready";
     font.include(page_.title);
     font.include(page_.subtitle);
-    font.include(disconnect);
+    if (!setup.host) font.include(disconnect);
     font.include("Connecting...");
     font.include("Not Ready");
     font.include("Sending...");
@@ -48,59 +48,66 @@ NetworkWait::NetworkWait(const Installation& game, MenuFont& font, MenuSprites& 
                                           !sprites.contains(c.mesh + "_focus")))
             throw std::runtime_error("Missing network lobby artwork: " + c.mesh);
     }
-    // Native Ready goes below the host's wide Start button. The guest has
-    // no Start, so keep Ready level with the original stop button.
+    // Both installed rooms have space to the left of Back.
     const auto& back = page_.controls[back_];
     const auto center = sprites.at(back.mesh).bounds(position(back)).center();
     const auto offset = sprites.at(ready.mesh).bounds({});
-    const float left = page_.controls[setup.host ? start_ : joined_].position.x;
-    ready.position = {left - float(offset.left()), float(center.y() - offset.center().y())};
+    const auto left = page_.controls[setup.host ? start_ : joined_].position.x;
+    ready.position = {float(left - offset.left()), float(center.y() - offset.center().y())};
     refresh({}, setup.port, false, false);
 }
 
 bool NetworkWait::refresh(const LobbyState& state, std::uint16_t port, bool can_start, bool ready_pending) {
     const bool joined = !state.seats.empty();
     const int local = joined ? int(state.local_lane) : -1;
+    const bool live = state.revision != 0;
     const bool same_seats = local == local_ && state.seats == seats_;
+    const bool same_rules = live == live_ && state.rules == race_;
+    const bool same_count = state.seats.size() == seats_.size();
+    const bool ready_enabled = joined && !ready_pending;
+    const bool start_enabled = start_ >= 0 && ready_enabled && can_start;
     if (endpoint_.empty() || port_ != port) {
         port_ = port;
         endpoint_ = (address_.contains(':') ? '[' + address_ + ']' : address_) + ':' + std::to_string(port);
         font_.include(endpoint_);
-    } else if (same_seats && can_ready_ == (joined && !ready_pending) && can_start_ == can_start) {
+    } else if (same_seats && same_rules && can_ready_ == ready_enabled && can_start_ == start_enabled) {
         return false;
     }
-    can_ready_ = joined && !ready_pending;
-    can_start_ = start_ >= 0 && can_ready_ && can_start;
+    can_ready_ = ready_enabled;
+    can_start_ = start_enabled;
     page_.controls[ready_].label = ready_pending ? "Sending..." :
         joined && state.seats.at(local).ready ? "Not Ready" : "Ready";
-    // The session fixes the rules on admission. Polls with no roster change
-    // need neither name conversion nor another pass through the font cache.
-    if (same_seats) return true;
-    local_ = local;
-    seats_ = state.seats;
-    players_.select(local_, int(seats_.size()));
-    names_.clear();
-    status_.clear();
-    if (!joined) return true;
-    for (int i = 0; i < int(seats_.size()); ++i) {
-        const auto& seat = seats_[i];
-        names_.push_back(QString::fromStdString(seat.rider.name).toLatin1().toStdString());
-        auto& line = status_.emplace_back(seat.ready ? "Ready" : "Waiting");
-        if (i == 0) line += "  Host";
-        if (i == local_) line += "  You";
-        font_.include(names_.back());
-        font_.include(line);
+    if (!same_seats || live != live_) {
+        local_ = local;
+        seats_ = state.seats;
+        players_.select(local_, int(seats_.size()));
+        names_.clear();
+        status_.clear();
+        for (int i = 0; i < int(seats_.size()); ++i) {
+            const auto& seat = seats_[i];
+            names_.push_back(QString::fromStdString(seat.rider.name).toLatin1().toStdString());
+            auto& line = status_.emplace_back(seat.ready ? "Ready" : "Waiting");
+            if (live) line += "  " + std::to_string(seat.points) + " pts";
+            if (i == 0) line += "  Host";
+            if (i == local_) line += "  You";
+            font_.include(names_.back());
+            font_.include(line);
+        }
     }
-    const auto& race = state.rules;
-    const auto path = QString::fromStdString(race.course);
-    course_ = path.section('/', 2, 2).toStdString() + " / " + path.section('/', -2, -2).toStdString() +
-              "    Weather: " + race.weather;
-    rules_ = "Riders: " + std::to_string(seats_.size()) + '/' + std::to_string(race.capacity) +
-             "    Rounds: " + std::to_string(race.rounds) + "    Limit: " + std::to_string(race.ticks / 100);
-    if (race.ticks % 100) rules_ += '.' + std::to_string(100 + race.ticks % 100).substr(1);
-    rules_ += 's';
-    font_.include(course_);
-    font_.include(rules_);
+    live_ = live;
+    if (!same_rules) race_ = state.rules;
+    if (joined && (!same_rules || !same_count)) {
+        const auto path = QString::fromStdString(race_.course);
+        course_ = path.section('/', 2, 2).toStdString() + " / " + path.section('/', -2, -2).toStdString() +
+                  "    Weather: " + race_.weather;
+        rules_ = "Riders: " + std::to_string(seats_.size()) + '/' + std::to_string(race_.capacity);
+        if (!live_) rules_ += "    Rounds: " + std::to_string(race_.rounds);
+        rules_ += "    Limit: " + std::to_string(race_.ticks / 100);
+        if (race_.ticks % 100) rules_ += '.' + std::to_string(100 + race_.ticks % 100).substr(1);
+        rules_ += 's';
+        font_.include(course_);
+        font_.include(rules_);
+    }
     return true;
 }
 
@@ -172,8 +179,10 @@ void NetworkWait::draw(QPainter& painter, int focus, double, bool) const {
         }
         if (dim) painter.restore();
     }
-    const auto& ready = page_.controls[ready_];
-    const auto area = sprites_.at(ready.mesh).bounds(position(ready));
-    font_.draw(painter, area.bottomLeft() + QPointF(20, 2), disconnect, .8f, area.width() - 40);
+    if (start_ < 0) {
+        const auto& ready = page_.controls[ready_];
+        const auto area = sprites_.at(ready.mesh).bounds(position(ready));
+        font_.draw(painter, area.bottomLeft() + QPointF(20, 2), disconnect, .8f, area.width() - 40);
+    }
 }
 } // namespace boarder

@@ -18,18 +18,13 @@
 
 namespace boarder {
 namespace {
-std::string numeric_ip(const QString& input, const char* field, bool discovery = false) {
+std::string numeric_ip(const QString& input, const char* field) {
     auto ip = input.trimmed().toStdString();
     in_addr v4{};
     in6_addr v6{};
-    if (!ip.contains('\0')) {
-        if (inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
-            const auto address = ntohl(v4.s_addr);
-            if (!discovery || (address != INADDR_ANY && !IN_MULTICAST(address))) return ip;
-        } else if (inet_pton(AF_INET6, ip.c_str(), &v6) == 1 && !IN6_IS_ADDR_V4MAPPED(&v6)) {
-            if (!discovery || (!IN6_IS_ADDR_UNSPECIFIED(&v6) && !IN6_IS_ADDR_MULTICAST(&v6))) return ip;
-        }
-    }
+    if (!ip.contains('\0') &&
+        (inet_pton(AF_INET, ip.c_str(), &v4) == 1 ||
+         (inet_pton(AF_INET6, ip.c_str(), &v6) == 1 && !IN6_IS_ADDR_V4MAPPED(&v6)))) return ip;
     throw std::invalid_argument(std::string(field) + ": enter a valid numeric IPv4 or IPv6 address.");
 }
 } // namespace
@@ -74,12 +69,14 @@ NetworkEndpointFields::NetworkEndpointFields(const NetworkOptions& options, cons
     capacity_->setValue(options.rules.capacity);
     capacity_->setAccessibleName("Player capacity");
     rules->addWidget(capacity_);
-    rules->addWidget(new QLabel("Rounds"));
-    rounds_ = new QSpinBox;
-    rounds_->setRange(1, 20);
-    rounds_->setValue(options.rules.rounds);
-    rounds_->setAccessibleName("Rounds");
-    rules->addWidget(rounds_);
+    if (!options.live_room) {
+        rules->addWidget(new QLabel("Rounds"));
+        rounds_ = new QSpinBox;
+        rounds_->setRange(1, 20);
+        rounds_->setValue(options.rules.rounds);
+        rounds_->setAccessibleName("Rounds");
+        rules->addWidget(rounds_);
+    }
     form->addRow("Players", rules);
 
     QStringList addresses;
@@ -105,7 +102,7 @@ std::uint16_t NetworkEndpointFields::port() const {
 }
 
 std::string NetworkEndpointFields::discovery_address() const {
-    return numeric_ip(target_->text(), "Discovery IP", true);
+    return target_->text().trimmed().toStdString();
 }
 
 void NetworkEndpointFields::select_host(const QString& address, std::uint16_t port) {
@@ -124,7 +121,7 @@ void NetworkEndpointFields::apply(NetworkOptions& options) const {
         options.allowlist = std::move(allowlist);
         options.advertise = advertise_->isChecked();
         options.rules.capacity = capacity_->value();
-        options.rules.rounds = rounds_->value();
+        if (rounds_) options.rules.rounds = rounds_->value();
     }
     options.address = std::move(address);
     options.port = port();
@@ -145,10 +142,9 @@ bool edit_network_endpoint(QWidget* parent, NetworkOptions& options, std::string
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         try {
-            std::string target;
-            if (!options.host) target = fields->discovery_address();
             fields->apply(options);
-            if (!options.host) discovery_address = std::move(target);
+            // A direct join does not need a valid discovery target. Search validates it.
+            if (!options.host) discovery_address = fields->discovery_address();
             dialog.accept();
         } catch (const std::invalid_argument& error) {
             status->setText(QString::fromUtf8(error.what()));

@@ -8,8 +8,11 @@
 #include "live_ride.hpp"
 #include "board_config.hpp"
 #include "race_field.hpp"
+#include "judged_event.hpp"
+#include "timed_qualification.hpp"
 #include "rival_pilot.hpp"
 #include "network_field.hpp"
+#include "network_trace.hpp"
 #include "network_session.hpp"
 #include "arcade.hpp"
 #include "record_book.hpp"
@@ -27,20 +30,28 @@
 #include "snow.hpp"
 #include "trail_pose.hpp"
 #include "snow_drift.hpp"
+#include "snow_glints.hpp"
+#include "snow_interaction.hpp"
+#include "powder_cloud.hpp"
+#include "board_coating.hpp"
+#include "tree_snow.hpp"
 #include "cloud_layer.hpp"
 #include "lamp_halos.hpp"
 #include "sun_flare.hpp"
 #include "ground_visibility.hpp"
 #include "ground_draw.hpp"
+#include "ghost_fade.hpp"
 #include "replay_marks.hpp"
 #include "replay_clock.hpp"
 #include "review_actor.hpp"
 #include "review_clock.hpp"
+#include "review_controls.hpp"
 #include "review_recording.hpp"
 #include "replay_transform.hpp"
 #include "replay_hud.hpp"
 #include "replay_director.hpp"
 #include "replay_video.hpp"
+#include "replay_snapshot.hpp"
 #include "replay_readout.hpp"
 #include "rider_model.hpp"
 #include "rider_shadow.hpp"
@@ -55,10 +66,12 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <fstream>
+#include <type_traits>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -202,40 +215,65 @@ CourseCameras read_cameras(const Installation& game, bool halfpipe, const ViewOp
 
 struct Explorer : ReplayPlayback {
     std::size_t camera;
+    bool spectator;
     bool free = false;
     bool show_riders = true;
     bool show_hud = true;
+    bool snapshot = false;
     float yaw = 0, pitch = 0;
     CameraPose pose{};
     bool quit = false;
 
-    void events(SDL_Window* window, int last, std::span<const CameraView> views, Gamepad& gamepad) {
+    bool events(SDL_Window* window, int last, std::span<const CameraView> views, bool has_shots, Gamepad& gamepad) {
+        bool sought = false;
+        const auto seek_to = [&](double target) {
+            seek(target);
+            sought = true;
+        };
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
+            const auto screen = free ? Gamepad::Screen::flight : Gamepad::Screen::viewer;
+            const auto command = gamepad.navigation(event, screen);
+            if (SDL_GetKeyboardFocus() != window) continue;
             if (event.type == SDL_EVENT_MOUSE_MOTION && free) {
                 yaw += event.motion.xrel * 0.003f;
                 pitch = std::clamp(pitch + event.motion.yrel * 0.003f, -1.52f, 1.52f);
             }
-            const auto command = gamepad.navigation(event, Gamepad::Screen::viewer);
             const bool keyboard = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
-            if (!keyboard && (command == SDLK_UNKNOWN || SDL_GetKeyboardFocus() != window)) continue;
-            switch (keyboard ? event.key.key : command) {
+            if (!keyboard && command == SDLK_UNKNOWN) continue;
+            const auto key = keyboard ? event.key.key : command;
+            switch (key) {
+            case SDLK_F12: snapshot = true; break;
             case SDLK_ESCAPE: quit = true; break;
-            case SDLK_C: camera = (camera + 1) % views.size(); break;
-            case SDLK_F1: camera = views[camera].nearer; break;
-            case SDLK_F2: camera = views[camera].farther; break;
+            case SDLK_J:
+                if (has_shots) spectator = !spectator;
+                else std::cerr << "Course cameras require a recording and spectator shots on this course.\n";
+                break;
+            case SDLK_C:
+                if (!spectator) camera = (camera + 1) % views.size();
+                spectator = false;
+                break;
+            case SDLK_F1: camera = views[camera].nearer; spectator = false; break;
+            case SDLK_F2: camera = views[camera].farther; spectator = false; break;
             case SDLK_R: show_riders = !show_riders; break;
             case SDLK_H: show_hud = !show_hud; break;
-            case SDLK_MINUS: change_speed(false); break;
-            case SDLK_EQUALS: change_speed(true); break;
-            case SDLK_SPACE: toggle_pause(last); break;
-            case SDLK_HOME: seek(0); break;
-            case SDLK_END: seek(last); paused = true; break;
+            case SDLK_MINUS: case SDLK_KP_MINUS: change_speed(false); break;
+            case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS: change_speed(true); break;
+            case SDLK_SPACE: {
+                const auto before = sample;
+                toggle_pause(last);
+                sought |= sample < before;
+                break;
+            }
+            case SDLK_HOME: seek_to(0); break;
+            case SDLK_END: seek_to(last); paused = true; break;
+            case SDLK_PAGEUP: case SDLK_PAGEDOWN:
             case SDLK_LEFT: case SDLK_RIGHT: {
-                const int jump = !keyboard || (event.key.mod & SDL_KMOD_SHIFT) ? 100 : 1;
-                const bool left = (keyboard ? event.key.key : command) == SDLK_LEFT;
-                seek(std::clamp(std::floor(sample) + (left ? -jump : jump), 0.0, double(last)));
+                const bool step = key == SDLK_PAGEUP || key == SDLK_PAGEDOWN;
+                const int jump = !step && (!keyboard || (event.key.mod & SDL_KMOD_SHIFT)) ? 100 : 1;
+                const bool left = key == SDLK_LEFT || key == SDLK_PAGEUP;
+                seek_to(std::clamp(std::floor(sample) + (left ? -jump : jump), 0.0, double(last)));
                 paused = true;
                 break;
             }
@@ -248,15 +286,22 @@ struct Explorer : ReplayPlayback {
             default: break;
             }
         }
+        return sought;
     }
-    void fly(float elapsed) {
+    void fly(float elapsed, const Gamepad::Flight& pad) {
         const auto* keys = SDL_GetKeyboardState(nullptr);
-        const float distance = std::min(elapsed, 0.1f) * (keys[SDL_SCANCODE_LSHIFT] ? 110.f : 18.f);
+        const float seconds = std::min(elapsed, 0.1f);
+        yaw += pad.look_right * 2.5f * seconds;
+        pitch = std::clamp(pitch + pad.look_down * 2.f * seconds, -1.52f, 1.52f);
+        const float distance = seconds * (keys[SDL_SCANCODE_LSHIFT] ? 110.f : 18.f);
         pose.forward = {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
         const auto right = glm::normalize(glm::cross(pose.forward, up));
-        pose.eye += distance * (pose.forward * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S])
-                   + right * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A])
-                   + up * float(keys[SDL_SCANCODE_E] - keys[SDL_SCANCODE_Q]));
+        const auto motion = [&](SDL_Scancode positive, SDL_Scancode negative, float analog) {
+            return std::clamp(float(keys[positive] - keys[negative]) + analog, -1.f, 1.f);
+        };
+        pose.eye += distance * (pose.forward * motion(SDL_SCANCODE_W, SDL_SCANCODE_S, pad.advance)
+                   + right * motion(SDL_SCANCODE_D, SDL_SCANCODE_A, pad.strafe)
+                   + up * motion(SDL_SCANCODE_E, SDL_SCANCODE_Q, pad.rise));
     }
 };
 
@@ -277,6 +322,20 @@ void save_capture(render::IRenderer& renderer, const fs::path& path) {
         target.remove();
         throw std::runtime_error("Cannot save course image: " + path.string());
     }
+}
+
+void capture_viewer_frame(Display& display, std::vector<std::uint8_t>& pixels) {
+    std::string title = "Boarder Zone — Course viewer — ";
+    try {
+        const auto [width, height] = read_frame(*display.renderer, pixels);
+        const QImage frame(pixels.data(), width, height, width * 4, QImage::Format_RGBA8888);
+        title += "Saved " + save_replay_snapshot(frame).string();
+    } catch (const std::runtime_error& error) {
+        title += "Screenshot failed: ";
+        title += error.what();
+    }
+    std::cerr << title << '\n';
+    SDL_SetWindowTitle(display.window(), title.c_str());
 }
 
 std::string course_config(const ViewOptions& options) {
@@ -356,8 +415,10 @@ struct CourseAppearance {
 
     CourseAppearance(const Installation& game, const ViewOptions& options, bool rider)
         : detail(original_course_quality(game, options.original_graphics)),
-          tracks(options.tracks.value_or(rider && detail.player_trail ? BoardTracks::original : BoardTracks::off)),
-          powder(options.powder.value_or(rider && detail.player_snow_particles)) {}
+          tracks(options.tracks.value_or(!rider ? BoardTracks::off :
+                 options.quality.wobble_snow ? BoardTracks::persistent :
+                 detail.player_trail ? BoardTracks::original : BoardTracks::off)),
+          powder(options.powder.value_or(rider && (options.quality.wobble_snow || detail.player_snow_particles))) {}
 };
 
 struct CoursePresentation {
@@ -369,9 +430,13 @@ struct CoursePresentation {
     Snowfall snowfall;
     CloudLayer clouds;
     SnowDrift drift;
+    std::optional<SnowGlints> glints;
+    std::unique_ptr<SnowInteraction> interaction;
+    PowderCloud* cloud = nullptr; // Session owns it; detach before the rider's spray emitter dies.
+    float snow_rate = 0, settle = 0;
     SnowCover snow_cover;
     std::optional<MaterialMap> snow_materials;
-    unsigned visible_drifts = 0;
+    unsigned visible_drifts = 0, submitted_glints = 0;
     LampHalos halos;
     SunFlare flare;
     DazzleProbes probes;
@@ -398,8 +463,10 @@ struct CoursePresentation {
                                        options.benchmark_frames ? options.benchmark_frames : !options.capture.empty()),
           display(options, frame_limit != 0, title) {}
 
+    template<class LoadShots = std::nullptr_t>
     void load(const Installation& game, const HeightField& grid, const std::string& directory,
-              const std::string& config, auto load_riders, const MaterialMap* ride_materials = nullptr) {
+              const std::string& config, auto load_riders, const MaterialMap* ride_materials = nullptr,
+              LoadShots load_shots = nullptr, std::uint32_t placement_seed = 1) {
         const auto start = Clock::now();
         const auto light_file = directory + options.weather + "/level_data.txt";
         {
@@ -410,6 +477,7 @@ struct CoursePresentation {
             CourseSource source{game, grid, directory, config, options.weather, std::move(level), textures,
                                 *display.renderer};
             source.cover.map = ride_materials;
+            source.placement_seed = placement_seed;
             load_lighting(source, scene, options.course_fog.value_or(quality.enable_fog));
             auto& lighting = scene.lighting;
             lighting.sun.color *= options.sunlight * .01f;
@@ -425,6 +493,8 @@ struct CoursePresentation {
                 else scene.warnings.insert("Vulkan ray queries unavailable; using shadow maps instead");
             }
             scene.snow_bounce = options.quality.snow_bounce;
+            scene.wobble_snow = options.quality.wobble_snow;
+            if (options.quality.deck_clearance) scene.display_ground = &terrain;
             ground_width = quality.visibility_width;
             visibility_width = options.quality.visibility_width ? float(options.quality.visibility_width)
                                                                : quality.visibility_width;
@@ -446,7 +516,10 @@ struct CoursePresentation {
             flare.load(source, scene);
             const bool want_halos = options.lamps && options.quality.lamp_halos;
             scene.occlusion.enabled = flare.active() || want_halos;
-            build_scenery(source, scene);
+            {
+                const auto objects = build_scenery(source, scene);
+                if constexpr (!std::is_null_pointer_v<LoadShots>) load_shots(objects);
+            }
             if (want_halos) halos.load(source, scene);
             // Carriers become known during placement. Release their occluders
             // before loading terrain if no marker will ever be drawn.
@@ -454,6 +527,11 @@ struct CoursePresentation {
             source.shadow_bake = nullptr;
             generated_ground_shadows = source.ground_shadows.generated();
             build_ground(source, scene, options.quality.terrain_occlusion);
+            if (scene.crystals && appearance.tracks == BoardTracks::persistent) {
+                interaction = std::make_unique<SnowInteraction>();
+                scene.snow_contacts = interaction.get();
+                scene.snow_ground = &terrain;
+            }
             if (scene.shadow_triangles) {
                 auto& vertices = *scene.shadow_triangles;
                 if (!vertices.empty()) {
@@ -469,14 +547,24 @@ struct CoursePresentation {
                 return panel.material.blend != render::BlendMode::Opaque || panel.material.depthWrite;
             });
             if (options.snow) snowfall.load(source, scene, quality, options.snow_density, options.quality.light_snow);
+            if (snowfall.count()) snow_rate = options.snow_density ? options.snow_density * .01f : 1.f;
+            if (scene.wobble_snow && appearance.powder)
+                scene.snow_refill = .055f * powder_refill_rate(options.wind, snow_rate);
             if (options.quality.clouds) clouds.load(source, scene);
             load_riders(source, quality);
             textures.load_coverage(scene.occlusion);
             const bool drifting = options.quality.drifting_snow && options.wind != 0;
             if (drifting) drift.load(source);
+            // Night has a directional fill too, but no direct sunlight.
+            const bool direct_sun = directional && (options.weather == "day" || options.weather == "sunset");
+            scene.sunlit_crystals = options.quality.snow_glints && direct_sun;
+            scene.powder_shadows = options.quality.powder_shadows && direct_sun;
+            if (scene.sunlit_crystals) glints.emplace().load(source);
             const bool original_tracks = appearance.tracks == BoardTracks::original;
-            if (original_tracks || scene.volumetric_shadows) scene.trail_shadows = std::move(source.ground_shadows);
-            if (drifting || ((appearance.powder || original_tracks) && !ride_materials)) {
+            if (original_tracks || scene.volumetric_shadows || glints)
+                scene.trail_shadows = std::move(source.ground_shadows);
+            if (glints || drifting || (scene.crystals && appearance.powder) ||
+                ((appearance.powder || original_tracks) && !ride_materials)) {
                 snow_cover = source.cover;
                 // The viewer needs the map for board probes on later seeks.
                 if (source.replay_materials)
@@ -514,13 +602,41 @@ struct CoursePresentation {
         return changed;
     }
 
-    void draw_rider(const RiderModel& model) {
-        if (const auto level = model.draw(scene.occlusion.enabled ? &scene.occlusion : nullptr)) ++rider_lods[*level];
+    void settle_rider(RiderModel& model, glm::vec2 position, bool airborne) {
+        // Only the prepared near mesh knows which snow actually moved.
+        // A snow/concrete blend can carry a mark but its vertices stay fixed.
+        const float depth = airborne ? 0.f : interaction->settle(position);
+        settle = depth > 0.f ? depth * terrain.powder_weight(position) : 0.f;
+        model.set_powder_settle(settle);
+    }
+
+    void draw_rider(const RiderModel& model, float opacity_scale = 1.f) {
+        const auto level = opacity_scale == 1.f
+            ? model.draw(scene.occlusion.enabled ? &scene.occlusion : nullptr)
+            : model.draw_ghost(opacity_scale);
+        if (level) ++rider_lods[*level];
         ++riders_submitted;
     }
 
-    bool begin(ChasePose pose, SceneryTime time, CourseBenchmark* benchmark = nullptr) {
+    struct SurfaceRiders {
+        RiderModel* primary = nullptr;
+        glm::vec2 position{};
+        bool airborne = false;
+        std::array<const RiderModel*, max_race_players> visible;
+        unsigned count = 0;
+
+        void recorded_contact(const Trajectory& path, std::size_t sample) {
+            const auto& point = path.points[sample];
+            position = {point.x, point.z};
+            airborne = path.no_contact[sample];
+        }
+    };
+
+    bool begin(ChasePose pose, SceneryTime time, const SurfaceRiders& riders, CourseBenchmark* benchmark = nullptr) {
         auto& renderer = *display.renderer;
+        auto& lighting = scene.lighting;
+        lighting.view = camera_view_matrix(pose);
+        if (cloud && width && height) cloud->prepare(scene, renderer);
         frame_start = Clock::now();
         if (benchmark) benchmark->mark(CourseBenchmark::prepare, frame_start);
         if (!width || !height || !renderer.beginFrame(glm::vec4(scene.background, 1))) {
@@ -531,8 +647,6 @@ struct CoursePresentation {
         }
         rider_lods.fill(0);
         riders_submitted = 0;
-        auto& lighting = scene.lighting;
-        lighting.view = camera_view_matrix(pose);
         if (options.lamps) nearby_lights(scene.active_lamps(), lighting);
         lighting.shadowCenter = pose.eye + pose.forward * 25.f;
         lighting.shadowRadius = 60;
@@ -541,6 +655,19 @@ struct CoursePresentation {
         scene.occlusion.begin(pose.eye, pose.forward, original_near_clip);
         const GroundVisibility ground(ground_width, scene.ground_detail, pose.eye, lighting.view, lighting.projection);
         terrain.prepare(renderer, scene, ground, pose.eye, clip_from_world);
+        // Clearance and sinking depend on this frame's triangles. Resolve
+        // them before setScene so the light follows the mesh, not the probes.
+        if (interaction && riders.primary) settle_rider(*riders.primary, riders.position, riders.airborne);
+        lighting.deckCount = 0;
+        if (options.quality.contact_shadows) {
+            static_assert(max_race_players <= std::tuple_size_v<decltype(lighting.decks)>);
+            for (unsigned i = 0; i < riders.count; ++i) {
+                const auto deck = riders.visible[i]->deck_occluder();
+                if (deck && frustum.visible(glm::vec3(deck->center), std::sqrt(deck->center.w)))
+                    lighting.decks[lighting.deckCount++] = *deck;
+            }
+        }
+        if (glints) submitted_glints = glints->prepare(renderer, scene, snow_cover, width, height);
         const auto cells = SceneryCells::visible(pose.eye, visibility_width);
         auto& motion = scene.motion;
         const auto elapsed = motion.advance(time, scene.objects);
@@ -652,18 +779,19 @@ struct CoursePresentation {
             if (halos.active()) visible_halos += halos.draw_centres(renderer, scene, probes);
             flare_sprites = flare.draw(renderer, scene, sun, probes);
         }
+        if (submitted_glints) glints->draw(renderer);
         if (options.quality.drifting_snow && options.wind != 0)
             visible_drifts = drift.draw(renderer, scene.lighting, grid, snow_cover, seconds, options.wind);
         snowfall.draw(renderer, scene, time, options.wind);
     }
 
-    void present() {
-        display.renderer->endFrame();
+    void present(render::FrameSync sync = render::FrameSync::deferred) {
+        display.renderer->endFrame(sync);
         if (display.renderer->deviceLost()) throw std::runtime_error("Renderer lost the graphics device");
         ++frames;
     }
 
-    void finish(nlohmann::json& report) const {
+    void finish(nlohmann::json& report, const BoardSnowMap& coat) const {
         auto& renderer = *display.renderer;
         if (!options.capture.empty()) {
             if (frames != frame_limit) throw std::runtime_error("Course capture interrupted");
@@ -719,6 +847,28 @@ struct CoursePresentation {
         report["player_shadow"] = appearance.detail.player_shadow;
         report["track_marks"] = appearance.tracks != BoardTracks::off;
         report["board_spray"] = appearance.powder;
+        report["snow_contact_cells"] = interaction ? interaction->active() : 0u;
+        report["board_snow_coat"] = coat.amount();
+        glm::vec2 mean(0.f);
+        if (coat.amount() > 0.f) {
+            for (const auto& cell : coat.cells) mean += cell;
+            mean /= float(coat.cells.size());
+        }
+        report["board_snow_mean"] = {{"top", mean.x}, {"sole", mean.y}};
+        report["board_settle_mm"] = settle * 1000.f;
+        report["powder_volume"] = cloud && cloud->active();
+        report["fine_powder"] = cloud && options.quality.fine_powder;
+        report["powder_shadows"] = scene.powder_light != 0;
+        if (interaction) {
+            const auto samples = interaction->pixels();
+            int low = 128, high = 128;
+            for (std::size_t i = 0; i < samples.size(); i += 4) {
+                low = std::min(low, int(samples[i]));
+                high = std::max(high, int(samples[i]));
+            }
+            report["snow_trench_mm"] = (128 - low) * (200.f / 128.f);
+            report["snow_rim_mm"] = (high - 128) * (200.f / 127.f);
+        }
         report["snowflakes"] = snowfall.count();
         report["visible_snowflakes"] = snowfall.visible();
         report["sky_draws"] = scene.sky.size();
@@ -734,6 +884,7 @@ struct CoursePresentation {
         report["ray_shadows"] = ray_triangles != 0;
         report["ray_triangles"] = ray_triangles;
         report["snow_bounce"] = scene.snow_bounce;
+        report["wobble_snow"] = scene.crystals != 0;
         report["mountain_fog"] = scene.lighting.mountainFog;
         const auto& light = scene.lighting;
         report["course_fog"] = light.fogEnd > light.fogStart;
@@ -745,7 +896,11 @@ struct CoursePresentation {
         report["clouds"] = options.quality.clouds;
         report["drifting_snow"] = options.quality.drifting_snow;
         report["visible_drifts"] = visible_drifts;
+        report["snow_glints"] = options.quality.snow_glints;
+        report["submitted_glints"] = submitted_glints;
         report["terrain_occlusion"] = options.quality.terrain_occlusion;
+        report["contact_shadows"] = options.quality.contact_shadows;
+        report["contact_boards"] = light.deckCount;
         report["lamp_halos"] = visible_halos;
         report["sun_flare_sprites"] = flare_sprites;
         report["wind"] = options.wind;
@@ -765,18 +920,6 @@ std::string_view menu_prefix(ViewOptions::CareerEvent event, CourseMode course, 
     case Event::none: return course == CourseMode::Practice ? "PRACTISE" : "ARCADE";
     }
     throw std::logic_error("Unknown competition");
-}
-
-void scale_pointer(SDL_Event& event, SDL_Window* window) {
-    if (event.type == SDL_EVENT_MOUSE_MOTION) {
-        const float density = SDL_GetWindowPixelDensity(window);
-        event.motion.x *= density;
-        event.motion.y *= density;
-    } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-        const float density = SDL_GetWindowPixelDensity(window);
-        event.button.x *= density;
-        event.button.y *= density;
-    }
 }
 
 struct RecordedRider {
@@ -861,32 +1004,53 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
                    RecordedRiderTrails* rider_trails,
                    std::span<const RecordedRider> riders,
                    const std::optional<ReplayHud>& hud, const HeightField& grid, CourseCameras& course_cameras,
-                   std::span<const ReplayMarks> marks, std::string_view route_path) {
+                   std::span<const ReplayMarks> marks, std::string_view route_path, RecordedDirector* shots) {
     auto& cameras = course_cameras.cameras;
     const auto& options = view.options;
     auto& renderer = *view.display.renderer;
     const auto& route = riders.front().recording.points;
     BoardEffectStats board_stats;
-    Explorer viewer{{options.sample, options.paused, options.speed}, course_cameras.initial_view};
+    BoardCoatingReplay coating;
+    std::optional<PowderCloud> cloud;
+    if (auto* plume = effects.powder_plume()) {
+        cloud.emplace().load(*plume, options.wind, options.quality.fine_powder);
+        view.cloud = &*cloud;
+    }
+    Explorer viewer{{options.sample, options.paused, options.speed}, course_cameras.initial_view, options.course_cameras};
     unsigned drawn_segments = 0;
     const int last = static_cast<int>(route.size()) - 1;
     float roll = 0;
     const auto* last_camera = std::get_if<RecordedChaseCamera>(&cameras.back());
     const bool has_head = last_camera && last_camera->first_person();
-    const auto first_person = [&] { return has_head && viewer.camera + 1 == cameras.size() && !viewer.free; };
-    const auto follow = [&] {
+    const int frame_limit = view.frame_limit;
+    const bool has_timed_shots = !frame_limit && shots && shots->has_rate_cues();
+    const auto timed_shot = [&] { return has_timed_shots && viewer.spectator && !viewer.free; };
+    const auto rider_view = [&] { return !viewer.free && !viewer.spectator; };
+    const auto first_person = [&] { return rider_view() && has_head && viewer.camera + 1 == cameras.size(); };
+    const auto smooth_follow = [&] { return rider_view() && !first_person() && options.quality.smooth_camera; };
+    // The recording and HUD clocks keep ticking across a return to track.
+    // Hold the observed body and its camera together until the destination.
+    const auto pose_sample = [&](std::span<const TrackPoint> points) {
+        return options.quality.smooth_camera ? smooth_chase_sample(points, viewer.sample) : viewer.sample;
+    };
+    const auto follow = [&](double sample) {
+        if (viewer.spectator) {
+            const auto pose = timed_shot() ? shots->playback_pose(sample) : shots->sample(sample);
+            viewer.pose = {pose.eye, pose.forward};
+            roll = pose.roll;
+            return;
+        }
         auto& selected = cameras[viewer.camera];
         if (auto* chase = std::get_if<RecordedChaseCamera>(&selected)) {
-            const auto pose = chase->sample(viewer.sample);
+            const auto pose = chase->sample(sample);
             viewer.pose = {pose.eye, pose.forward};
             roll = pose.roll;
         } else {
-            viewer.pose = follow_recording(route, viewer.sample, grid, std::get<FollowCamera>(selected));
+            viewer.pose = follow_recording(route, sample, grid, std::get<FollowCamera>(selected));
             roll = 0;
         }
     };
-    follow();
-    const int frame_limit = view.frame_limit;
+    if (!frame_limit) follow(pose_sample(route)); // Free flight can take over before the first paint.
     std::optional<ReplayVideo> video;
     std::vector<std::uint8_t> pixels;
     std::optional<Gamepad> gamepad;
@@ -902,11 +1066,17 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (!frame_limit) {
             // Settle time in the previous playback state before applying commands.
             const auto now = Clock::now();
-            viewer.advance(now - previous, last);
+            const bool was_timed = timed_shot();
+            if (was_timed) shots->advance_playback(viewer, now - previous, last);
+            else viewer.advance(now - previous, last);
             elapsed = std::chrono::duration<double>(now - previous).count();
             previous = now;
-            viewer.events(view.display.window(), last, course_cameras.views, *gamepad);
+            const bool sought = viewer.events(view.display.window(), last, course_cameras.views, shots != nullptr, *gamepad);
             if (viewer.quit) break;
+            if (has_timed_shots) {
+                if (sought) shots->reset_playback();
+                else if (was_timed && !timed_shot()) shots->suspend_playback(viewer);
+            }
         } else if (!options.video.empty()) {
             SDL_Event event;
             while (SDL_PollEvent(&event))
@@ -916,10 +1086,11 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         } else if (options.benchmark_frames) {
             viewer.sample = std::min(double(last), options.sample + view.frames);
         }
+        const double primary_sample = pose_sample(route);
         if (viewer.free) {
-            viewer.fly(float(elapsed));
+            if (SDL_GetKeyboardFocus() == view.display.window()) viewer.fly(float(elapsed), gamepad->flight());
             roll = 0;
-        } else follow();
+        } else follow(primary_sample);
         ChasePose camera{viewer.pose.eye, viewer.pose.forward, roll};
         view.prepare_camera(camera);
         const auto visible_riders = riders.subspan(first_person() ? 1 : 0);
@@ -930,17 +1101,40 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
                 const bool primary = &rider == &riders.front();
                 const auto count = rider.recording.points.size();
                 const bool smooth_rider = options.quality.smooth_rider;
-                const auto pair = smooth_rider ? named_pair(count, viewer.sample) : replay_pair(count, viewer.sample);
+                const double draw_sample = primary ? primary_sample : pose_sample(rider.recording.points);
+                const auto pair = smooth_rider ? named_pair(count, draw_sample) : replay_pair(count, draw_sample);
                 const auto world = replay_transform(rider.recording, pair, smooth_rider);
                 // First person hides the mesh, not the shadow. Translucent
                 // comparison riders do not own a shadow (G 100927ae).
                 if (primary)
                     shadow.prepare(view.scene, viewer.pose.eye, rider.model->recorded_sampler(), rider.recording,
-                                   viewer.sample, first_person());
+                                   draw_sample, first_person());
                 if (!primary || !first_person()) rider.model->prepare(rider.recording, pair, view.scene, world, smooth_rider);
             }
         }
-        if (!view.begin(camera, {viewer.sample, true}, measuring ? &benchmark : nullptr)) continue;
+        if (view.interaction) {
+            const auto sample = std::size_t(viewer.sample);
+            const auto& contact = route[sample];
+            const auto center = viewer.free ? glm::vec2(camera.eye.x, camera.eye.z) : glm::vec2(contact.x, contact.z);
+            view.interaction->prepare(view.scene, renderer, center, viewer.sample, options.wind, view.snow_rate,
+                [&](PowderField& field) { marks.front().press(field, viewer.sample); });
+        }
+        if (view.scene.crystals && view.appearance.powder && riders.front().model) {
+            auto& model = *riders.front().model;
+            coating.sample(grid, view.snow_cover, riders.front().recording, viewer.sample, view.snow_rate,
+                           &model.recorded_sampler(), model.board_half_extent());
+            model.set_board_snow_coat(view.scene, coating.map());
+        }
+        effects.seek(grid, view.snow_cover, riders.front().recording, std::size_t(viewer.sample));
+        CoursePresentation::SurfaceRiders surface;
+        surface.primary = riders.front().model.get();
+        if (view.interaction && surface.primary)
+            surface.recorded_contact(riders.front().recording, std::size_t(viewer.sample));
+        // Comparison recordings are translucent. Only the viewed rider
+        // interrupts the skylight, and only while its mesh is drawn.
+        if (viewer.show_riders && !first_person() && surface.primary && viewer.sample < route.size())
+            surface.visible[surface.count++] = surface.primary;
+        if (!view.begin(camera, {viewer.sample, true}, surface, measuring ? &benchmark : nullptr)) continue;
         if (viewer.show_riders) {
             for (const auto& rider : visible_riders) {
                 if (!rider.model || viewer.sample >= rider.recording.points.size()) continue;
@@ -951,8 +1145,8 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (measuring) benchmark.mark(CourseBenchmark::riders);
         drawn_segments = 0;
         for (const auto& trail : marks) drawn_segments += trail.draw(renderer, viewer.sample);
-        effects.seek(grid, view.snow_cover, riders.front().recording, std::size_t(viewer.sample));
         board_stats = effects.draw(renderer);
+        if (view.cloud) view.cloud->draw(renderer);
         drawn_segments += board_stats.trail_segments;
         if (rider_trails) {
             rider_trails->seek(grid, view.snow_cover, riders.front().recording, std::size_t(viewer.sample));
@@ -965,6 +1159,13 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
             hud->draw(renderer, view.width, view.height, options.hud_scale, viewer.sample);
         if (measuring) benchmark.mark(CourseBenchmark::hud);
         view.present();
+        if (viewer.snapshot) {
+            viewer.snapshot = false;
+            const auto start = Clock::now();
+            capture_viewer_frame(view.display, pixels);
+            // Encoding a PNG shouldn't skip the part the player is watching.
+            previous += Clock::now() - start;
+        }
         const auto end = Clock::now();
         const auto elapsed_ms = std::chrono::duration<double, std::milli>(end - view.frame_start).count();
         submit_ms += elapsed_ms;
@@ -983,10 +1184,11 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
             video->write(pixels);
         }
         if (frame_limit && view.frames == frame_limit) break;
-        if ((viewer.paused || viewer.speed == 0) && !viewer.free) SDL_WaitEventTimeout(nullptr, 50);
+        if ((viewer.paused || (viewer.speed == 0 && !timed_shot())) && !viewer.free)
+            SDL_WaitEventTimeout(nullptr, 50);
     }
     nlohmann::json report{{"route", route_path}, {"sample", viewer.sample}};
-    view.finish(report);
+    view.finish(report, coating.map());
     if (video) {
         video->finish();
         report["video"] = {{"path", options.video.string()}, {"fps", options.video_fps},
@@ -998,11 +1200,16 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     benchmark.report(report, renderer);
     report["camera"] = viewer.camera + 1;
     report["speed"] = viewer.speed;
+    report["effective_speed"] = viewer.paused ? 0.0 : timed_shot() ? shots->playback_speed(viewer.speed) : viewer.speed;
     report["powder_particles"] = board_stats.particles;
+    report["powder_clumps"] = board_stats.powder_clumps;
+    report["powder_mist"] = board_stats.powder_mist;
     report["stream_triangles"] = board_stats.stream_triangles;
     report["stream_shadow_triangles"] = board_stats.stream_shadow_triangles;
-    report["smooth_camera"] = options.quality.smooth_camera && !first_person();
-    report["chase_camera"] = std::holds_alternative<RecordedChaseCamera>(cameras[viewer.camera]) && !viewer.free && !first_person();
+    report["course_cameras"] = viewer.spectator && !viewer.free;
+    report["free_camera"] = viewer.free;
+    report["smooth_camera"] = smooth_follow();
+    report["chase_camera"] = rider_view() && !first_person() && std::holds_alternative<RecordedChaseCamera>(cameras[viewer.camera]);
     report["first_person"] = first_person();
     report["roll_radians"] = roll;
     report["comparisons"] = options.comparisons;
@@ -1069,6 +1276,7 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
     const bool original_tracks = appearance.tracks == BoardTracks::original;
     const bool board_effects = original_tracks || appearance.powder;
     if (recording.empty()) {
+        if (options.course_cameras) throw std::runtime_error("Course cameras require a recorded route");
         const auto objects = read_settings(game.require(directory + "object_data.txt"));
         const auto position = vector3(block(objects, "Player_Start_Location"), "loc");
         route.push_back({position.x, position.y, position.z});
@@ -1094,6 +1302,21 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
     // Mesh destructors need a live renderer, also on a partial course load.
     std::vector<RecordedRider> riders;
     riders.reserve(1 + comparison_count);
+    riders.push_back(std::move(primary));
+    std::optional<RecordedDirector> shots;
+    const auto load_shots = [&](const Settings& objects) {
+        if (recording.empty() || (view.frame_limit && !options.course_cameras)) return;
+        try {
+            shots.emplace(grid, objects, riders.front().recording, options.quality.clear_replay_camera);
+            if (!shots->available()) {
+                shots.reset();
+                if (options.course_cameras) throw std::runtime_error("This course has no spectator cameras");
+            }
+        } catch (const std::runtime_error& error) {
+            if (options.course_cameras) throw;
+            view.scene.warnings.insert(std::string("Spectator cameras unavailable: ") + error.what());
+        }
+    };
     std::optional<ReplayHud> hud;
     std::vector<ReplayMarks> marks;
     std::optional<PoseSampler> hidden_sampler;
@@ -1101,8 +1324,8 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
     RiderShadow shadow;
     std::optional<RecordedRiderTrails> rider_trails;
     view.load(game, grid, directory, config, [&](const CourseSource& source, const CourseQuality& quality) {
-        if (appearance.tracks == BoardTracks::persistent) marks.emplace_back().load(source, recording_data, true);
-        riders.push_back(std::move(primary));
+        if (appearance.tracks == BoardTracks::persistent)
+            marks.emplace_back().load(source, riders.front().recording, &view.scene.ground_surface, 0, bool(view.interaction));
         if (show_riders) {
             riders.front().model = std::make_unique<RiderModel>(source, view.scene, options.player, options.board,
                                                                 std::move(animations), glm::vec4(1));
@@ -1114,13 +1337,14 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
         if (board_effects) {
             if (auto& model = riders.front().model) {
                 effects.load(source, view.scene, original_tracks, appearance.powder, options.wind,
-                             model->board_half_extent(), &model->recorded_sampler());
+                             model->board_half_extent(), &model->recorded_sampler(), PowderPlume::Detail::rider);
             } else {
                 // A DAT has no equipment selection. Match the solo defaults
                 // without submitting a rider or loading its textures.
                 auto& rig = hidden_sampler.emplace(game, "data/characters/akiko/plrcnf.txt", std::move(animations));
                 effects.load(source, view.scene, original_tracks, appearance.powder, options.wind,
-                            rig.board_half_extent(game, {game, "data/boards/board_1/boardcnf.txt"}), &rig);
+                             rig.board_half_extent(game, {game, "data/boards/board_1/boardcnf.txt"}), &rig,
+                             PowderPlume::Detail::rider);
             }
         }
         cameras = read_cameras(game, halfpipe_level(source.level), options, grid, riders.front().recording,
@@ -1131,7 +1355,7 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
                 throw std::runtime_error("Comparison must be a different recording from this course");
             std::vector<ReplayAnimation> comparison_poses;
             auto comparison = read_replay_motion(file, true, show_riders ? &comparison_poses : nullptr);
-            marks.emplace_back().load(source, comparison, false, palette++);
+            marks.emplace_back().load(source, comparison, nullptr, palette++);
             if (show_riders) {
                 auto tint = marks.back().color();
                 tint.a = 0.45f;
@@ -1145,9 +1369,9 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
         for (const auto& file : options.local_comparisons) compare(file);
         if (options.hud)
             hud.emplace(source, riders.front().recording, riders.size() > 1 ? &riders[1].recording : nullptr);
-    });
+    }, nullptr, load_shots);
     return render_course(view, effects, shadow, rider_trails ? &*rider_trails : nullptr,
-                         riders, hud, grid, cameras, marks, recording);
+                         riders, hud, grid, cameras, marks, recording, shots ? &*shots : nullptr);
 }
 
 namespace {
@@ -1204,9 +1428,7 @@ struct PaceRider {
     }
     void prepare(RiderModel& model, const CourseScene& scene) const {
         if (!visible()) return;
-        glm::mat4 world(path.orientations[pair.next]);
-        world[3] = {body.x, body.y, body.z, 1.f};
-        model.prepare(path, pair, scene, world);
+        model.prepare(path, pair, scene, replay_transform(path, pair, false));
     }
 
 private:
@@ -1221,7 +1443,7 @@ private:
 struct RiderEffects {
     std::optional<LiveSnow> snow;
     RiderShadow shadow;
-    std::span<const ScenePart> tracks;
+    std::span<const PersistentTrackChunk> tracks;
     BoardEffectStats stats;
     RiderTrailStats rider_trail_stats;
     unsigned segments = 0;
@@ -1229,11 +1451,11 @@ struct RiderEffects {
 
     void load(const CourseSource& source, const CourseScene& scene, const RiderModel& model,
               const LiveRide& ride, bool project_shadow, BoardTracks style, bool powder, float wind,
-              bool human) {
+              bool human, PowderPlume::Detail detail = PowderPlume::Detail::background) {
         if (project_shadow) shadow.load(source, scene, ride.sampler(), model.board_half_extent());
         if (style != BoardTracks::off || powder) {
             const auto* rig = human && style == BoardTracks::original ? &ride.sampler() : nullptr;
-            snow.emplace(source, scene, style, powder, wind, model.board_half_extent(), rig);
+            snow.emplace(source, scene, style, powder, wind, model.board_half_extent(), rig, detail);
         }
     }
 
@@ -1252,7 +1474,7 @@ struct RiderEffects {
             for (const auto& strip : tracks) {
                 if (!frustum.visible(strip.center, strip.radius)) continue;
                 view.display.renderer->draw(strip.draw);
-                segments += strip.draw.indexCount / 6;
+                segments += strip.segments;
             }
         }
         stats = snow ? snow->draw_effects() : BoardEffectStats{};
@@ -1266,6 +1488,8 @@ struct RiderEffects {
         output["visible_trace_segments"] = segments;
         report_rider_trails(output, rider_trail_stats);
         output["powder_particles"] = stats.particles;
+        output["powder_clumps"] = stats.powder_clumps;
+        output["powder_mist"] = stats.powder_mist;
         output["stream_triangles"] = stats.stream_triangles;
         output["stream_shadow_triangles"] = stats.stream_shadow_triangles;
     }
@@ -1284,7 +1508,7 @@ struct ResultReview {
         Rider(LiveRide& ride, RiderModel& model, RiderEffects& effects, unsigned lane)
             : source(ride), model(model), effects(effects), lane(lane), actor(ride.review().path) {
             source.sampler().begin_review(ride.review().poses);
-            if (effects.snow) effects.snow->reset();
+            if (effects.snow) effects.snow->reset(&actor.frame());
         }
         ~Rider() { source.sampler().end_review(); }
     };
@@ -1309,7 +1533,7 @@ struct ResultReview {
     std::array<std::optional<Retained>, ghost_colors.size() + 1> retained;
     unsigned count = 0, retained_count = 0;
     ReviewClock clock;
-    std::vector<SDL_Keycode> controls;
+    ReviewControls controls;
     std::uint64_t dispatches = 0, rewinds = 0;
 
     void add(LiveRide& ride, RiderModel& model, RiderEffects& effects, unsigned lane) {
@@ -1334,7 +1558,7 @@ struct ResultReview {
         }
     }
 
-    void step(LiveCamera& camera, LiveAudio* audio, const SnowCover& cover) {
+    void step(LiveCamera& camera, LiveAudio* audio, const SnowCover& cover, Uint64 deadline) {
         if (audio) audio->observe_review(camera, sources());
         const RecoveryView observer{camera.pose.eye, camera.pose.forward, camera.cone_depth};
         // G 1013fe5e sets scene time before any actor can stop or rewind.
@@ -1366,11 +1590,11 @@ struct ResultReview {
             advance(other.actor, false);
             other.pace.observe_review(other.actor.frame(), other.trails, ride.terrain(), cover);
         }
-        for (auto key : controls) {
-            if (key == SDLK_C) camera.toggle_review_view(target(), ride.sampler());
-            else clock.change_speed(key == SDLK_EQUALS);
-        }
-        controls.clear();
+        // G US 10140650 / EU 101405b0 samples speed and then camera
+        // after the actors have advanced at the previous rate.
+        const auto input = controls.poll(deadline);
+        clock.adjust_speed(input.faster, input.slower);
+        if (input.camera) camera.toggle_review_view(target(), ride.sampler());
         if (wrapped) camera.rewind_review(target(), ride.sampler());
         else camera.follow_review(target(), ride.sampler());
         clock.finish_cycle(camera.shot == CourseShot::Spectator ? &camera.director : nullptr);
@@ -1405,24 +1629,26 @@ struct TimeTrial : PaceRider {
         return color;
     }
 
-    nlohmann::json comparison(const LiveFrame& player, const GhostTiming& timing) const {
+    nlohmann::json comparison(const LiveFrame& player, const std::optional<GhostTiming>& timing) const {
         using nlohmann::json;
         auto deltas = json::array(), targets = json::array();
-        for (unsigned i = 0; i <= timing.checkpoints; ++i) {
-            targets.push_back(timing.results[i]);
-            deltas.push_back(player.results[i] > 0 ? json(timing.delta_centiseconds(i, player.results[i])) : json(nullptr));
+        for (unsigned i = 0; i <= player.checkpoints; ++i) {
+            targets.push_back(timing ? json(timing->results[i]) : json(nullptr));
+            deltas.push_back(timing && player.results[i] > 0 ?
+                             json(timing->delta_centiseconds(i, player.results[i])) : json(nullptr));
         }
         const auto index = sample(player);
         return {{"sample", index ? json(*index) : json(nullptr)},
                 {"rider", path.rider.empty() ? "" : decode_player_text(path.rider)},
-                {"start_tick", timing.start_tick}, {"finish_tick", timing.finish_tick},
+                {"start_tick", timing ? json(timing->start_tick) : json(nullptr)},
+                {"finish_tick", timing ? json(timing->finish_tick) : json(nullptr)},
                 {"results", std::move(targets)}, {"player_minus_ghost_centiseconds", std::move(deltas)}};
     }
 };
 } // namespace
 
 nlohmann::json play_course(const Installation& game, const ViewOptions& options,
-                           Championship* race, NetworkSession* network) {
+                           Championship* race, NetworkSession* network, JudgedEvent* judged) {
     if (!(options.sample >= 0 && options.sample <= std::numeric_limits<unsigned>::max() &&
           std::floor(options.sample) == options.sample))
         throw std::runtime_error("Live sample must be a non-negative whole tick count");
@@ -1433,7 +1659,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         throw std::runtime_error("Arcade Race requires a downhill course");
     if (mode != CourseMode::Downhill && options.time_attack)
         throw std::runtime_error("Time Attack and numbered ghosts require a downhill course");
-    if (options.guide && mode == CourseMode::Downhill && !options.time_attack)
+    if ((options.guide || options.menu_guide) && mode == CourseMode::Downhill && !options.time_attack)
         throw std::runtime_error("Select Practice, a trick event or --time-attack to ride with --guide");
     if (!options.record_book.empty() && mode == CourseMode::Downhill && !race && !options.arcade_seed && !options.time_attack)
         throw std::runtime_error("Use Arcade race or Time trial to enter downhill records");
@@ -1454,20 +1680,90 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     if (options.time_attack || !options.record_book.empty()) book.emplace(game, config, options.record_book);
     const bool accelerated = options.simulate_only || !options.capture.empty();
     const bool ask_for_ghost = !accelerated && options.time_attack && !options.record_book.empty() && !options.keep_ghost;
+    const bool record_ghost = options.time_attack && (options.keep_ghost || ask_for_ghost);
+    std::vector<RideCommand> commands;
+    std::optional<RideRecorder> recorder;
+    std::optional<RaceDraw> recorded_draw;
+    std::optional<QualifierDraw> time_draw;
+    bool recorded_inputs = false;
+    std::optional<RideIdentity> identity;
+    const bool qualifying_time = judged && options.time_qualifier;
+    if (!options.ride_script.empty() || !options.record_ride.empty()) {
+        identity.emplace(game_edition(game), config, resource_key(options.player),
+                         resource_key(options.board), options.weather, options.arcade_seed, options.goofy);
+        if (network) identity->network = {network->lobby().local_lane, unsigned(network->lobby().seats.size())};
+        identity->championship_race = race != nullptr;
+        identity->time_qualifier = qualifying_time;
+        if (!options.ride_script.empty())
+            commands = read_ride_script(options.ride_script, *identity, &recorded_draw, &recorded_inputs, &time_draw);
+    }
+    // A v29 Arcade tape without a draw still owns its legacy launch. An
+    // unversioned input script, by contrast, drives a new race.
+    const bool legacy_drawless_arcade = options.arcade_seed && recorded_inputs && !recorded_draw;
+    // G 10109d30 keeps one six-call sound clock across rides. A recorded
+    // start owns its clock, including cold Arcade logs without a launch draw.
+    unsigned sound_phase = network || (recorded_inputs && (options.arcade_seed || race)) ? 0 : ride_sound_phase();
+    std::optional<SnowField> origin;
+    RideLoad load;
+    std::optional<std::uint32_t> race_clock;
+    if (qualifying_time) {
+        // G 10125d57 / 10125cb7: cold Enter reseeds after the host drew
+        // the weather. An explicit career clock replaces time(), not rand().
+        if (!time_draw) time_draw.emplace(judged->session.load_clock(), sound_phase, 0);
+        sound_phase = time_draw->sound_phase;
+        load = {time_draw->load_seed, &origin};
+    } else if (race) {
+        race_clock = championship_load_seed(*race, recorded_draw);
+        if (race_clock) load = {*race_clock, &origin};
+        else load.seed = race->qualifying_placement.value_or(1);
+    }
     LiveRide ride(game, config, options.player, options.board, options.weather,
                   options.keep_ghost || ask_for_ghost || !options.record_replay.empty(),
-                  options.time_qualifier ? RaceDistance::FirstCheckpoint : RaceDistance::Full, options.goofy);
+                  options.time_qualifier ? RaceDistance::FirstCheckpoint : RaceDistance::Full, options.goofy, load);
     if (route_recorder) ride.record_route(*route_recorder);
     std::optional<NetworkField> players;
     if (network) players.emplace(game, network->lobby(), ride);
     bool confirmed = false, started = false;
+    std::optional<NetworkTraceWriter> network_trace;
+    const auto load_network = [&] {
+        const auto checksum = players->checksum();
+        if (!options.record_network.empty())
+            network_trace.emplace(options.record_network, network->lobby(), checksum);
+        network->loaded(checksum);
+    };
+    std::optional<TimedQualification> timed;
     std::optional<ArcadeRace> arcade;
     std::optional<RaceField> field;
-    if (race) field.emplace(game, *race, ride);
-    else if (options.arcade_seed) {
+    std::optional<ChampionshipMusic> championship_music;
+    if (qualifying_time) {
+        judged->time_placement = ride.placement_seed();
+        timed.emplace(game, ride, config, options.player, std::move(origin), sound_phase, time_draw->runout_ticks);
+        if (!accelerated) championship_music = timed->take_music();
+    } else if (race) {
+        if (recorded_draw) field.emplace(game, *race, ride, recorded_draw, load.origin);
+        else {
+            const auto shuffle = race_clock ? ride.seed_after_placement() : race->seed;
+            championship_music.emplace(music_playlist(game, PlaylistUse::race), shuffle);
+            field.emplace(game, *race, ride,
+                          RaceDraw{championship_music->route_seed(), 0,
+                                   race->cold_race ? CameraVelocityHistory{} : race->qualifying_observer,
+                                   sound_phase, race_clock}, load.origin);
+        }
+    } else if (options.arcade_seed) {
         arcade.emplace(arcade_race(game, config, options.player, options.board, *options.arcade_seed,
                                   options.player_name));
-        field.emplace(game, *arcade, ride);
+        auto draw = recorded_draw.value_or(RaceDraw{arcade->seed, 0, {}, sound_phase});
+        if (legacy_drawless_arcade) {
+            draw.sound_indices = {};
+            draw.speech_clock = SpeechClock::steady;
+        }
+        field.emplace(game, *arcade, ride, std::move(draw));
+    }
+    const bool record_race_draw = field && !legacy_drawless_arcade;
+    if (!options.record_ride.empty()) {
+        if (record_race_draw) identity->race_draw = field->draw();
+        if (time_draw) identity->qualifier_draw = QualifierDraw{time_draw->load_seed, sound_phase, 0};
+        recorder.emplace(options.record_ride, *identity);
     }
     const auto& player_name = arcade ? arcade->human.name : options.player_name;
     std::string solo_name;
@@ -1478,13 +1774,34 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     if (player_name.empty() && (book || tricks || mode == CourseMode::Practice))
         solo_name = solo_rider_name(game, mode, roster_item_id(resource_key(options.player)));
     const auto& display_name = player_name.empty() ? solo_name : player_name;
+    // B/E 4266b2 -> 426e19: publish Arcade records and judge competition
+    // runs on entering results. Quit or Restart can precede that transition.
+    const bool arcade_tricks = tricks && options.career_event == ViewOptions::CareerEvent::none;
+    const bool rank_after_runout = automatic_replay && (options.time_attack || arcade_tricks || judged);
     std::optional<PaceRider> guide;
+    const auto load_menu_guide = [&] {
+        const auto file = game.files().find(directory + "replays/guide.dat");
+        std::error_code error;
+        if (file != game.files().end() && fs::is_regular_file(fs::symlink_status(file->second, error)) &&
+            std::ifstream(file->second, std::ios::binary).good())
+            guide.emplace(file->second, options.simulate_only);
+        else {
+            guide.reset();
+            std::cerr << "Skipping unavailable Guide: " << directory << "replays/guide.dat\n";
+        }
+    };
     if (options.guide) guide.emplace(game.require(directory + "replays/guide.dat"), options.simulate_only);
+    else if (options.menu_guide) load_menu_guide();
     std::optional<LiveCamera> chase;
-    if (!options.simulate_only)
+    if (!options.simulate_only) {
         chase.emplace(game, ride, directory, options.camera, options.distance,
                       options.quality.clear_replay_camera, !options.time_qualifier);
-    const auto ghost_count = options.comparisons.size() + options.local_comparisons.size();
+        if (field && (recorded_draw || !field->draw().observer.samples.empty()))
+            chase->reset(ride, field->draw().observer);
+    }
+    auto menu_ghosts = options.menu_ghosts;
+    const auto ghost_count = menu_ghosts ? std::size_t(std::popcount(*menu_ghosts)) :
+                                         options.comparisons.size() + options.local_comparisons.size();
     if (ghost_count > ghost_colors.size()) throw std::runtime_error("At most five ghosts per race");
     std::vector<TimeTrial> trials;
     trials.reserve(ghost_count);
@@ -1492,8 +1809,21 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     const auto add_ghost = [&](const fs::path& path, unsigned slot, std::string_view key, bool numbered) {
         const auto index = trials.size();
         auto& trial = trials.emplace_back(path, options.simulate_only, slot, key, numbered);
-        clocks[index] = {trial.slot, ride.measure_ghost(trial.path)};
+        clocks[index] = {trial.slot, numbered ? ride.measure_numbered_ghost(trial.path) : ride.measure_ghost(trial.path)};
     };
+    const auto numbered_replay_key = [&](unsigned slot) {
+        return directory + "replays/replay_" + std::to_string(slot) + ".dat";
+    };
+    const auto load_menu_ghosts = [&] {
+        // Both DLLs at 1007ab20: a failed course file open does not clear
+        // the numbered option. The next reset still probes the same slot.
+        for (unsigned slot = 0; slot < ghost_colors.size(); ++slot) {
+            if (!(*menu_ghosts & (1u << slot))) continue;
+            if (book->has_ghost(game, slot)) add_ghost(book->ghost(game, slot), slot, numbered_replay_key(slot), true);
+            else std::cerr << "Skipping unavailable ghost: " << numbered_replay_key(slot) << '\n';
+        }
+    };
+    if (menu_ghosts) load_menu_ghosts();
     // Local ghosts have display slots only. They never shift when a record is saved.
     for (const auto& path : options.local_comparisons)
         add_ghost(path, unsigned(trials.size()), path.native(), false);
@@ -1520,21 +1850,19 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         ride.set_time_attack_target(record.back());
     }
     std::optional<TimeAttackPlacement> placement;
-    std::vector<RideCommand> commands;
-    std::optional<RideRecorder> recorder;
-    if (!options.ride_script.empty() || !options.record_ride.empty()) {
-        RideIdentity identity{game_edition(game), config, resource_key(options.player),
-                              resource_key(options.board), options.weather, options.arcade_seed, options.goofy};
-        if (network) identity.network = {network->lobby().local_lane, unsigned(players->size())};
-        identity.championship_race = race != nullptr;
-        if (!options.ride_script.empty()) commands = read_ride_script(options.ride_script, identity);
-        if (!options.record_ride.empty()) recorder.emplace(options.record_ride, identity);
-    }
     RideScriptCursor script(commands);
     std::optional<nlohmann::json> completed, entry, field_crossing;
     bool offer_ghost = false;
+    const auto append_placement = [&](nlohmann::json& report) {
+        if (placement) {
+            report["high_times"] = {{"seconds", time_attack_seconds(ride.frame().elapsed)},
+                                    {"position", placement->position}, {"replay_slot", placement->replay_slot},
+                                    {"replay_eligible", placement->replay_eligible()}};
+        }
+        if (entry) report["entry"] = std::move(*entry);
+    };
     const auto finish = [&] {
-        if (!options.record_ride.empty()) recorder->finish();
+        if (recorder && !timed) recorder->finish();
         auto report = field_crossing ? std::move(*field_crossing) : ride.report();
         if (saved_route_points) report["ai_route"] = {{"key", route_key}, {"points", saved_route_points}};
         if (options.time_qualifier) report["mode"] = "experimental_time_qualification";
@@ -1558,22 +1886,17 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 comparisons.push_back(std::move(ghost));
             }
         }
-        if (placement) {
-            report["high_times"] = {{"seconds", time_attack_seconds(ride.frame().elapsed)},
-                                    {"position", placement->position}, {"replay_slot", placement->replay_slot},
-                                    {"replay_eligible", placement->replay_eligible()}};
-        }
         if (!options.record_replay.empty()) {
             const auto rider = text(read_settings(game.require(options.player)), "player_name");
             ride.save_replay(options.record_replay, rider);
             report["replay_samples"] = ride.frame().tick;
         }
-        if (entry) report["entry"] = *entry;
         if (players) {
             report["mode"] = "network_race";
             report["field"] = players->report();
             report["checksum"] = players->checksum();
             report["confirmed"] = confirmed;
+            if (network_trace) report["network_trace"] = options.record_network.string();
         }
         if (field) {
             report["mode"] = arcade ? "experimental_arcade_race" : "experimental_championship_race";
@@ -1588,8 +1911,20 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     // owns the renderer for all of the lane and playback effect meshes.
     std::optional<CourseAppearance> course_appearance;
     std::optional<CoursePresentation> presentation;
+    std::optional<RiderModel> rider;
     RiderEffects local_effects;
     auto& board_snow = local_effects.snow;
+    std::optional<TreeSnow> trees;
+    std::optional<PowderCloud> cloud;
+    unsigned tree_particles = 0;
+    BoardCoating board_coat;
+    BoardCoatingReplay review_coat;
+    const auto step_snow = [&] {
+        if (board_snow) board_snow->step(ride);
+        if (trees) trees->step(ride);
+        if (cloud)
+            board_coat.step(ride, presentation->snow_cover, presentation->snow_rate, rider->board_half_extent());
+    };
     std::array<RiderEffects, max_race_players> rival_effects;
     std::optional<RecordedRiderTrails> guide_trails;
     std::array<std::optional<RecordedRiderTrails>, ghost_colors.size()> ghost_trails;
@@ -1608,14 +1943,57 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             trials[i].observe(tick, observer, marks ? &*marks : nullptr, grid, ghost_cover);
         }
     };
+    std::optional<ReplayHud> hud;
+    const auto capture_results = [&] {
+        if (!hud || network || judged) return;
+        const bool published = entry && entry->contains("place");
+        const unsigned place = placement ? placement->position :
+                               tricks && published ? entry->at("place").get<unsigned>() : 0;
+        hud->capture_results(ride.frame(), place, published);
+    };
+    const auto result_ready = [&] {
+        if (field) return !field->results().empty();
+        // B/E 426645, 424a10: the host sees the posted row after the
+        // wait, independently of the raw timer's validation at the line.
+        if (options.time_qualifier) return ride.frame().crossed_finish();
+        if (options.time_attack && ride.frame().phase == RacePhase::missed_checkpoint)
+            return eligible_race_time(ride.posted_times());
+        return ride.frame().phase == RacePhase::finished;
+    };
     const auto publish_result = [&] {
-        if (options.time_attack && eligible_race_time(ride.scored_times()))
-            placement = time_attack_placement(scores, ride.frame().elapsed);
-        // B 426e19: publish only after the standings are final, before replay.
+        // B/E 426ef8: the replay shows this event's judge, not the record book.
+        if (judged) {
+            const auto& frame = ride.frame();
+            if (options.time_qualifier) {
+                if (accelerated) timed->project_runout();
+                judged->session.seed = timed->random_state();
+                const float post = time_attack_seconds(frame.elapsed);
+                judged->judge(game, {.seconds = timed->posted_split(), .finished = true, .finish_seconds = post});
+            } else {
+                const auto& score = frame.score.value();
+                judged->judge(game, {.score = score.total, .finished = true, .components = score.components});
+            }
+            if (hud) hud->capture_judged(*judged);
+            if (options.time_qualifier) return;
+        }
+        // B 426e19: rank against the book actually merged at the finish,
+        // not a possibly older copy used for the launch target.
         if (!options.record_book.empty()) {
             entry = book->finish(ride, display_name, options.weather, options.keep_ghost, field ? &*field : nullptr);
+            if (options.time_attack && entry->contains("place"))
+                placement = TimeAttackPlacement{entry->at("place").get<unsigned>(), entry->at("replay_slot").get<unsigned>()};
             offer_ghost = ask_for_ghost && placement && placement->replay_eligible();
+        } else if (options.time_attack && eligible_race_time(ride.posted_times())) {
+            placement = time_attack_placement(scores, ride.frame().elapsed);
         }
+    };
+    const auto runout_pending = [&] {
+        // B/E 426645 latches the completed rider's name even on a missed
+        // gate. A namesake may start the delay before the player finishes.
+        if (!automatic_replay) return false;
+        if (field) return field->finish_pending();
+        const auto& frame = ride.frame();
+        return frame.crossed_finish() && (options.record_replay.empty() || frame.phase == RacePhase::finished);
     };
     const auto step = [&](RideActions keys, LiveAudio* sound = nullptr, RideAnnouncer* speaker = nullptr) {
         if (ride.frame().terminal()) return;
@@ -1624,7 +2002,8 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (sound) sound->observe(*chase);
         // The original scene cycle visits the speaker before the rider groups.
         if (speaker) speaker->update();
-        if (!field) ride.step(keys, recover);
+        if (timed) timed->step(keys, recover);
+        else if (!field) ride.step(keys, recover);
         else if (accelerated) field->step(keys, recover, observe_rival);
         else field->step_live(keys, recover, observe_rival);
         // G 10085689/96 runs for a missed split too, before the finish tick is sampled.
@@ -1633,11 +2012,13 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             append_ai_route(*options.ai_route_project, route_key, points);
             saved_route_points = points.size();
         }
-        if (board_snow) board_snow->step(ride);
+        step_snow();
         observe_ghosts();
-        if (field ? !field->results().empty() : ride.frame().phase == RacePhase::finished) publish_result();
+        if (!rank_after_runout && result_ready()) publish_result();
         recover = false;
-        if (sound) sound->step();
+        // The crossing is still a live movement tick. Keep the board loops
+        // and impact tails until the automatic replay replaces the rider.
+        if (sound) sound->step(runout_pending());
         if (chase) chase->follow(ride);
         pose_dirty = true;
     };
@@ -1671,14 +2052,15 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         while (started && advanced < budget && !players->finished() && !network->paused()) {
             while (network->can_submit()) {
                 RiderInput input{};
-                if (!ride.frame().terminal() && !players->disconnected(local_lane)) {
+                if (!players->disconnected(local_lane)) {
                     // A full queue must not consume relative motion or a jump edge.
                     if (!keys) keys = controls();
                     input = {*keys, recover};
                     script.apply(network->next_input(), input.keys, input.recover);
+                    // G 10084a11 still polls raw axes during the automatic
+                    // turn. Apply the turn on the committed tick, not here.
+                    if (ride.frame().terminal()) input.recover = false;
                 }
-                // A coasting rider still occupies a lockstep seat, but no
-                // longer supplies rider controls to the committed input stream.
                 network->submit(input);
                 recover = false;
             }
@@ -1690,7 +2072,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             if (sound) sound->observe(*chase, false, tick->disconnected);
             players->step(*tick);
             local_vibration(output);
-            if (moving && board_snow) board_snow->step(ride);
+            if (moving) step_snow();
             if (chase) {
                 const RecoveryView observer{chase->pose.eye, chase->pose.forward, chase->cone_depth};
                 for (unsigned lane = players->size(); lane-- > 0;) {
@@ -1714,15 +2096,25 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             if (accelerated && chase) present_sample();
             pose_dirty = true;
             ++advanced;
-            if (players->finished()) network->finish(players->checksum());
-            else if (players->tick() % NetworkSession::check_interval == 0) network->check(players->checksum());
+            // Only committed frames belong in the trace. The submission
+            // queue can contain future inputs when a pause or quit arrives.
+            const bool checkpoint = players->tick() % NetworkSession::check_interval == 0;
+            if (network_trace || players->finished() || checkpoint) {
+                const auto checksum = players->checksum();
+                if (network_trace) network_trace->record(*tick, checksum);
+                if (players->finished()) network->finish(checksum);
+                else if (checkpoint) network->check(checksum);
+            }
         }
-        if (players->finished()) confirmed = network->confirmed();
+        if (players->finished() && !confirmed && network->confirmed()) {
+            confirmed = true;
+            if (network_trace) network_trace->finish();
+        }
         return advanced;
     };
     const auto advance_to_sample = [&] {
         if (network && accelerated) {
-            network->loaded(players->checksum());
+            load_network();
             while (!confirmed) {
                 if (!players->finished()) started = network->racing();
                 if (!pump_network(SimulationClock::dispatch_limit, [] { return RideActions{}; }, nullptr, nullptr))
@@ -1734,9 +2126,19 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             if (chase) present_sample();
         }
     };
+    const auto close_qualification = [&] {
+        if (!timed) return;
+        // Keep the simulated ring after the last live or projected dispatch, never the replay camera.
+        judged->time_observer = timed->observer_history();
+        if (judged->event.order.empty()) judged->session.seed = timed->random_state();
+        if (recorder) recorder->finish(timed->runout_ticks());
+    };
     if (!chase) {
         advance_to_sample();
-        return finish();
+        close_qualification();
+        auto report = finish();
+        append_placement(report);
+        return report;
     }
     auto& camera = *chase;
 
@@ -1757,7 +2159,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     std::optional<RideMenu> menu;
     const auto prefix = menu_prefix(options.career_event, mode, network != nullptr);
     const bool restartable = prefix == "ARCADE" || prefix == "PRACTISE";
-    std::optional<RiderModel> rider, guide_model;
+    std::optional<RiderModel> guide_model;
     struct RivalModel {
         LiveRide& ride;
         RiderModel model;
@@ -1773,17 +2175,55 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     std::array<std::optional<RivalModel>, max_race_players - 1> rivals;
     int rival_count = 0;
     std::array<std::optional<RiderModel>, ghost_colors.size()> ghosts;
-    std::optional<ReplayHud> hud;
     std::array<std::optional<RiderEffects>, max_race_players> review_effects;
     std::optional<ResultReview> playback;
+    // The scene count includes live runout, not the replay's variable-rate
+    // cursor. A rewind changes that cursor without undoing observer calls.
+    const auto current_sound_phase = [&] {
+        const auto live = field ? field->sound_phase() : sound_phase + std::uint64_t(ride.scene_tick());
+        return unsigned((live + (playback ? playback->dispatches : 0)) % RideAudioClock::calls_per_dispatch);
+    };
     const bool record_review = !network && !accelerated;
     if (record_review) ride.enable_review();
+    const bool original_pace_tracks = appearance.tracks == BoardTracks::original;
+    const auto needs_pace_models = [&] {
+        return (guide && !guide_model) || (!trials.empty() && !ghosts[trials.size() - 1]);
+    };
+    const glm::vec4 guide_tint(1, 1, 1, .6f);
+    const auto add_pace_models = [&](const CourseSource& source) {
+        // G 1007ae41..56 gives numbered ghosts roster entry and board zero.
+        const auto roster = read_settings(game.require("data/characters/player_types.txt"));
+        const auto board = first_board_config(game);
+        if (guide && !guide_model) {
+            auto& model = guide_model.emplace(source, view.scene, guide_character(game, roster), board,
+                                              std::move(guide->poses), guide_tint);
+            if (original_pace_tracks)
+                guide_trails.emplace(source, view.scene, model.recorded_sampler(), model.board_half_extent());
+        }
+        if (!trials.empty() && !ghosts[trials.size() - 1]) {
+            const auto player = text(block(roster, "player"), "player_config_file");
+            for (std::size_t i = 0; i < trials.size(); ++i) {
+                if (ghosts[i]) continue;
+                auto& model = ghosts[i].emplace(source, view.scene, player, board,
+                                                std::move(trials[i].poses), trials[i].tint(trials.size()));
+                if (original_pace_tracks)
+                    ghost_trails[i].emplace(source, view.scene, model.recorded_sampler(), model.board_half_extent());
+            }
+        }
+    };
     view.load(game, ride.terrain(), directory, config, [&](const CourseSource& source, const CourseQuality& quality) {
         // G 1007a697 and 10083977: local Goofy rotates the loaded deck.
         // Network local (10094376) and remote (10085b53) both start unturned.
         rider.emplace(source, view.scene, ride.sampler(), ride.board_config(), options.goofy && !network);
         local_effects.load(source, view.scene, *rider, ride, quality.player_shadow,
-                           appearance.tracks, appearance.powder, options.wind, true);
+                           appearance.tracks, appearance.powder, options.wind, true, PowderPlume::Detail::rider);
+        if (view.scene.crystals && appearance.powder) {
+            trees.emplace().load(source, view.scene, options.wind);
+            if (auto* plume = board_snow->powder_plume()) {
+                cloud.emplace().load(*plume, options.wind, options.quality.fine_powder);
+                view.cloud = &*cloud;
+            }
+        }
         if (field) {
             // G 10092d81: only computer riders latch the AI lighting switch.
             const auto light_override = quality.ai_lit ? RiderLightOverride::none : RiderLightOverride::one_time;
@@ -1824,35 +2264,19 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             }
         }
         if (field) {
-            // US 10129ed0 / EU 10129e30 switch the rider nodes and effects
-            // together before movement. Use the field's gameplay decision,
-            // not the separately selected presentation camera or frustum.
+            // US 10129ed0 / EU 10129e30 decide visibility before movement.
+            // The callback sees that decision and the completed movement,
+            // which may have reopened only the shadow gate during recovery.
             observe_rival = [&](std::size_t lane, const LiveRide& other, bool visible) {
                 auto& effects = rival_effects[lane];
                 effects.visible = visible;
+                effects.shadow.observe_rival_visibility(visible, other.recovery_count());
                 if (effects.snow) effects.snow->step(other, visible);
             };
         }
-        if (guide || !trials.empty()) {
-            // G 1007ae41..56 uses roster entry zero for both ghost and board.
-            const auto roster = read_settings(game.require("data/characters/player_types.txt"));
-            const auto player = text(block(roster, "player"), "player_config_file");
-            const auto board = first_board_config(game);
-            const bool original_tracks = appearance.tracks == BoardTracks::original;
-            if (original_tracks) ghost_cover = source.cover;
-            if (guide) {
-                guide_model.emplace(source, view.scene, guide_character(game, roster), board,
-                                    std::move(guide->poses), glm::vec4(1, 1, 1, .6f));
-                if (original_tracks)
-                    guide_trails.emplace(source, view.scene, guide_model->recorded_sampler(), guide_model->board_half_extent());
-            }
-            for (std::size_t i = 0; i < trials.size(); ++i) {
-                auto& model = ghosts[i].emplace(source, view.scene, player, board,
-                                                std::move(trials[i].poses), trials[i].tint(trials.size()));
-                if (original_tracks)
-                    ghost_trails[i].emplace(source, view.scene, model.recorded_sampler(), model.board_half_extent());
-            }
-        }
+        if (original_pace_tracks && (guide || options.menu_guide || !trials.empty() || menu_ghosts.value_or(0)))
+            ghost_cover = source.cover;
+        if (needs_pace_models()) add_pace_models(source);
         if (options.hud) {
             const auto clock_mode = [&] {
                 if (network) return HudTimeMode::network;
@@ -1865,17 +2289,18 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 if (field) return HudTimeMode::field;
                 return options.time_attack ? HudTimeMode::time_attack : HudTimeMode::solo;
             }();
-            const bool show_records = clock_mode != HudTimeMode::solo && clock_mode != HudTimeMode::network &&
+            const bool show_records = !judged && clock_mode != HudTimeMode::solo && clock_mode != HudTimeMode::network &&
                                       clock_mode != HudTimeMode::practice;
             if (show_records && !book) book.emplace(game, config, options.record_book);
             hud.emplace(source, display_name.empty() ? std::string_view("Player") : display_name,
-                        field ? &*field : nullptr, show_records ? &*book : nullptr, clock_mode);
+                        field ? &*field : nullptr, show_records ? &*book : nullptr, clock_mode, judged);
         }
         if (!view.frame_limit) {
             // G 100dae78: even Practice picks its list from the weather's level flags.
             const auto* vars = find_setting(source.level, "Variable");
             const bool pipe = ride.uses_halfpipe() || (vars && number(vars->children, "stadion", 0));
-            music.emplace(game, pipe, music_gain(), music_counters());
+            music.emplace(game, pipe, music_gain(), music_counters(directory + options.weather),
+                          std::move(championship_music));
             if (const auto* speaker = find_setting(source.level, "Speaker"); speaker && tricks) {
                 const float gain = voices_gain();
                 if (gain > 0) try {
@@ -1883,20 +2308,23 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     // calls Alpine a quarter pipe and Village a half pipe.
                     const auto discipline = mode == CourseMode::BigAir ? "big_air" :
                                             directory.contains("/alpine/") ? "quarter_pipe" : "half_pipe";
-                    auto character = text(read_settings(game.require(options.player)), "player_name");
                     announcer.emplace(game, text(speaker->children, "phrase_file"),
-                                     text(speaker->children, "speaker_sample_dir"), std::move(character),
-                                     discipline, gain);
+                                     text(speaker->children, "speaker_sample_dir"), resource_key(options.player),
+                                     discipline, gain, ride.speech_seed());
                 } catch (const std::runtime_error& error) {
                     std::cerr << "Announcer unavailable: " << error.what() << '\n';
                 }
             }
             menu.emplace(source, prefix, restartable, music->can_change(), ask_for_ghost);
         }
-    }, &ride.material_map());
+    }, &ride.material_map(), nullptr, ride.placement_seed());
     advance_to_sample();
-    if (announcer && !ride.frame().tick) announcer->introduce();
-    if (offer_ghost) menu->offer_ghost();
+    if (announcer && !ride.frame().tick) {
+        using enum RideAnnouncer::Introduction;
+        const bool rider_only_intro = options.career_event == ViewOptions::CareerEvent::practice ||
+                                      options.career_event == ViewOptions::CareerEvent::qualification;
+        announcer->introduce(rider_only_intro ? rider_only : event_and_rider);
+    }
 
     SimulationClock clock;
     // G 1013feb5/10140569: outer course cycles since the last paint, not
@@ -1909,63 +2337,90 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     FinishRunout runout;
     bool review_unavailable = false;
     const auto running_out = [&] {
-        // B/E 426645 latches the completed rider's name even on a missed gate.
-        // An automatic review is not a successful --record-replay export.
-        const auto& frame = ride.frame();
-        if (!automatic_replay || playback || offer_ghost || review_unavailable) return false;
-        // A namesake can arm the host delay while the local rider still has control.
-        if (field) return field->finish_pending();
-        return frame.crossed_finish() && (options.record_replay.empty() || frame.phase == RacePhase::finished);
+        return !playback && !offer_ghost && !review_unavailable && runout_pending();
     };
     if (!view.frame_limit) {
         try {
             const bool spatial_audio = QSettings("boarderzone-native", "viewer").value(spatial_audio_key, true).toBool();
             audio.emplace(game, config, ride, options.player, field ? &*field : nullptr, players ? &*players : nullptr,
                           effects_gain(), voices_gain(), spatial_audio);
+            if (!network) audio->set_sound_phase(current_sound_phase());
             if (paused) audio->sound.pause(true);
         } catch (const std::runtime_error& error) {
             audio.reset();
             std::cerr << "Rider audio unavailable: " << error.what() << '\n';
         }
     }
-    if (network && !accelerated) network->loaded(players->checksum());
-    // A restart reads the newly published DAT slots. The lock shifts only
-    // this race's choices with their recordings, never the menu preferences.
-    const auto refresh_ghosts = [&](unsigned inserted) {
-        // A comparison set is either numbered, local or a single named replay.
-        if (trials.empty() || !trials.front().numbered) return;
-        const bool locked = read_course_defaults(game).lock_ghosts;
-        std::size_t count = 0;
-        for (const auto& trial : trials) {
-            const auto slot = shifted_ghost_slot(trial.slot, inserted, locked);
-            if (!slot) continue;
-            const auto key = directory + "replays/replay_" + std::to_string(*slot) + ".dat";
-            auto& next = trials[count];
-            next = TimeTrial(book->ghost(game, *slot), false, *slot, key, true);
-            clocks[count] = {*slot, ride.measure_ghost(next.path)};
-            ++count;
+    // Re-probe menu choices on every restart, even if no ghost could be
+    // loaded before. Promotion shifts the in-race choice, not the menu.
+    const auto refresh_ghosts = [&](std::optional<unsigned> inserted) {
+        if (menu_ghosts) {
+            if (inserted)
+                *menu_ghosts = shifted_ghost_selection(*menu_ghosts, *inserted, read_course_defaults(game).lock_ghosts);
+            trials.clear();
+            load_menu_ghosts();
+        } else {
+            if (!inserted || trials.empty() || !trials.front().numbered) return;
+            const bool locked = read_course_defaults(game).lock_ghosts;
+            std::size_t count = 0;
+            for (const auto& trial : trials) {
+                const auto slot = shifted_ghost_slot(trial.slot, *inserted, locked);
+                if (!slot) continue;
+                auto& next = trials[count];
+                next = TimeTrial(book->ghost(game, *slot), false, *slot, numbered_replay_key(*slot), true);
+                clocks[count] = {*slot, ride.measure_numbered_ghost(next.path)};
+                ++count;
+            }
+            trials.erase(trials.begin() + count, trials.end());
         }
-        trials.erase(trials.begin() + count, trials.end());
-        for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t i = 0; i < trials.size() && ghosts[i]; ++i) {
             auto& model = *ghosts[i];
-            model.replace_ghost(game, std::move(trials[i].poses), trials[i].tint(count));
+            model.replace_ghost(game, std::move(trials[i].poses), trials[i].tint(trials.size()));
             if (ghost_trails[i]) ghost_trails[i]->replace(model.recorded_sampler());
         }
-        for (std::size_t i = count; i < ghosts.size(); ++i) {
+        for (std::size_t i = trials.size(); i < ghosts.size(); ++i) {
             ghost_trails[i].reset();
             ghosts[i].reset();
         }
     };
+    std::optional<TextureLibrary> restart_pace_textures;
+    const auto refresh_pace_riders = [&](std::optional<unsigned> inserted) {
+        refresh_ghosts(inserted);
+        if (options.menu_guide) {
+            load_menu_guide();
+            if (!guide) {
+                guide_trails.reset();
+                guide_model.reset();
+            } else if (guide_model) {
+                guide_model->replace_ghost(game, std::move(guide->poses), guide_tint);
+                if (guide_trails) guide_trails->replace(guide_model->recorded_sampler());
+            }
+        }
+        if (!needs_pace_models()) return;
+        const auto& quality = appearance.detail;
+        auto level = read_settings(game.require(directory + options.weather + "/level_data.txt"));
+        auto& renderer = *view.display.renderer;
+        if (!restart_pace_textures)
+            restart_pace_textures.emplace(game, renderer, quality.textures, quality.enable_mipmaps(level),
+                                          options.quality.anisotropy > 1);
+        const CourseSource source{game, ride.terrain(), directory, config, options.weather, std::move(level),
+                                  *restart_pace_textures, renderer};
+        add_pace_models(source);
+    };
 
     RideMouse mouse(view.display.window());
     RideKeyboard keyboard;
+    AutomaticRideInput automatic_input;
     std::optional<Gamepad> gamepad;
     if (!view.frame_limit) gamepad.emplace();
+    // Both hosts reset the input device at launch/restart (425041) and
+    // on the transition into replay (4265e3), not on each replay loop.
+    bool reset_feedback = true;
     const auto clear_controls = [&] {
         gamepad->clear_vibration();
         mouse.capture(false);
         keyboard.reset();
-        if (announcer) announcer->stop();
+        automatic_input = {};
         paused = false;
         recover = false;
         pose_dirty = true;
@@ -1986,7 +2441,10 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             review_unavailable = true;
             return;
         }
+        if (view.interaction) view.interaction->invalidate();
+        if (view.cloud) view.cloud->reset();
         auto& review = playback.emplace();
+        reset_feedback = true;
         review.add(ride, *rider, local_effects, field ? field->human_lane() : 0);
         for (int i = 0; i < rival_count; ++i) {
             auto& other = *rivals[i];
@@ -2002,14 +2460,19 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     };
     const auto retry = [&] {
         clear_controls();
+        reset_feedback = true;
+        if (announcer) announcer->stop();
+        const auto review_dispatches = playback ? playback->dispatches : 0;
+        if (!field) sound_phase = current_sound_phase();
         playback.reset();
         runout = {};
         review_unavailable = replay_results = replay_captions = false;
         if (hud) hud->clear_results();
         completed.reset();
         field_crossing.reset();
+        std::optional<unsigned> promoted_slot;
         if (entry && options.time_attack) {
-            if (entry->contains("slot")) refresh_ghosts(entry->at("slot").get<unsigned>());
+            if (entry->contains("slot")) promoted_slot = entry->at("slot").get<unsigned>();
             scores = book->clocks();
             record = time_attack_target(scores);
             ride.set_time_attack_target(record.back());
@@ -2017,12 +2480,24 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         entry.reset();
         placement.reset();
         script.reset();
-        if (recorder) recorder->reset();
         if (route_recorder && !saved_route_points) *route_recorder = RouteRecorder{};
-        if (field) field->restart();
-        else ride.restart();
-        if (audio) audio->reset();
+        if (field) {
+            if (options.ride_script.empty()) field->restart_after_review(review_dispatches);
+            else field->restart(field->draw());
+        } else ride.restart();
+        if (recorder) recorder->reset(record_race_draw ? std::optional{field->draw()} : std::nullopt);
+        if (audio) {
+            audio->reset();
+            audio->set_sound_phase(current_sound_phase());
+        }
         if (board_snow) board_snow->reset();
+        if (trees) trees->reset();
+        if (view.cloud) view.cloud->reset();
+        tree_particles = 0;
+        board_coat.reset();
+        review_coat.reset();
+        if (view.interaction) view.interaction->invalidate();
+        refresh_pace_riders(promoted_slot);
         if (guide) guide->restart(false);
         if (guide_trails) guide_trails->restart(false);
         for (std::size_t i = 0; i < trials.size(); ++i) {
@@ -2031,9 +2506,11 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         }
         for (auto& effects : rival_effects) {
             effects.visible = true;
+            effects.shadow.observe_rival_visibility(true, 0);
             if (effects.snow) effects.snow->reset();
         }
-        camera.reset(ride);
+        if (field) camera.reset(ride, field->draw().observer);
+        else camera.reset(ride);
         clock = {};
     };
     const auto can_restart = [&] {
@@ -2058,6 +2535,8 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (offer_ghost) {
             if (action == "ID_YES") book->keep_replay(ride, *entry);
             offer_ghost = false;
+            start_review();
+            clock = {};
             return;
         }
         if (action == "ID_IN_GAME_NEXT_MUSIC" || action == "ID_IN_GAME_PREV_MUSIC") {
@@ -2086,7 +2565,12 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             if (audio) audio->sound.pause(false);
         }
     };
-    const auto device = view.frame_limit || !commands.empty() ? ControlDevice::keyboard : selected_control_device(game);
+    const auto device = view.frame_limit || !options.ride_script.empty() ? ControlDevice::keyboard : selected_control_device(game);
+    // Unmapped hardware may be pedals or a throttle. Only the explicit
+    // Joystick choice should claim it without an SDL gamepad mapping.
+    const auto use_pad = [&] {
+        return device == ControlDevice::joystick || (device == ControlDevice::automatic && gamepad->mapped());
+    };
     const auto other_controls = [&]() -> std::optional<RideActions> {
         if (device == ControlDevice::mouse) return mouse.actions();
         if (menu->visible()) return RideActions{};
@@ -2098,16 +2582,23 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             }
         }
         if (!focused) return RideActions{};
+        if (device == ControlDevice::automatic && gamepad->mapped()) return gamepad->actions();
         return std::nullopt;
     };
+    const auto sample_controls = [&](const std::optional<RideActions>& other, Uint64 deadline) {
+        // A held menu or unfocused window supplies an explicit neutral action.
+        // Keep keyboard event deadlines intact when an idle pad is attached.
+        if (other && (device != ControlDevice::automatic || !other->stick)) return *other;
+        const auto keys = keyboard.actions(deadline);
+        return device == ControlDevice::automatic ? automatic_input.sample(keys, other) : keys;
+    };
     const auto network_controls = [&] {
-        if (const auto actions = other_controls()) return *actions;
-        return keyboard.actions(SDL_GetTicksNS());
+        return sample_controls(other_controls(), SDL_GetTicksNS());
     };
     const auto capture_mouse = [&] {
         if (device == ControlDevice::mouse)
             mouse.capture(!paused && !shared_pause && !playback && !menu->visible() &&
-                          (!ride.frame().terminal() || running_out()) &&
+                          (!ride.frame().terminal() || running_out() || (players && !players->finished())) &&
                           SDL_GetKeyboardFocus() == view.display.window());
     };
     std::array<RideMap::RemoteMarker, max_race_players> remote_map_markers{};
@@ -2125,11 +2616,12 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         // Deliberately keep any explicit recovery until a slot can accept it.
         return true;
     };
-    auto previous = Clock::now();
+    Clock::time_point previous{};
     while (!quit) {
+        const bool first_grid = !view.frame_limit && view.frames == 0;
         if (!view.frame_limit) {
             music->update();
-            bool reset_time = paused;
+            bool reset_time = paused || first_grid;
             SDL_Event event;
             while (!quit && SDL_PollEvent(&event)) {
                 if ((event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
@@ -2140,10 +2632,14 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     break;
                 }
                 if (event.type == SDL_EVENT_KEYMAP_CHANGED) keyboard.resolve();
+                if (playback && event.type == SDL_EVENT_GAMEPAD_REMOVED)
+                    playback->controls.disconnect(event.gdevice.which);
                 if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                    if (playback) playback->controls.clear();
                     gamepad->clear_vibration();
                     mouse.capture(false);
                     keyboard.reset();
+                    automatic_input = {};
                 }
                 if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) keyboard.synchronize();
                 if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat) continue;
@@ -2154,16 +2650,26 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 const auto screen = menu->visible() ? Screen::menu :
                                     playback ? Screen::replay : ride.frame().terminal() ? Screen::finish : Screen::ride;
                 const auto command = gamepad->navigation(event, screen);
+                const SDL_JoystickID source_pad = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? event.gbutton.which : 0;
                 if (command != SDLK_UNKNOWN) {
                     if (SDL_GetKeyboardFocus() != view.display.window()) continue;
+                    const auto timestamp = event.common.timestamp;
                     event = {};
                     event.type = SDL_EVENT_KEY_DOWN;
+                    event.key.timestamp = timestamp;
                     event.key.key = command;
                 }
                 if (menu->visible()) {
                     if (mouse.stale_menu_button(event)) continue;
-                    scale_pointer(event, view.display.window());
-                    const auto choice = menu->input(event, view.width, view.height);
+                    const glm::ivec2 drawable_size(view.width, view.height);
+                    auto window_size = drawable_size;
+                    if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                        event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                        if (!drawable_size.x || !drawable_size.y) continue;
+                        if (!SDL_GetWindowSize(view.display.window(), &window_size.x, &window_size.y))
+                            throw std::runtime_error(SDL_GetError());
+                    }
+                    const auto choice = menu->input(event, window_size, drawable_size);
                     if (!choice.empty()) keyboard.synchronize();
                     handle_choice(choice);
                     if (network) vote_for_menu();
@@ -2183,6 +2689,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                         if (shortcut == SDLK_BACKSPACE) recover = true;
                         break;
                     }
+                    if (playback) playback->controls.clear();
                     gamepad->clear_vibration();
                     mouse.capture(false);
                     if (!network) {
@@ -2191,25 +2698,23 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     } else vote_for_menu();
                     break;
                 case SDLK_RETURN:
-                    if (network || review_unavailable || (!playback && !ride.frame().terminal()) ||
-                        (field && field->finish_pending())) break;
+                    if (network || review_unavailable || (!playback && !ride.frame().terminal()) || running_out()) break;
                     start_review();
                     clock = {};
                     if (audio) audio->sound.pause(false);
                     reset_time = true;
                     break;
-                case SDLK_MINUS:
-                case SDLK_EQUALS:
-                    if (playback) playback->controls.push_back(shortcut);
+                case SDLK_KP_MINUS: case SDLK_MINUS:
+                case SDLK_KP_PLUS: case SDLK_PLUS: case SDLK_EQUALS:
+                    if (playback) playback->controls.enqueue(event.key, source_pad);
                     break;
                 case SDLK_SPACE:
                     if (network) break;
                     if (playback) {
                         replay_results = !replay_results;
-                        replay_captions = false;
                         break;
                     }
-                    if (ride.frame().terminal()) break;
+                    if (running_out() || ride.frame().terminal()) break;
                     paused = !paused;
                     if (paused) gamepad->clear_vibration();
                     keyboard.synchronize();
@@ -2220,7 +2725,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 case SDLK_F1:
                 case SDLK_F2: {
                     if (playback && shortcut == SDLK_C) {
-                        if (!(event.key.mod & SDL_KMOD_CTRL)) playback->controls.push_back(shortcut);
+                        if (!(event.key.mod & SDL_KMOD_CTRL)) playback->controls.enqueue(event.key, source_pad);
                         break;
                     }
                     if (shortcut != SDLK_C && camera.shot) break;
@@ -2230,13 +2735,16 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     if (next == camera.selected) break;
                     camera.change_view(next);
                     if (!camera.shot) {
-                        camera.director.reset();
                         if (playback) camera.refresh_review(playback->target(), ride.sampler());
-                        else camera.refresh(ride);
+                        else {
+                            camera.director.reset();
+                            camera.refresh(ride);
+                        }
                         pose_dirty = true;
                     }
                     break;
                 }
+                case SDLK_F5: // Replay and runout receive raw keys, not the live shortcut map.
                 case SDLK_R:
                     if (!can_restart()) break;
                     retry();
@@ -2248,7 +2756,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             }
             if (quit) break;
             const bool was_running = started && !shared_pause;
-            if (network) {
+            if (network && !first_grid) {
                 if (!players->finished()) {
                     // Poll even before a tick comes due or while the clock is held.
                     started = network->racing();
@@ -2257,13 +2765,17 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 synchronize_pause();
             }
             capture_mouse();
-            auto* output = device == ControlDevice::joystick && options.ride_script.empty() &&
-                           !paused && !shared_pause && !menu->visible() && !playback &&
+            auto* output = use_pad() &&
+                           !paused && !shared_pause && !menu->visible() &&
                            SDL_GetKeyboardFocus() == view.display.window() ? &*gamepad : nullptr;
             if (!output) gamepad->clear_vibration();
+            else if (reset_feedback) output->reset_feedback();
+            reset_feedback = false;
+            // Let the finite reset pulse play, but never send a replayed rider's forces.
+            if (playback) output = nullptr;
             if (announcer) announcer->pause(paused || shared_pause);
             const auto now = Clock::now();
-            if (network) {
+            if (network && !first_grid) {
                 // The network controller can stall or hold all movement
                 // inside an admitted cycle. Only a local menu holds Paint time.
                 const bool moving = was_running && started && !shared_pause && !players->finished();
@@ -2280,18 +2792,28 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 pending_cycles += batch.dispatches;
                 if (batch.dispatches) {
                     const auto other = playback ? RideActions{} : other_controls();
-                    const auto frame_time = other ? 0 : SDL_GetTicksNS();
+                    const auto frame_time = playback || !other || device == ControlDevice::automatic ? SDL_GetTicksNS() : 0;
                     for (int i = 0; i < batch.dispatches; ++i) {
-                        if (playback) {
-                            playback->step(camera, audio ? &*audio : nullptr, ghost_cover);
-                            pose_dirty = true;
-                            continue;
-                        }
                         // 425d05 samples at the start of each tick. Use the
                         // uncapped age so a stall doesn't backdate fresh input.
                         const auto age = (batch.remainder + SimulationClock::tick * (batch.due_ticks - i)).count();
-                        const auto keys = other ? *other :
-                            keyboard.actions(frame_time - std::min<Uint64>(frame_time, age));
+                        const auto deadline = frame_time - std::min<Uint64>(frame_time, age);
+                        if (playback) {
+                            // Set_Replay_Mode keeps the level speaker. Finish its
+                            // line at audio speed without replaying rider requests.
+                            if (announcer) announcer->update();
+                            playback->step(camera, audio ? &*audio : nullptr, ghost_cover, deadline);
+                            // Sample after movement, wrap and queued view changes.
+                            // Scripted retries retain their own launch draw.
+                            if (field && !camera.shot && can_restart() && options.ride_script.empty())
+                                field->observe_review_velocity(playback->target().velocity);
+                            // B/E 4266e2: only a cycle that observes hidden
+                            // results clears the initial replay messages.
+                            if (!replay_results) replay_captions = false;
+                            pose_dirty = true;
+                            continue;
+                        }
+                        const auto keys = sample_controls(other, deadline);
                         if (running_out() && ride.frame().crossed_finish()) {
                             // Preserve the human crossing. Field standings must still wait
                             // for the remaining real dispatches, even with no rivals left.
@@ -2301,8 +2823,9 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                             if (audio) audio->observe(camera, true);
                             if (announcer) announcer->update();
                             if (field) field->step_live(keys, false, observe_rival);
-                            else ride.ride_out(keys);
-                            if (board_snow) board_snow->step(ride);
+                            else if (timed) timed->step(keys);
+                            else ride.ride_out(keys, nullptr, record_ghost);
+                            step_snow();
                             observe_ghosts();
                             if (audio) audio->step(true);
                             camera.follow(ride);
@@ -2314,25 +2837,28 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                             }
                             step(keys, audio ? &*audio : nullptr, announcer ? &*announcer : nullptr);
                             local_vibration(output);
-                            if (offer_ghost) {
-                                mouse.capture(false);
-                                menu->offer_ghost();
-                            }
-                            if (audio && ride.frame().terminal() && !automatic_replay) audio->sound.stop_board();
                         }
                         if (announcer) announcer->submit(ride.speech(), ride.scene_tick());
                         // B 42668b reads the preceding paint. The host continues
                         // the rest of this batch in replay, without live controls.
-                        if (running_out() && runout.replay_due()) {
+                        if (running_out() && (timed ? timed->replay_due() : runout.replay_due())) {
                             if (field) {
                                 field->resolve_live();
                                 publish_result();
-                                if (hud) hud->capture_results(ride.frame(), 0, false);
+                                capture_results();
+                            } else if (rank_after_runout && result_ready()) {
+                                publish_result();
+                                capture_results();
+                                if (offer_ghost) {
+                                    mouse.capture(false);
+                                    menu->offer_ghost();
+                                    break;
+                                }
                             }
                             start_review();
                         }
                     }
-                    if (running_out()) runout.painted(batch);
+                    if (!timed && running_out()) runout.painted(batch);
                 }
             }
             previous = now;
@@ -2368,10 +2894,10 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     effects.shadow.prepare_remote(view.scene, pose.eye, *other.remote_rig, remote);
                     continue;
                 }
-                effects.shadow.hide();
-                if (!visible(other)) continue;
-                other.model.prepare(other.ride, view.scene);
-                effects.shadow.prepare(view.scene, pose.eye, other.ride);
+                if (visible(other)) other.model.prepare(other.ride, view.scene);
+                if (effects.shadow.enabled())
+                    effects.shadow.prepare_rival(view.scene, pose.eye, other.ride.sampler(), other.ride.foot_animation(),
+                                                 other.ride.frame(), other.ride.draw_origin(), other.ride.physics_board());
             }
             pose_dirty = false;
         }
@@ -2384,21 +2910,71 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 effects_for(i).prepare();
         }
         const double scene_tick = players ? players->tick() : ride.scene_tick() + (playback ? playback->dispatches : 0);
+        if (view.interaction) {
+            const auto center = playback ? playback->target().origin : frame.display_position();
+            const double snow_tick = playback ? double(playback->target().cursor) : scene_tick;
+            view.interaction->prepare(view.scene, *view.display.renderer, {center.x, center.z}, snow_tick,
+                                      options.wind, view.snow_rate, [&](PowderField& field_map) {
+                board_snow->press(field_map, snow_tick);
+                for (int i = 0; i < rival_count; ++i)
+                    if (const auto& snow = effects_for(i).snow) snow->press(field_map, snow_tick);
+            });
+        }
+        if (cloud) {
+            if (playback)
+                review_coat.sample(ride.terrain(), view.snow_cover, playback->target().path,
+                                   playback->target().cursor, view.snow_rate, &ride.sampler(), rider->board_half_extent());
+            rider->set_board_snow_coat(view.scene, playback ? review_coat.map() : board_coat.map());
+        }
         // Snow and banners use the effective rate at Paint, even if the
         // observer changed it or the rider stopped inside this batch.
         SceneryTime time{scene_tick, false, preseek + pending_cycles, playback ? playback->clock.rate() : 1.f};
-        if (!view.begin(pose, time)) continue;
-        time.cycles = pending_cycles;
-        preseek = pending_cycles = 0;
-        if (!camera.first_person() && (!playback || playback->target().visible)) view.draw_rider(*rider);
+        CoursePresentation::SurfaceRiders surface;
+        surface.primary = &*rider;
+        if (view.interaction) {
+            if (playback) {
+                const auto& review = playback->target();
+                surface.recorded_contact(review.path, std::size_t(review.cursor));
+            } else {
+                const auto center = frame.display_position();
+                surface.position = {center.x, center.z};
+                surface.airborne = frame.airborne || frame.falling;
+            }
+        }
+        const bool draw_player = !camera.first_person() && (!playback || playback->target().visible);
+        if (draw_player) surface.visible[surface.count++] = surface.primary;
         for (int i = 0; i < rival_count; ++i) {
             const auto& other = *rivals[i];
-            if (playback ? playback->frames[i + 1]->visible : visible(other)) view.draw_rider(other.model);
+            if (playback ? playback->frames[i + 1]->visible : visible(other))
+                surface.visible[surface.count++] = &other.model;
         }
-        for (std::size_t i = 0; i < trials.size(); ++i)
-            if (trials[i].visible()) view.draw_rider(*ghosts[i]);
-        if (guide && guide->visible()) view.draw_rider(*guide_model);
+        if (!view.begin(pose, time, surface)) continue;
+        time.cycles = pending_cycles;
+        preseek = pending_cycles = 0;
+        for (unsigned i = 0; i < surface.count; ++i) view.draw_rider(*surface.visible[i]);
+        // Keep the original visibility, trails and clock independent of this
+        // final material adjustment. Only a submitted local model is protected.
+        const auto& lighting = view.scene.lighting;
+        const auto eye_position = [&](const RiderModel& model) {
+            return glm::vec3(lighting.view * glm::vec4(model.display_origin(), 1));
+        };
+        const bool fade_ghosts = options.quality.fade_ghosts && draw_player &&
+            ((guide && guide->visible()) || std::ranges::any_of(trials, [](const TimeTrial& trial) {
+                return trial.numbered && trial.visible();
+            }));
+        const auto fade = fade_ghosts
+            ? GhostFade(eye_position(*rider), lighting.projection, original_near_clip, options.far_clip())
+            : GhostFade();
+        for (std::size_t i = 0; i < trials.size(); ++i) {
+            if (!trials[i].visible()) continue;
+            const auto& model = *ghosts[i];
+            view.draw_rider(model, fade && trials[i].numbered ? fade.opacity_scale(eye_position(model)) : 1.f);
+        }
+        if (guide && guide->visible())
+            view.draw_rider(*guide_model, fade ? fade.opacity_scale(eye_position(*guide_model)) : 1.f);
         local_effects.draw(view);
+        if (view.cloud) view.cloud->draw(*view.display.renderer);
+        if (trees && !playback) tree_particles = trees->draw(*view.display.renderer);
         for (int i = 0; i < rival_count; ++i) {
             const auto lane = rivals[i]->lane;
             if (!players || !players->disconnected(lane)) effects_for(i).draw(view);
@@ -2413,12 +2989,9 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             else if (!started || frame.terminal()) status = "Waiting for riders";
         } else if (review_unavailable) status = "Replay unavailable   Esc: Menu";
         else if (frame.terminal() && !running_out() && !can_restart()) status = "Enter: Replay   Esc: Menu";
-        if (hud && !playback && frame.terminal() && !network && (!field || !field->results().empty())) {
-            const bool published = entry && entry->contains("place");
-            const unsigned place = placement ? placement->position :
-                                   tricks && published ? entry->at("place").get<unsigned>() : 0;
-            hud->capture_results(frame, place, published);
-        }
+        if (!playback && frame.terminal() && (!rank_after_runout || !running_out()) &&
+            (!field || !field->results().empty()))
+            capture_results();
         const bool menu_open = menu && menu->visible();
         std::array<RideMap::Rider, max_race_players> markers;
         unsigned count = 0;
@@ -2458,15 +3031,24 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                                 playback ? std::optional(playback->readout()) : std::nullopt, replay_results, menu_open,
                                 replay_captions, running_out());
         if (menu_open || shared_pause) menu->draw(*view.display.renderer, view.width, view.height, shared_pause);
-        view.present();
+        // First-use shader work can finish several submissions after present.
+        // Treat it as loading, before the countdown or a peer's RaceStart.
+        view.present(first_grid ? render::FrameSync::complete : render::FrameSync::deferred);
+        if (first_grid) {
+            if (network) load_network();
+            previous = Clock::now();
+        }
         if (confirmed || (view.frame_limit && view.frames == view.frame_limit)) break;
         if (!network && (paused || (!playback && frame.terminal() && !running_out()))) SDL_WaitEventTimeout(nullptr, 50);
     }
     if (gamepad) gamepad->clear_vibration();
+    close_qualification();
     auto report = completed ? std::move(*completed) : finish();
-    view.finish(report);
+    append_placement(report);
+    view.finish(report, playback ? review_coat.map() : board_coat.map());
     if (!menu_action.empty()) report["menu_action"] = menu_action;
     if (music) {
+        if (!network) set_ride_sound_phase(current_sound_phase());
         report["music"] = music_position();
         report["music"]["song"] = music->song();
     }
@@ -2479,6 +3061,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                   {"requested_rate", playback->clock.requested()}, {"rate", playback->clock.rate()}};
     } else if (review_unavailable) report["review_unavailable"] = true;
     local_effects.report(report);
+    report["tree_snow_particles"] = playback ? 0u : tree_particles;
     for (int i = 0; i < rival_count; ++i) {
         const auto lane = rivals[i]->lane;
         if (players && players->disconnected(lane)) continue;

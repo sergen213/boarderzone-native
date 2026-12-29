@@ -5,12 +5,15 @@
 | Key | Upstream and commit | License of project code at that pin |
 |---|---|---|
 | HR | [hotrod-native `1900dc56a494`](https://github.com/sergen213/hotrod-native/tree/1900dc56a494867e5af72ccd9b7a46e5697fe968) | GPL-3.0-or-later |
+| Snow | [dxu/wobble-fx `23a6b012003b`](https://github.com/dxu/wobble-fx/tree/23a6b012003b0ae1994ba65cafcb7a7c25182bf7/snow) | MIT; [notice](../THIRD_PARTY.md) |
 | G99 | [golazo99 `78052d0f6051`](https://github.com/sergen213/golazo99/tree/78052d0f6051bbd667142a0c08be43271988af84) | GPL-3.0-or-later; exclude artwork and original files |
 | IJH | [iron-john-hawk-native `a907edf42b42`](https://github.com/sergen213/iron-john-hawk-native/tree/a907edf42b421b3763619056750bb196440bd302) | GPL-3.0-only |
 | P2 | [pizza2-native `9308cd29305b`](https://github.com/sergen213/pizza2-native/tree/9308cd29305b668c723c3d16f673ba1e2e073e13) | GPL-3.0-only |
 | AXY | [axysnake-native `5aeaf5ab6520`](https://github.com/sergen213/axysnake-native/tree/5aeaf5ab6520f62549211c129269c17f0e2c538c) | **Hold**: README says GPL-3.0-or-later, AppStream GPL-3.0-only |
 
 Before copying any file, confirm the destination license, file-specific notices, dependencies and distribution terms. Preserve attribution and modifications, provide corresponding source where required, and record the actual downstream path and observed validation result here. GPL-3.0-only code cannot be assumed to carry a later-version option. Original games, restored art, local reference captures and third-party packages are outside the project-code grants.
+
+**Snow:** `crystals.mjs`, `drifts.mjs`, `ground.mjs` and `sparkle.mjs` supply the grain, wind-ledge, indirect light and reflection algorithms in `src/snow_crust.cpp`, `src/snow_banks.cpp` and the shared OpenGL/Vulkan scene shaders. `tracks.mjs` and `world/ball.mjs` inform `src/powder_field.cpp` and `src/board_coating.cpp`: board contact replaces the sphere, and the local surface follows it across the course. `src/board_snow_map.cpp` adapts the ball’s accumulation pass and `noise.mjs` gradient noise to two 12 × 64 grids, one per board face, instead of a 512 × 256 spherical map. `powder/{grains,flow,cloud}.mjs` supply the landing crown, wind transport and scattering in `src/powder_{plume,flow,cloud}.cpp` and `scene.frag`. The port uses a bounded local volume and depth-tested slices, not the demo’s full-screen compositing pass. There is no WebGL runtime, clearing simulation, demo artwork or vendor code in the game.
 
 ## SurRender: where sharing stops
 

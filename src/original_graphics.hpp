@@ -16,8 +16,9 @@ struct TextureChoice {
 
 struct OriginalGraphics {
     GameDetail preset = GameDetail::installed;
-    // Unspecified custom values come from the installed detail file. Do
-    // not bake one installation's defaults into another's preferences.
+    // Original menus keep the active preset as the base when switching to Custom.
+    // Bare Custom still starts from the installed detail file.
+    std::optional<GameDetail> custom_base;
     std::optional<TextureResolution> resolution;
     std::optional<TextureDepth> depth;
     std::optional<bool> player_shadow, player_trail, player_lit, volumetric_shadows, snowflakes_lit;

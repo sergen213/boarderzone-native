@@ -6,6 +6,9 @@
 #include "recovery_codec.hpp"
 #include "rival_routes.hpp"
 #include "route_edit.hpp"
+#include "ride_surface.hpp"
+#include "terrain_brush.hpp"
+#include "trick_judge.hpp"
 #include "trajectory.hpp"
 #include "world_config.hpp"
 
@@ -850,6 +853,58 @@ void fresh_downhill() {
            "Fresh course edits did not persist separately from the selected non-downhill course");
 }
 
+void fresh_trick_venues() {
+    Scratch scratch;
+    const auto game = scratch.path / "installed", project = scratch.path / "overlay";
+    const std::string source = "data/levels/base/tracks/easy/";
+    write(game / (source + "resource_config.txt"), "height_map_pixel_size=4;");
+    write(game / (source + "object_data.txt"), "Tree {loc={1,2,3};};");
+    write(game / (source + "day/level_data.txt"), "Light_Class {ambient_intensity=1;};");
+    CourseProject course(game, source + "resource_config.txt", project);
+
+    for (const auto invalid : {DownhillDesign{384, 30, CourseMode::Practice},
+                               DownhillDesign{640, 30, CourseMode::BigAir},
+                               DownhillDesign{384, 45, CourseMode::Halfpipe}})
+        rejects<std::invalid_argument>([&] { course.create_downhill("line", invalid); });
+    expect(!fs::exists(project / "data/levels/line"), "Rejected trick venue published assets");
+
+    for (const auto mode : {CourseMode::BigAir, CourseMode::Halfpipe}) {
+        const bool pipe = mode == CourseMode::Halfpipe;
+        const DownhillDesign design{384, 30, mode};
+        const std::string id = pipe ? "bowl" : "kicker";
+        const auto folder = "data/levels/" + id + (pipe ? "/halfpipe/" : "/ramp/");
+        const auto config = folder + "resource_config.txt";
+        course.create_downhill(id, design);
+        expect(course.course() == config && course_mode(config) == mode,
+               "New event did not select the requested discipline");
+        CourseProject reopened(game, config, project);
+        const auto overlay = reopened.current_installation();
+        expect(read_trick_judge(overlay, config).halfpipe == pipe &&
+               reopened.documents().size() == 5 && !fs::exists(project / (folder + "easy/ai_paths")),
+               "Trick venue did not reopen with its own judge and four weathers");
+        for (const auto& doc : reopened.documents())
+            if (!doc.weather.empty())
+                expect(halfpipe_level(doc.records) == pipe, "Weather changed the authored discipline");
+
+        // Collision must see the feature, and a sculpted change after reloading
+        // must reach the same world position on both coarse and fine grids.
+        const int x = design.center + (pipe ? design.pipe_half_width : 0), z = design.ramp_lip;
+        const auto before = ride_surface_height(read_terrain(overlay, config), x, z);
+        expect(before < design.height(z) - 1, "Authored wall or jump was flat on the collision surface");
+        TerrainBrush brush(reopened);
+        const int spacing = static_cast<int>(brush.spacing());
+        brush.begin(x / spacing - 1, z / spacing - 1, TerrainTool::raise, 1, 3);
+        brush.end();
+        brush.save();
+        course.reload();
+        const auto edited = read_terrain(course.current_installation(), config);
+        expect(ride_surface_height(edited, x, z) < before - 1 && !fs::exists(game / folder),
+               "Sculpting did not reach the ride surface or modified the installation");
+        rejects([&] { course.create_downhill(id, {}); });
+        expect(course.course() == config, "Conflicting downhill creation displaced the open trick course");
+    }
+}
+
 void private_course(const fs::path& root, std::string_view config) {
     Scratch scratch;
     CourseProject work(root, config, scratch.path / "preview");
@@ -889,6 +944,7 @@ int main(int argc, char** argv) {
         track_variant();
         recorded_ai_route();
         fresh_downhill();
+        fresh_trick_venues();
         recovery_test();
         asset_recovery();
         recovery_conflicts();

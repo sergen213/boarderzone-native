@@ -28,8 +28,10 @@ constexpr auto host_digest = "b1e4fff8a9095b921c8e41ea3976026ca6e2cb4137868b3464
 
 class TraceReader {
 public:
-    explicit TraceReader(const fs::path& path) : file_(path) {
-        if (!file_ || !fs::is_regular_file(path)) throw std::runtime_error("Cannot open trace: " + path.string());
+    explicit TraceReader(const fs::path& path) {
+        if (!fs::is_regular_file(path)) throw std::runtime_error("Cannot open trace: " + path.string());
+        file_.open(path);
+        if (!file_) throw std::runtime_error("Cannot open trace: " + path.string());
         json header;
         if (!next(header) || (header.at("version") != 1 && header.at("version") != 2) ||
             header.at("game") != game_digest || header.at("host") != host_digest)
@@ -514,9 +516,11 @@ RideAnimation read_animation(const json& surface, const json& row) {
 // Do not share simulation state with the trace-fed branch. Only the raw
 // keyboard events are allowed to enter this run, including countdown and runout.
 struct KeyboardRide {
+    explicit KeyboardRide(LiveRide& replay) : live(replay) {}
+
     LiveRide& live;
     Check position, velocity, rotation, probes, contact;
-    unsigned steps = 0, exact_prefix = 0;
+    unsigned steps = 0, exact_prefix = 0, finish_observation = 0;
     json first_probe_error;
 
     void compare(const json& row, unsigned line) {
@@ -535,14 +539,16 @@ struct KeyboardRide {
             first_probe_error = {{"tick",frame.tick}, {"observed",heights}, {"computed",frame.probe_heights}};
         contact.compare(frame.airborne, flag(row.at("contact"), "no_contact"), line);
         ++steps;
+        if (frame.phase == RacePhase::finished && !finish_observation) finish_observation = steps;
         if (!position.mismatches && !rotation.mismatches && !velocity.mismatches && !contact.mismatches)
             exact_prefix = steps;
     }
 
-    json report() const {
+    json report(unsigned sequence_error_line) const {
         return {{"ticks",steps}, {"exact_motion_prefix",exact_prefix}, {"position",position.report()},
                 {"rotation",rotation.report()}, {"velocity",velocity.report()}, {"contact",contact.report()},
-                {"probe_heights",probes.report()}, {"first_probe_error",first_probe_error}, {"final",live.report()}};
+                {"probe_heights",probes.report()}, {"first_probe_error",first_probe_error}, {"final",live.report()},
+                {"finish_observation",finish_observation}, {"sequence_error_line",sequence_error_line}};
     }
 };
 
@@ -670,24 +676,39 @@ json verify_ride(const Installation& game, std::string_view course, std::string_
     // saved velocity. These two simulations can diverge on any tick.
     if (live.uses_halfpipe())
         chain.pipe.emplace(game, course_content_directory(course), terrain, settings.forces.mass);
-    KeyboardRide independent{live, {}, {}, {}, {}, {}, 0, 0, {}};
+    KeyboardRide independent(live);
     json row, dispatch;
     std::optional<RideInputState> runout;
+    unsigned pending_poll_line = 0, sequence_error_line = 0;
+    const auto note_sequence_error = [&](unsigned line) {
+        if (!sequence_error_line) sequence_error_line = line;
+    };
     while (input.next(row)) {
         if (row.contains("keys")) {
+            if (pending_poll_line) note_sequence_error(pending_poll_line);
             const auto actions = keyboard.poll(row, input.line);
-            if (live.frame().crossed_finish()) {
+            const auto& frame = live.frame();
+            // Countdown polls do not dispatch motion. Once released, every
+            // simulated poll (including runout) needs its own observed step.
+            pending_poll_line = frame.released && (!frame.terminal() || frame.crossed_finish()) ? input.line : 0;
+            if (frame.crossed_finish()) {
                 runout = keyboard.state.finish_turn();
                 live.ride_out(actions);
             } else live.step(actions);
-        } else if (row.contains("point") && dispatch.is_null()) std::swap(dispatch, row);
-        else if (row.contains("position") && !dispatch.is_null()) {
+        } else if (row.contains("point") && dispatch.is_null()) {
+            if (!pending_poll_line) note_sequence_error(input.line);
+            std::swap(dispatch, row);
+        } else if (row.contains("position") && !dispatch.is_null()) {
             chain.step(state, settings, surface, objects, runout ? *runout : keyboard.state, dispatch, row, input.line);
             independent.compare(row, input.line);
             dispatch = nullptr;
+            pending_poll_line = 0;
         } else throw std::runtime_error("Unexpected ride event at line " + std::to_string(input.line));
     }
     if (!dispatch.is_null() || !chain.ticks) throw std::runtime_error("Incomplete ride observation");
+    if (pending_poll_line) note_sequence_error(pending_poll_line);
+    if (input.polls && input.polls != keyboard.steering.samples)
+        throw std::runtime_error("Keyboard poll count does not match the motion trace header");
     const bool failed = chain.failed() || keyboard.flags.mismatches || keyboard.steering.mismatches;
     const bool partial = independent.exact_prefix != independent.steps || independent.probes.mismatches ||
                          chain.missing_overlap || chain.meshes.present.mismatches ||
@@ -698,7 +719,7 @@ json verify_ride(const Installation& game, std::string_view course, std::string_
             {"course", course}, {"player", player}, {"board", board}, {"weather", weather}, {"goofy", goofy},
             {"halfpipe", chain.pipe.has_value()}, {"objects", objects.objects().size()},
             {"static_meshes", chain.meshes.report()},
-            {"keyboard_only", independent.report()},
+            {"keyboard_only", independent.report(sequence_error_line)},
             {"keyboard", keyboard.report()}, {"ticks", chain.ticks}, {"pushes", chain.pushes}, {"jumps", chain.jumps},
             {"sweeps", chain.impacts}, {"separations", chain.separations}, {"missing_overlap", chain.missing_overlap},
             {"position", chain.position.report()}, {"rotation", chain.rotation.report()}, {"velocity", chain.velocity.report()},

@@ -67,6 +67,10 @@ struct RaceLoading {
     std::string course, location, event;
 };
 RaceLoading race_loading(const MenuStrings& strings, std::string course, std::string_view event_id);
+// Exact lowercase token; nullptr if the installation has no such catalog.
+const fs::path* menu_language_catalog(const Installation& game, std::string_view language);
+// The effective lowercase menu language; an unavailable selected catalog is an error.
+std::string menu_language(const Installation& game);
 MenuStrings menu_strings(const Installation& game);
 MenuStrings menu_captions(const Installation& game);
 MenuPage menu_page(const Installation& game, const MenuStrings& strings, std::string_view id);

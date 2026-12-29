@@ -2,6 +2,7 @@
 #include "announcer_rules.hpp"
 #include "sound.hpp"
 #include "trick_speech.hpp"
+#include <cstdint>
 #include <deque>
 #include <optional>
 #include <nlohmann/json_fwd.hpp>
@@ -11,9 +12,11 @@ namespace boarder {
 // for word boundaries. Neither playback nor its random draws affect judging.
 class RideAnnouncer {
 public:
+    // The ride owns the speech random state and keeps it alive across interruptions.
     RideAnnouncer(const Installation& game, std::string_view phrases, std::string_view samples,
-                  std::string character, std::string_view discipline, float volume);
-    void introduce();
+                  std::string_view player_config, std::string_view discipline, float volume, std::uint32_t& random_state);
+    enum class Introduction { event_and_rider, rider_only };
+    void introduce(Introduction opening);
     void submit(std::span<const TrickSpeech> requests, unsigned tick);
     void stop();
     void pause(bool paused);
@@ -24,7 +27,7 @@ private:
     AnnouncerRules rules_;
     std::string discipline_;
     float gain_;
-    std::uint32_t seed_ = 1;
+    std::uint32_t& random_state_;
     std::deque<std::string> pending_;
     std::optional<SoundPlayback> current_;
     bool paused_ = false;

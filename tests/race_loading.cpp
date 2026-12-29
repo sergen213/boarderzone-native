@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -65,6 +66,66 @@ void tile(const fs::path& path, unsigned char red) {
     require(bool(file), "Cannot write loading artwork fixture");
 }
 
+int control(const RaceMenu& menu, std::string_view id) {
+    const auto& controls = menu.page().controls;
+    const auto found = std::ranges::find(controls, id, &MenuSelectionControl::id);
+    require(found != controls.end(), "Missing race control");
+    return int(found - controls.begin());
+}
+
+void solo_course_choices(const Installation& game, const fs::path& root, const fs::path& defaults,
+                         MenuFont& font, MenuSprites& sprites, const MenuStrings& strings) {
+    using Action = RaceMenu::Action;
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.remove("originalMenu");
+    const auto press = [](RaceMenu& menu, const char* id) { return menu.choose(control(menu, id)); };
+    const auto launch = [&](RaceMenu& menu, int pages, const char* course, const char* weather, const char* message) {
+        for (int i = 1; i < pages; ++i) require(press(menu, "ID_OK") == Action::page, "Cannot advance through solo setup");
+        require(press(menu, "ID_OK") == Action::play, "Cannot launch solo event");
+        const auto args = menu.arguments();
+        require(args.value(args.indexOf("--play-course") + 1) == course &&
+                args.value(args.indexOf("--weather") + 1) == weather, message);
+    };
+    const auto reimport = [&](int level) {
+        std::ofstream output(defaults);
+        output << "default_environment=\"ID_ENVIRONMENT_SELECTION_ENVIRONMENT_3\";\n"
+                  "default_level=\"ID_TRACK_SELECTION_TRACK_" << level << "\";\n"
+                  "default_daytime=\"ID_DAYTIME_SELECTION_SUNSET\";\navailable_tracks=3;\n";
+        output.close();
+        require(bool(output), "Cannot replace imported defaults in the private fixture");
+    };
+
+    RaceMenu practice(game, root, font, sprites, strings, "ID_PRACTISE_MENU_SEQUENCE", true);
+    require(press(practice, "ID_OK") == Action::page && press(practice, "ID_OK") == Action::page,
+            "Cannot reach Practice daylight selection");
+    press(practice, "ID_DAYTIME_SELECTION_NIGHT");
+    require(press(practice, "ID_BACK") == Action::page && press(practice, "ID_BACK") == Action::page &&
+            press(practice, "ID_BACK") == Action::back, "Cannot cancel Practice setup");
+
+    reimport(1);
+    RaceMenu air(game, root, font, sprites, strings, "ID_ARCADE_STADIUM_RAMP_SEQUENCE", true);
+    launch(air, 3, "data/levels/village/ramp/resource_config.txt", "night",
+           "Backing out of Practice lost the lighting or pinned the old venue");
+
+    reimport(2);
+    RaceMenu race(game, root, font, sprites, strings, "ID_ARCADE_RACE_SEQUENCE", true);
+    require(race.loading().course == "data/levels/village/tracks/medium/resource_config.txt",
+            "Launching Big Air pinned the downhill difficulty instead of using the imported level");
+    press(race, "ID_TRACK_SELECTION_TRACK_1");
+    press(race, "ID_DAYTIME_SELECTION_CLOUDY");
+    require(press(race, "ID_BACK") == Action::back, "Cannot cancel Arcade track selection");
+
+    RaceMenu pipe(game, root, font, sprites, strings, "ID_ARCADE_HALF_PIPE_SEQUENCE", true);
+    require(pipe.loading().course == "data/levels/village/halfpipe/resource_config.txt",
+            "Halfpipe did not use the shared venue");
+    press(pipe, "ID_ENVIRONMENT_SELECTION_ENVIRONMENT_2");
+    require(press(pipe, "ID_BACK") == Action::back, "Cannot cancel Halfpipe setup");
+
+    RaceMenu attack(game, root, font, sprites, strings, "ID_ARCADE_TIME_ATTACK_SEQUENCE", true);
+    launch(attack, 4, "data/levels/forest/tracks/easy/resource_config.txt", "cloudy",
+           "Time Attack did not carry over Arcade's track and lighting and Halfpipe's venue");
+}
+
 void race_choices(const fs::path& fixture, const fs::path& overlay, MenuFont& font, MenuSprites& sprites,
                   const MenuStrings& strings) {
     const Installation stock(fixture);
@@ -95,7 +156,9 @@ void race_choices(const fs::path& fixture, const fs::path& overlay, MenuFont& fo
     fs::create_directories(defaults.parent_path());
     {
         std::ofstream output(defaults);
-        output << "default_level=\"ID_TRACK_SELECTION_TRACK_2\";\n"
+        output << "default_environment=\"ID_ENVIRONMENT_SELECTION_ENVIRONMENT_2\";\n"
+                  "default_level=\"ID_TRACK_SELECTION_TRACK_2\";\n"
+                  "default_daytime=\"ID_DAYTIME_SELECTION_CLOUDY\";\n"
                   "default_stance=\"ID_STANCE_SELECTION_GOOFY\";\n"
                   "available_tracks=3;\nattack_players=1;\nguide=0;\n";
         output.close();
@@ -108,12 +171,6 @@ void race_choices(const fs::path& fixture, const fs::path& overlay, MenuFont& fo
     QSettings prefs("boarderzone-native", "viewer");
     prefs.remove("originalMenu");
 
-    const auto control = [](const RaceMenu& menu, std::string_view id) {
-        const auto& controls = menu.page().controls;
-        const auto found = std::ranges::find(controls, id, &MenuSelectionControl::id);
-        require(found != controls.end(), "Missing race control in regression fixture");
-        return int(found - controls.begin());
-    };
     const auto inactive = [&](RaceMenu& menu, std::string_view id) {
         const int index = control(menu, id);
         require(menu.hit(menu.focus_bounds(index).center()) != index && menu.choose(index) == RaceMenu::Action::update,
@@ -165,6 +222,129 @@ void race_choices(const fs::path& fixture, const fs::path& overlay, MenuFont& fo
     inactive(hall, "ID_HALL_OF_FAME_TRACK_SELECTION_TRACK_1_EXTRA");
     require(forward(hall) == RaceMenu::Action::page && prefs.value("originalMenu/hallTrack").toUInt() == 2,
             "Hall of Fame used the race unlock mask or accepted a suffixed track ID");
+
+    solo_course_choices(Installation(fixture), fixture, defaults, font, sprites, strings);
+}
+
+void cancelled_setup(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
+                     const MenuStrings& strings) {
+    using Action = RaceMenu::Action;
+    constexpr auto attack = "ID_ARCADE_TIME_ATTACK_SEQUENCE";
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.remove("originalMenu");
+    const auto defaults = read_course_defaults(game);
+    const bool village = defaults.environment != "village";
+    const bool night = defaults.weather != "night";
+    const QString weather = night ? "night" : "sunset";
+    const auto next_item = [](RaceMenu& menu, std::string_view item_type) {
+        const auto& controls = menu.page().controls;
+        const auto button = std::ranges::find_if(controls, [&](const auto& c) {
+            return c.kind == "Prev_Next_Button" && c.item_type == item_type && c.direction;
+        });
+        require(button != controls.end(), "Missing stock equipment arrow");
+        menu.choose(int(button - controls.begin()));
+    };
+    const auto forward = [](RaceMenu& menu) { return menu.choose(control(menu, "ID_OK")); };
+    const auto back = [](RaceMenu& menu) { return menu.choose(control(menu, "ID_BACK")); };
+
+    RaceMenu cancelled(game, root, font, sprites, strings, attack, true);
+    cancelled.choose(control(cancelled, village ? "ID_ENVIRONMENT_SELECTION_ENVIRONMENT_3" :
+                                                  "ID_ENVIRONMENT_SELECTION_ENVIRONMENT_2"));
+    cancelled.choose(control(cancelled, night ? "ID_DAYTIME_SELECTION_NIGHT" : "ID_DAYTIME_SELECTION_SUNSET"));
+    const auto course = cancelled.loading().course;
+    require(forward(cancelled) == Action::page, "Cannot reach Time Attack rider selection");
+    next_item(cancelled, "Character");
+    require(forward(cancelled) == Action::page, "Cannot reach Time Attack equipment selection");
+    next_item(cancelled, "Board");
+    cancelled.choose(control(cancelled, defaults.goofy ? "ID_STANCE_SELECTION_REGULAR" : "ID_STANCE_SELECTION_GOOFY"));
+    const auto rider = cancelled.new_player();
+    require(forward(cancelled) == Action::page, "Cannot reach Time Attack guide settings");
+    const auto location = [&](int index) {
+        const auto& position = cancelled.page().controls[index].position;
+        return QPointF(position.x, position.y);
+    };
+    const auto date = control(cancelled, "TEXT_ID_GHOST_4_DATE");
+    require(cancelled.hit(location(date) + QPointF(10, 12)) == -1,
+            "Clicking a ghost date must not select a ghost");
+    for (const auto id : {"ID_GUIDE_RIDER_ENABLED_CHECK_BOX", "ID_GHOST_PLAYER_4_ENABLED_CHECK_BOX"}) {
+        const auto index = control(cancelled, id);
+        const auto anchor = location(index);
+        // Both retail Checkbox meshes are 351.4 units wide.
+        const auto right = cancelled.hit(anchor + QPointF(345, 20));
+        require(cancelled.hit(anchor + QPointF(10, 20)) == index && right == index,
+                "Both ends of the stock checkbox must be clickable");
+        cancelled.choose(right);
+    }
+    for (int i = 0; i < 3; ++i) require(back(cancelled) == Action::page, "Back skipped a Time Attack setup page");
+    require(back(cancelled) == Action::back, "Back did not leave Time Attack setup without a race");
+
+    RaceMenu reopened(game, root, font, sprites, strings, attack, true);
+    for (int i = 0; i < 3; ++i) require(forward(reopened) == Action::page, "Cannot reopen Time Attack setup");
+    require(forward(reopened) == Action::play, "Cannot launch Time Attack after backing out");
+    const auto args = reopened.arguments();
+    const auto argument = [&](const char* option, int offset = 1) { return args.value(args.indexOf(option) + offset); };
+    require(reopened.loading().course == course && argument("--play-course") == QString::fromStdString(course) &&
+            argument("--weather") == weather, "Backing out lost the selected race course or weather");
+    require(argument("--rider") == QString::fromStdString(rider.character) &&
+            argument("--rider", 2) == QString::fromStdString(rider.board) && args.contains("--goofy") != defaults.goofy,
+            "Backing out lost the selected rider, board or stance");
+    require(args.contains("--menu-guide") != defaults.guide &&
+            argument("--menu-ghosts") == QString::number(defaults.ghosts ^ 16u) &&
+            prefs.value("originalMenu/ghosts").toUInt() == (defaults.ghosts ^ 16u),
+            "Backing out lost the selected guide or ghost settings");
+}
+
+void arcade_name_entry(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
+                       const MenuStrings& strings) {
+    using Action = RaceMenu::Action;
+    using KeyAction = RaceMenu::KeyAction;
+    constexpr auto race = "ID_ARCADE_RACE_SEQUENCE";
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.setValue("originalMenu/name", "1/23456789X");
+    const auto name = [&] { return prefs.value("originalMenu/name").toString(); };
+    std::optional<std::string> editor;
+    const auto rider_page = [](RaceMenu& menu) {
+        require(menu.choose(control(menu, "ID_OK")) == Action::page, "Cannot reach the Arcade rider page");
+        return control(menu, "ID_ARCADE_PLAYER_NAME");
+    };
+    const auto leave_setup = [](RaceMenu& menu) {
+        require(menu.choose(control(menu, "ID_BACK")) == Action::page &&
+                menu.choose(control(menu, "ID_BACK")) == Action::back, "Cannot leave Arcade setup without racing");
+    };
+    const auto send = [](RaceMenu& menu, int focus, int key, const QString& text = {}) {
+        QKeyEvent event(QEvent::KeyPress, key, Qt::NoModifier, text);
+        return menu.edit(event, focus);
+    };
+
+    RaceMenu menu(game, root, font, sprites, strings, race, true, {}, &editor);
+    const auto field = rider_page(menu);
+    require(send(menu, field, Qt::Key_Z, "z") == KeyAction::typed && name() == "123456789",
+            "The full Arcade field did not publish its bounded, masked buffer on a rejected append");
+    require(send(menu, field, Qt::Key_Backspace) == KeyAction::typed && name() == "12345678" &&
+            send(menu, field, Qt::Key_Slash, "/") == KeyAction::typed && name() == "12345678" &&
+            send(menu, field, Qt::Key_Comma, ",") == KeyAction::typed && name() == "12345678,",
+            "Backspace, rejected punctuation and accepted comma did not match the Arcade field mask");
+    require(send(menu, field, Qt::Key_Return) == KeyAction::typed &&
+            send(menu, field, Qt::Key_Backspace) == KeyAction::typed &&
+            send(menu, field, Qt::Key_unknown, QStringLiteral("ä")) == KeyAction::typed &&
+            send(menu, field, Qt::Key_Escape) == KeyAction::typed && name() == QStringLiteral("12345678ä"),
+            "Enter or Escape stopped editing, or a Latin-1 letter exceeded the nine-column limit");
+    const auto up = menu.navigate(field, 0, -1);
+    require(up != field && send(menu, field, Qt::Key_Up) == KeyAction::typed_and_pass &&
+            send(menu, up, Qt::Key_Escape) == KeyAction::pass, "Cannot navigate out of the Arcade name field");
+    leave_setup(menu);
+
+    RaceMenu reopened(game, root, font, sprites, strings, race, true, {}, &editor);
+    require(name() == QStringLiteral("12345678ä"), "Cancelling the race rolled back the live Arcade name");
+    const auto reopened_field = rider_page(reopened);
+    for (int i = 0; i < 9; ++i) send(reopened, reopened_field, Qt::Key_Backspace);
+    require(send(reopened, reopened_field, Qt::Key_Backspace) == KeyAction::typed && name() == "Your Name",
+            "Empty Backspace lost its typing cue or the cleared editor lost the race-name fallback");
+    leave_setup(reopened);
+
+    RaceMenu cleared(game, root, font, sprites, strings, race, true, {}, &editor);
+    require(send(cleared, rider_page(cleared), Qt::Key_N, "N") == KeyAction::typed && name() == "N",
+            "Reopening the cleared field replaced its buffer with the saved race-name fallback");
 }
 
 void installed(const fs::path& root, const fs::path& fixture, const fs::path& work, const char* capture) {
@@ -188,15 +368,16 @@ void installed(const fs::path& root, const fs::path& fixture, const fs::path& wo
             const auto& controls = menu.page().controls;
             const auto field = std::ranges::find(controls, std::string_view("ID_ARCADE_PLAYER_NAME"), &MenuSelectionControl::id);
             require(field != controls.end(), "Missing Arcade name field");
-            menu.choose(int(field - controls.begin()));
             QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
-            require(menu.edit(erase) == RaceMenu::KeyAction::typed, "Arcade name could not be cleared");
+            require(menu.edit(erase, int(field - controls.begin())) == RaceMenu::KeyAction::typed,
+                    "The focused Arcade name could not be cleared");
         }
         const auto args = menu.arguments();
         const auto expected = clear ? "Your Name" : "A";
         require(args.value(args.indexOf("--name") + 1) == expected &&
                 prefs.value("originalMenu/name").toString() == expected, "Arcade name lost on save or launch");
     }
+    arcade_name_entry(game, root, font, sprites, strings);
     RaceMenu practice(game, root, font, sprites, strings, "ID_PRACTISE_MENU_SEQUENCE", false);
     const auto launch = practice.loading();
     require(launch.location == strings.at("TEXT_ID_LOADING") + " " + strings.at("TEXT_ID_Practice_Tracks_Easy") &&
@@ -228,6 +409,7 @@ void installed(const fs::path& root, const fs::path& fixture, const fs::path& wo
         require(sample == (0xff000000u | (red << 16)), "Local override changed a neighboring loading tile or row");
     }
     if (root != fixture) import_game(root, fixture, {});
+    cancelled_setup(game, root, font, sprites, strings);
     race_choices(fixture, work / "race-options", font, sprites, strings);
 }
 } // namespace

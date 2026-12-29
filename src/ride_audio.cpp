@@ -12,16 +12,12 @@
 #include <nlohmann/json.hpp>
 
 namespace boarder {
-namespace {
-using nlohmann::json;
-constexpr std::string_view tuning_file = "data/characters/plrsndcnf.txt";
-
-RideAudioTuning read_tuning(const Installation& game) {
+RideAudioTuning RideAudioTuning::read(const fs::path& path) {
     // G 100a0600..100a0c77 initializes a..u to zero, +88 to 3d23d70a.
     // HTL 100016fb/10001a41 matches exact names and applies each assignment.
     RideAudioTuning tuning{};
     tuning.attenuation_floor = 0.04f;
-    for (const auto& field : read_settings(game.require(tuning_file))) {
+    for (const auto& field : read_settings(path)) {
         if (field.name == "a") tuning.riding_speed = number(field);
         else if (field.name == "b") tuning.riding_cant = number(field);
         else if (field.name == "c") tuning.riding_response = number(field);
@@ -38,6 +34,9 @@ RideAudioTuning read_tuning(const Installation& game) {
     }
     return tuning;
 }
+
+namespace {
+using nlohmann::json;
 
 RideAudioCue read_cue(const Settings& settings, std::string_view key) {
     // Both editions G 100c330d..100c39a4 copy "<not set>" (101c2bc8)
@@ -74,22 +73,6 @@ float smooth(float previous, double target, float response) {
     return float((1.0 - response) * previous + response * target);
 }
 
-// G 1008ed40 uses the transverse projection, not the Cant control.
-std::optional<double> transverse_cosine(const RideAudioInput& input, const HeightField* terrain) {
-    const auto plane = board_slip_plane(terrain, input.position, input.velocity,
-                                        input.board_axis ? &*input.board_axis : nullptr);
-    if (!plane) return std::nullopt;
-    return std::abs(plane->lateral());
-}
-
-// G 100a1aea and HMG_HTL_2 10002150: position + 0.5 * velocity. The
-// threshold is config n, not the half-second multiplier on the stack.
-double projected_clearance(const RideAudioInput& input, const HeightField& terrain) {
-    const auto projected = input.position + 0.5f * input.velocity;
-    // G 100a1b42 calls the collision spline (100c8e30), not the render spline.
-    return ride_surface_height(terrain, projected.x, projected.z) - projected.y;
-}
-
 json sample_info(const Installation& game, const std::string& file) {
     const auto found = game.files().find(file);
     if (found == game.files().end()) return {{"available", false}, {"error", "missing"}};
@@ -104,6 +87,10 @@ json sample_info(const Installation& game, const std::string& file) {
 }
 } // namespace
 
+RideAudioClock::RideAudioClock(unsigned phase) : enabled_calls_(phase) {
+    if (phase >= calls_per_dispatch) throw std::invalid_argument("Invalid ride sound phase");
+}
+
 bool RideAudioClock::advance(bool sound_enabled) {
     // G 10109d55..10109db4: test the pre-increment count against five.
     if (!sound_enabled || ++enabled_calls_ < calls_per_dispatch) return false;
@@ -111,9 +98,40 @@ bool RideAudioClock::advance(bool sound_enabled) {
     return true;
 }
 
+RideAudioContact::Transition RideAudioContact::transition(bool airborne) const {
+    if (airborne != grounded_) return Transition::steady;
+    return airborne ? Transition::takeoff : Transition::landing;
+}
+
+RideAudioContact::Transition RideAudioContact::observe(bool airborne) {
+    const auto edge = transition(airborne);
+    grounded_ = !airborne;
+    return edge;
+}
+
+RideAudioEdge RideAudioContact::takeoff(const HeightField* terrain, glm::vec3 position,
+                                       glm::vec3 velocity, float clearance) {
+    if (!terrain) return RideAudioEdge::unknown_clearance;
+    // G 100a1aea and HTL 10002150: position + 0.5 * velocity. The
+    // threshold is config n, not the half-second multiplier on the stack.
+    const auto projected = position + 0.5f * velocity;
+    // G 100a1b42 calls the collision spline (100c8e30), not the render spline.
+    const double distance = ride_surface_height(*terrain, projected.x, projected.z) - projected.y;
+    return distance > clearance ? RideAudioEdge::jump : RideAudioEdge::below_clearance;
+}
+
+std::optional<bool> RideAudioContact::hard_landing(const HeightField* terrain, glm::vec3 position,
+                                                   glm::vec3 velocity, const glm::vec3* board_axis,
+                                                   float threshold) {
+    // G 1008ed40 uses the transverse projection, not the Cant control.
+    const auto plane = board_slip_plane(terrain, position, velocity, board_axis);
+    if (!plane) return std::nullopt;
+    return std::abs(plane->lateral()) > threshold;
+}
+
 RideAudioBank::RideAudioBank(const Installation& game, std::string_view course_config)
     : materials_file(resource_key(text(read_settings(game.require(course_config)), "materials_file"))),
-      tuning(read_tuning(game)) {
+      tuning(RideAudioTuning::read(game.require(RideAudioTuning::config_file))) {
     for (const auto& entry : read_settings(game.require(materials_file))) {
         if (resource_key(entry.name) != "material_entry") continue;
         auto file = resource_key(ground_material_file(block(entry.children, "Config_Entry")));
@@ -171,12 +189,14 @@ RideAudioUpdate RideAudioState::update(const RideAudioInput& input, const Height
 
     // G 100a19bb..100a1ad1: saved velocity is from the previous selected
     // audio update, not the immediately preceding physics call.
-    if (entering_contact(input.airborne)) {
-        const auto cosine = transverse_cosine(input, terrain);
+    const auto transition = contact_.observe(input.airborne);
+    if (transition == RideAudioContact::Transition::landing) {
         // G 100a1a70..100a1ace: both impact branches reach the same
         // angle check. Only the effect gain needs the saved velocity.
-        result.hard_landing_speech = cosine && *cosine > tuning.full_stop_threshold;
-        result.unresolved_full_stop = !cosine || (result.hard_landing_speech && !previous_vertical_velocity_);
+        const auto hard_landing = RideAudioContact::hard_landing(terrain, input.position, input.velocity,
+            input.board_axis ? &*input.board_axis : nullptr, tuning.full_stop_threshold);
+        result.hard_landing_speech = hard_landing.value_or(false);
+        result.unresolved_full_stop = !hard_landing || (result.hard_landing_speech && !previous_vertical_velocity_);
         // G 100a0efc clears contact but the constructor does not initialize
         // +268. The first defined velocity store is at 100a1bf6, after use.
         if (!previous_vertical_velocity_) {
@@ -194,18 +214,11 @@ RideAudioUpdate RideAudioState::update(const RideAudioInput& input, const Height
             }
             if (result.hard_landing_speech) result.full_stop = {RideAudioBank::full_stop, gain, 1, true};
         }
-    } else if (!grounded && grounded_) {
-        if (!terrain) {
-            result.edge = RideAudioEdge::unknown_clearance;
-        } else if (projected_clearance(input, *terrain) > tuning.jump_clearance) {
-            result.edge = RideAudioEdge::jump;
-            result.impact = voice(jump_, riding_.gain, true);
-        } else {
-            result.edge = RideAudioEdge::below_clearance;
-        }
+    } else if (transition == RideAudioContact::Transition::takeoff) {
+        result.edge = RideAudioContact::takeoff(terrain, input.position, input.velocity, tuning.jump_clearance);
+        if (result.edge == RideAudioEdge::jump) result.impact = voice(jump_, riding_.gain, true);
     }
     previous_vertical_velocity_ = input.velocity.y;
-    grounded_ = grounded;
     return result;
 }
 
@@ -239,7 +252,7 @@ json inspect_ride_audio(const Installation& game, std::string_view course_config
     return {{"config", resource_key(course_config)}, {"materials_file", bank.materials_file},
             {"materials", std::move(materials)}, {"crunch", describe(std::string(bank.crunch), false)},
             {"full_stop", describe(std::string(bank.full_stop), false)}, {"samples", std::move(samples)},
-            {"tuning", {{"file", tuning_file}, {"riding_speed", tuning.riding_speed}, {"riding_cant", tuning.riding_cant},
+            {"tuning", {{"file", RideAudioTuning::config_file}, {"riding_speed", tuning.riding_speed}, {"riding_cant", tuning.riding_cant},
                 {"riding_response", tuning.riding_response}, {"landing_threshold", tuning.landing_threshold},
                 {"landing_scale", tuning.landing_scale}, {"landing_minimum", tuning.landing_minimum},
                 {"landing_maximum", tuning.landing_maximum}, {"canting_scale", tuning.canting_scale},

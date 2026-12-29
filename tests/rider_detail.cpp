@@ -27,12 +27,18 @@ void distances() {
     RiderDetail detail;
     // Cancel SR's radius padding so projection 6 gives an exact cutoff of 5.
     detail.add(skin(), 1, 1.00001f);
-    require(detail.select(6, {0,0,0}) == 0, "missing near skin");
-    require(detail.select(6, {-3,4,0}) == 0, "excluded exact switch distance");
-    require(!detail.select(6, {0,0,std::nextafter(5.f, 6.f)}), "inflated sphere or missing plane bias");
-    require(!detail.select(6, {3,4,1}), "used depth instead of observer distance");
-    require(detail.select(7, {3,4,1}) == 0, "ignored projection change");
-    require(!detail.select(.5f, {0,0,0}), "squared a negative cutoff");
+    require(detail.select(6, {}, {}) == 0, "missing near skin");
+    require(detail.select(6, {-3,4,0}, {}) == 0, "excluded exact switch distance");
+    require(!detail.select(6, {0,0,std::nextafter(5.f, 6.f)}, {}), "inflated sphere or missing plane bias");
+    require(!detail.select(6, {3,4,1}, {}), "used depth instead of observer distance");
+    require(detail.select(7, {3,4,1}, {}) == 0, "ignored projection change");
+    require(!detail.select(.5f, {}, {}), "squared a negative cutoff");
+
+    // The float square and root produce exactly 5, but rounding the
+    // separation before squaring would drop the skin one step too soon.
+    require(detail.select(6, {0,0,5}, {0,0,-0x1.2p-22f}) == 0,
+            "rounded camera separation before measuring the skin distance");
+    require(!detail.select(6, {0,0,5}, {0,0,-0x1.8p-22f}), "kept a skin beyond the rounded switch distance");
 }
 
 void ordering() {
@@ -43,10 +49,10 @@ void ordering() {
     detail.add(mesh, 2, 2.00002f); // 5 again
     detail.add(mesh, .5f, 1.00001f); // 2
     detail.add(mesh, 1, 0); // unbounded
-    require(detail.select(6, {0,2,0}) == 3, "failed to select smallest covering distance");
-    require(detail.select(6, {0,3,0}) == 1, "equal distances reversed registration order");
-    require(detail.select(6, {0,11,0}) == 0, "lost scaled level or its original index");
-    require(detail.select(6, {0,12,0}) == 4, "zero pixel radius did not reach infinity");
+    require(detail.select(6, {0,2,0}, {}) == 3, "failed to select smallest covering distance");
+    require(detail.select(6, {0,3,0}, {}) == 1, "equal distances reversed registration order");
+    require(detail.select(6, {0,11,0}, {}) == 0, "lost scaled level or its original index");
+    require(detail.select(6, {0,12,0}, {}) == 4, "zero pixel radius did not reach infinity");
 }
 
 void destination_lighting() {

@@ -226,9 +226,14 @@ vec3 closest_normal(const RideObject& object, vec3 center, const HeightField& te
         const double difference = double(distance) - nearest;
         const bool tied = difference * difference < .0001f;
         if (!tied && distance >= nearest) return;
-        // G 10003238 / 10003338 excludes faces entirely buried in snow.
+        // G 10003212 / 10003312 use HTL 10005b90 for the snow test:
+        // add Z, Y and X before the origin, without mesh scale.
         if (std::ranges::none_of(face, [&](vec3 point) {
-            const auto world = transform_point(object.rotation, point, object.origin);
+            vec3 world;
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto* row = &object.rotation[3 * axis];
+                world[axis] = float(dot_zyx(dvec3(row[0], row[1], row[2]), point) + object.origin[axis]);
+            }
             return ride_surface_height(terrain, world.x, world.z) > world.y;
         })) return;
         if (!tied) {
@@ -402,6 +407,7 @@ struct Part {
     std::vector<vec3> positions, visual_positions;
     std::vector<surrender::Triangle> faces;
     Geometry shared{};
+    std::optional<SceneryBounds> tree_crown;
 };
 
 struct ObjectPrototype {
@@ -441,10 +447,51 @@ struct FenceModel {
     }
 };
 
+// The US and EU installations share these snow-bearing HX pairs. Match
+// the actual collision mesh: firs reuse the generic crash sound, and stumps,
+// fallen Tree_Old, vehicles and fences have no snow-bearing crown.
+std::optional<SceneryBounds> tree_crown(const surrender::Database& db, const ModelAxes& axes,
+                                      const std::string& hx, const std::string& space, vec3 scale,
+                                      std::string_view placement_class) {
+    constexpr std::string_view space_suffix = "_space_object";
+    if (!space.ends_with(space_suffix)) return {};
+    const auto stem = std::string_view(space).substr(0, space.size() - space_suffix.size());
+    if (placement_class != (stem == "tree_alpine03" ? "tree" : stem)) return {};
+    constexpr std::array<std::string_view, 2> alpine{"tree_alpine02", "tree_alpine03"};
+    constexpr std::array<std::string_view, 4> forest{"tree_fir_1", "tree_fir_2", "tree_fir_cross", "tree_fir_cross_2"};
+    std::string_view region;
+    if (std::ranges::find(alpine, stem) != alpine.end()) region = "alpine";
+    else if (std::ranges::find(forest, stem) != forest.end()) region = "forest";
+    else return {};
+    const auto model = std::string(stem);
+    if (resource_key(hx) != "data/levels/" + std::string(region) + "/objects/" + model + "/" + model + ".hx")
+        return {};
+
+    // The two solid firs use the parent LOD for their canopy, with the
+    // space model in a second Trimesh in the same database.
+    const auto lod = model + "_lod0";
+    const auto mesh = std::ranges::find_if(db.meshes, [&](const auto& candidate) {
+        return folded(candidate.name) == lod;
+    });
+    if (mesh == db.meshes.end() || mesh->triangles.empty()) return {};
+    SceneryBounds bounds;
+    for (const auto p : mesh->positions) bounds.include(axes.position(*mesh, p, scale));
+    return bounds;
+}
+
+SceneryBounds place_crown(const SceneryBounds& local, const ModelPlacement& transform) {
+    SceneryBounds bounds;
+    for (float x : {local.low.x, local.high.x})
+        for (float y : {local.low.y, local.high.y})
+            for (float z : {local.low.z, local.high.z})
+                bounds.include(transform.world({x, y, z}));
+    return bounds;
+}
+
 // Only the space model contributes triangles. The render LODs also
 // contribute to the origin used by every ray through the object.
 void load_parts(std::vector<Part>& parts, const Installation& game, const ModelAxes& axes,
-                const Settings& spec, ModelSource source) {
+                const Settings& spec, ModelSource source, std::string_view placement_class) {
     for (const bool second : {false, true}) {
         const auto file = second ? "trimesh_file_2" : "trimesh_file";
         if (!find_setting(spec, file)) continue;
@@ -452,7 +499,8 @@ void load_parts(std::vector<Part>& parts, const Installation& game, const ModelA
         TrimeshSlots slots(config);
         if (slots.space.empty()) continue;
         const auto name = folded(std::move(slots.space));
-        auto db = surrender::load_hx(game.require(text(config, "hx_file")));
+        const auto hx = text(config, "hx_file");
+        auto db = surrender::load_hx(game.require(hx));
         const auto policy = model_policy(spec, source, second);
         auto& mesh = model_mesh(db, name, policy.bake);
         // G 10133e00 / 10133d60 tests the space index count, not the
@@ -463,6 +511,7 @@ void load_parts(std::vector<Part>& parts, const Installation& game, const ModelA
         part.offset = policy.offset;
         part.enable_melt = policy.fit;
         part.bake = policy.bake;
+        part.tree_crown = tree_crown(db, axes, hx, name, scale, placement_class);
         part.faces = std::move(mesh.triangles);
         part.positions.reserve(mesh.positions.size());
         for (const auto& p : mesh.positions) part.positions.push_back(axes.position(mesh, p, scale));
@@ -703,6 +752,8 @@ std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideH
     const auto travel = dvec3(previous.position) - dvec3(trial.position);
     const float radius = float(1.3f + .5 * std::sqrt(double(float(dot_zyx(travel, travel)))));
     std::optional<SweepHit> best;
+    const RideObject* winning_tree = nullptr;
+    vec3 tree_hit{};
     visit_candidates(objects, middle, radius, cache, [&](const RideObject& object) {
         const auto to_center = dvec3(object.center) - dvec3(middle);
         const double reach = double(radius) + object.radius;
@@ -715,7 +766,7 @@ std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideH
         }
         float earliest = 1;
         std::size_t index = 0;
-        vec3 local_normal{};
+        vec3 local_normal{}, local_hit{};
         visit_hits(object, rays, [&](std::size_t i, vec3 normal, vec3 point) {
             const auto& ray = rays[i];
             const auto delta = dvec3(ray.end) - dvec3(ray.start);
@@ -728,6 +779,7 @@ std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideH
             if (fraction < earliest) {
                 earliest = float(fraction);
                 local_normal = normal;
+                if (object.tree_crown) local_hit = point;
                 index = i;
             }
         });
@@ -739,8 +791,17 @@ std::optional<SweepHit> sweep_ride_objects(const RideBody& previous, const RideH
         // G 1009988c saves the winning object. Its callbacks (100d7130,
         // 100e5850) ignore the impulse and use unity gain and the sample rate.
         best = SweepHit{earliest, normal, offset, object.collision_sound};
+        winning_tree = object.tree_crown ? &object : nullptr;
+        if (winning_tree) tree_hit = local_hit;
         return true;
     });
+    if (winning_tree) {
+        const auto& crown = *winning_tree->tree_crown;
+        const auto normal = dvec3(best->normal);
+        const float approach = float(-dot_zyx(normal, velocity) / std::sqrt(dot_zyx(normal, normal)));
+        best->tree_impact = TreeImpact{winning_tree->placement, winning_tree->world_point(tree_hit),
+                                      crown.low, crown.high, approach};
+    }
     return best;
 }
 
@@ -797,7 +858,8 @@ void RideObject::index_live_mesh(std::span<const vec3> vertices) {
 }
 
 RideObjects::RideObjects(const Installation& game, const HeightField& terrain, std::string_view course_config,
-                         std::string_view weather) {
+                         std::string_view weather, std::uint32_t placement_seed)
+    : placement_random_(placement_seed) {
     const auto shared = read_settings(game.require("data/general/object_classes.txt"));
     const auto selected = read_settings(game.require("data/general/" + std::string(weather) + "/object_classes.txt"));
     const ModelAxes axes(game);
@@ -808,7 +870,6 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
         for (const auto& entry : *definitions)
             if (folded(entry.name) == "fence_mesh") catalog.add(entry.children);
     std::map<int, FenceModel> fences;
-    std::uint32_t placement_random = 1;
     std::size_t fence_faces = 0;
     std::vector<vec3> melted;
     const auto directory = course_content_directory(resource_key(course_config));
@@ -846,7 +907,7 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
                 const auto id = catalog.resolve(layout.index());
                 if (!id) break;
                 const auto& panel = fences.try_emplace(*id, game, axes, catalog.model(*id)).first->second;
-                if (!layout.place(panel.dimensions, placement_random)) break;
+                if (!layout.place(panel.dimensions, placement_random_)) break;
                 fence_faces += panel.faces.size();
                 if (fence_faces > 1'000'000) throw std::runtime_error("Course exceeds fence collision limit");
                 if (group.geometry.full()) {
@@ -879,13 +940,13 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
                         if (!file.empty()) collision_file = *collision_files_.insert(std::move(file)).first;
                     }
                     if (has_texture_animation(definition.children)) ++texture_draws;
-                    load_parts(parts, game, axes, definition.children, source);
+                    load_parts(parts, game, axes, definition.children, source, name);
                 }
             }
         }
         // G 1004ca53 and 1001f73d use the same stream. A flame without
         // collision still consumes a draw before the next fence is built.
-        for (unsigned i = 0; i < texture_draws; ++i) career_random(placement_random);
+        for (unsigned i = 0; i < texture_draws; ++i) career_random(placement_random_);
         if (parts.empty()) continue;
         const auto& settings = placement.children;
         // G 100d38c0 / 100d3820 shifts the terrain sample, unlike the
@@ -903,7 +964,9 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
             const ModelPlacement transform(terrain, matrix, location, part.offset, scale, part.enable_melt ? height : 0);
             if (part.bake) {
                 append_polygon(bake_object(meshes_.emplace_back().faces, melted, part, transform));
-                objects_.back().collision_sound = sound;
+                auto& object = objects_.back();
+                object.collision_sound = sound;
+                if (part.tree_crown) object.tree_crown = place_crown(*part.tree_crown, transform);
                 continue;
             }
             Geometry mesh;
@@ -926,7 +989,9 @@ RideObjects::RideObjects(const Installation& game, const HeightField& terrain, s
             const float radius = std::sqrt(float(dot_zyx(extent, extent)));
             append({transform_point(transform.rotation, center, transform.origin), radius,
                     transform.origin, transform.rotation, scale, mesh.triangles, sound, record, mesh.blocks});
-            objects_.back().index_live_mesh(fitted ? melted : part.positions);
+            auto& object = objects_.back();
+            object.index_live_mesh(fitted ? melted : part.positions);
+            if (part.tree_crown) object.tree_crown = place_crown(*part.tree_crown, transform);
         }
     }
 }

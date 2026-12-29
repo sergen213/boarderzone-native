@@ -12,9 +12,9 @@
 
 namespace boarder {
 RideMap::Rider RideMap::Rider::live(unsigned slot, const LiveRide& ride) {
-    // G 10087fde/10087fe5: local and AI Physics +08 read the published
-    // velocity, not launch momentum or the result of this tick's contacts.
-    return {slot, ride.frame().position, ride.published_velocity()};
+    // G 1008809d passes the same zero Paint fraction to Geometry as the
+    // model. Physics +08 at 10087fde still supplies published velocity.
+    return {slot, ride.draw_origin(), ride.published_velocity()};
 }
 
 const std::optional<RideMap::Rider>& RideMap::RemoteMarker::update(unsigned slot, const RemoteRider& rider) {

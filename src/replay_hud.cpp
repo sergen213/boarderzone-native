@@ -1,19 +1,23 @@
 #include "replay_hud.hpp"
+#include "judged_event.hpp"
 #include "hud_tricks.hpp"
 #include "legacy_text.hpp"
 #include "live_ride.hpp"
 #include "race_field.hpp"
 #include "record_book.hpp"
 #include "font_data.hpp"
-#include "menu_data.hpp"
+#include "menu_results.hpp"
 #include "replay_readout.hpp"
 #include "replay_marks.hpp"
+#include "score_table.hpp"
 #include "world_config.hpp"
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
 #include <ctime>
 #include <format>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace boarder {
@@ -31,6 +35,7 @@ HudLayout read_layout(const Installation& game, const Settings& font, HudPrompts
 
 constexpr std::string_view splits[] = {"Split 1", "Split 2"};
 constexpr std::string_view finished = "FINISH", missed = "MISSED CHECKPOINT", pause_text = "PAUSED";
+constexpr std::string_view not_completed = "not completed";
 constexpr std::string_view controls = "Enter: Replay   R: Restart   Esc: Menu";
 
 bool printable(unsigned char code) {
@@ -57,10 +62,6 @@ std::string today() {
     return std::format("{}/{}/{}", 1900 + local.tm_year, local.tm_mon + 1, local.tm_mday);
 }
 
-std::string points(float value) {
-    // B 45b65b and 45bc85: truncate the scaled score before formatting it.
-    return std::format("{:.6g}", float(std::trunc(double(value) * 100) * .01f));
-}
 std::string display_name(const Trajectory& recording) {
     if (recording.markers.size() != 3) return "File time";
     if (recording.rider.empty()) return "Replay";
@@ -95,36 +96,52 @@ struct ReplayHud::Canvas {
 };
 
 ReplayHud::ReplayHud(const CourseSource& source, std::string_view player_name, const RaceField* field,
-                     const RecordBook* records, HudTimeMode clock_mode)
-    : ReplayHud(source, player_name, field, records, clock_mode,
+                     const RecordBook* records, HudTimeMode clock_mode, const JudgedEvent* judged)
+    : ReplayHud(source, player_name, field, records, clock_mode, judged,
                 read_settings(source.game.require("data/fonts/frnk/frnk.dat"))) {}
 
 ReplayHud::ReplayHud(const CourseSource& source, std::string_view player_name, const RaceField* field,
-                     const RecordBook* records, HudTimeMode clock_mode, const Settings& font)
+                     const RecordBook* records, HudTimeMode clock_mode, const JudgedEvent* judged,
+                     const Settings& font)
     : left_name_(hud_text(player_name)), layout_(read_layout(source.game, font, &prompts_)),
       mode_(clock_mode), field_(field), records_(records),
       map_(std::in_place, source), meters_(std::in_place, source) {
-    const auto strings = menu_strings(source.game);
-    // The original in-game text lookup appends a '!' even to a label
-    // already ending with punctuation ("Which is a record!!").
-    const auto title = [&](const char* id) { return strings.at(std::string("TEXT_ID_") + id) + '!'; };
-    instructions_ = title("REPLAY_INSTRUCTIONS");
+    auto strings = menu_strings(source.game);
+    // Main_Menu counts its std::ends byte. FRNK draws it with the fallback
+    // texture, but it advances by the missing glyph's width, not the width of '!'.
+    const auto localized_line = [&](const char* id) { return strings.at(std::string("TEXT_ID_") + id) + '\0'; };
+    instructions_ = localized_line("REPLAY_INSTRUCTIONS");
     const auto mode = course_mode(source.config);
     tracks_tricks_ = mode == CourseMode::Practice || mode == CourseMode::Halfpipe || mode == CourseMode::BigAir;
-    if (records_) {
+    if (records_ || judged) {
         const auto page = menu_selection_page(source.game, strings, "ID_IN_GAME_RESULTS");
         const auto& table = page.controls.at(0);
         table_origin_ = table.position;
         visible_rows_ = table.max_visible;
-        if (field_) {
+        if (judged && mode_ == HudTimeMode::first_checkpoint) {
+            // B/E 422623 -> 4275f4: the time qualifier uses the ordinary table.
+            headings_ = {strings.at("TEXT_ID_POS"), strings.at("TEXT_ID_NAME"), strings.at("TEXT_ID_TIME")};
+            columns_ = 3;
+        } else if (judged) {
+            tricks_ = true;
+            // Exhibition's judged formatter only builds the table (US 459f40 / EU 459e10).
+            // The personal-score caption belongs to the Arcade record formatter.
+            for (const auto* id : {"TEXT_ID_NAME", "TEXT_ID_AMP", "TEXT_ID_NON_ROT",
+                                   "TEXT_ID_ROT", "TEXT_ID_TECH_MERITS", "TEXT_ID_TOTAL"}) {
+                // EU 45a2cd passes the counted caption to the table, not its C string.
+                auto label = strings.extract(id);
+                if (!label.empty() && !label.mapped().empty()) label.mapped() += '\0';
+                judge_labels_.insert(std::move(label));
+            }
+        } else if (field_) {
             // Arcade lists just place, rider and time, without column headings.
             columns_ = 3;
             for (std::size_t i = 0; i < field_->size(); ++i) race_names_[i] = hud_text(field_->player(i).name);
         } else {
             tricks_ = mode == CourseMode::Halfpipe || mode == CourseMode::BigAir;
-            caption_ = title(tricks_ ? "YOUR_SCORE_WAS" : "YOUR_TIME_WAS") + "  ";
-            record_ = title("WHICH_IS_A_RECORD");
-            auto column = [&](const char* id) { headings_[columns_++] = title(id); };
+            caption_ = localized_line(tricks_ ? "YOUR_SCORE_WAS" : "YOUR_TIME_WAS");
+            record_ = localized_line("WHICH_IS_A_RECORD");
+            auto column = [&](const char* id) { headings_[columns_++] = localized_line(id); };
             column("POS");
             column("NAME");
             if (tricks_) {
@@ -145,7 +162,7 @@ ReplayHud::ReplayHud(const CourseSource& source, std::string_view player_name, c
         }
     }
     clear_results();
-    load(source, font);
+    load(source, font, judged);
 }
 
 ReplayHud::ReplayHud(const CourseSource& source, const Trajectory& primary, const Trajectory* comparison)
@@ -158,7 +175,7 @@ ReplayHud::ReplayHud(const CourseSource& source, const Trajectory& primary, cons
     load(source, font);
 }
 
-void ReplayHud::load(const CourseSource& source, const Settings& font) {
+void ReplayHud::load(const CourseSource& source, const Settings& font, const JudgedEvent* judged) {
     if (layout_.backgrounds) {
         left_bar_ = source.textures.texture(layout_.left.texture);
         right_bar_ = source.textures.texture(layout_.right.texture);
@@ -166,7 +183,7 @@ void ReplayHud::load(const CourseSource& source, const Settings& font) {
     const FrnkFont metrics(source.game, font);
     auto include = [&](std::string_view chars) {
         for (unsigned char code : chars) {
-            if (!printable(code)) throw std::runtime_error("Unsupported HUD prompt character");
+            if (code != 0 && !printable(code)) throw std::runtime_error("Unsupported HUD prompt character");
             auto& glyph = glyphs_[code];
             if (glyph.texture) continue;
             const auto key = metrics.texture(source.game, code);
@@ -195,6 +212,13 @@ void ReplayHud::load(const CourseSource& source, const Settings& font) {
         include(record_);
         include(light_);
         for (const auto& header : headings_) include(header);
+        if (judged) {
+            if (mode_ == HudTimeMode::first_checkpoint) include(not_completed);
+            for (const auto& label : judge_labels_) include(label.second);
+            const auto grid = judged->qualifying ? Discipline::Downhill : judged->discipline;
+            for (const auto id : race_grid(judged->session.career, grid))
+                include(hud_text(judged->session.player(id).name));
+        }
         if (records_ && !field_) {
             for (const auto& row : records_->times()) {
                 include(hud_text(row.rider));
@@ -288,7 +312,7 @@ void ReplayHud::clear_results() {
     replay_score_.clear();
     // B 425613–4256cc: the live comparison stays on the launch record
     // through runout. A restart reads the newly published book.
-    if (mode_ == HudTimeMode::tricks || mode_ == HudTimeMode::timed_tricks) {
+    if (records_ && (mode_ == HudTimeMode::tricks || mode_ == HudTimeMode::timed_tricks)) {
         const auto record = hud_score(records_->scores());
         right_name_ = hud_text(record.rider);
         score_clock_ = hud_score(record.value);
@@ -302,13 +326,51 @@ void ReplayHud::clear_results() {
     }
 }
 
+void ReplayHud::widen_results(const Row& row) {
+    for (std::size_t j = 0; j < columns_; ++j)
+        column_widths_[j] = std::max(column_widths_[j], text_width(row[j]));
+}
+
+void ReplayHud::capture_judged(const JudgedEvent& event) {
+    if (mode_ == HudTimeMode::first_checkpoint) {
+        // US 459590 / EU 459460 keep the supplied order. The displayed
+        // clock is the posted finish (+18), not the split used to sort.
+        results_.clear();
+        results_.reserve(event.rows.size());
+        for (std::size_t j = 0; j < columns_; ++j) column_widths_[j] = text_width(headings_[j]) + 32;
+        for (const auto& result : event.rows) {
+            if (result.at("human").get<bool>()) human_row_ = results_.size();
+            results_.push_back({std::to_string(result.at("place").get<unsigned>()),
+                                hud_text(result.at("name").get_ref<const std::string&>()),
+                                result.at("finished").get<bool>()
+                                    ? standings_clock(result.at("finish_seconds").get<float>())
+                                    : std::string(not_completed)});
+            widen_results(results_.back());
+        }
+        return;
+    }
+    // Both hosts dispatch 422600 and 4395a0 to the name-first event formatter.
+    EventStandings standings(judge_labels_, event.discipline, event.rows);
+    auto& headings = standings.rows.front();
+    columns_ = headings.size();
+    std::ranges::move(headings, headings_.begin());
+    for (std::size_t j = 0; j < columns_; ++j) column_widths_[j] = text_width(headings_[j]) + 32;
+
+    human_row_ = standings.human_row - 1; // The formatter includes the headings in its index.
+    replay_score_ = hud_score(event.rows.at(human_row_).at("score").get<float>());
+    first_place_ = false;
+    results_.clear();
+    results_.reserve(standings.rows.size() - 1);
+    for (auto& cells : std::span(standings.rows).subspan(1)) {
+        auto& row = results_.emplace_back();
+        std::ranges::move(cells, row.begin()); // EventStandings already supplies Latin-1.
+        for (char& c : row[0]) c = name_glyph(c);
+        widen_results(row);
+    }
+}
+
 void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool published) {
-    if (!results_.empty()) return;
-    missed_gate_ = frame.phase == RacePhase::missed_checkpoint;
-    const auto widen = [&](const Row& row) {
-        for (std::size_t j = 0; j < columns_; ++j)
-            column_widths_[j] = std::max(column_widths_[j], text_width(row[j]));
-    };
+    if (!results_.empty() || !judge_labels_.empty() || mode_ == HudTimeMode::first_checkpoint) return;
     if (field_) {
         column_widths_.fill(0);
         results_.reserve(field_->size());
@@ -316,7 +378,7 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
             if (row.lane == field_->human_lane()) human_row_ = results_.size();
             results_.push_back({std::to_string(results_.size() + 1), race_names_[row.lane],
                                 row.eligible ? standings_clock(row.times[2]) : "DNF"});
-            widen(results_.back());
+            widen_results(results_.back());
         }
         return;
     }
@@ -335,19 +397,10 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
     // The caller has either already inserted the finish, or is inspecting
     // a read-only book. Insert a display row only in the latter case.
     const auto count = (tricks_ ? scores.size() : times.size()) + !published;
-    std::size_t first, end;
-    if (tricks_) {
-        const auto window = trick_top_window(count, place, visible_rows_);
-        first = window.first;
-        end = window.end;
-        human_row_ = window.selected;
-    } else {
-        first = place > visible_rows_ ? place - visible_rows_ : 0;
-        end = std::min(count, first + visible_rows_);
-        human_row_ = place - 1 - first;
-    }
+    const auto [first, end, selected] = record_top_window(count, place, visible_rows_);
+    human_row_ = selected;
     first_place_ = place == 1;
-    results_.reserve(std::min(count, visible_rows_));
+    results_.reserve(end - first);
     for (std::size_t j = 0; j < columns_; ++j) column_widths_[j] = text_width(headings_[j]) + 32;
     for (auto i = first; i < end; ++i) {
         auto& row = results_.emplace_back();
@@ -357,13 +410,13 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
         if (tricks_) {
             row[1] = insert ? left_name_ : hud_text(scores[index].rider);
             const auto& parts = insert ? frame.score->components : scores[index].components;
-            row[2] = points(parts[0]);
+            row[2] = standings_points(parts[0]);
             if (columns_ == 7) {
-                row[3] = points(parts[1]);
-                row[4] = points(parts[2]);
+                row[3] = standings_points(parts[1]);
+                row[4] = standings_points(parts[2]);
             }
-            row[columns_ - 2] = points(parts[3]);
-            row[columns_ - 1] = points(insert ? trick_total : scores[index].total());
+            row[columns_ - 2] = standings_points(parts[3]);
+            row[columns_ - 1] = standings_points(insert ? trick_total : scores[index].total());
         } else if (insert) {
             row[1] = left_name_;
             // B 45c819–45c890 formats the stored score, even when the
@@ -378,11 +431,12 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
             row[3] = hud_text(time.date);
             row[4] = hud_text(time.light);
         }
-        widen(row);
+        widen_results(row);
     }
 }
 
-void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_table, bool captions) const {
+void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_table, bool captions,
+                            bool menu_open) const {
     if (replay.blink())
         label(canvas, "R", layout_.status.x, layout_.status.y - layout_.baseline * 1.75f,
               Align::left, 80, 1.75f, {1, 1, 0, 1});
@@ -397,20 +451,24 @@ void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_
 
     const float left = (canvas.x - 1024) / 2;
     if (captions) {
-        // G 10045c76: the footer and both summary lines are separate from
-        // the menu's table. Space clears them; Escape only covers the table.
-        label(canvas, instructions_, left + layout_.instructions.x, canvas.y - 768 + layout_.instructions.y -
-              layout_.baseline / 2, Align::center, 768, 1, {1, 1, 1, .5f});
-        if (!field_ && human_row_ < results_.size()) {
+        // G 10045c76: the command menu covers the table, not the HUD captions.
+        const float scale = std::min(1.f, canvas.y / layout_.cell.y);
+        const float last_top = std::max(0.f, canvas.y - layout_.cell.y * scale);
+        const float hint_y = std::clamp(last_top - (768.f - layout_.instructions.y), 0.f, last_top);
+        label(canvas, instructions_, left + layout_.instructions.x, hint_y, Align::center, 768, scale, {1, 1, 1, .5f});
+        if (!caption_.empty() && human_row_ < results_.size()) {
             const auto& value = results_[human_row_][tricks_ ? columns_ - 1 : 2];
             const float x = left + layout_.result.x, y = layout_.result.y - layout_.baseline;
-            label(canvas, caption_, x, y, Align::left, 450, 1);
-            label(canvas, value, x + text_width(caption_), y, Align::left, 200, 1);
+            // The host appends the result to the counted localized bytes with
+            // no separator, then draws the result as one scale-1 line.
+            constexpr float unbounded = std::numeric_limits<float>::infinity();
+            label(canvas, caption_, x, y, Align::left, unbounded, 1);
+            label(canvas, value, x + text_width(caption_), y, Align::left, unbounded, 1);
             if (first_place_) label(canvas, record_, left + layout_.record.x, layout_.record.y - layout_.baseline,
                                     Align::left, 560, 1);
         }
     }
-    if (!show_table || results_.empty()) return;
+    if (!show_table || menu_open || results_.empty()) return;
     // Main_Menu 10012217 / 10012424: one proportional advance per column.
     float extent = 0;
     for (std::size_t j = 0; j < columns_; ++j) extent += column_widths_[j] + 30;
@@ -426,8 +484,11 @@ void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_
     };
     if (!field_) line(headings_, {1, 1, 1, .85f});
     const glm::vec4 highlight(.937f, .6235f, .003f, 1); // B 45c85a / 45b3e5
-    for (std::size_t i = 0; i < results_.size(); ++i)
-        line(results_[i], i == human_row_ ? highlight : glm::vec4(1));
+    for (std::size_t i = 0; i < results_.size(); ++i) {
+        // US 4598ef / EU 4597bf compare the rider name, including namesakes.
+        const bool local = mode_ == HudTimeMode::first_checkpoint ? results_[i][1] == left_name_ : i == human_row_;
+        line(results_[i], local ? highlight : glm::vec4(1));
+    }
 }
 
 void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, float scale,
@@ -439,11 +500,12 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
         const Canvas canvas(renderer, width, height, std::min({scale, 1.f, width * .75f / height}), 768);
         map_->draw(renderer, width, height, canvas.pixels_per_unit, 144, markers);
         renderer.setCanvas({width, height}, {0, 0, width, height});
-        draw_replay(canvas, *replay, replay_results && !menu_open, replay_captions);
+        draw_replay(canvas, *replay, replay_results, replay_captions, menu_open);
         return;
     }
     const auto& frame = ride.frame();
     const bool terminal = frame.terminal() && !runout;
+    const bool failed = frame.phase == RacePhase::missed_checkpoint;
     if (menu_open && terminal) return;
     const bool standings = !tricks_ && !results_.empty() && terminal;
     const float spacing = results_.size() > 9 ? 34.f : 44.f;
@@ -460,7 +522,7 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
     if (standings) {
         const auto middle = canvas.x / 2;
         float y = (canvas.y - panel_height) * .5f + 8;
-        label(canvas, missed_gate_ ? missed : "Results", middle, y, Align::center, 464, 1.65f);
+        label(canvas, failed ? missed : "Results", middle, y, Align::center, 464, 1.65f);
         y += 66;
         const float size = results_.size() > 9 ? 1.f : 1.25f;
         for (std::size_t i = 0; i < results_.size(); ++i) {
@@ -475,9 +537,16 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
         label(canvas, status.empty() ? controls : status, middle, y + 12, Align::center, canvas.x - 64);
         return;
     }
-    const bool failed = frame.phase == RacePhase::missed_checkpoint;
     if (!failed || runout) {
-        const auto times = hud_times(mode_, frame.elapsed, frame.results, frame.checkpoints, frame.crossed_finish(),
+        auto* timing_results = &frame.results;
+        std::array<float, 3> raw_results{};
+        if (failed && mode_ != HudTimeMode::solo) {
+            // G 10045e12 and 1004610d read the live timer again during
+            // runout. A late split changes the comparison, not the result.
+            std::ranges::copy(ride.timer_results(), raw_results.begin());
+            timing_results = &raw_results;
+        }
+        const auto times = hud_times(mode_, frame.elapsed, *timing_results, frame.checkpoints, frame.crossed_finish(),
                                      target_, place, last_clock_ ? &*last_clock_ : nullptr);
         last_clock_ = times.current;
         char digits[32];
@@ -517,18 +586,20 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
             const auto title = split < 0 ? std::string_view("Ghosts") :
                                unsigned(split) == frame.checkpoints ? std::string_view("Finish") : splits[split];
             if (ghosts.size() == 1) {
-                const auto& ghost = ghosts.front().timing;
-                if (split < 0) ghost_clock(canvas, "Ghost", centiseconds(ghost.results[frame.checkpoints]));
-                else {
-                    const auto delta = ghost.delta_centiseconds(split, frame.results[split]);
-                    ghost_clock(canvas, title, std::abs(delta), delta < 0 ? "-" : "+");
+                if (const auto& ghost = ghosts.front().timing) {
+                    if (split < 0) ghost_clock(canvas, "Ghost", centiseconds(ghost->results[frame.checkpoints]));
+                    else {
+                        const auto delta = ghost->delta_centiseconds(split, frame.results[split]);
+                        ghost_clock(canvas, title, std::abs(delta), delta < 0 ? "-" : "+");
+                    }
                 }
             } else {
                 label(canvas, title, canvas.x - 22, 146, Align::right);
                 float y = 183;
                 for (const auto& [slot, ghost] : ghosts) {
-                    const int delta = split < 0 ? centiseconds(ghost.results[frame.checkpoints]) :
-                                      ghost.delta_centiseconds(split, frame.results[split]);
+                    if (!ghost) continue;
+                    const int delta = split < 0 ? centiseconds(ghost->results[frame.checkpoints]) :
+                                      ghost->delta_centiseconds(split, frame.results[split]);
                     const auto time = std::abs(delta);
                     const auto sign = split < 0 ? "" : delta < 0 ? "-" : "+";
                     char buffer[64];

@@ -44,11 +44,10 @@ void RideDispatch::accept(const DownhillResult& result) {
     falling = result.falling;
 }
 
-void RideDispatch::reset() {
-    // G 1008519f passes the current stance to the initializer. The spin
-    // and flip offsets are not cleared until the next state-1 dispatch.
+void RideDispatch::reset(bool start_reversed) {
+    // The spin and flip offsets are not cleared until the next state-1 dispatch.
     RideDispatch fresh;
-    fresh.reversed = reversed;
+    fresh.reversed = start_reversed;
     fresh.first_offset = first_offset;
     fresh.second_offset = second_offset;
     *this = fresh;
@@ -196,7 +195,7 @@ RideDispatchFrame dispatch_ride(RideDispatch& control, const RideDispatchTuning&
         if (synced) {
             if (motion.speed < tuning.fall_end_speed) control.fall_seconds += .0001f;
             if (control.fall_seconds > tuning.fall_wait_time) {
-                control.reset();
+                control.reset(control.reversed);
                 reset = true;
             }
         }

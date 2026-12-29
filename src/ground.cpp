@@ -1,4 +1,6 @@
 #include "world.hpp"
+#include "course_materials.hpp"
+#include "material_profile.hpp"
 #include "ground_bands.hpp"
 #include "ground_paint.hpp"
 #include "ground_row.hpp"
@@ -23,7 +25,6 @@ constexpr unsigned visible_row_samples = 256;
 constexpr MaterialBlend unpainted_ground{0, 0, 255, 0};
 
 struct GroundMaterial {
-    std::string config, blend_map;
     float softness = 0, trail_width = 1;
     float depth = SnowCover::default_depth, solidity = SnowCover::default_solidity;
     SnowCover::Spray spray{};
@@ -31,21 +32,8 @@ struct GroundMaterial {
     glm::vec2 scale{}, offset{}, velocity{};
     render::TextureHandle texture = 0;
     bool void_surface = false;
+    float powder = 0;
 };
-
-std::vector<GroundMaterial> material_list(const Installation& game, const Settings& settings) {
-    std::vector<GroundMaterial> materials;
-    for (const auto& entry : read_settings(game.require(text(settings, "materials_file")))) {
-        if (resource_key(entry.name) != "material_entry") continue;
-        auto& material = materials.emplace_back();
-        const auto& config = block(entry.children, "Config_Entry");
-        material.config = ground_material_file(config);
-        material.blend_map = text(config, "blend_map", "");
-    }
-    if (materials.empty() || materials.size() > 16) throw std::runtime_error("Invalid ground material count");
-    return materials;
-}
-
 
 // A small stratified average of the actual RGBA8 artwork. Squaring the
 // normalized channels approximates linear reflectance without assuming white snow.
@@ -65,8 +53,12 @@ glm::vec3 snow_albedo(const QImage& image) {
     return sum / (255.f * 255.f * count);
 }
 
-void bind_ground_texture(const CourseSource& source, GroundMaterial& material, bool bounce) {
-    const auto settings = read_settings(source.game.require(material.config));
+void bind_ground_texture(const CourseSource& source, const std::string& config,
+                         GroundMaterial& material, bool used, const CourseScene& scene) {
+    const auto settings = read_settings(source.game.require(config));
+    const auto profile = material_texture_profile(settings);
+    if (profile.file.empty()) throw std::runtime_error("Missing texture_file in ground material: " + config);
+    if (!used) return;
     // G 100c30d3–100c3247: preserve assignment order for both the
     // board's physical surface and the visual response to it.
     float player_depth = 0;
@@ -82,17 +74,24 @@ void bind_ground_texture(const CourseSource& source, GroundMaterial& material, b
         else if (field.name == "stream_amount") material.spray.stream = number(field);
     }
     material.softness = SnowCover::response(material.depth, player_depth, material.solidity);
-    material.scale = {number(settings, "texture_u", 0.1f), number(settings, "texture_v", 0.1f)};
-    material.offset = {number(settings, "texture_u_offset", 0), number(settings, "texture_v_offset", 0)};
-    material.velocity = {number(settings, "texture_u_offset_delta", 0), number(settings, "texture_v_offset_delta", 0)};
+    material.scale = profile.scale;
+    material.offset = profile.offset;
+    material.velocity = profile.velocity;
     // G 100aefd5 compares the material name, not its palette number or file.
-    material.void_surface = ground_material_name(settings) == "Void material";
-    const auto texture = text(settings, "texture_file");
-    material.texture = source.textures.texture(texture);
-    // Do not assume a snow layer for legacy/unclassified ground.
-    if (bounce && material.softness > 0 &&
+    const auto name = ground_material_name(settings);
+    material.void_surface = name == "Void material";
+    // Ice, rivers and even Void can have snow depth. Replace only unmarked
+    // snow profiles, never the red course paint or other user-made artwork.
+    if (scene.wobble_snow && (name == "Snow00 material" || name == "Snow01 material" || name == "Powder00 material")) {
+        source.textures.image(profile.file); // Still verify required installation data.
+        material.powder = std::clamp(material.depth, .1f, 1.f);
+    } else {
+        material.texture = source.textures.texture(profile.file, {}, profile.extent, profile.mipmaps);
+    }
+    // Void profiles may inherit snow physics fields, but have no visible snow.
+    if (scene.snow_bounce && !material.void_surface && material.softness > 0 &&
         (player_depth > 0 || (material.depth > 0 && explicit_depth)))
-        material.snow_albedo = snow_albedo(source.textures.image(texture));
+        material.snow_albedo = snow_albedo(source.textures.image(profile.file));
 }
 
 } // namespace
@@ -133,7 +132,7 @@ glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const Course
 
 namespace {
 void reflect_snow(SnowPatch& patch, const SnowCover& cover, std::span<const GroundMaterial> materials,
-                  float x, float z, glm::vec3 ambient) {
+                  float x, float z, glm::vec3 sky) {
     const auto* map = cover.map;
     const auto tile = map ? map->sample(material_index(x, cover.inverse_width, map->columns()),
                                          material_index(z, cover.inverse_depth, map->rows()))
@@ -149,7 +148,7 @@ void reflect_snow(SnowPatch& patch, const SnowCover& cover, std::span<const Grou
     };
     add(tile.first, tile.first_weight);
     add(tile.second, tile.second_weight);
-    patch.reflect(ambient, albedo);
+    if (patch.cover) patch.reflect(sky, albedo);
 }
 
 int visible_row_stride(const HeightField& grid, float step, unsigned columns, unsigned rows) {
@@ -308,9 +307,9 @@ void cache_ground_casters(CourseScene& scene) {
 
 void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
     const auto settings = read_settings(source.game.require(source.config));
-    const auto path = text(settings, "material_binary_map", "");
+    const CourseMaterials palette(source.game, settings);
     const auto& grid = source.grid;
-    auto materials = material_list(source.game, settings);
+    std::vector<GroundMaterial> materials(palette.configs.size());
     auto& map = source.cover.map;
     // G 100b5064 normally sets both steps to two world units, independent
     // of the authored control spacing. Preserve custom fractional extents.
@@ -328,46 +327,38 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
     if (step != 2 || columns % 4 || rows % 4) scene.ground_detail = {};
     scene.ground_surface.step = step;
     std::vector<GroundPaint> paint;
-    if (!path.empty()) {
-        if (!map) map = &source.replay_materials.emplace(source.game.require(path));
-        const auto scale = ground_material_scale(settings);
-        if (map->columns() != grid.columns * scale.x || map->rows() != grid.rows * scale.y)
-            throw std::runtime_error("Ground material map dimensions do not match terrain: " + path);
+    const bool legacy_preview = palette.binary.empty() && course_mode(resource_key(source.config)) == CourseMode::Preview &&
+        !source.game.files().contains(resource_key(palette.configs.front()));
+    if (!legacy_preview) {
+        if (!map) map = &source.replay_materials.emplace(palette.load(source.game, grid));
         unsigned used = 0;
         const unsigned levels = scene.ground_detail.levels();
         paint.reserve(levels);
         for (unsigned level = 0; level < levels; ++level) {
             const unsigned validated = paint.empty() ? 0 : paint.front().base_materials();
-            used |= paint.emplace_back(source.game, path, *map, columns >> level, rows >> level,
+            used |= paint.emplace_back(source.game, palette.binary, *map, columns >> level, rows >> level,
                                        step * (1u << level), materials.size(), scene.warnings, validated).used_materials();
         }
         for (unsigned id = 0; id < materials.size(); ++id)
-            if (used & (1u << id)) bind_ground_texture(source, materials[id], scene.snow_bounce);
+            bind_ground_texture(source, palette.configs[id], materials[id], used & (1u << id), scene);
+        if (std::ranges::any_of(materials, [](const GroundMaterial& material) { return material.powder > 0; }))
+            prepare_snow_surface(scene, source.renderer);
     } else {
-        // Special names only a base layer and references three absent TGA masks.
-        if (!materials.front().blend_map.empty()) throw std::runtime_error("No unmasked ground material");
-        for (std::size_t index = 1; index < materials.size(); ++index) {
-            const auto& mask = materials[index].blend_map;
-            if (mask.empty() || source.game.files().contains(resource_key(mask)))
-                throw std::runtime_error("Unsupported non-binary ground layer: " + materials[index].config);
-            scene.warnings.insert("Missing ground blend mask: " + mask);
-        }
+        // Special has legacy texture keys, not usable Ground_2 profiles.
+        if (!palette.masks.front().empty()) throw std::runtime_error("No unmasked ground material");
+        for (const auto& mask : palette.masks)
+            if (!mask.empty() && !source.game.files().contains(resource_key(mask)))
+                scene.warnings.insert("Missing ground blend mask: " + mask);
+        for (const auto& config : palette.configs)
+            if (!source.game.files().contains(resource_key(config)))
+                scene.warnings.insert("Missing ground material configuration: " + config);
         const auto& legacy = block(source.level, "Ground_Mesh_Resource");
-        if (!source.game.files().contains(resource_key(materials.front().config)) && find_setting(legacy, "primary_texture0")) {
-            // G 100c3eec rejects missing material files. The incomplete Special
-            // course is preview-only; its old texture keys are not Ground_2 inputs.
-            for (const auto& material : materials)
-                if (!source.game.files().contains(resource_key(material.config)))
-                    scene.warnings.insert("Missing ground material configuration: " + material.config);
-            auto& base = materials.front();
-            base.texture = source.textures.texture(text(legacy, "primary_texture0"));
-            const glm::vec2 tiling(number(legacy, "u_tiling"), number(legacy, "v_tiling"));
-            if (tiling.x <= 0 || tiling.y <= 0) throw std::runtime_error("Invalid legacy ground tiling");
-            base.scale = glm::vec2(number(legacy, "pass0_u_scale"), number(legacy, "pass0_v_scale")) / tiling;
-            scene.warnings.insert("Preview only: missing ground resources; displaying the legacy primary texture");
-        } else {
-            bind_ground_texture(source, materials.front(), scene.snow_bounce);
-        }
+        auto& base = materials.front();
+        base.texture = source.textures.texture(text(legacy, "primary_texture0"));
+        const glm::vec2 tiling(number(legacy, "u_tiling"), number(legacy, "v_tiling"));
+        if (tiling.x <= 0 || tiling.y <= 0) throw std::runtime_error("Invalid legacy ground tiling");
+        base.scale = glm::vec2(number(legacy, "pass0_u_scale"), number(legacy, "pass0_v_scale")) / tiling;
+        scene.warnings.insert("Preview only: missing ground resources; displaying the legacy primary texture");
     }
     source.cover.set_world_extent(grid.columns * grid.spacing, grid.rows * grid.spacing);
     for (unsigned i = 0; i < materials.size(); ++i) {
@@ -381,7 +372,7 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         source.cover.trail_width[i] = materials[i].trail_width;
         source.cover.spray[i] = materials[i].spray;
         scene.ground_surface.palette[i] = {materials[i].scale, materials[i].offset, materials[i].texture,
-                                           materials[i].void_surface};
+                                           materials[i].void_surface, materials[i].powder};
     }
     if (occlusion) {
         const TerrainOcclusion horizon(grid);

@@ -25,7 +25,7 @@ void expect_field(NetworkSession& session, const FieldTick& expected) {
     std::optional<FieldTick> frame;
     until([&] { frame = session.advance(); return frame.has_value(); });
     require(frame->tick == expected.tick && frame->disconnected == expected.disconnected &&
-            frame->inputs == expected.inputs, "Pause changed the committed tick or its rider inputs");
+            frame->inputs == expected.inputs, "Race committed an unexpected tick, disconnect mask or rider input");
 }
 
 FieldTick pause_field(unsigned tick) {
@@ -219,6 +219,57 @@ void rejected(auto work, std::string_view reason) {
     throw std::logic_error("Invalid session state accepted");
 }
 
+void last_opponent_loss(const Installation& game, NetworkOptions settings) {
+    const auto with_pair = [&](auto exercise) {
+        auto host = std::make_unique<NetworkSession>(game, settings);
+        auto joining = settings;
+        joining.host = false;
+        joining.port = host->port();
+        joining.rider.name = "Guest";
+        auto guest = std::make_unique<NetworkSession>(game, joining);
+        host->ready(true);
+        until([&] { host->poll_lobby(); guest->poll_lobby(); return !guest->lobby().seats.empty(); });
+        guest->ready(true);
+        until([&] { host->poll_lobby(); return host->can_start(); });
+        host->start();
+        until([&] { return guest->poll_lobby(); });
+        host->loaded(123);
+        guest->loaded(123);
+        until([&] { return host->racing() && guest->racing(); });
+        exercise(host, guest);
+    };
+
+    with_pair([](auto& host, auto& guest) {
+        guest->request_pause(true);
+        until([&] { host->racing(); guest->racing(); return host->paused() && guest->paused(); });
+        guest.reset();
+        rejected([&] {
+            until([&] { host->racing(); return !host->has_opponent(); });
+        }, "Last network rider disconnected during the race");
+    });
+    for (bool sent_done : {false, true}) {
+        with_pair([&](auto& host, auto& guest) {
+            host->finish(456);
+            if (sent_done) guest->finish(456);
+            guest.reset();
+            rejected([&] { until([&] { return host->confirmed(); }); }, "disconnected during result confirmation");
+        });
+    }
+    with_pair([](auto& host, auto& guest) {
+        host->finish(456);
+        guest->finish(457);
+        rejected([&] { until([&] { return host->confirmed(); }); }, "disconnected during result confirmation");
+        rejected([&] { until([&] { return guest->confirmed(); }); }, "result out of sync");
+    });
+    with_pair([](auto& host, auto& guest) {
+        host->finish(456);
+        guest->finish(456);
+        until([&] { return host->confirmed(); });
+        host.reset(); // A valid acknowledgement received before EOF still confirms the round.
+        until([&] { return guest->confirmed(); });
+    });
+}
+
 void mismatched_grid(const Installation& game, NetworkOptions settings) {
     NetworkSession host(game, settings);
     settings.host = false;
@@ -296,7 +347,129 @@ void disconnect_during_load(const Installation& game, NetworkOptions settings) {
     rejected([&] { until([&] { return host.racing(); }); }, "No connected rider");
     require(!host.has_opponent(), "A departed rider still counted toward the countdown");
 }
+void live_rematch(const Installation& game, NetworkOptions settings, const std::string& next_course) {
+    settings.live_room = true;
+    settings.rules.rounds = 1;
+    NetworkSession host(game, settings);
+    const auto port = host.port();
+    settings.host = false;
+    settings.port = port;
+    settings.rider.name = "Returning";
+    {
+        auto scheduled = settings;
+        scheduled.live_room = false;
+        NetworkSession guest(game, scheduled);
+        rejected([&] {
+            until([&] { host.poll_lobby(); return guest.poll_lobby(); });
+        }, "join it from the original game menu");
+    }
 
+    auto returning = std::make_unique<NetworkSession>(game, settings);
+    until([&] { host.poll_lobby(); returning->poll_lobby(); return !returning->lobby().seats.empty(); });
+    auto survivor_options = settings;
+    survivor_options.rider.name = "Survivor";
+    NetworkSession survivor(game, survivor_options);
+    const auto pump_lobby = [&] {
+        bool idle = !host.poll_lobby();
+        idle &= !survivor.poll_lobby();
+        idle &= !returning->poll_lobby();
+        require(idle, "Live room started without an explicit host action");
+    };
+    until([&] { pump_lobby(); return survivor.lobby().seats.size() == 3 && returning->lobby().seats.size() == 3; });
+    require(returning->lobby().local_lane == 1 && survivor.lobby().local_lane == 2,
+            "Expected the departing rider ahead of the survivor in the starting roster");
+    const auto run_round = [&](bool check_pause) {
+        const auto starting_lane = survivor.lobby().local_lane;
+        host.start();
+        until([&] { return returning->poll_lobby() && survivor.poll_lobby(); });
+        require(!host.can_start(), "Live room still exposes Start while loading");
+        host.loaded(123);
+        returning->loaded(123);
+        require(!host.racing(), "A previous load released the rematch countdown");
+        survivor.loaded(123);
+        until([&] { return host.racing() && returning->racing() && survivor.racing(); });
+        if (check_pause) {
+            returning->request_pause(true);
+            until([&] {
+                host.racing();
+                returning->racing();
+                survivor.racing();
+                return host.paused() && returning->paused() && survivor.paused();
+            });
+            returning->request_pause(false);
+            until([&] {
+                host.racing();
+                returning->racing();
+                survivor.racing();
+                return !host.paused() && !returning->paused() && !survivor.paused();
+            });
+        } else {
+            rejected([&] { RaceListener competing(settings.address, port, {}); }, "Bind race listener");
+        }
+        for (auto* session : {&host, returning.get(), &survivor}) session->submit({});
+        for (auto* session : {&host, returning.get(), &survivor}) expect_field(*session, FieldTick{0});
+        host.finish(456);
+        returning->finish(456);
+        if (!check_pause) {
+            // Lane 1 sends Done then leaves while the host still awaits lane 2.
+            require(!host.confirmed(), "Results confirmed while a rider still owed its checksum");
+            returning.reset();
+        }
+        survivor.finish(456);
+        until([&] { return host.confirmed() && survivor.confirmed() && (!returning || returning->confirmed()); });
+        require(host.lobby().seats.size() == 3 && survivor.lobby().local_lane == starting_lane &&
+                host.lobby().seats[starting_lane].rider == survivor_options.rider,
+                "Results stopped using the frozen starting lanes");
+    };
+
+    host.ready(true);
+    survivor.ready(true);
+    returning->ready(true);
+    until([&] { pump_lobby(); return host.can_start(); });
+    run_round(false);
+    rejected([&] { host.loaded(123); }, "No new starting grid");
+    const std::array<unsigned, max_race_players> totals{6, 4, 10};
+    survivor.return_to_lobby(totals);
+    rejected([&] { survivor.ready(true); }, "No open lobby seat");
+    host.return_to_lobby(totals);
+    until([&] {
+        require(!host.poll_lobby() && !survivor.poll_lobby(), "Confirmed race automatically rematched");
+        return survivor.lobby().seats.size() == 2;
+    });
+    require(host.port() == port && survivor.lobby().local_lane == 1 &&
+            survivor.lobby().seats[1].points == 10 && host.lobby().seats[0].points == 6 && !host.can_start(),
+            "The live room lost its endpoint, surviving scores, or fresh readiness");
+
+    returning = std::make_unique<NetworkSession>(game, settings); // Same name does not regain the old seat's points.
+    until([&] { pump_lobby(); return returning->lobby().seats.size() == 3; });
+    require(returning->lobby().local_lane == 2 && returning->lobby().seats[2].points == 0 &&
+            returning->lobby().seats[1].points == 10 && returning->lobby().completed_rounds == 1,
+            "A late join inherited a prior score or missed the live standings");
+
+    survivor.ready(true); // Sent on the old course revision, before the host receives it.
+    rejected([&] { host.select_course(next_course, "invalid"); }, "Unsupported race weather");
+    host.select_course(next_course, "night");
+    host.ready(true);
+    until([&] {
+        pump_lobby();
+        return returning->lobby().rules.course == next_course && survivor.lobby().rules.course == next_course;
+    });
+    returning->ready(true);
+    until([&] { pump_lobby(); return host.lobby().seats[2].ready; });
+    require(!host.can_start() && !survivor.lobby().seats[1].ready && survivor.lobby().rules.weather == "night",
+            "Readiness for the previous course leaked into the changed track");
+    survivor.ready(true);
+    until([&] { pump_lobby(); return host.can_start(); });
+    run_round(true); // The late rider must use this round's serial when voting to pause.
+    const std::array<unsigned, max_race_players> next_totals{16, 16, 4};
+    host.return_to_lobby(next_totals);
+    returning->return_to_lobby(next_totals);
+    survivor.return_to_lobby(next_totals);
+    until([&] { pump_lobby(); return survivor.lobby().seats.size() == 3 && returning->lobby().seats.size() == 3; });
+    require(survivor.lobby().completed_rounds == 2 && survivor.lobby().seats[0].points == 16 &&
+            survivor.lobby().seats[1].points == 16 && survivor.lobby().seats[2].points == 4 && !host.can_start(),
+            "Second results did not preserve cumulative scores across the new starting lanes");
+}
 void run() {
     Workspace scratch(fs::temp_directory_path() / "network-session");
     NetworkOptions settings;
@@ -319,9 +492,10 @@ void run() {
               "board {board_config_file=\"data/boards/board_1/boardcnf.txt\";};\n"
               "board {board_config_file=\"data/boards/board_3/alternate.txt\";};\n"
               "board {board_config_file=\"data/boards/board_3/boardcnf.txt\";};\n");
+    const std::string next_course = "data/levels/forest/tracks/easy/resource_config.txt";
     for (const auto* key : {"data/characters/keith/plrcnf.txt", "data/characters/mike/plrcnf.txt",
                             "data/boards/board_2/boardcnf.txt", "data/boards/board_3/alternate.txt",
-                            "data/boards/board_3/boardcnf.txt", "data/boards/board_4/boardcnf.txt"}) {
+                            "data/boards/board_3/boardcnf.txt", "data/boards/board_4/boardcnf.txt", next_course.c_str()}) {
         fs::create_directories((scratch.root / key).parent_path());
         write_new(scratch.root / key, "");
     }
@@ -346,6 +520,8 @@ void run() {
     mismatched_grid(game, settings);
     replace_closing_rider(game, settings);
     disconnect_during_load(game, settings);
+    last_opponent_loss(game, settings);
+    live_rematch(game, settings, next_course);
     NetworkSession host(game, settings);
     settings.host = false;
     settings.port = host.port();

@@ -32,7 +32,7 @@ private:
 class RivalPilot {
 public:
     RivalPilot(const Installation& game, RivalPath& path);
-    void restart();
+    void restart(RivalPath& path);
     // G 1012a330: checked after drive, even on a visible blink frame.
     bool can_collide() const { return !crowded_ && cooldown_ == 0; }
     RivalCommand drive(const HeightField& terrain, const RivalFrame& rider,
@@ -40,7 +40,7 @@ public:
                        float elapsed);
 
 private:
-    RivalPath& path_;
+    RivalPath* path_;
     EvasionTuning evasion_;
     float speed_fudge_, max_bend_, small_deviation_, large_deviation_, slant_, jump_init_;
     RivalCommand command_;

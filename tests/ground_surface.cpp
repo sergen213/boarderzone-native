@@ -1,8 +1,12 @@
 #include "ground_row.hpp"
+#include "ride_surface.hpp"
 #include "world.hpp"
 
 #include <QTemporaryDir>
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -31,7 +35,7 @@ public:
     void draw(const render::DrawItem&) override { unexpected(); }
     void setCanvas(glm::vec2, const render::Rect&) override { unexpected(); }
     void sprite(const render::Sprite&) override { unexpected(); }
-    void endFrame() override { unexpected(); }
+    void endFrame(hr::render::FrameSync) override { unexpected(); }
     bool readback(std::vector<std::uint8_t>&, int&, int&) override { unexpected(); }
     void resize(int, int) override { unexpected(); }
     void setVsync(bool) override { unexpected(); }
@@ -63,6 +67,8 @@ void make_course(const fs::path& root) {
     constexpr std::array<std::uint8_t, 22> tga{
         0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x28, 0xa0, 0xa0, 0xa0, 0xff};
     write(root / "pixel.tga", {reinterpret_cast<const char*>(tga.data()), tga.size()});
+    write(root / "unit.txt", R"(materials_file="palette.txt"; material_binary_map="unit.bin"; material_map_scale={1,1,0};)");
+    write(root / "unit.bin", tile_map(4, 0));
     write(root / "paint.bin", tile_map(2, 0));
     write(root / "paint.bin1", tile_map(1, 1)); // Only the near displayed mip is entirely Void.
     write(root / "paint.bin2", tile_map(1, 0));
@@ -121,6 +127,166 @@ void stride_lighting(const Installation& game, TextureLibrary& textures, GroundP
             "The Void display layer cast shadows or the resident palette lost its texture transform");
 }
 
+std::string mask_image(unsigned weight) {
+    std::string pixels(18, 0);
+    pixels[2] = 2;
+    pixels[12] = pixels[14] = 32;
+    pixels[16] = 24;
+    for (unsigned i = 0; i < 32 * 32; ++i) pixels.append({char(weight), 0, 0});
+    return pixels;
+}
+
+void powder_layers(const fs::path& root, GroundPictures& renderer) {
+    // Several installed non-snow materials have positive snow_depth, and
+    // the red markings share the ordinary snow contact characteristics.
+    const HeightField grid{16, 16, 4.f, std::vector<float>(256)};
+    for (const char* other : {"Snow_red material", "Ice01 material", "River00 material"}) {
+        write(root / "snow.txt", R"(material_name="Powder00 material"; snow_depth=1; texture_file="pixel.tga";)");
+        write(root / "void.txt", std::string("material_name=\"") + other + "\"; snow_depth=.4; texture_file=\"pixel.tga\";");
+        const Installation game(root);
+        TextureLibrary textures(game, renderer);
+        CourseSource source{game, grid, {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
+        CourseScene scene;
+        scene.ground_detail = GroundDetail::read({}, 2);
+        scene.wobble_snow = true;
+        build_ground(source, scene, false);
+        const auto& palette = scene.ground_surface.palette;
+        require(palette[0].powder == 1.f && !palette[0].texture && scene.crystals && scene.clods && scene.drifts,
+                "Powder still uses the flat ground image");
+        require(!palette[1].powder && palette[1].texture && source.cover.snow_depth[1] == .4f,
+                "Replacing snow also replaced nonsnow artwork or contact data");
+    }
+}
+
+void mask_catalog(const fs::path& root) {
+    const auto directory = root / "data/levels/village/tracks/easy";
+    fs::create_directories(directory);
+    write(directory / "resource_config.txt", R"(materials_file="layers.txt"; material_binary_map="generated.bin";)");
+    write(root / "layers.txt", R"(
+        Material_Entry { Config_Entry { material_file="snow.txt"; blend_map="blue.tga"; }; };
+    )");
+    const auto missing = inspect_installation(Installation(root)).missing;
+    require(std::find(missing.begin(), missing.end(), "blue.tga") != missing.end(),
+            "Catalog did not name the missing source mask");
+    write(root / "blue.tga", mask_image(100));
+    const auto resolved = inspect_installation(Installation(root)).missing;
+    require(std::find(resolved.begin(), resolved.end(), "generated.bin") == resolved.end() &&
+            std::find(resolved.begin(), resolved.end(), "blue.tga") == resolved.end(),
+            "Catalog demanded an optional cache despite a complete mask source");
+}
+
+void authored_course(const fs::path& root, GroundPictures& renderer) {
+    using namespace std::chrono_literals;
+    write(root / "ground.txt", R"(
+        binary_map_file="heights.bin"; binary_map_scale=1; height_map_pixel_size=4;
+        height_map_delta_file=""; materials_file="palette.txt"; material_binary_map="paint.bin";
+    )");
+    std::string heights{16, 0, 0, 0, 16, 0, 0, 0};
+    heights.resize(8 + 16 * 16 * 4);
+    write(root / "heights.bin", heights);
+    write(root / "palette.txt", R"(
+        Material_Entry { Config_Entry { material_file="snow.txt"; }; };
+        Material_Entry { Config_Entry {
+            material_file="void.txt"; blend_map="missing.tga"; blend_map="Mask.TGA"; Blend_Map="ignored.tga";
+        }; };
+    )");
+    write(root / "mask.tga", mask_image(255));
+    const auto base_stamp = fs::last_write_time(root / "paint.bin");
+    fs::last_write_time(root / "mask.tga", base_stamp);
+    const Installation game(root);
+    const auto course = [&] { return RideSurface(game, "ground.txt"); };
+    require(course().sample(0, 0).tile.first == 0, "Equal mask timestamp overrode the complete binary set");
+    fs::last_write_time(root / "mask.tga", base_stamp + 2s);
+    const auto riding = course();
+    require(riding.sample(0, 0).tile.first == 1, "Newer mask failed to replace cached snow for contact");
+    TextureLibrary textures(game, renderer);
+    CourseSource source{game, riding.terrain(), {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
+    source.cover.map = &riding.material_map();
+    CourseScene scene;
+    scene.ground_detail = GroundDetail::read({}, 2);
+    build_ground(source, scene, false);
+    for (unsigned i = 0; i < 3; ++i)
+        require(scene.ground_surface.levels[i].at(0, 0).paint.first == 1, "Stale display level after mask import");
+    require(!source.replay_materials && scene.warnings.empty(), "Live surface reimported masks or lost a level");
+    require(MaterialMap(root / "paint.bin").sample(0, 0).first == 0, "Import overwrote user paint");
+
+    // An unreadable later dependency returns candidate zero even if the first mask is newer.
+    write(root / "palette.txt", R"(
+        Material_Entry { Config_Entry { material_file="snow.txt"; blend_map="mask.tga"; }; };
+        Material_Entry { Config_Entry { material_file="void.txt"; blend_map="absent.tga"; }; };
+    )");
+    require(course().sample(0, 0).tile.first == 0, "Missing source prevented a complete cache load");
+    fs::remove(root / "paint.bin2");
+    try {
+        const RideSurface invalid(Installation(root), "ground.txt");
+        throw std::logic_error("Missing mask not reported after incomplete cache");
+    } catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).contains("absent.tga"), "Missing mask diagnostic lost the path");
+    }
+
+    // With no reset and zero requested coverage the loaded base survives a failed mip read.
+    write(root / "palette.txt", R"(
+        Material_Entry { Config_Entry { material_file="snow.txt"; blend_map="mask.tga"; }; };
+        Material_Entry { Config_Entry { material_file="void.txt"; blend_map="mask.tga"; }; };
+    )");
+    write(root / "mask.tga", mask_image(0));
+    fs::last_write_time(root / "mask.tga", base_stamp - 2s);
+    write(root / "paint.bin", tile_map(2, 1));
+    const auto retained = course();
+    require(retained.sample(0, 0).tile.first == 1 && retained.material_map().generated_level(2),
+            "Failed mip read discarded the installed base before all-masked import");
+    write(root / "ground.txt", R"(materials_file="palette.txt";)");
+    const HeightField grid{16, 16, 4.f, std::vector<float>(256)};
+    CourseSource replay{game, grid, {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
+    CourseScene review;
+    review.ground_detail = GroundDetail::read({}, 2);
+    build_ground(replay, review, false);
+    require(replay.replay_materials && replay.cover.map->sample(0, 0).first == 0 &&
+            review.ground_surface.levels[1].at(0, 0).paint.first == 0 && review.warnings.empty(),
+            "A mask-only replay did not build its own paint levels");
+    write(root / "void.txt", R"(Texture_File="pixel.tga";)");
+    try {
+        CourseScene invalid;
+        build_ground(replay, invalid, false);
+        throw std::logic_error("Accepted missing texture name on an unused material");
+    } catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).contains("void.txt"), "Unused profile error lost the material path");
+    }
+}
+
+void unit_control_lattice(const Installation& game, TextureLibrary& textures, GroundPictures& renderer) {
+    HeightField grid{64, 64, 1.f, {}};
+    grid.heights.reserve(grid.columns * grid.rows);
+    for (int z = 0; z < int(grid.rows); ++z)
+        for (int x = 0; x < int(grid.columns); ++x)
+            grid.heights.push_back(float(3 * (x - 24) * (x - 24) + 6 * (z - 23)));
+
+    CourseSource source{game, grid, {}, "unit.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
+    CourseScene scene;
+    scene.ground_detail = GroundDetail::read({}, 2);
+    build_ground(source, scene, false);
+
+    const auto& surface = scene.ground_surface;
+    const auto& near = surface.levels[0];
+    const auto& middle = surface.levels[1];
+    const auto& far = surface.levels[2];
+    require(surface.step == 2 && near.columns == 32 && middle.columns == 16 && far.columns == 8 &&
+            far.rows == 8, "One-unit controls changed the 2/4/8 world-unit draw lattice");
+
+    // G 100c98a0 uses the same three controls on each axis at an aligned
+    // interior point, even though subsequent samples advance by different strides.
+    const auto& left = near.at(12, 12);
+    const auto& right = far.at(4, 3);
+    const auto& midpoint = middle.at(7, 6);
+    require(std::abs(left.height - 4.f) < .001f &&
+            left.height == middle.at(6, 6).height && left.height == far.at(3, 3).height &&
+            left.normal == middle.at(6, 6).normal && left.normal == far.at(3, 3).normal &&
+            std::abs(right.height - 148.f) < .001f && right.height == near.at(16, 12).height &&
+            midpoint.height == near.at(14, 12).height &&
+            std::abs((left.height + right.height) * .5f - midpoint.height - 48.f) < .001f,
+            "Shared interior samples disagreed or the coarse chord flattened a finer wall sample");
+}
+
 void custom_lattice(const Installation& game, TextureLibrary& textures, GroundPictures& renderer) {
     const HeightField grid{16, 16, .75f, std::vector<float>(16 * 16, 2.f)};
     CourseSource source{game, grid, {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
@@ -148,7 +314,12 @@ int main() try {
     GroundPictures renderer;
     TextureLibrary textures(game, renderer);
     stride_lighting(game, textures, renderer);
+    unit_control_lattice(game, textures, renderer);
     custom_lattice(game, textures, renderer);
+    powder_layers(root, renderer);
+    make_course(root);
+    authored_course(root, renderer);
+    mask_catalog(root);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -1,6 +1,8 @@
+#include "race_draw.hpp"
 #include "sound_residents.hpp"
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -76,6 +78,43 @@ void village_query_order() {
     expect(residents.select({830, -460, 224}), {0, 2, 1}, "The clipped branch did not emit the east rider first");
 }
 
+void staggered_landing_order() {
+    // Three US landing-scene riders occupy intersecting leaves. Lane 4 is
+    // visible in the west leaf before the simultaneous pair in lanes 2 and 3.
+    const std::array positions{
+        glm::vec3{619.5681f, 374.706f, 2587.904f},
+        glm::vec3{610.662f, 374.463f, 2584.447f},
+        glm::vec3{609.559f, 374.476f, 2581.982f},
+    };
+    constexpr std::size_t first_lane = 2;
+    boarder::SoundIndexPhases measured{2, 3, 0, 1, 1, 3}, legacy{};
+    SoundResidents staggered(measured.size()), synchronized(legacy.size());
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        staggered.refresh(first_lane + i, {});
+        synchronized.refresh(first_lane + i, {});
+    }
+
+    const auto moved = [&](SoundResidents& residents, boarder::SoundIndexPhases& phases) {
+        for (auto i = positions.size(); i-- > 0;) {
+            const auto lane = first_lane + i;
+            if (boarder::refresh_due(phases[lane])) residents.refresh(lane, positions[i]);
+        }
+    };
+    for (unsigned step = 0; step < 5; ++step) {
+        moved(staggered, measured);
+        moved(synchronized, legacy);
+    }
+    const glm::vec3 eye{616, 351, 2478};
+    expect(staggered.select(eye), {4, 2, 3}, "Staggered phases did not give lane 2 the first contested line");
+    expect(synchronized.select(eye), {4, 3, 2}, "Legacy phases did not give lane 3 the first contested line");
+
+    // On the wraparound update, lane 2 did not leave the east leaf. Its
+    // refresh still swaps lane 3 to the front and places lane 2 at the tail.
+    moved(staggered, measured);
+    expect(staggered.select({710, 351, 2478}), {3, 4, 2},
+           "The next refresh did not swap the east leaf's tail into the first speaker slot");
+}
+
 void restart_clears_residents() {
     SoundResidents residents(2);
     const glm::vec3 old_body{734.325f, -462.1337f, 225.825f};
@@ -93,6 +132,7 @@ int main() try {
     same_leaf_refresh();
     spanning_leaves();
     village_query_order();
+    staggered_landing_order();
     restart_clears_residents();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

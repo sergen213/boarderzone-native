@@ -52,6 +52,8 @@ struct Fixture {
         write("Alias.txt", R"(
             material_name="alias"; sound_riding="shared.au"; sound_riding_frequency=0.75;
             sound_canting="turn.au"; sound_jump="first_jump.au"; sound_landing="first_landing.au";
+            sound_jump_volume=4; sound_jump_frequency=0.75;
+            sound_landing_volume=0.25; sound_landing_frequency=1.5;
         )");
         const auto au = ".snd\0\0\0\x18\0\0\0\x02\0\0\0\x01\0\0\x2b\x11\0\0\0\x01\xff\x80"s;
         for (const auto file : {"shared.au", "turn.au", "turn_second.au", "second_jump.au", "second_landing.au"})
@@ -61,14 +63,27 @@ struct Fixture {
 };
 
 void timing() {
-    RideAudioClock clock;
-    for (unsigned dispatch = 0; dispatch < 2; ++dispatch) {
-        for (unsigned count = 0; count < 5; ++count) {
-            check(!clock.advance(true), "observer dispatched before the sixth enabled call");
-            check(!clock.advance(false), "disabled sound dispatched");
+    const auto check_cadence = [](RideAudioClock clock, unsigned phase, unsigned first, unsigned second) {
+        check(clock.phase() == phase, "incorrect initial sound phase");
+        for (unsigned call = 1; call <= second; ++call) {
+            check(!clock.advance(false) && clock.phase() == phase, "disabled observer advanced the sound clock");
+            const bool dispatch = call == first || call == second;
+            check(clock.advance(true) == dispatch, "observer dispatched on the wrong enabled call");
+            phase = dispatch ? 0 : phase + 1;
+            check(clock.phase() == phase, "incorrect phase after enabled observer call");
         }
-        check(clock.advance(true), "observer did not retain its phase while sound was disabled");
+    };
+    check_cadence(RideAudioClock{}, 0, 6, 12);
+    check_cadence(RideAudioClock{1}, 1, 5, 11);
+    check_cadence(RideAudioClock{5}, 5, 1, 7);
+
+    bool rejected = false;
+    try {
+        (void)RideAudioClock{RideAudioClock::calls_per_dispatch};
+    } catch (const std::invalid_argument&) {
+        rejected = true;
     }
+    check(rejected, "observer accepted a phase outside the cadence");
 }
 
 void events(const RideAudioBank& bank) {
@@ -135,6 +150,50 @@ void events(const RideAudioBank& bank) {
           "observer re-entry must retain saved velocity and cap impact without restarting stopped loops");
 }
 
+void shared_material_shots(const RideAudioBank& bank) {
+    // Both editions bind shots by sample identity even across a winning
+    // material change (G 100a1956/66 and 100c3c30/70). The installed
+    // asphalt and ice materials share both shot files at different gains.
+    const HeightField terrain{4, 4, 1, std::vector<float>(16, 6)};
+    RideAudioState state(bank);
+    RideAudioInput input{{0, 3, 91, 70}, {1, 4, 1}, {4, 0, 0}, 0, false, glm::vec3(0, 0, 1)};
+    state.update(input, &terrain);
+
+    const auto takeoff = [&] {
+        input.airborne = true;
+        input.velocity = {0, -4, 0};
+        return state.update(input, &terrain);
+    };
+    const auto land = [&] {
+        input.airborne = false;
+        input.velocity = {4, 0, 0};
+        return state.update(input, &terrain);
+    };
+    input.tile = {0, 3, 70, 70};
+    auto event = takeoff();
+    check(event.material == 3 && event.edge == RideAudioEdge::jump && event.impact.start &&
+          event.impact.file == "first_jump.au" && event.impact.base_rate == 1 && event.impact.base_volume == .125f,
+          "A tied blend selected the alias but must keep the already-bound jump tuning");
+    event = land();
+    check(event.edge == RideAudioEdge::landing && event.impact.start && event.impact.file == "first_landing.au" &&
+          event.impact.base_rate == 1 && event.impact.base_volume == .5f,
+          "A material change retuned a still-bound landing sample");
+
+    input.tile = {3, 1, 70, 71};
+    state.update(input, &terrain); // A different winning sample clears each alias binding.
+    input.tile = {3, 1, 71, 70};
+    event = takeoff();
+    check(event.edge == RideAudioEdge::jump && event.impact.start && event.impact.file == "first_jump.au" &&
+          event.impact.base_rate == .75f && event.impact.base_volume == .8125f,
+          "Returning to the alias after a different sample did not bind its jump tuning");
+    event = land();
+    check(event.impact.start && event.impact.file == "first_landing.au" &&
+          event.impact.base_rate == 1.5f && event.impact.base_volume == .125f &&
+          event.full_stop.start && event.full_stop.file == RideAudioBank::full_stop &&
+          event.full_stop.base_rate == 1 && event.full_stop.base_volume == .5f,
+          "Landing did not restore the alias tuning independently of the board stop");
+}
+
 void selection(const RideAudioBank& bank) {
     const HeightField terrain{4, 4, 1, std::vector<float>(16, 6)};
     RideAudioInput input{{0, 1, 255, 0}, {1, 4, 1}, {0, -4, 0}, -0.5f, true, glm::vec3(1, 0, 0)};
@@ -196,7 +255,11 @@ void projections(const RideAudioBank& bank) {
     input.airborne = false;
     input.velocity = {1, 0, 0};
     auto event = state.update(input, &terrain);
-    check(event.full_stop.start && !event.unresolved_full_stop, "zero board projection missed the full-stop clamp");
+    check(event.edge == RideAudioEdge::crunch && event.impact.start && event.impact.file == RideAudioBank::crunch &&
+          event.full_stop.start && event.full_stop.file == RideAudioBank::full_stop &&
+          event.impact.base_volume == .375f && event.full_stop.base_volume == .375f &&
+          event.hard_landing_speech && !event.unresolved_full_stop,
+          "A transverse threshold-speed crunch must also request full stop and hard-landing speech");
 
     input.airborne = true;
     state.update(input, &terrain);
@@ -312,6 +375,7 @@ void synthetic() {
     const Installation game(fixture.root);
     const RideAudioBank bank(game, "course.txt");
     events(bank);
+    shared_material_shots(bank);
     selection(bank);
     projections(bank);
     const auto report = inspect_ride_audio(game, "course.txt");

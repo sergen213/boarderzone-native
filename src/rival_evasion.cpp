@@ -34,9 +34,11 @@ float evade_rivals(const RivalFrame& rider, std::span<const RivalFrame> others, 
             if (faster == ahead) continue;
         }
 
-        // Predict only the other rider. The original reuses short_sq as a
-        // linear forward threshold here, but attenuates by current distance.
-        const auto predicted = delta + other.velocity * .5f;
+        // The shared vector helper (HTL 10002150) rounds each component
+        // after the scale and add, not between them.
+        const glm::vec3 predicted(glm::dvec3(delta) + glm::dvec3(other.velocity) * .5);
+        // The original reuses short_sq as a linear forward threshold here,
+        // but attenuates by current distance.
         const bool add = project(predicted, rider.right) < 0 &&
                          project(predicted, rider.forward) > tuning.short_sq;
         const double correction = std::exp(-double(tuning.curve_modifier) * distance_sq) *

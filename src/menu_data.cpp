@@ -4,14 +4,37 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace boarder {
 namespace {
 constexpr auto directory = "supreme/main_menu/main_menu/";
+bool supported_menu_language(std::string_view language) {
+    return language == "english" || language == "finnish" || language == "french" || language == "german";
+}
+std::string menu_catalog_key(std::string_view language) {
+    constexpr std::string_view root = directory, suffix = "/menu_strings.txt";
+    std::string key;
+    key.reserve(root.size() + language.size() + suffix.size());
+    key.append(root).append(language).append(suffix);
+    return key;
+}
+std::string selected_menu_language(const Installation& game) {
+    if (const char* selected = std::getenv("BZ_MENU_LANGUAGE"); selected && supported_menu_language(selected))
+        return selected;
+    if (auto saved = saved_language_line(game)) {
+        if (saved->ends_with('\r')) saved->pop_back();
+        for (char& c : *saved)
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (supported_menu_language(*saved)) return std::move(*saved);
+    }
+    return "english";
+}
 // SR_UIT 1000e9a3 measures a row by the 'A' glyph on the Frnk plane.
 constexpr double line_height = 32;
 std::ifstream open_menu(const fs::path& file) {
@@ -123,8 +146,23 @@ MenuHeadlines menu_headlines(const Installation& game) {
             number(settings, "subtitle_scale", 1.2f)};
 }
 
+const fs::path* menu_language_catalog(const Installation& game, std::string_view language) {
+    if (!supported_menu_language(language)) return nullptr;
+    const auto& files = game.files();
+    const auto file = files.find(menu_catalog_key(language));
+    return file == files.end() ? nullptr : &file->second;
+}
+
+std::string menu_language(const Installation& game) {
+    auto language = selected_menu_language(game);
+    game.require(menu_catalog_key(language));
+    return language;
+}
+
 MenuStrings menu_strings(const Installation& game) {
-    const auto& file = game.require(std::string(directory) + "english/menu_strings.txt");
+    // Main_Menu US 1002cd70/1002d200 and EU 1002cd60/1002d1f0 load only
+    // the selected language and report a catalog open failure, not English.
+    const auto& file = game.require(menu_catalog_key(selected_menu_language(game)));
     auto input = open_menu(file);
     constexpr auto until_end = std::numeric_limits<std::streamsize>::max();
 

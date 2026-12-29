@@ -44,26 +44,26 @@ void round_trip(const fs::path& folder) {
     frame.position = {8, -20, 3};
     frame.display_y = -20.035f;
     frame.airborne = false;
-    replay.append(frame, pose, 0);
+    replay.append(frame.tick, frame, pose, 0);
     ++frame.tick;
-    replay.append(frame, pose, 0);
+    replay.append(frame.tick, frame, pose, 0);
     ++frame.tick;
     frame.position = {12, -16, 5};
     frame.rotation = {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
     frame.display_y = -16.25f;
     frame.airborne = true;
-    replay.append(frame, pose, -.375f);
+    replay.append(frame.tick, frame, pose, -.375f);
     ++frame.tick;
     frame.position.z = 7;
     frame.airborne = false;
     auto landed = pose;
     landed.flip_output_z = false;
-    replay.append(frame, landed, .125f);
+    replay.append(frame.tick, frame, landed, .125f);
 
     const auto file = folder / "run.dat";
     constexpr std::array markers{1u, 2u, 3u};
-    replay.save(file, "Test", markers);
-    rejects([&] { replay.save(file, "Other", markers); }, "Overwrote a saved run");
+    replay.save(file, "Test", markers, replay.size());
+    rejects([&] { replay.save(file, "Other", markers, replay.size()); }, "Overwrote a saved run");
     std::vector<ReplayAnimation> animations;
     const auto route = read_replay_motion(file, true, &animations);
     require(route.rider == "Test" && route.markers == std::vector<std::uint32_t>{1, 2, 3},
@@ -121,9 +121,9 @@ void round_trip(const fs::path& folder) {
 
     replay.clear();
     frame.tick = 1;
-    replay.append(frame, landed, 0);
+    replay.append(frame.tick, frame, landed, 0);
     const auto retry = folder / "retry.dat";
-    replay.save(retry, "R", std::array{0u});
+    replay.save(retry, "R", std::array{0u}, replay.size());
     const auto result = read_replay_motion(retry);
     require(result.points.size() == 1 && result.points.front().z == 7 && result.markers == std::vector{0u},
             "Restart retained samples or markers from the previous run");
@@ -143,17 +143,17 @@ void recording_growth(const fs::path& folder) {
     LiveFrame frame;
     for (frame.tick = 1; frame.tick <= 6000; ++frame.tick) {
         frame.position.x = static_cast<float>(frame.tick);
-        replay.append(frame, pose, .125f);
+        replay.append(frame.tick, frame, pose, .125f);
     }
     auto next = pose;
     next.pose.first.first.phase = std::numeric_limits<float>::quiet_NaN();
-    rejects([&] { replay.append(frame, next, .25f); }, "Committed a corrupt pose at the growth boundary");
+    rejects([&] { replay.append(frame.tick, frame, next, .25f); }, "Committed a corrupt pose at the growth boundary");
     next.pose.first.first.phase = .875f;
     frame.position.x = 6001;
     frame.airborne = true;
-    replay.append(frame, next, .25f);
+    replay.append(frame.tick, frame, next, .25f);
     const auto file = folder / "extended.dat";
-    replay.save(file, "Long", std::array{0u, 5999u, 6000u});
+    replay.save(file, "Long", std::array{0u, 5999u, 6000u}, replay.size());
     std::vector<ReplayAnimation> animations;
     const auto route = read_replay_motion(file, true, &animations);
     require(route.points.size() == 6001 && route.points.front().x == 1 &&
@@ -208,14 +208,14 @@ void unnamed_rider(const fs::path& file) {
     frame.position = {8, -20, 3};
     frame.display_y = -20.035f;
     frame.airborne = true;
-    replay.append(frame, pose, -.375f);
+    replay.append(frame.tick, frame, pose, -.375f);
     ++frame.tick;
     frame.position.x = 12;
     frame.airborne = false;
     auto landed = pose;
     landed.flip_output_z = false;
-    replay.append(frame, landed, .125f);
-    replay.save(file, {}, std::array{0u, 1u});
+    replay.append(frame.tick, frame, landed, .125f);
+    replay.save(file, {}, std::array{0u, 1u}, replay.size());
 
     // Both editions write a single NUL before the unaligned marker words.
     std::ifstream input(file, std::ios::binary);
@@ -237,8 +237,8 @@ void replay_headers(const fs::path& file) {
     LiveFrame frame;
     frame.tick = 1;
     frame.position.x = 7;
-    replay.append(frame, pose, -.375f);
-    replay.save(file, "Rider", std::array{0u});
+    replay.append(frame.tick, frame, pose, -.375f);
+    replay.save(file, "Rider", std::array{0u}, replay.size());
 
     auto replace_header = [&](std::uint32_t version, std::uint32_t count, std::uint32_t width) {
         std::fstream output(file, std::ios::in | std::ios::out | std::ios::binary);
@@ -275,28 +275,36 @@ void invalid(const fs::path& file) {
     auto invalid_pose = pose;
     invalid_pose.pose.second_weight = 0;
     invalid_pose.pose.second.second.index = 44;
-    rejects([&] { replay.append(frame, invalid_pose, 0); }, "Saved an invalid inactive clip");
+    rejects([&] { replay.append(frame.tick, frame, invalid_pose, 0); }, "Saved an invalid inactive clip");
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    rejects([&] { replay.append(frame, pose, nan); }, "Saved a non-finite cant angle");
+    rejects([&] { replay.append(frame.tick, frame, pose, nan); }, "Saved a non-finite cant angle");
     frame.display_y = nan;
-    rejects([&] { replay.append(frame, pose, 0); }, "Saved a non-finite display position");
+    rejects([&] { replay.append(frame.tick, frame, pose, 0); }, "Saved a non-finite display position");
     frame.display_y = 0;
     frame.position.x = 0x1p20f;
-    rejects([&] { replay.append(frame, pose, 0); }, "Recorded a position that playback cannot use");
+    rejects([&] { replay.append(frame.tick, frame, pose, 0); }, "Recorded a position that playback cannot use");
     frame.position.x = 0;
     frame.rotation[1][1] = -1;
-    rejects([&] { replay.append(frame, pose, 0); }, "Saved a reflected basis");
+    rejects([&] { replay.append(frame.tick, frame, pose, 0); }, "Saved a reflected basis");
     frame.rotation[1][1] = 1;
-    replay.append(frame, pose, 0);
-    rejects([&] { replay.append(frame, pose, 0); }, "Duplicated a tick");
+    replay.append(frame.tick, frame, pose, 0);
+    rejects([&] { replay.append(frame.tick, frame, pose, 0); }, "Duplicated a tick");
     frame.tick = 3;
-    rejects([&] { replay.append(frame, pose, 0); }, "Skipped a tick");
+    rejects([&] { replay.append(frame.tick, frame, pose, 0); }, "Skipped a tick");
     frame.tick = 2;
-    replay.append(frame, pose, 0);
-    rejects([&] { replay.save(file, std::string_view("A\0B", 3), std::array{1u}); }, "Saved an embedded NUL");
-    rejects([&] { replay.save(file, "A", std::array{1u, 0u}); }, "Saved unordered markers");
-    rejects([&] { replay.save(file, "A", std::array{2u}); }, "Allowed a marker in the surplus slot");
+    replay.append(frame.tick, frame, pose, 0);
+    rejects([&] { replay.save(file, std::string_view("A\0B", 3), std::array{1u}, replay.size()); },
+            "Saved an embedded NUL");
+    rejects([&] { replay.save(file, "A", std::array{1u, 0u}, replay.size()); }, "Saved unordered markers");
+    rejects([&] { replay.save(file, "A", std::array{2u}, replay.size()); }, "Allowed a marker in the surplus slot");
     require(!fs::exists(file), "Rejected recording left an output file");
+    frame.tick = 3;
+    replay.append(frame.tick, frame, pose, 0);
+    rejects([&] { replay.save(file, "A", std::array{0u, 3u, 1u}, replay.size(), RideReplay::Kind::numbered); },
+            "Saved an out-of-bounds checkpoint before the finish slot");
+    replay.save(file, "A", std::array{0u, 2u, 1u}, replay.size(), RideReplay::Kind::numbered);
+    require(read_replay_motion(file).markers == std::vector{0u, 2u, 1u},
+            "Numbered ghost lost a later checkpoint or rewrote its finish");
 }
 } // namespace
 

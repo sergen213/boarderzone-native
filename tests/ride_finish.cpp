@@ -1,9 +1,14 @@
 #include "ride_finish.hpp"
+#include "halfpipe.hpp"
+#include "installation.hpp"
 #include "trick_tracker.hpp"
 
+#include <array>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 
 namespace {
@@ -90,6 +95,62 @@ void transfer_gate() {
           "the transfer tick must count as the first air sample after lift");
 }
 
+void consecutive_wall_landings() {
+    struct Fixture {
+        fs::path root = fs::temp_directory_path() / ("boarderzone-pipe-score-" + std::to_string(std::random_device{}()));
+        Fixture() {
+            if (!fs::create_directory(root)) throw std::runtime_error("Cannot create Halfpipe score fixture");
+        }
+        ~Fixture() { std::error_code ec; fs::remove_all(root, ec); }
+    } fixture;
+    fs::create_directories(fixture.root / "data/characters");
+    std::ofstream(fixture.root / "data/characters/plrgencnf.txt") << "hjf_p_factor=-1;";
+    std::ofstream(fixture.root / "object_data.txt") <<
+        "Fixplane_Point { loc={1,0,7}; }; Fixplane_Point { loc={1,0,1}; };"
+        "Fixplane_Point { loc={7,0,1}; }; Fixplane_Point { loc={7,0,7}; };";
+
+    Step s;
+    HalfpipeRide pipe(Installation(fixture.root), "", s.terrain, 64);
+    TrickTracker tracker;
+    // Village Halfpipe weights, with a flat surface and two finite test walls.
+    const TrickJudge judge{
+        .halfpipe = true, .bigair = {},
+        .non_rotation = {.p180 = 0, .alley_oop = 2.5f, .flip = 0, .grab = 5.5f,
+                         .to_fakie = 1.5f, .offset = 1, .landing = 1.5f},
+        .rotation = {.p180 = .75f, .alley_oop = 1.15f, .flip = 1.5f, .grab = 3, .landing = 2},
+        .pipe_amplitude = {.max_height = 12.5f, .height_offset = .5f}, .min_rot_hits = 3, .min_non_rot_hits = 2,
+    };
+    tracker.begin_tick(judge, 0, false);
+    const auto jump = [&](float x, const RideBasis& rotation, glm::vec3 travel) {
+        s.body.position = {x, -1, 4};
+        s.body.rotation = rotation;
+        s.body.inverse_mass = 1.f / 64;
+        s.body.momentum = travel * 64.f;
+        s.finish({true, 1, 0, 0}, {&pipe, &tracker});
+    };
+    jump(1, identity, {0, 0, 1});
+    for (int i = 0; i < 60; ++i) tracker.air(4.5f, identity, {});
+    tracker.landing(1);
+
+    // On this sideways launch the X and Z products cancel before rounding.
+    // Rounding Z, as in G 1009b84d, makes forward speed negative rather than positive.
+    constexpr float diagonal = 0x1.6a09e6p-1f;
+    constexpr RideBasis yawed{diagonal, 0, diagonal, 0, 1, 0, -diagonal, 0, diagonal};
+    jump(7, yawed, {1.1f, 0, -1.1f});
+    for (int i = 0; i < 60; ++i) tracker.air(7, identity, {0, 8, 0});
+    tracker.landing(1);
+
+    const auto hits = tracker.hits();
+    check(hits.size() == 2 && hits[0].side == 1 && hits[1].side == 2 &&
+          !hits[0].fakie && hits[0].half_turns == -1 && hits[1].fakie &&
+          hits[1].half_turns == -2 && hits[1].alley_oop,
+          "Sideways wall takeoff must make the second forward landing a fakie rotation");
+    const auto score = judge_tricks(judge, hits);
+    // US/EU G 100ac5b0 components and 100855c3 total for these two hits.
+    check(score.components == std::array{5.f, 2.5f, 4.65f, 1.43000007f} && score.total == 13.58f,
+          "Consecutive wall landings must retain the original Halfpipe breakdown and total");
+}
+
 void spin_and_flip() {
     Step s;
     s.body.rotation = {0, -1, 0, 1, 0, 0, 0, 0, 1};
@@ -116,6 +177,7 @@ int main() try {
     banked_support_load();
     tap();
     transfer_gate();
+    consecutive_wall_landings();
     spin_and_flip();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

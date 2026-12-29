@@ -8,6 +8,7 @@
 #include <span>
 #include <cstdint>
 #include <string>
+#include <glm/geometric.hpp>
 #include <glm/mat3x3.hpp>
 #include <vector>
 #include <nlohmann/json_fwd.hpp>
@@ -26,6 +27,23 @@ struct TrackPoint { float x, y, z; };
 inline bool playable_replay_position(TrackPoint point) {
     constexpr float limit = 1 << 20;
     return std::abs(point.x) < limit && std::abs(point.y) < limit && std::abs(point.z) < limit;
+}
+// The v5 DAT has no recovery marker. For presentation, treat a jump from
+// index to index + 1 as a cut only if it exceeds 100 m/s and is more than
+// five times longer than each available neighboring step.
+inline bool recording_cut(std::span<const TrackPoint> points, std::size_t index) {
+    if (index >= points.size() || index + 1 == points.size()) return false;
+    const auto step_squared = [&](std::size_t at) {
+        const auto& from = points[at];
+        const auto& to = points[at + 1];
+        const glm::vec3 delta{to.x - from.x, to.y - from.y, to.z - from.z};
+        return glm::dot(delta, delta);
+    };
+    const float step = step_squared(index);
+    if (step <= 1.f) return false;
+    const float neighbor_limit = step / 25.f;
+    return (!index || step_squared(index - 1) < neighbor_limit) &&
+           (index + 2 == points.size() || step_squared(index + 1) < neighbor_limit);
 }
 // G 1009efd0: forward difference at 100 Hz. Hold the last position
 // instead of reading a trailing, unused DAT record.
@@ -47,6 +65,9 @@ struct Trajectory {
     std::vector<std::uint8_t> no_contact; // populated for 3D playback and motion analysis
     std::vector<float> parameters; // AI speed limits or jump magnitudes, indexed like tags
 };
+// Check the table's extent, not its order. Gate callbacks write slots
+// independently; zero can be the on-disk value of an untouched slot.
+bool valid_replay_markers(std::span<const std::uint32_t> markers, std::size_t samples);
 // Only for known AI paths: the first control tag can overlap a retired replay version.
 Trajectory read_ai_path(const std::filesystem::path& file, bool keep_controls = true);
 // Optional output is replaced with all v5 blend records, or cleared for an AI path.

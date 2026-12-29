@@ -23,9 +23,9 @@ public:
 
     void takeoff(int side, bool reversed, const RideBasis& rotation, float flip,
                  float forward_speed, glm::vec3 reference);
-    // Once per physics tick, including contact. A named gesture counts as
-    // a grab even without the physics flag. After landing this ages the hit.
-    void air(float clearance, const RideBasis& rotation, bool grabbing, glm::vec3 angular);
+    // Once per physics tick, including contact. Only a named grab can
+    // contribute to the hit. After landing this ages the hit.
+    void air(float clearance, const RideBasis& rotation, glm::vec3 angular);
     void landing(float alignment);
     void fall();
 
@@ -45,6 +45,6 @@ private:
     std::vector<TrickSpeech> speech_;
     int gesture_ = 0;
     bool goofy_ = false;
-    float max_height_ = 15, height_offset_ = 0, height_max_points_ = 10;
+    TrickAmplitude pipe_amplitude_;
 };
 } // namespace boarder

@@ -6,6 +6,12 @@
 #include <span>
 
 namespace boarder {
+// B/E 424a10, 424c1f: admission uses the posted clocks. Loading an
+// existing table separately requires strictly increasing splits.
+constexpr bool eligible_race_time(const std::array<float, 3>& times) {
+    return times[0] != 0 && times[1] > 5 && times[2] > 10;
+}
+
 // Applies when loading either high-time format, not after posting a finish.
 inline constexpr std::size_t loaded_time_limit = 100;
 
@@ -36,6 +42,8 @@ std::optional<std::size_t> time_attack_row(std::span<const TimeAttackRecord> rec
 // Map a selected numbered ghost to its restart slot. A locked selection
 // disappears if shifted off the end, but survives direct replacement of 4.
 std::optional<unsigned> shifted_ghost_slot(unsigned current, unsigned inserted, bool locked);
+// Shift the whole in-race selection, including selected slots with no DAT.
+unsigned shifted_ghost_selection(unsigned selected, unsigned inserted, bool locked);
 
 // Single finisher against the course's saved high times, not the ghosts selected to race.
 TimeAttackPlacement time_attack_placement(std::span<const TimeAttackRecord> records, float elapsed_seconds);

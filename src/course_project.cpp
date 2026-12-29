@@ -588,7 +588,7 @@ void CourseProject::clone(std::size_t object, std::string location) {
             object, 0, std::move(location)});
 }
 
-void CourseProject::publish_track(std::string id, auto stage_course) {
+void CourseProject::publish_track(std::string id, CourseMode mode, auto stage_course) {
     if (dirty()) throw std::runtime_error("Save pending edits before creating a track");
     id = lower(std::move(id));
     if (id.empty() || id.size() > 32 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != id.npos ||
@@ -606,7 +606,8 @@ void CourseProject::publish_track(std::string id, auto stage_course) {
     const auto first = game.files().lower_bound(prefix);
     if (game.files().contains(level) || (first != game.files().end() && first->first.starts_with(prefix)))
         throw std::runtime_error("Level already exists: " + id);
-    const auto destination = prefix + "tracks/easy/";
+    const auto destination = prefix + (mode == CourseMode::BigAir ? "ramp/" :
+                                       mode == CourseMode::Halfpipe ? "halfpipe/" : "tracks/easy/");
     const auto config = destination + "resource_config.txt";
 
     std::deque<Publication> pending;
@@ -627,8 +628,8 @@ void CourseProject::publish_track(std::string id, auto stage_course) {
 
 void CourseProject::create_track(std::string id) {
     if (course_mode(course_) != CourseMode::Downhill) throw std::runtime_error("Select a downhill template");
-    publish_track(std::move(id), [&](const Installation& game, const std::string& destination,
-                                     const std::string& config, auto stage) {
+    publish_track(std::move(id), CourseMode::Downhill, [&](const Installation& game, const std::string& destination,
+                                                           const std::string& config, auto stage) {
         validate(game);
         const auto source = course_content_directory(course_);
         auto copy = [&](const std::string& key, const std::string& leaf) {
@@ -694,7 +695,8 @@ void CourseProject::create_track(std::string id) {
 }
 
 void CourseProject::create_downhill(std::string id, const DownhillDesign& design) {
-    publish_track(std::move(id), [&](const Installation&, const std::string& destination, const std::string&, auto stage) {
+    publish_track(std::move(id), design.mode, [&](const Installation&, const std::string& destination,
+                                                 const std::string&, auto stage) {
         auto files = make_downhill(design, destination);
         const auto manifest = files.end() - 1;
         for (auto it = files.begin(); it != manifest; ++it)
@@ -703,9 +705,11 @@ void CourseProject::create_downhill(std::string id, const DownhillDesign& design
     });
 }
 
-void CourseProject::validate() const {
+Installation CourseProject::validate() const {
     directory(root_);
-    validate(current_installation());
+    auto current = current_installation();
+    validate(current);
+    return current;
 }
 
 void CourseProject::validate(const Installation& current) const {

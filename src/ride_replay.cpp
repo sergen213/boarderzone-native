@@ -26,9 +26,9 @@ void check_rotation(const glm::mat3& rotation) {
 }
 } // namespace
 
-void RideReplay::append(const LiveFrame& frame, const ReplayAnimation& display, float cant_angle) {
+void RideReplay::append(unsigned tick, const LiveFrame& frame, const ReplayAnimation& display, float cant_angle) {
     static_assert(sizeof(Sample) == 109 && sizeof(Header) == 24);
-    if (frame.tick != size() + 1) throw std::runtime_error("Ride replay requires consecutive ticks from 1");
+    if (tick != size() + 1) throw std::runtime_error("Ride replay requires consecutive ticks from 1");
     // Leave space for the name terminator, one marker and the unused final slot.
     constexpr auto max_samples = (max_bytes - sizeof(Header) - 1 - 4) / sizeof(Sample) - 1;
     if (size() >= max_samples)
@@ -77,11 +77,11 @@ void RideReplay::append(const LiveFrame& frame, const ReplayAnimation& display, 
 }
 
 void RideReplay::save(const std::filesystem::path& file, std::string_view rider,
-                      std::span<const std::uint32_t> markers) const {
-    if (markers.empty() || markers.size() > 3 || markers.size() > size() ||
-        !std::ranges::is_sorted(markers) || markers.back() >= size())
-        throw std::runtime_error("Invalid ride replay markers");
-    const auto fixed = sizeof(Header) + markers.size_bytes() + (size() + 1) * sizeof(Sample);
+                      std::span<const std::uint32_t> markers, std::size_t count, Kind kind) const {
+    if (count > size() || markers.empty() || markers.size() > 3 || markers.size() > count ||
+        std::ranges::max(markers) >= count || (kind == Kind::standalone && !std::ranges::is_sorted(markers)))
+        throw std::runtime_error("Invalid ride replay markers or extent");
+    const auto fixed = sizeof(Header) + markers.size_bytes() + (count + 1) * sizeof(Sample);
     if (rider.size() >= max_bytes || fixed + rider.size() + 1 > max_bytes || rider.contains('\0'))
         throw std::runtime_error("Invalid or oversized ride replay name");
     if (!file.has_filename() || file.native().contains('\0')) throw std::runtime_error("Invalid ride replay filename");
@@ -89,13 +89,13 @@ void RideReplay::save(const std::filesystem::path& file, std::string_view rider,
     // G 1009ff62..100a0019 writes element counts and widths, including the
     // name terminator. The inclusive loop at 100a0038..100a0096 emits one
     // extra slot that the N-iteration loader (1009fcb1) never reads.
-    const Header header{5, std::uint32_t(size()), std::uint32_t(rider.size() + 1), 1,
+    const Header header{5, std::uint32_t(count), std::uint32_t(rider.size() + 1), 1,
                         std::uint32_t(markers.size()), 4};
     // G 1009e324..1009e36a fills the first 6000 slots with the invalid
     // sample from 1009f4b0 (identity basis). Never expose old samples,
     // uninitialized padding or spare storage after the buffer grows.
     Sample tail{};
-    if (size() < initial_samples) {
+    if (count < initial_samples) {
         constexpr float one = 1;
         for (const auto offset : {56, 72, 88}) std::memcpy(tail.data() + offset, &one, sizeof(one));
     }
@@ -106,7 +106,7 @@ void RideReplay::save(const std::filesystem::path& file, std::string_view rider,
     if (!rider.empty()) output.write(rider.data(), rider.size());
     output.put('\0');
     output.write(reinterpret_cast<const char*>(markers.data()), markers.size_bytes());
-    output.write(reinterpret_cast<const char*>(samples_.data()), size() * sizeof(Sample));
+    output.write(reinterpret_cast<const char*>(samples_.data()), count * sizeof(Sample));
     output.write(tail.data(), tail.size());
     output.close();
     if (!output) throw std::runtime_error("Failed writing ride replay: " + file.string());

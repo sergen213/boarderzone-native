@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -44,6 +45,21 @@ void prediction() {
     const RivalFrame boundary[]{frame({1, 0, -.5f}, {0, 0, 2})};
     check(evade_rivals(rider, boundary, 0, tuning, simplify) == -turn,
           "forward projection exactly at short threshold takes the negative branch");
+}
+
+void prediction_rounding() {
+    constexpr float tiny = std::numeric_limits<float>::min();
+    constexpr float step = std::numeric_limits<float>::denorm_min();
+    const auto rider = frame({1.5f * tiny + step, 0, 0}, {0, 0, 3});
+    // The first lane's predicted X is exactly -half a subnormal step,
+    // which rounds to -0. Rounding the velocity term first makes it -step.
+    const RivalFrame lanes[]{frame({tiny, 0, 2}, {tiny + step, 0, 0}), frame({-1, 0, 2})};
+    auto limits = tuning;
+    limits.curve_modifier = 0;
+    limits.factor = .125f;
+    bool simplify = true;
+    check(evade_rivals(rider, lanes, 0, limits, simplify) == 0 && !simplify,
+          "a centerline prediction and an opposing pass must cancel");
 }
 
 void close_pass() {
@@ -99,6 +115,7 @@ void opposing_passes() {
 int main() try {
     proximity();
     prediction();
+    prediction_rounding();
     close_pass();
     precision();
     opposing_passes();

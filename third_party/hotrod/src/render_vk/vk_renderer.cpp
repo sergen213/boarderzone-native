@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <tuple>
 #include <optional>
 #include <stdexcept>
@@ -61,6 +62,9 @@ const std::uint32_t kSpriteFrag[] = {
 std::atomic<std::uint32_t> g_validationMessages{0};
 
 constexpr std::uint32_t kFramesInFlight = 2;
+constexpr std::uint32_t kTextureStagingSlices = kFramesInFlight + 1;
+constexpr VkPipelineStageFlags2 kMaterialTextureStages =
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
 constexpr VkDeviceSize kRingChunkSize = 8ull << 20;
@@ -82,6 +86,7 @@ void blendState(BlendMode b, VkPipelineColorBlendAttachmentState& cb)
     case BlendMode::Sum: set(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE); break;
     case BlendMode::AlphaCoverage:
     case BlendMode::AlphaBlend: set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA); break;
+    case BlendMode::Premultiplied: set(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA); break;
     case BlendMode::Additive: set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE); break;
     case BlendMode::Modulate: set(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO); break;
     case BlendMode::InverseModulate: set(VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR); break;
@@ -113,6 +118,16 @@ struct Image {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
+struct TextureRows {
+    std::uint32_t first = 0, end = 0; // half-open
+    std::uint32_t count() const { return end - first; }
+};
+
+struct TextureStream {
+    Buffer staging;
+    TextureRows pendingRows;
+};
+
 struct Texture {
     Image img;
     VkSampler sampler = VK_NULL_HANDLE;
@@ -120,6 +135,11 @@ struct Texture {
     std::uint32_t width = 0, height = 0, mips = 1;
     MipRounding mipRounding = MipRounding::Nearest;
     std::uint64_t serial = 0;
+    std::unique_ptr<TextureStream> stream;
+
+    std::size_t rowBytes() const { return std::size_t(width) * 4; }
+    std::size_t byteSize() const { return rowBytes() * height; }
+    VkDeviceSize stagingOffset(std::uint64_t frame) const { return (frame % kTextureStagingSlices) * byteSize(); }
 };
 
 // The front version supplies all draws until the next update. Its most
@@ -134,6 +154,7 @@ struct Mesh {
     std::uint32_t vertexCount = 0, indexCount = 0;
     PrimitiveTopology topology = PrimitiveTopology::Triangles;
     bool dynamic = false;
+    bool fixedIndices = false; // Retained vertices use the same separate ib on every draw.
     std::vector<MeshVersion> versions; // Only for dynamic geometry retained between updates.
     // Other dynamic meshes: CPU copy streamed into the ring on the first draw each frame.
     std::vector<Vertex> cpuVertices;
@@ -202,7 +223,9 @@ struct FrameSlot {
     std::vector<RingChunk> ring;
     std::vector<VkDescriptorPool> descPools;
     std::uint32_t descPoolCursor = 0;
-    std::map<std::tuple<std::uint32_t, std::uint64_t, std::uint64_t, std::uint64_t, bool>, VkDescriptorSet> set1Cache;
+    using MaterialKey =
+        std::tuple<std::uint32_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, bool>;
+    std::map<MaterialKey, VkDescriptorSet> set1Cache;
     VkQueryPool queries = VK_NULL_HANDLE;
     bool submitted = false;
     bool timestamped = false;
@@ -251,6 +274,8 @@ public:
 
     TextureHandle createTexture(const TextureDesc& desc) override;
     void updateTexture(TextureHandle h, std::span<const std::uint8_t> rgba) override;
+    void updateTextureRows(TextureHandle h, std::span<const std::uint8_t> rgba,
+                           std::uint32_t firstRow, std::uint32_t rowCount) override;
     void destroyTexture(TextureHandle h) override;
     MeshHandle createMesh(const MeshDesc& desc) override;
     void updateMesh(MeshHandle h, std::span<const Vertex> vertices, std::span<const std::uint32_t> indices) override;
@@ -262,7 +287,7 @@ public:
     void draw(const DrawItem& item) override;
     void setCanvas(glm::vec2 canvasSize, const Rect& windowRect) override;
     void sprite(const Sprite& s) override;
-    void endFrame() override;
+    void endFrame(FrameSync sync) override;
 
     bool readback(std::vector<std::uint8_t>& rgba, int& width, int& height) override;
     void resize(int width, int height) override;
@@ -273,6 +298,7 @@ public:
 
 private:
     void shutdown();
+    void markLost();
     void collectGpuTime(FrameSlot& f);
     bool createInstance(std::string& error);
     bool pickDevice(std::string& error);
@@ -296,6 +322,8 @@ private:
     void deferDestroy(std::function<void()> fn) { frames_[slot_].garbage.push_back(std::move(fn)); }
     VkSampler sampler(Filter f, Wrap u, Wrap v, bool mips, bool aniso = true);
     bool uploadTexture(Texture& t, std::span<const std::uint8_t> rgba, bool mips);
+    void updateTextureRegion(TextureHandle h, Texture& t, std::span<const std::uint8_t> rgba, TextureRows rows);
+    void recordTextureStreamUpload(VkCommandBuffer cmd, Texture& t, VkDeviceSize offset, TextureRows rows);
     bool createModule(std::span<const std::uint32_t> code, VkShaderModule& module);
     bool uploadMeshStatic(Mesh& m, std::span<const Vertex> v, std::span<const std::uint32_t> idx);
     bool uploadMeshVersion(Mesh& m, std::span<const Vertex> v, std::span<const std::uint32_t> idx);
@@ -303,7 +331,8 @@ private:
     RingAlloc ringAlloc(VkDeviceSize size, VkDeviceSize align);
     VkDescriptorSet allocSet(VkDescriptorSetLayout layout);
     VkDescriptorSet set0For(std::uint32_t chunk, bool shadowPass);
-    VkDescriptorSet set1For(std::uint32_t chunk, TextureHandle base, TextureHandle second, TextureHandle env, bool aniso);
+    VkDescriptorSet set1For(std::uint32_t chunk, TextureHandle base, TextureHandle second, TextureHandle env,
+                            TextureHandle snowField, TextureHandle powderLight, bool aniso);
     Texture& texOrWhite(TextureHandle h);
 
     static void barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, VkImageLayout from,
@@ -363,6 +392,7 @@ private:
     VkSampler shadowSampler_ = VK_NULL_HANDLE;
 
     Pool<Texture> textures_;
+    std::vector<TextureHandle> pendingTextureUploads_;
     Pool<Mesh> meshes_;
     std::uint64_t textureSerial_ = 0;
     TextureHandle white_ = 0;
@@ -373,7 +403,7 @@ private:
     bool inFrame_ = false;
     bool rendering_ = false;
     bool presentThisFrame_ = false;
-    bool lost_ = false; // VK_ERROR_DEVICE_LOST / SURFACE_LOST seen: only destruction is valid now
+    bool lost_ = false; // a fatal device, surface or frame error prevents further rendering
     std::uint32_t imageIndex_ = 0;
 
     // Current pass state.
@@ -776,7 +806,12 @@ void VkRendererImpl::shutdown()
         vkDestroyCommandPool(device_, f.pool, nullptr);
     }
     rayScene_.reset();
-    textures_.forEach([&](Texture& t) { destroyImage(t.img); });
+    textures_.forEach([&](Texture& t) {
+        if (t.stream)
+            destroyBuffer(t.stream->staging);
+        destroyImage(t.img);
+    });
+    pendingTextureUploads_.clear();
     textures_.clear();
     meshes_.forEach([&](Mesh& m) {
         destroyBuffer(m.vb);
@@ -1042,7 +1077,7 @@ void VkRendererImpl::immediate(const std::function<void(VkCommandBuffer)>& recor
 {
     const auto check = [&](VkResult result, const char* operation) {
         if (result == VK_SUCCESS) return;
-        if (result == VK_ERROR_DEVICE_LOST) lost_ = true;
+        if (result == VK_ERROR_DEVICE_LOST) markLost();
         throw std::runtime_error(std::string(operation) + " failed during Vulkan upload (" +
                                  std::to_string(result) + ")");
     };
@@ -1160,12 +1195,33 @@ bool VkRendererImpl::uploadTexture(Texture& t, std::span<const std::uint8_t> rgb
                                std::uint32_t(copies.size()), copies.data());
         barrier(cmd, t.img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, t.mips);
+                kMaterialTextureStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, t.mips);
     });
     t.img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     destroyBuffer(staging);
     profile_.textureUploadBytes += total;
     return true;
+}
+
+void VkRendererImpl::recordTextureStreamUpload(VkCommandBuffer cmd, Texture& t, VkDeviceSize offset, TextureRows rows)
+{
+    // The image is shared between frame slots. Order the overwrite after prior copies and V/F sampling.
+    const bool initialized = t.img.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier(cmd, t.img.image, VK_IMAGE_ASPECT_COLOR_BIT, t.img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            initialized ? kMaterialTextureStages | VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_NONE,
+            initialized ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy copy{};
+    copy.bufferOffset = offset;
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset.y = static_cast<std::int32_t>(rows.first);
+    copy.imageExtent = {t.width, rows.count(), 1};
+    vkCmdCopyBufferToImage(cmd, t.stream->staging.buffer, t.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    barrier(cmd, t.img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            kMaterialTextureStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    t.img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    profile_.textureUploadBytes += t.rowBytes() * rows.count();
 }
 
 TextureHandle VkRendererImpl::createTexture(const TextureDesc& desc)
@@ -1185,7 +1241,16 @@ TextureHandle VkRendererImpl::createTexture(const TextureDesc& desc)
     t.sampler = sampler(desc.filter, desc.wrapU, desc.wrapV, t.mips > 1);
     t.isoSampler = sampler(desc.filter, desc.wrapU, desc.wrapV, t.mips > 1, false);
     t.serial = ++textureSerial_;
-    if (!uploadTexture(t, desc.pixels.first(std::size_t(t.width) * t.height * 4), t.mips > 1)) {
+    if (desc.streaming && t.mips == 1) {
+        t.stream = std::make_unique<TextureStream>();
+        if (!createBuffer(VkDeviceSize(t.byteSize()) * kTextureStagingSlices, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true,
+                          t.stream->staging, 0)) {
+            destroyImage(t.img);
+            return 0;
+        }
+        std::memcpy(t.stream->staging.mem.mapped, desc.pixels.data(), t.byteSize());
+        immediate([&](VkCommandBuffer cmd) { recordTextureStreamUpload(cmd, t, 0, {0, t.height}); });
+    } else if (!uploadTexture(t, desc.pixels.first(t.byteSize()), t.mips > 1)) {
         destroyImage(t.img);
         return 0;
     }
@@ -1195,10 +1260,44 @@ TextureHandle VkRendererImpl::createTexture(const TextureDesc& desc)
 
 void VkRendererImpl::updateTexture(TextureHandle h, std::span<const std::uint8_t> rgba)
 {
+    if (Texture* t = textures_.get(h))
+        updateTextureRegion(h, *t, rgba, {0, t->height});
+}
+
+void VkRendererImpl::updateTextureRows(TextureHandle h, std::span<const std::uint8_t> rgba,
+                                       std::uint32_t firstRow, std::uint32_t rowCount)
+{
     Texture* t = textures_.get(h);
-    if (!t || rgba.size() < std::size_t(t->width) * t->height * 4)
+    if (!t || !rowCount || firstRow >= t->height || rowCount > t->height - firstRow)
         return;
-    uploadTexture(*t, rgba.first(std::size_t(t->width) * t->height * 4), t->mips > 1);
+    updateTextureRegion(h, *t, rgba, {firstRow, firstRow + rowCount});
+}
+
+void VkRendererImpl::updateTextureRegion(TextureHandle h, Texture& t, std::span<const std::uint8_t> rgba,
+                                         TextureRows rows)
+{
+    if (lost_ || rgba.size() < t.byteSize())
+        return;
+    if (!t.stream) {
+        uploadTexture(t, rgba.first(t.byteSize()), t.mips > 1);
+        return;
+    }
+
+    TextureStream& stream = *t.stream;
+    if (stream.pendingRows.count()) {
+        // Refresh the whole union (including any gap) from the latest complete image.
+        rows.first = std::min(rows.first, stream.pendingRows.first);
+        rows.end = std::max(rows.end, stream.pendingRows.end);
+    } else {
+        pendingTextureUploads_.push_back(h);
+    }
+    // The extra slice keeps in-frame updates off the slice already recorded for this frame.
+    // Pack the interval at the slice start; each RGBA8 slice offset is already texel-aligned.
+    const auto offset = t.stagingOffset(frameNumber_ + inFrame_);
+    const auto rowBytes = t.rowBytes();
+    std::memcpy(static_cast<std::uint8_t*>(stream.staging.mem.mapped) + offset,
+                rgba.data() + rowBytes * rows.first, rowBytes * rows.count());
+    stream.pendingRows = rows;
 }
 
 void VkRendererImpl::destroyTexture(TextureHandle h)
@@ -1207,7 +1306,16 @@ void VkRendererImpl::destroyTexture(TextureHandle h)
     if (!t || h == white_)
         return;
     Image img = t->img;
-    deferDestroy([this, img]() mutable { destroyImage(img); });
+    if (t->stream) {
+        if (t->stream->pendingRows.count())
+            std::erase(pendingTextureUploads_, h);
+        deferDestroy([this, img, staging = t->stream->staging]() mutable {
+            destroyBuffer(staging);
+            destroyImage(img);
+        });
+    } else {
+        deferDestroy([this, img]() mutable { destroyImage(img); });
+    }
     textures_.remove(h);
 }
 
@@ -1267,8 +1375,10 @@ bool VkRendererImpl::uploadMeshVersion(Mesh& m, std::span<const Vertex> v, std::
     if (next == versions.end() || next->data.size < bytes) {
         Buffer fresh;
         const auto capacity = (bytes + 65535) & ~VkDeviceSize(65535);
-        if (!createBuffer(capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                          true, fresh))
+        VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        if (!m.fixedIndices)
+            usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        if (!createBuffer(capacity, usage, true, fresh))
             return false;
         if (next != versions.end()) {
             destroyBuffer(next->data);
@@ -1294,6 +1404,8 @@ bool VkRendererImpl::uploadMeshVersion(Mesh& m, std::span<const Vertex> v, std::
 
 MeshHandle VkRendererImpl::createMesh(const MeshDesc& desc)
 {
+    if (desc.fixedIndices && (!desc.dynamic || !desc.retainUpdates || desc.indices.empty()))
+        throw std::invalid_argument("Fixed Vulkan mesh indices require a retained dynamic mesh with indices");
     if (desc.vertices.empty())
         return 0;
     Mesh m;
@@ -1301,7 +1413,18 @@ MeshHandle VkRendererImpl::createMesh(const MeshDesc& desc)
     m.indexCount = std::uint32_t(desc.indices.size());
     m.topology = desc.topology;
     m.dynamic = desc.dynamic;
-    if (m.dynamic && desc.retainUpdates) {
+    m.fixedIndices = desc.fixedIndices;
+    if (m.fixedIndices) {
+        // Coherent mapped memory makes the single index copy visible at queue
+        // submission, just like retained vertices, without an immediate upload.
+        if (!createBuffer(desc.indices.size_bytes(), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, m.ib))
+            return 0;
+        if (!uploadMeshVersion(m, desc.vertices, {})) {
+            destroyBuffer(m.ib);
+            return 0;
+        }
+        std::memcpy(m.ib.mem.mapped, desc.indices.data(), desc.indices.size_bytes());
+    } else if (m.dynamic && desc.retainUpdates) {
         if (!uploadMeshVersion(m, desc.vertices, desc.indices))
             return 0;
     } else if (m.dynamic) {
@@ -1320,26 +1443,33 @@ MeshHandle VkRendererImpl::createMesh(const MeshDesc& desc)
 void VkRendererImpl::updateMesh(MeshHandle h, std::span<const Vertex> vertices, std::span<const std::uint32_t> indices)
 {
     Mesh* m = meshes_.get(h);
-    if (!m || vertices.empty())
+    if (!m)
         return;
+    if (m->fixedIndices && !indices.empty())
+        throw std::invalid_argument("Cannot replace fixed Vulkan mesh indices");
+    if (vertices.empty())
+        return;
+    const bool retained = !m->versions.empty();
+    if (retained && !uploadMeshVersion(*m, vertices, indices))
+        throw std::runtime_error("Cannot update retained Vulkan mesh");
     m->vertexCount = std::uint32_t(vertices.size());
-    m->indexCount = std::uint32_t(indices.size());
-    if (!m->versions.empty()) {
-        if (!uploadMeshVersion(*m, vertices, indices))
-            throw std::runtime_error("Cannot update retained Vulkan mesh");
-    } else if (m->dynamic) {
-        m->cpuVertices.assign(vertices.begin(), vertices.end());
-        m->cpuIndices.assign(indices.begin(), indices.end());
-        m->streamedFrame = ~0ull;
-    } else {
-        Buffer vb = m->vb, ib = m->ib;
-        deferDestroy([this, vb, ib]() mutable {
-            destroyBuffer(vb);
-            destroyBuffer(ib);
-        });
-        m->vb = m->ib = Buffer{};
-        if (!uploadMeshStatic(*m, vertices, indices))
-            return;
+    if (!m->fixedIndices)
+        m->indexCount = std::uint32_t(indices.size());
+    if (!retained) {
+        if (m->dynamic) {
+            m->cpuVertices.assign(vertices.begin(), vertices.end());
+            m->cpuIndices.assign(indices.begin(), indices.end());
+            m->streamedFrame = ~0ull;
+        } else {
+            Buffer vb = m->vb, ib = m->ib;
+            deferDestroy([this, vb, ib]() mutable {
+                destroyBuffer(vb);
+                destroyBuffer(ib);
+            });
+            m->vb = m->ib = Buffer{};
+            if (!uploadMeshStatic(*m, vertices, indices))
+                return;
+        }
     }
     profile_.meshUploadBytes += vertices.size_bytes() + indices.size_bytes();
 }
@@ -1408,14 +1538,16 @@ bool VkRendererImpl::createPipelineObjects(std::string& error)
         }
     }
     {
-        VkDescriptorSetLayoutBinding b[4] = {
+        VkDescriptorSetLayoutBinding b[] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, vf, nullptr},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, vf, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         };
         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        ci.bindingCount = 4;
+        ci.bindingCount = std::size(b);
         ci.pBindings = b;
         if (vkCreateDescriptorSetLayout(device_, &ci, nullptr, &set1Layout_) != VK_SUCCESS) {
             error = "Cannot create Vulkan material descriptor layout";
@@ -1593,11 +1725,12 @@ VkDescriptorSet VkRendererImpl::allocSet(VkDescriptorSetLayout layout)
     FrameSlot& f = frames_[slot_];
     for (;;) {
         if (f.descPoolCursor == f.descPools.size()) {
-            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024},
-                                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3072},
+            constexpr std::uint32_t maxSets = 1024;
+            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, maxSets},
+                                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * maxSets},
                                                   {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16}};
             VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            ci.maxSets = 1024;
+            ci.maxSets = maxSets;
             ci.poolSizeCount = enableRays_ ? 3 : 2;
             ci.pPoolSizes = sizes;
             VkDescriptorPool p = VK_NULL_HANDLE;
@@ -1640,13 +1773,15 @@ VkDescriptorSet VkRendererImpl::set0For(std::uint32_t chunk, bool shadowPass)
 }
 
 VkDescriptorSet VkRendererImpl::set1For(std::uint32_t chunk, TextureHandle base, TextureHandle second, TextureHandle env,
-                                        bool aniso)
+                                        TextureHandle snowField, TextureHandle powderLight, bool aniso)
 {
-    Texture& tb = texOrWhite(base);
-    Texture& ts = texOrWhite(second);
-    Texture& te = texOrWhite(env);
-    // Serials are unique for the process lifetime, so a recycled handle can never hit a stale set.
-    const auto key = std::tuple(chunk, tb.serial, ts.serial, te.serial, aniso);
+    const Texture& tb = texOrWhite(base);
+    const Texture& ts = texOrWhite(second);
+    const Texture& te = texOrWhite(env);
+    const Texture& tf = texOrWhite(snowField);
+    const Texture& tp = texOrWhite(powderLight);
+    // Serials distinguish recycled handles; streamed pixel updates keep the same image view and sampler.
+    const FrameSlot::MaterialKey key{chunk, tb.serial, ts.serial, te.serial, tf.serial, tp.serial, aniso};
     FrameSlot& f = frames_[slot_];
     if (auto it = f.set1Cache.find(key); it != f.set1Cache.end())
         return it->second;
@@ -1656,16 +1791,29 @@ VkDescriptorSet VkRendererImpl::set1For(std::uint32_t chunk, TextureHandle base,
     VkDescriptorImageInfo ii[3] = {{smp(tb), tb.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                    {smp(ts), ts.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                    {smp(te), te.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet w[2]{};
+    VkDescriptorImageInfo field{tf.isoSampler, tf.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo powder{tp.isoSampler, tp.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w[4]{};
     w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi, nullptr};
     w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s, 1, 0, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ii, nullptr, nullptr};
-    vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+    // The snow field is visible to the vertex shader, so it needs its own write.
+    w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &field, nullptr, nullptr};
+    w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &powder, nullptr, nullptr};
+    vkUpdateDescriptorSets(device_, std::size(w), w, 0, nullptr);
     f.set1Cache.emplace(key, s);
     return s;
 }
 
 // ----------------------------------------------------------------------------------------------------------
 // Frame
+
+void VkRendererImpl::markLost()
+{
+    lost_ = true;
+    for (TextureHandle h : pendingTextureUploads_)
+        textures_.get(h)->stream->pendingRows = {};
+    pendingTextureUploads_.clear();
+}
 
 void VkRendererImpl::collectGpuTime(FrameSlot& f)
 {
@@ -1690,7 +1838,7 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
     slot_ = std::uint32_t(frameNumber_ % kFramesInFlight);
     FrameSlot& f = frames_[slot_];
     if (vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
-        lost_ = true;
+        markLost();
         return false;
     }
     collectGpuTime(f);
@@ -1733,7 +1881,7 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
                 r = VK_SUCCESS;
             }
             if (r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_SURFACE_LOST_KHR) {
-                lost_ = true;
+                markLost();
                 return false; // the slot's fence is still signalled
             }
             presentThisFrame_ = r == VK_SUCCESS;
@@ -1750,6 +1898,13 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
         vkCmdResetQueryPool(f.cmd, f.queries, 0, 2);
         vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_NONE, f.queries, 0);
     }
+
+    for (TextureHandle h : pendingTextureUploads_) {
+        Texture& t = *textures_.get(h);
+        const auto rows = std::exchange(t.stream->pendingRows, TextureRows{});
+        recordTextureStreamUpload(f.cmd, t, t.stagingOffset(frameNumber_), rows);
+    }
+    pendingTextureUploads_.clear();
 
     // The two frame slots share these targets. UNDEFINED discards their
     // contents, but the layout transition must still follow prior stores.
@@ -1875,9 +2030,13 @@ void VkRendererImpl::draw(const DrawItem& item)
     if (!m->versions.empty()) {
         auto& version = m->versions.front();
         version.reusableFrame = frameNumber_ + kFramesInFlight;
-        d.vb = d.ib = version.data.buffer;
-        d.vOff = 0;
-        d.iOff = VkDeviceSize(m->vertexCount) * sizeof(Vertex);
+        d.vb = version.data.buffer;
+        if (m->fixedIndices) {
+            d.ib = m->ib.buffer;
+        } else {
+            d.ib = version.data.buffer;
+            d.iOff = VkDeviceSize(m->vertexCount) * sizeof(Vertex);
+        }
     } else if (m->dynamic) {
         if (m->streamedFrame != frameNumber_) {
             const VkDeviceSize vs = m->cpuVertices.size() * sizeof(Vertex), is = m->cpuIndices.size() * 4;
@@ -1962,7 +2121,8 @@ void VkRendererImpl::recordDraw(VkCommandBuffer cmd, const DrawRec& d, std::uint
     *static_cast<DrawUBO*>(du.ptr) = makeDrawUBO(d.item);
     VkDescriptorSet s0 = set0For(frameUbo.chunk, kind == 1);
     const Material& mat = d.item.material;
-    VkDescriptorSet s1 = set1For(du.chunk, mat.baseTexture, mat.secondTexture, mat.envTexture, mat.anisotropic);
+    VkDescriptorSet s1 = set1For(du.chunk, mat.baseTexture, mat.secondTexture, mat.envTexture, mat.snowField,
+                                mat.powderLight, mat.anisotropic);
     const std::uint32_t off0 = std::uint32_t(frameUbo.offset), off1 = std::uint32_t(du.offset);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &s0, 1, &off0);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &s1, 1, &off1);
@@ -2066,7 +2226,7 @@ void VkRendererImpl::flushSprites()
         vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(target), &target);
         // Sprites read only the texture of set 1; the (unused) DrawUBO slot points at the vertex chunk.
-        VkDescriptorSet s1 = set1For(va.chunk, b.texture, 0, 0, false); // the 2D canvas is never anisotropic
+        VkDescriptorSet s1 = set1For(va.chunk, b.texture, 0, 0, 0, 0, false); // the 2D canvas is never anisotropic
         const std::uint32_t off1 = 0;
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout_, 1, 1, &s1, 1, &off1);
         vkCmdBindVertexBuffers(cmd, 0, 1, &va.buffer, &va.offset);
@@ -2077,10 +2237,21 @@ void VkRendererImpl::flushSprites()
     }
 }
 
-void VkRendererImpl::endFrame()
+void VkRendererImpl::endFrame(FrameSync sync)
 {
     if (!inFrame_)
         return;
+    const auto check = [&](VkResult result, const char* operation) {
+        if (result == VK_SUCCESS)
+            return true;
+        // A failed submission can leave the slot fence unsignalled and its image acquired.
+        markLost();
+        haveFrame_ = false;
+        if (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_SURFACE_LOST_KHR)
+            return false;
+        throw std::runtime_error(std::string(operation) + " failed during Vulkan frame (" +
+                                 std::to_string(result) + ")");
+    };
     flush();
     mode_ = Mode::None;
     endMainRendering();
@@ -2116,7 +2287,10 @@ void VkRendererImpl::endFrame()
     }
     if (f.timestamped)
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.queries, 1);
-    vkEndCommandBuffer(cmd);
+    inFrame_ = false;
+    f.submitted = false;
+    if (!check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer"))
+        return;
 
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     cbi.commandBuffer = cmd;
@@ -2135,8 +2309,8 @@ void VkRendererImpl::endFrame()
         si.signalSemaphoreInfoCount = 1;
         si.pSignalSemaphoreInfos = &signalInfo;
     }
-    if (vkQueueSubmit2(queue_, 1, &si, f.fence) == VK_ERROR_DEVICE_LOST)
-        lost_ = true;
+    if (!check(vkQueueSubmit2(queue_, 1, &si, f.fence), "vkQueueSubmit2"))
+        return;
     f.submitted = true;
     if (presentThisFrame_) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -2148,12 +2322,14 @@ void VkRendererImpl::endFrame()
         const VkResult r = vkQueuePresentKHR(queue_, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
             swapchainDirty_ = true;
-        else if (r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_SURFACE_LOST_KHR)
-            lost_ = true;
+        else if (!check(r, "vkQueuePresentKHR"))
+            return;
     }
+    if (sync == FrameSync::complete &&
+        !check(vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences"))
+        return;
     color_.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     haveFrame_ = true;
-    inFrame_ = false;
     // GPU time comes from the most recently retired slot, not this submission.
     curStats_.gpuMs = lastStats_.gpuMs;
     lastStats_ = curStats_;

@@ -9,6 +9,7 @@
 #include <cfenv>
 #include <cmath>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -54,12 +55,18 @@ struct Fixture {
 
     void save(const std::vector<TrackPoint>& points, unsigned clip = 1, float axis = 1,
               const char* path = file, bool boundary_marker = true) const {
+        save_marked(points, boundary_marker ? std::initializer_list<std::uint32_t>{std::uint32_t(points.size())}
+                                           : std::initializer_list<std::uint32_t>{}, clip, axis, path);
+    }
+
+    void save_marked(const std::vector<TrackPoint>& points, std::initializer_list<std::uint32_t> markers,
+                     unsigned clip = 1, float axis = 1, const char* path = file) const {
         std::ofstream stream(root / path, std::ios::binary);
         word(stream, 5);
         word(stream, points.size());
-        for (auto field : {2, 1, int(boundary_marker), 4}) word(stream, field);
+        for (auto field : {2, 1, int(markers.size()), 4}) word(stream, field);
         stream.write("a", 2);
-        if (boundary_marker) word(stream, points.size()); // boundary marker, not a finish time
+        for (const auto marker : markers) word(stream, marker);
         for (const auto& p : points) {
             word(stream, clip);
             for (int i = 0; i < 10; ++i) word(stream, 0);
@@ -149,6 +156,53 @@ void playback_pairs(const Fixture& fixture) {
     close_to(second.speed_kmh.value_or(-1), 360);
 }
 
+void recording_cut_readout() {
+    boarder::Trajectory route;
+    const auto expect_speed = [&](double sample, double kmh) {
+        const auto speed = boarder::replay_readout(route, sample).speed_kmh;
+        if (!speed) throw std::runtime_error("Replay HUD hid speed at " + std::to_string(sample));
+        close_to(*speed, kmh);
+    };
+    const auto expect_no_speed = [&](double sample) {
+        const auto readout = boarder::replay_readout(route, sample);
+        if (readout.speed_kmh) throw std::runtime_error("Replay HUD showed speed at " + std::to_string(sample));
+        return readout;
+    };
+
+    route.markers = {1, 3, 4};
+    route.points = {{1, 0, 0}, {1.25f, 0, 0}, {1.5f, 0, 0}, {33.5f, 0, 0}, {34, 0, 0}, {34.5f, 0, 0}};
+    expect_speed(0, 90);
+    expect_speed(1.75, 90);
+    for (double at : {2., 2.5, 3.}) {
+        const auto cut = expect_no_speed(at);
+        if (!cut.marked_clock) throw std::runtime_error("Replay HUD lost the downhill clock at a cut");
+        close_to(cut.elapsed_ticks, at - 1);
+    }
+    expect_speed(std::nextafter(3.f, 4.f), 180);
+    expect_speed(5, 180); // An odd tail still selects its preceding interval.
+    close_to(boarder::replay_readout(route, 5).elapsed_ticks, 3);
+    route.points.push_back({35, 0, 0});
+    expect_no_speed(6); // An even tail has no interval.
+
+    route.markers.clear();
+    route.points = {{1, 0, 0}, {33, 0, 0}, {33.25f, 0, 0}, {33.5f, 0, 0}, {33.75f, 0, 0}, {65.75f, 0, 0}};
+    // The first and last intervals can be cuts without an outer neighbor.
+    for (double at : {0., .5, 1., 4., 4.5, 5.}) {
+        const auto cut = expect_no_speed(at);
+        if (cut.marked_clock || cut.displayed_centiseconds() != std::size_t(at))
+            throw std::runtime_error("Replay HUD changed file time at a cut");
+    }
+    expect_speed(1.25, 90);
+    expect_speed(3.75, 90);
+
+    // A sharp turn at sustained high speed is not a cut.
+    route.points = {{1, 0, 1}, {3, 0, 1}, {3, 0, 3}, {1, 0, 3}, {1, 0, 3}, {1, 0, 3}};
+    expect_speed(0, 720);
+    expect_speed(1.5, 720);
+    expect_speed(2.5, 720);
+    expect_speed(4, 0); // A real zero remains a speed, not an omitted estimate.
+}
+
 void straight(const Fixture& fixture) {
     std::vector<TrackPoint> points(6, {1, 0, 0});
     for (int i = 1; i <= 50; ++i) points.push_back({1, 0, i / 8.f});
@@ -219,6 +273,58 @@ void arc_and_flight(const Fixture& fixture) {
     close_to(jump.at("landing_speed"), 100.77822);
 }
 
+void partial_markers(const Fixture& fixture) {
+    const std::vector<TrackPoint> points{{1, 0, 1}, {2, 0, 1}, {3, 0, 1}, {4, 0, 1}, {5, 0, 1}};
+    constexpr auto clip = "track/replays/short.dat";
+    constexpr auto single = "track/replays/one.dat";
+    fixture.save_marked(points, {2, 3, 0});
+    fixture.save_marked({points[0], points[1]}, {1, 0, 0}, 1, 1, clip);
+    fixture.save_marked({points[0]}, {0, 0, 0}, 1, 1, single);
+    const boarder::Installation game(fixture.root);
+    const auto partial = boarder::verify_replay(game, config, file);
+    if (partial.at("markers") != json::array({2, 3, 0}) ||
+        partial.at("marker_estimate").at("first_split_seconds") != 0.01 ||
+        !partial.at("marker_estimate").at("finish_seconds").is_null())
+        throw std::runtime_error("A replay with no finish lost its split or reported a finish time");
+
+    fixture.save_marked(points, {2, 0, 4});
+    const auto missing_split = boarder::verify_replay(game, config, file).at("marker_estimate");
+    if (!missing_split.at("first_split_seconds").is_null() || missing_split.at("finish_seconds") != 0.02)
+        throw std::runtime_error("An unused middle slot masked the later marker or became a split time");
+
+    fixture.save_marked(points, {0, 2, 4});
+    const auto missing_start = boarder::verify_replay(game, config, file).at("marker_estimate");
+    if (!missing_start.at("first_split_seconds").is_null() || !missing_start.at("finish_seconds").is_null())
+        throw std::runtime_error("Unmarked start became an elapsed race time");
+
+    fixture.save_marked(points, {2, 4, 3});
+    const auto late_split = boarder::verify_replay(game, config, file);
+    const auto unordered = boarder::read_replay_motion(game.require(file));
+    if (late_split.at("markers") != json::array({2, 4, 3}) ||
+        late_split.at("marker_estimate").at("first_split_seconds") != 0.02 ||
+        late_split.at("marker_estimate").at("finish_seconds") != 0.01 ||
+        boarder::replay_readout(unordered, 4).elapsed_ticks != 1)
+        throw std::runtime_error("A late checkpoint was lost or moved the recorded finish");
+
+    fixture.save_marked(points, {2, 3, 1});
+    const auto early_finish = boarder::verify_replay(game, config, file);
+    if (early_finish.at("markers") != json::array({2, 3, 1}) ||
+        early_finish.at("marker_estimate").at("first_split_seconds") != 0.01 ||
+        !early_finish.at("marker_estimate").at("finish_seconds").is_null())
+        throw std::runtime_error("A finish marker before the start became an elapsed race time");
+
+    const auto route = boarder::read_replay_motion(game.require(clip));
+    const boarder::LiveGhostClock ghost(route.points);
+    if (route.markers != std::vector{1u, 0u, 0u} || route.points.size() != 2 ||
+        route.points.back().x != 2 || ghost.sample_at(1200) ||
+        ghost.pair_at(1200).fraction != 1 || boarder::replay_velocity(route.points, 1).x != 0)
+        throw std::runtime_error("A short timed clip lost gate slots or played the spare disk record");
+
+    const auto snapshot = boarder::inspect_trajectory(game.require(single), true);
+    if (snapshot.at("markers") != json::array({0, 0, 0}) || snapshot.at("last").at(0) != 1)
+        throw std::runtime_error("Single-sample replay inspection dropped gate slots or used the spare pose");
+}
+
 void malformed(const Fixture& fixture) {
     std::vector<TrackPoint> points{{1, 0, 0}, {2, 0, 0}};
     fixture.save(points, 5);
@@ -257,6 +363,10 @@ void malformed(const Fixture& fixture) {
     rejects(file);
     fixture.save(points, 1, -1);
     rejects(file);
+    fixture.save_marked(points, {1, 0, 3});
+    rejects(file);
+    fixture.save_marked(points, {0, 0, 0, 0});
+    rejects(file);
     points.back().x = std::numeric_limits<float>::quiet_NaN();
     fixture.save(points);
     rejects(file);
@@ -268,8 +378,10 @@ void malformed(const Fixture& fixture) {
 int main() try {
     Fixture fixture;
     playback_pairs(fixture);
+    recording_cut_readout();
     straight(fixture);
     arc_and_flight(fixture);
+    partial_markers(fixture);
     malformed(fixture);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

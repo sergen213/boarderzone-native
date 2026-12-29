@@ -22,25 +22,30 @@ void shadow_geometry() {
 }
 
 void snow_light() {
-    const glm::vec3 up(0, -1, 0), warm(.5f, .25f, .125f), ambient(.25f);
+    const glm::vec3 up(0, -1, 0), warm(.5f, .25f, .125f), ambient(.25f), albedo(.75f);
     std::vector<SnowPatch> patches(3, SnowPatch{0, up, {}, {}, 1});
     const auto bounce = [&] { return snow_irradiance(patches, 3, 0, 0, 1); };
     auto& donor = patches.back();
-    donor.light = ambient + warm;
-    donor.reflect(ambient, glm::vec3(.75f));
+    donor.light = warm;
+    donor.reflect(glm::vec3(0), albedo);
     check(bounce() == glm::vec3(0), "Flat snow illuminated itself");
     donor.height = -1;
     check(bounce() == glm::vec3(0), "Back-facing snow contributed light");
     donor.normal = {-1, 0, 0};
-    const auto light = bounce();
-    check(light.r > 0 && light.r < warm.r && light.g * 2 == light.r && light.b * 2 == light.g,
+    const auto lamp = bounce();
+    check(lamp.r > 0 && lamp.r < warm.r && lamp.g * 2 == lamp.r && lamp.b * 2 == lamp.g,
           "Indirect light lost its lamp color or attenuation");
     donor.light = ambient;
-    donor.reflect(ambient, glm::vec3(1));
-    check(bounce() == glm::vec3(0), "Ambient light was reflected as direct light");
+    donor.reflect(ambient, albedo);
+    const auto sky = bounce();
+    check(sky.b > sky.g && sky.g > sky.r && sky.r > 0 && sky.b < lamp.r,
+          "Tucked-away snow did not receive a soft, cool sky bounce");
     donor.light = ambient + warm;
-    donor.reflect(ambient, glm::vec3(.375f));
-    check(bounce() == light * .5f, "Changing snow reflectance did not scale indirect light");
+    donor.reflect(ambient, albedo);
+    const auto mixed = bounce();
+    check(glm::length(mixed - sky - lamp) < 1e-7f, "Sky bounce changed the reflected lamp color");
+    donor.reflect(ambient, albedo * .5f);
+    check(bounce() == mixed * .5f, "Changing snow reflectance did not scale indirect light");
     patches[1].height = -.75f;
     patches[1].cover = 0;
     check(bounce() == glm::vec3(0), "A bare ridge leaked light through the terrain");

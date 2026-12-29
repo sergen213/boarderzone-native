@@ -1,6 +1,8 @@
 #pragma once
 #include "installation.hpp"
 #include <array>
+#include <iosfwd>
+#include <optional>
 #include <glm/vec3.hpp>
 
 namespace boarder {
@@ -10,6 +12,7 @@ struct SurfacePoint {
     glm::dvec3 normal; // Original world coordinates: up is negative Y.
 };
 SurfacePoint surface_point(const HeightField& grid, double world_x, double world_z);
+inline constexpr unsigned max_material_tiles = 4 * 1024 * 1024 / 256;
 struct MaterialBlend {
     unsigned first, second, first_weight, second_weight;
 };
@@ -44,11 +47,18 @@ private:
 class MaterialMap {
 public:
     explicit MaterialMap(const fs::path& file);
+    explicit MaterialMap(const MaterialTiles& tiles);
+    static MaterialMap from_masks(const MaterialTiles& base, unsigned palette_size);
+    const MaterialTiles* generated_level(unsigned level) const;
     unsigned columns() const { return columns_; }
     unsigned rows() const { return rows_; }
     MaterialBlend sample(unsigned column, unsigned row) const;
 private:
     unsigned columns_, rows_;
     std::vector<std::array<std::uint8_t, 4>> samples_;
+    // Only authored masks generate display maps. Keep compressed levels with
+    // contact data so replay and the renderer can't pick an older file.
+    std::optional<std::array<MaterialTiles, 3>> generated_;
+    void decode(std::istream& input);
 };
 } // namespace boarder

@@ -6,6 +6,12 @@
 #define BIND(s, b, g) binding = g
 #endif
 
+struct DeckOccluder {
+    vec4 center;
+    vec4 across;
+    vec4 along;
+};
+
 layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     mat4 view;
     mat4 proj;
@@ -25,6 +31,9 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 spotDir[16];
     vec4 spotColor[16];
     vec4 haze;
+    vec4 snowWindow;
+    DeckOccluder decks[8];
+    vec4 powderOrigin;
 } frame;
 
 layout(std140, BIND(1, 0, 1)) uniform DrawUBO {
@@ -38,6 +47,8 @@ layout(std140, BIND(1, 0, 1)) uniform DrawUBO {
     vec4 params2;
     vec2 baseOffset;
     float atInfinity;
+    float snowPowder;
+    vec4 snowEffects;
 } draw;
 
 layout(location = 0) in vec3 inPos;

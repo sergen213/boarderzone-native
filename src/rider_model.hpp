@@ -10,7 +10,10 @@
 #include <optional>
 #include <string_view>
 
-namespace hr::render { class IRenderer; }
+namespace hr::render {
+class IRenderer;
+struct DeckOccluder;
+}
 
 namespace boarder {
 class Installation;
@@ -18,6 +21,7 @@ class LiveRide;
 class PoseSampler;
 class RemoteRider;
 struct BoardConfig;
+struct BoardSnowMap;
 class TextureLibrary;
 struct CourseScene;
 struct CourseSource;
@@ -40,6 +44,11 @@ struct RiderLightPose {
 
 enum class RiderLightOverride { none, one_time };
 
+struct RecordedPreviewPose {
+    ReplayPair pair;
+    bool flip_output_z;
+};
+
 // Upload textures during construction and each skin on its first use.
 class RiderModel {
 public:
@@ -57,11 +66,15 @@ public:
     PoseSampler& recorded_sampler();
     glm::vec2 board_half_extent() const;
     bool uses_live_lighting() const;
+    // Upload the optional deck/sole coating before renderer.beginFrame().
+    void set_board_snow_coat(const CourseScene& scene, const BoardSnowMap& map);
+    void set_powder_settle(float depth);
     // Replace a promoted trial ghost without uploading another copy of its mesh.
     void replace_ghost(const Installation& game, std::vector<ReplayAnimation> animations, glm::vec4 tint);
     // Upload all changed poses before queuing the scene. OpenGL mesh updates
     // flush queued draws and would split the riders from the shadow receivers.
-    void prepare_preview(double seconds);
+    // DAT previews use the named timeline, but draw in replay-local axes.
+    std::optional<RecordedPreviewPose> prepare_preview(double seconds);
     void prepare(const Trajectory& path, ReplayPair pair, const CourseScene& scene, const glm::mat4& model,
                  bool smooth_rider = false);
     void prepare(LiveRide& ride, const CourseScene& scene);
@@ -69,8 +82,13 @@ public:
     // model to draw, including one retained while the latest timestamp is absent.
     bool prepare_remote(PoseSampler& display_rig, const RemoteRider& rider, const CourseScene& scene);
     void prepare_review(PoseSampler& rig, const ReviewFrame& frame, const CourseScene& scene);
+    // Query only for a visible, opaque draw, after terrain preparation and powder settle.
+    std::optional<hr::render::DeckOccluder> deck_occluder() const;
     // Authored body slot submitted, or no slot for a board alone.
     std::optional<unsigned> draw(LightOcclusion* occlusion = nullptr) const;
+    // Enhanced presentation only; fade the submitted materials, not the actor.
+    std::optional<unsigned> draw_ghost(float opacity_scale) const;
+    glm::vec3 display_origin() const;
 
 private:
     struct Data;

@@ -33,6 +33,7 @@ struct GroundPaletteEntry {
     glm::vec2 scale{}, offset{};
     hr::render::TextureHandle texture = 0;
     bool void_surface = false;
+    float powder = 0; // Positive only for layers using the replacement snow material.
 };
 
 struct GroundSurface {

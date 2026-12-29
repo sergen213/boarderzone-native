@@ -2,15 +2,19 @@
 #include "live_ride.hpp"
 #include "championship.hpp"
 #include "replay_director.hpp"
+#include "race_draw.hpp"
+#include "rival_routes.hpp"
+#include "time_attack.hpp"
 
 namespace boarder {
 struct ArcadeRace;
 struct RivalPath;
 
-// B/E 424c1f: applied to scored clocks before records or race awards.
-constexpr bool eligible_race_time(const std::array<float, 3>& times) {
-    return times[0] != 0 && times[1] > 5 && times[2] > 10;
-}
+// A cold launch starts before snow and scenery. A warm (or legacy
+// recorded) start has only the later, pre-route draw.
+std::optional<std::uint32_t> championship_load_seed(const Championship& session,
+                                                     const std::optional<RaceDraw>& recording = {});
+
 
 struct RaceResult {
     std::array<float, 3> times{}; // cumulative scored clocks
@@ -20,10 +24,6 @@ struct RaceResult {
     std::array<bool, 3> synthesized{};
     std::string_view name{}; // borrowed from the starting roster
 };
-
-// Post the actors' gate clocks to the first result row with each name.
-// Pass the starting grid, before either scoring or unscored quit awards.
-void post_race_clocks(std::span<RaceResult> grid);
 
 // Score posted rows in starting grid order. Replaces the grid with the
 // result list, retaining the source lane of each row.
@@ -50,17 +50,33 @@ private:
 // movement in the same tick. The human owns the camera and input script.
 class RaceField {
 public:
-    RaceField(const Installation& game, const Championship& session, LiveRide& human);
-    RaceField(const Installation& game, const ArcadeRace& arcade, LiveRide& human);
+    RaceField(const Installation& game, const Championship& session, LiveRide& human,
+              std::optional<RaceDraw> draw = {}, std::optional<SnowField>* origin = nullptr);
+    RaceField(const Installation& game, const ArcadeRace& arcade, LiveRide& human,
+              std::optional<RaceDraw> draw = {});
     ~RaceField();
+    const RaceDraw& draw() const { return draw_; }
+    // Live state after the last completed update, including any scheduled Paint.
+    std::uint32_t random_state() const { return human_.simulation_seed(); }
+    unsigned sound_phase() const;
+    // One admitted results replay update in rider view, without stepping the camera.
+    void observe_review_velocity(glm::vec3 velocity);
     void restart();
+    void restart_after_review(std::uint64_t dispatches);
+    void restart(RaceDraw draw);
     // The observer sees every rival update with its pre-move gameplay visibility.
     using RivalUpdate = std::function<void(std::size_t, const LiveRide&, bool visible)>;
     // Accelerated callers project the remaining field once the local ride ends.
     void step(RideActions keys, bool recover, const RivalUpdate& observe = {});
     // The interactive host advances one tick, then resolves only when its paint clock is due.
-    void step_live(RideActions keys, bool recover, const RivalUpdate& observe = {});
-    bool finish_pending() const { return finish_latched_ && !result_count_; }
+    // Gameplay always advances snow once per tick. Original trace comparisons
+    // can instead supply the measured batch on its last tick, nullopt between paints.
+    // G 10094453 sees the preceding poses, but the current cycle's sound
+    // observer has already spent its draws. Sample without advancing twice.
+    using BeforeMovement = void (*)(const RaceField&);
+    void step_live(RideActions keys, bool recover, const RivalUpdate& observe = {},
+                   std::optional<unsigned> snow_cycles = 1, BeforeMovement before_movement = nullptr);
+    bool finish_pending() const { return latched_rank_ && !result_count_; }
     void resolve_live();
     unsigned rank() const; // zero for an ineligible final result
     enum class End { scored, quit };
@@ -79,22 +95,34 @@ private:
     struct Lane {
         const CareerPlayer& player;
         LiveRide* ride;
+        std::size_t result_lane = 0;
     };
     struct Opponent;
+    struct Effects;
+    const Installation& game_;
+    std::string course_;
     const Championship* session_ = nullptr;
     LiveRide& human_;
     std::optional<LiveCamera> observer_;
     glm::vec3 goal_;
     float reference_speed_, max_slowdown_ai_;
-    std::uint32_t initial_seed_, result_seed_ = 0;
+    RaceDraw draw_;
+    RivalRouteHistory history_;
+    std::uint32_t result_seed_ = 0;
     std::vector<Lane> riders_;
     std::vector<RivalPath> paths_;
     std::vector<Opponent> opponents_;
+    std::unique_ptr<Effects> effects_;
     std::array<RaceResult, 6> results_;
     std::size_t human_lane_, result_count_ = 0;
-    bool finish_latched_ = false;
+    unsigned latched_rank_ = 0;
     float projected_wait_ = 0;
-    void line_up(const Installation& game, std::string_view course, std::span<const float> ratings);
-    void advance(RideActions keys, bool recover, const RivalUpdate& observe, bool projecting = false);
+    void line_up(std::span<const float> ratings, std::optional<SnowField>* origin = nullptr);
+    void begin_field_voices();
+    void reset_results();
+    std::vector<RivalRoute> draw_routes(std::span<const float> ratings);
+    RivalPath& shared_path(const RivalRoute& route);
+    void advance(RideActions keys, bool recover, const RivalUpdate& observe, bool projecting,
+                 std::optional<unsigned> snow_cycles, BeforeMovement before_movement = nullptr);
 };
 } // namespace boarder

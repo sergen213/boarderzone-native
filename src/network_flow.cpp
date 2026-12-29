@@ -4,6 +4,7 @@
 #include "network_summary.hpp"
 #include "network_wait.hpp"
 #include "race_menu.hpp"
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 
 namespace boarder {
@@ -53,6 +54,7 @@ NetworkFlow::NetworkFlow(const Installation& game, MenuFont& font, MenuSprites& 
                          const MenuStrings& strings, bool host)
     : game_(game), font_(font), sprites_(sprites), strings_(strings) {
     options_.host = host;
+    options_.live_room = true;
     picker_ = std::make_unique<NetworkPicker>(game, font, sprites, strings, options_);
 }
 NetworkFlow::~NetworkFlow() = default;
@@ -124,10 +126,14 @@ NetworkFlow::Action NetworkFlow::back() {
         return Action::page;
     }
     if (!wait_) return Action::back;
+    // Both originals step back to the host's track page without closing
+    // the connection (40b170, 43344f); the guest's Stop exits the sequence.
+    return options_.host ? Action::select_course : stop();
+}
+
+NetworkFlow::Action NetworkFlow::stop() {
     close_lobby();
-    // The host's ID_BACK returns to setup; the guest's ID_STOP_SEQUENCE
-    // exits the network visit, including when Escape dismisses the room.
-    return options_.host ? Action::page : Action::back;
+    return Action::back;
 }
 
 NetworkFlow::Action NetworkFlow::choose(QWidget* parent, int index) {
@@ -148,7 +154,7 @@ NetworkFlow::Action NetworkFlow::choose(QWidget* parent, int index) {
             const auto& lobby = session_->lobby();
             const auto requested = !lobby.seats.at(lobby.local_lane).ready;
             session_->ready(requested);
-            if (!options_.host) requested_ready_ = requested;
+            if (!options_.host) requested_ready_ = ReadyRequest{lobby.revision, requested};
             return refresh_wait();
         }
         }
@@ -171,6 +177,13 @@ NetworkFlow::Action NetworkFlow::choose(QWidget* parent, int index) {
 }
 
 NetworkFlow::Action NetworkFlow::connect_rider(const RaceMenu& selection) {
+    if (session_) {
+        NetworkOptions choices;
+        selection.network_choices(choices);
+        session_->select_course(std::move(choices.rules.course), std::move(choices.rules.weather));
+        refresh_wait();
+        return Action::page;
+    }
     selection.network_choices(options_);
     // Unlike the separate Windows server, the native listener needs the
     // final course and capacity before it can accept a join or advertise.
@@ -185,10 +198,12 @@ NetworkFlow::Action NetworkFlow::connect_rider(const RaceMenu& selection) {
 NetworkFlow::Action NetworkFlow::refresh_wait() {
     const auto& lobby = session_->lobby();
     const auto focus = wait_->initial_focus();
-    if (requested_ready_ && lobby.seats.at(lobby.local_lane).ready == *requested_ready_)
+    if (requested_ready_ && (requested_ready_->revision != lobby.revision || lobby.seats.empty() ||
+                             lobby.seats.at(lobby.local_lane).ready == requested_ready_->value))
         requested_ready_.reset();
     if (!wait_->refresh(lobby, session_->port(), session_->can_start(), requested_ready_.has_value()))
         return Action::idle;
+    if (results_) return results_->refresh_roster(lobby) ? Action::update : Action::idle;
     return focus != wait_->initial_focus() ? Action::focus : Action::update;
 }
 NetworkFlow::Action NetworkFlow::poll() {
@@ -207,13 +222,21 @@ void NetworkFlow::close_lobby() {
     wait_.reset();
     requested_ready_.reset();
 }
-void NetworkFlow::finish(const nlohmann::json& report) {
-    const auto lane = session_->lobby().local_lane;
-    close_lobby();
+NetworkFlow::Action NetworkFlow::finish(const nlohmann::json& report) {
+    // B/E 40a8c0 returns ID_STOP_SEQUENCE for ABORTED without a results or error page.
+    if (report.at("aborted").get<bool>()) return stop();
+    // B/E 40a8c0: OK returns to the waiting room. Keep the local rider's
+    // confirmed race lane even when the lobby has already compacted.
+    const auto lane = report.at("local_lane").get<unsigned>();
+    refresh_wait();
     results_ = std::make_unique<NetworkSummary>(game_, font_, sprites_, strings_, report, lane);
+    results_->refresh_roster(session_->lobby());
+    next_poll_ = {};
+    return Action::page;
 }
 void NetworkFlow::disconnected(const std::exception& error) {
     close_lobby();
+    results_.reset();
     const bool duplicate = dynamic_cast<const NetworkNameReserved*>(&error) != nullptr;
     status_ = duplicate ? QString{} : QString::fromUtf8(error.what());
     notice_ = std::make_unique<Notice>(*this, duplicate);
