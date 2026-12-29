@@ -92,15 +92,20 @@ LiveAudio::LiveAudio(const Installation& game, std::string_view config, LiveRide
     // owns its seed and cooldowns (including any preseek updates).
     const bool local_simulated_voice = local.uses_simulated_voice();
     if (!field_ && voices_level_ > 0) {
-        for (auto& actor : actors_) {
-            const bool is_local = &actor.ride == &local;
-            if (is_local && local_simulated_voice) continue;
+        const auto enable_voice = [&](Actor& actor, std::string_view player, bool remote) {
             try {
-                if (is_local) local.enable_rider_voice(game, character);
-                else actor.ride.enable_rider_voice(game, network->lobby().seats[actor.lane].rider.player, true);
+                actor.ride.enable_rider_voice(game, player, remote);
             } catch (const std::runtime_error& error) {
                 std::cerr << "Rider voice unavailable in lane " << actor.lane << ": " << error.what() << '\n';
             }
+        };
+        // grid always puts the local rider first. Only a spatial network
+        // mix has remote speakers to bind to lobby seats.
+        if (!local_simulated_voice) enable_voice(actors_.front(), character, false);
+        if (network && spatial) {
+            const auto& seats = network->lobby().seats;
+            for (std::size_t i = 1; i < actors_.size(); ++i)
+                enable_voice(actors_[i], seats[actors_[i].lane].rider.player, true);
         }
     }
     if (spatial) previous_selection_.reserve(actors_.size());
