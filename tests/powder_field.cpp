@@ -135,6 +135,105 @@ void edge() {
     check(left[2] > right[2] && left[3] < right[3], "Pushed powder did not follow the loaded edge");
 }
 
+void sideways_carve_and_pivot() {
+    // A 3:4 heading skidding along X puts both ends well clear of the centre track.
+    const SnowStroke skid{{7.75f, 8}, {8.25f, 8}, .14f, .6f, 0.f, 0.f, 100,
+                          {.348f, .464f}, {.348f, .464f}};
+    PowderField field;
+    field.clear({0, 0}, 100, 0, 0);
+    field.press(skid);
+    const auto packed = [&](float x, float z) {
+        const auto snow = sample(field.pixels(), {8 + x, 8 + z});
+        return snow[0] < untouched[0] && snow[1] > 0;
+    };
+    for (float sign : {-1.f, 1.f}) {
+        check(packed(sign * .348f, sign * .464f), "A sideways slide missed the swept nose or tail");
+        check(!packed(sign * .348f, -sign * .464f), "A sideways slide cut a wide strip instead of the angled deck");
+    }
+    for (float x : {-1.75f, 0.f, 1.75f}) {
+        for (float z : {-1.75f, 0.f, 1.75f}) {
+            if (x != 0 || z != 0)
+                check(sample(field.pixels(), {8 + x, 8 + z}) == untouched, "A skid disturbed distant powder");
+        }
+    }
+
+    // Recollect the same tick, changing only one axis at a time. Neither a
+    // stationary stamp nor the turn between stamps has any travel direction.
+    SnowStroke turn{{8, 8}, {8, 8}, .14f, .6f, 1.f, 0.f, 110, {.58f, 0}, {.58f, 0}};
+    field.clear({0, 0}, 110, 0, 0);
+    field.press(turn);
+    const auto horizontal = field.pixels();
+    for (float x : {7.625f, 8.375f}) {
+        check(sample(horizontal, {x, 8.03125f})[0] < sample(horizontal, {x, 7.96875f})[0],
+              "Positive edge did not load the +Z side along the planted board");
+    }
+    check(!packed(.40625f, .40625f), "A stationary board cut outside its beam");
+
+    turn.to_axis = {0, .58f};
+    field.clear({0, 0}, 110, 0, 0);
+    field.press(turn);
+    for (float sign : {-1.f, 1.f}) {
+        // Texel centres near the 45-degree tip arc, beyond the straight chord.
+        check(packed(sign * .40625f, sign * .40625f), "A fixed-centre pivot missed the nose or tail arc");
+        check(!packed(sign * .28125f, -sign * .28125f), "A pivot cut through an unswept corner");
+    }
+
+    const auto pivot = turn;
+    turn.from_axis = turn.to_axis;
+    field.clear({0, 0}, 110, 0, 0);
+    field.press(turn);
+    const auto vertical = field.pixels();
+    check(!packed(.40625f, .40625f) && packed(0, .5f), "Changing the initial heading retained the cached pivot");
+    check(sample(vertical, {7.96875f, 8.375f})[0] < sample(vertical, {8.03125f, 8.375f})[0],
+          "Edge pressure did not follow the board from +Z to -X");
+
+    PowderField shared;
+    shared.clear({0, 0}, 110, 0, 0);
+    shared.press(skid);
+    shared.pixels();
+    shared.press(pivot);
+    field.clear({0, 0}, 110, 0, 0);
+    field.press(pivot);
+    field.press(skid);
+    check(std::ranges::equal(shared.pixels(), field.pixels()) && shared.bounds() == field.bounds(),
+          "Interleaving two riders changed the swept snow at the same tick");
+}
+
+void light_carve() {
+    PowderField field;
+    field.clear({0, 0}, 180, 0, 0);
+    // Eight metres at 12.5 m/s, with no landing impulse anywhere in the run.
+    for (int i = 0; i < 64; ++i) {
+        const float x = 4.f + i * .125f;
+        field.press({{x, 8}, {x + .125f, 8}, .14f, .16f, .5f, 0.f, 100. + i});
+    }
+    const auto pixels = field.pixels();
+    int bed = 0, left = 0, right = 0;
+    for (int x = 5 * 16; x < 11 * 16; ++x) {
+        const auto loaded = cell(pixels, x, 8 * 16), light = cell(pixels, x, 8 * 16 - 1);
+        check(loaded[0] <= 108 && light[0] <= 115 && loaded[0] < light[0] && loaded[1] && light[1],
+              "A light carve lost its continuous packed bed or edge bias");
+        int left_rim = 0, right_rim = 0;
+        for (int z = -12; z < 12; ++z) {
+            const auto p = cell(pixels, x, 8 * 16 + z);
+            if (p[0] < 128) bed += 128 - p[0];
+            else if (p[2] > 0) (z >= 0 ? left_rim : right_rim) += p[0] - 128;
+        }
+        check(left_rim > 0 && right_rim > 0, "A moving board left a gap in the loose shoulders");
+        left += left_rim;
+        right += right_rim;
+    }
+    check(left > right && (left + right) * 3 > bed && left + right < bed,
+          "A light carve must push a substantial part of the cut to the shoulders, favouring the loaded edge");
+
+    field.clear({0, 0}, 180, 0, 0);
+    field.press({{7.6f, 8}, {8.4f, 8}, .14f, .16f, 0.f, .5f, 180});
+    const auto landing = field.pixels();
+    const auto depth = 128 - sample(landing, {8, 8})[0];
+    check(depth >= 40 && depth <= 48 && sample(landing, {6, 8}) == untouched,
+          "A partial landing gained sliding pressure or extended beyond the planted deck");
+}
+
 int lip_slope(std::span<const std::uint8_t> pixels) {
     int steepest = 0;
     for (int z = 7 * 16; z < 9 * 16; ++z) {
@@ -252,6 +351,8 @@ int main() {
         displaced_snow_crosses_old_cut();
         landing_and_roughness();
         edge();
+        sideways_carve_and_pivot();
+        light_carve();
         slump_and_refill();
         seek_and_clear();
         recollected_tracks_match_a_fresh_raster();

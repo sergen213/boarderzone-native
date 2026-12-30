@@ -117,7 +117,12 @@ public:
     }
     Display(const ViewOptions& options, bool batch, const char* title) {
         render::InitOptions settings;
-        settings.vsync = !batch;
+        if (options.benchmark_window) {
+            const std::string_view driver = SDL_GetCurrentVideoDriver();
+            if (driver == "offscreen" || driver == "dummy")
+                throw std::runtime_error("--benchmark-window requires a display");
+        }
+        settings.vsync = !batch || options.benchmark_window;
         settings.profilePasses = options.benchmark_frames > 0;
         settings.bloom = options.quality.bloom;
         settings.autoExposure = options.quality.auto_exposure;
@@ -130,7 +135,8 @@ public:
             if (!options.renderer.empty() && options.renderer != render::backendName(backend)) continue;
             render::prepareWindowHints(backend, settings);
             auto flags = render::requiredWindowFlags(backend) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-            if (batch) flags |= SDL_WINDOW_HIDDEN;
+            if (options.benchmark_window) flags |= SDL_WINDOW_NOT_FOCUSABLE;
+            else if (batch) flags |= SDL_WINDOW_HIDDEN;
             if (session_.host) {
                 window_.reset(session_.host->create_window(title, options.width, options.height, flags));
             } else {
@@ -393,6 +399,7 @@ struct CourseBenchmark {
     StageTimes total{}, current{};
     Clock::time_point previous;
     std::vector<double> frame_ms;
+    std::vector<Clock::time_point> present_returns;
     struct GpuSample {
         double total_ms;
         std::array<double, 3> pass_ms;
@@ -416,6 +423,7 @@ struct CourseBenchmark {
         if (const int frames = options.benchmark_frames; frames > 0) {
             frame_ms.reserve(frames);
             gpu_samples.reserve(frames);
+            if (options.benchmark_window) present_returns.reserve(frames);
             if (options.profile_frames) {
                 details.reserve(frames);
                 status.open("/proc/self/status");
@@ -457,6 +465,14 @@ struct CourseBenchmark {
         for (unsigned i = 0; i < count; ++i) cpu[names[i]] = total[i] / frame_ms.size();
         // Preserve order for graphs before sorting for nearest-rank percentiles.
         result["frame_ms"] = frame_ms;
+        if (!present_returns.empty()) {
+            // This includes CPU preparation and event dispatch between swaps.
+            // The compositor can still discard a frame after present returns.
+            auto& intervals = result["presentation_interval_ms"] = nlohmann::json::array({nullptr});
+            for (std::size_t i = 1; i < present_returns.size(); ++i)
+                intervals.push_back(std::chrono::duration<double, std::milli>(
+                    present_returns[i] - present_returns[i - 1]).count());
+        }
         auto& gpu = result["gpu_ms"] = nlohmann::json::array();
         auto& passes = result["gpu_pass_ms"] = nlohmann::json::array();
         auto& origins = result["gpu_source_frame"] = nlohmann::json::array();
@@ -796,7 +812,12 @@ struct CoursePresentation {
         terrain.prepare(renderer, scene, ground, pose.eye, clip_from_world);
         // Clearance and sinking depend on this frame's triangles. Resolve
         // them before setScene so the light follows the mesh, not the probes.
-        if (interaction && riders.primary) settle_rider(*riders.primary, riders.position, riders.airborne);
+        if (interaction && riders.primary) {
+            // First person can omit preparing the local model altogether.
+            const bool drawn = riders.count && riders.visible[0] == riders.primary;
+            const auto at = drawn ? riders.primary->snow_footprint() : riders.position;
+            settle_rider(*riders.primary, at, riders.airborne);
+        }
         lighting.deckCount = 0;
         if (options.quality.contact_shadows) {
             static_assert(max_race_players <= std::tuple_size_v<decltype(lighting.decks)>);
@@ -1240,6 +1261,13 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
             // Index the 100 Hz recording directly. Encoding and presentation time never advance playback.
             viewer.sample = std::min(double(last), options.sample + view.frames * 100.0 * options.speed / options.video_fps);
         } else if (options.benchmark_frames) {
+            if (options.benchmark_window) {
+                SDL_Event event;
+                while (SDL_PollEvent(&event)) {
+                    if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                        throw std::runtime_error("Windowed benchmark interrupted");
+                }
+            }
             viewer.sample = std::min(double(last), options.sample + view.frames);
         }
         const double primary_sample = pose_sample(route);
@@ -1330,6 +1358,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (measuring) {
             benchmark.mark(CourseBenchmark::present, end);
             benchmark.frame_ms.push_back(elapsed_ms);
+            if (options.benchmark_window) benchmark.present_returns.push_back(end);
             benchmark.gpu_samples.emplace_back(stats.gpuMs, stats.gpuPassMs, stats.gpuFrameAge);
             if (options.profile_frames)
                 benchmark.details.emplace_back(benchmark.current, viewer.sample, stats.drawCalls, stats.triangles,
@@ -1359,6 +1388,14 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     report["gpu_timing_samples"] = timed_frames;
     if (timed_frames) report["mean_gpu_ms"] = gpu_ms / timed_frames;
     benchmark.report(report, renderer);
+    if (options.benchmark_window) {
+        report["benchmark_window"] = true;
+        report["video_driver"] = SDL_GetCurrentVideoDriver();
+        const auto output = SDL_GetDisplayForWindow(view.display.window());
+        const auto* mode = SDL_GetCurrentDisplayMode(output);
+        if (mode && mode->refresh_rate > 0) report["display_refresh_hz"] = mode->refresh_rate;
+        else report["display_refresh_hz"] = nullptr;
+    }
     report["camera"] = viewer.camera + 1;
     report["speed"] = viewer.speed;
     report["effective_speed"] = viewer.paused ? 0.0 : timed_shot() ? shots->playback_speed(viewer.speed) : viewer.speed;
@@ -1436,6 +1473,7 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
     const CourseAppearance appearance(game, options, show_riders);
     const bool original_tracks = appearance.tracks == BoardTracks::original;
     const bool board_effects = original_tracks || appearance.powder;
+    const bool deck_tracks = appearance.tracks == BoardTracks::persistent && options.quality.wobble_snow;
     if (recording.empty()) {
         if (options.course_cameras) throw std::runtime_error("Course cameras require a recorded route");
         const auto objects = read_settings(game.require(directory + "object_data.txt"));
@@ -1444,7 +1482,7 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
         std::cerr << "No recording for this course. Static view from Player_Start_Location; press F to fly.\n";
     } else {
         recording_data = read_replay_motion(*primary_file, appearance.tracks != BoardTracks::off || appearance.powder || show_riders,
-                                            show_riders || board_effects ? &animations : nullptr);
+                                            show_riders || board_effects || deck_tracks ? &animations : nullptr);
     }
     if (!(options.sample >= 0 && options.sample <= double(route.size()) - 1))
         throw std::runtime_error("Sample outside this recording (count: " + std::to_string(route.size()) + ")");
@@ -1485,8 +1523,7 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
     RiderShadow shadow;
     std::optional<RecordedRiderTrails> rider_trails;
     view.load(game, grid, directory, config, [&](const CourseSource& source, const CourseQuality& quality) {
-        if (appearance.tracks == BoardTracks::persistent)
-            marks.emplace_back().load(source, riders.front().recording, &view.scene.ground_surface, 0, bool(view.interaction));
+        RecordedDeck deck;
         if (show_riders) {
             riders.front().model = std::make_unique<RiderModel>(source, view.scene, options.player, options.board,
                                                                 std::move(animations), glm::vec4(1));
@@ -1494,20 +1531,20 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
             if (quality.player_shadow)
                 shadow.load(source, view.scene, model.recorded_sampler(), model.board_half_extent());
             if (original_tracks) rider_trails.emplace(source, view.scene, model.recorded_sampler());
+            deck = {&model.recorded_sampler(), model.board_half_extent()};
+        } else if (board_effects || view.interaction) {
+            // A DAT has no equipment selection. Match the solo defaults
+            // without submitting a rider or loading its textures.
+            auto& rig = hidden_sampler.emplace(game, "data/characters/akiko/plrcnf.txt", std::move(animations));
+            deck = {&rig, rig.board_half_extent(game, {game, "data/boards/board_1/boardcnf.txt"})};
         }
-        if (board_effects) {
-            if (auto& model = riders.front().model) {
-                effects.load(source, view.scene, original_tracks, appearance.powder, options.wind,
-                             model->board_half_extent(), &model->recorded_sampler(), PowderPlume::Detail::rider);
-            } else {
-                // A DAT has no equipment selection. Match the solo defaults
-                // without submitting a rider or loading its textures.
-                auto& rig = hidden_sampler.emplace(game, "data/characters/akiko/plrcnf.txt", std::move(animations));
-                effects.load(source, view.scene, original_tracks, appearance.powder, options.wind,
-                             rig.board_half_extent(game, {game, "data/boards/board_1/boardcnf.txt"}), &rig,
-                             PowderPlume::Detail::rider);
-            }
-        }
+        deck.smooth = options.quality.smooth_rider;
+        if (appearance.tracks == BoardTracks::persistent)
+            marks.emplace_back().load(source, riders.front().recording, &view.scene.ground_surface, 0,
+                                      bool(view.interaction), deck);
+        if (board_effects)
+            effects.load(source, view.scene, original_tracks, appearance.powder, options.wind,
+                         deck.half_extent, deck.rig, PowderPlume::Detail::rider);
         cameras = read_cameras(game, halfpipe_level(source.level), options, grid, riders.front().recording,
                                riders.front().model.get());
         unsigned palette = 0;
@@ -1684,7 +1721,7 @@ struct ResultReview {
         Rider(LiveRide& ride, RiderModel& model, RiderEffects& effects, unsigned lane)
             : source(ride), model(model), effects(effects), lane(lane), actor(ride.review().path) {
             source.sampler().begin_review(ride.review().poses);
-            if (effects.snow) effects.snow->reset(&actor.frame());
+            if (effects.snow) effects.snow->reset(&actor.frame(), &source.sampler());
         }
         ~Rider() { source.sampler().end_review(); }
     };

@@ -1,6 +1,7 @@
 #include "replay_marks.hpp"
 #include "live_ride.hpp"
 #include "remote_rider.hpp"
+#include "replay_transform.hpp"
 #include "review_actor.hpp"
 #include "ride_objects.hpp"
 #include "ride_surface.hpp"
@@ -154,7 +155,7 @@ void project_polygon(TrackMesh& mesh, const GroundFace& face, std::span<const Ma
 struct MarkContact {
     glm::vec2 at;
     float half_width, pressure, loaded_edge;
-    glm::vec2 board_right;
+    glm::vec2 board_right, spine;
     float tick;
 };
 
@@ -223,7 +224,7 @@ public:
     std::optional<SnowStroke> append_live_deck(const HeightField& grid, const std::optional<DeckSnowContact>& support,
                                                const TrackPoint& center, const TrackPoint& previous,
                                                const glm::mat3& axes, const TrackPoint* airborne_start,
-                                               double tick, glm::vec2 half_extent) {
+                                               double tick, glm::vec2 half_extent, const glm::mat4* drawn_deck) {
         if (!support || !support->snow.width_scale) {
             break_contact();
             return std::nullopt;
@@ -239,6 +240,13 @@ public:
                 impact = float(std::clamp((before - now) / 1.5, 0., 1.));
             }
         }
+        // The physics probes determine whether there is snow under the rider.
+        // The actual foot attachment determines which part of it the deck sweeps.
+        if (drawn_deck) {
+            const auto& origin = (*drawn_deck)[3];
+            return append_contact({origin.x, origin.z}, motion, glm::mat3(*drawn_deck), support->snow,
+                                  impact, tick, half_extent);
+        }
         return append_contact({support->point.x, support->point.z}, motion, axes, support->snow, impact, tick,
                               glm::vec2(half_extent.x, support->half_length));
     }
@@ -250,11 +258,11 @@ private:
         const float step = glm::length(motion);
         const bool warp = step > 2.f;
         if (warp) break_contact();
-        const glm::vec2 travel = deck && contact_ ? at - contact_->at : glm::vec2(motion.x, motion.z);
+        const glm::vec2 travel = material.snowRibbon && contact_ ? at - contact_->at : glm::vec2(motion.x, motion.z);
         const float horizontal = glm::length(travel);
         const auto right = rotation[0], along = rotation[2];
         const glm::vec2 right_xz(right.x, right.z), along_xz(along.x, along.z);
-        const float turn = deck && contact_ ? glm::length(right_xz - contact_->board_right) : 0.f;
+        const float turn = material.snowRibbon && contact_ ? glm::length(right_xz - contact_->board_right) : 0.f;
         const bool pivot = contact_ && horizontal < 1e-5f;
         if (pivot && turn < .02f) return std::nullopt;
         const bool stamp = !contact_ || pivot;
@@ -264,8 +272,8 @@ private:
         if (warp && material.snowRibbon) impact = 0.f;
         const float slip = distance > 0 ? std::min(1.f, std::abs(glm::dot(motion, right)) / distance) : 0.f;
         const float edge = std::clamp(right.y, -1.f, 1.f);
-        // Recorded DAT paths only have a body origin: keep their authored hull
-        // approximation. Live width follows the deck projected across travel.
+        // Only the distant ribbon needs a width projected across travel.
+        // Near the rider we keep both ends of the deck, even in a sideslip.
         const float half_beam = deck ? deck->x : .14f;
         const float run = deck ? std::max(0.f, deck->y - half_beam) : .55f - .14f;
         float width = half_beam;
@@ -276,12 +284,13 @@ private:
                 width += run * std::abs(across_deck.y);
             } else width += run * slip;
         }
-        const float cut = width * std::clamp(snow.width_scale, .65f, 1.25f);
+        const float scale = std::clamp(snow.width_scale, .65f, 1.25f);
+        const float cut = width * scale;
         const MarkContact current{
             at, material.snowRibbon ? cut : width_ * snow.width_scale * (.25f + .25f * std::max(slip, impact)),
             snow.softness * std::clamp(.30f + .35f * slip + .25f * std::abs(edge) + .35f * distance +
                                       .5f * impact + .18f * turn, 0.f, 1.f),
-            edge, right_xz, material.snowRibbon ? float(tick) : 0.f
+            edge, right_xz, along_xz * run, material.snowRibbon ? float(tick) : 0.f
         };
         if (!pivot) ++rows_;
         if (!stamp) {
@@ -302,30 +311,21 @@ private:
             }
             across_ = across;
         }
-        // Continuous contact moves powder even when the visual strip splits.
-        auto from = contact_ ? contact_->at : current.at;
+        // A replant presses just the arriving footprint, never the gap across
+        // a jump. A pivot, unlike a replant, sweeps the old tip and tail too.
+        const auto previous = contact_.value_or(current);
         contact_ = current;
         if (!material.snowRibbon) return std::nullopt;
-        // Press the whole deck on landing without connecting it across the jump.
-        auto to = current.at;
-        if (stamp) {
-            const auto axis = along_xz * run;
-            from = at - axis;
-            to = at + axis;
-        }
-        const auto delta = to - from;
-        const float length = glm::length(delta);
-        // +Y points into the snow. Express the lowered board side against
-        // the stroke's transverse axis, rather than the board's heading.
+        const float length = glm::length(along_xz);
         const float load = length > 0.f ?
-            edge * glm::dot(current.board_right, glm::vec2(-delta.y, delta.x)) / length : 0.f;
-        return SnowStroke{from, to, current.half_width, std::clamp(current.pressure, 0.f, 1.f),
-                          std::clamp(load, -1.f, 1.f), impact * snow.softness, tick};
+            edge * glm::dot(right_xz, glm::vec2(-along_xz.y, along_xz.x)) / length : 0.f;
+        return SnowStroke{previous.at, current.at, half_beam * scale, std::clamp(current.pressure, 0.f, 1.f),
+                          std::clamp(load, -1.f, 1.f), impact * snow.softness, tick, previous.spine, current.spine};
     }
 
 public:
     std::optional<SnowStroke> append_recorded(const HeightField& grid, const SnowCover& cover,
-                                             const Trajectory& path, std::size_t sample) {
+                                             const Trajectory& path, std::size_t sample, RecordedDeck deck) {
         auto previous = sample ? sample - 1 : 0;
         if (material.snowRibbon && sample && recording_cut(path.points, previous)) {
             // Replant the deck without moving snow across the discontinuity.
@@ -336,6 +336,32 @@ public:
         const bool airborne = path.no_contact.at(sample);
         const bool landed = !airborne && sample - recording_start_ >= landing_lookback && path.no_contact[previous];
         const float impact = landed ? landing_impact(grid, path, sample) : 0.f;
+        if (material.snowRibbon && deck.rig && !airborne) {
+            const auto& body = path.points[sample];
+            if (!near_snow(grid, body, path.orientations[sample][2])) {
+                break_contact();
+                return std::nullopt;
+            }
+            // DAT stores body placement, not the yaw of the board between
+            // the boots. Solve the same leg attachment as RiderModel without
+            // skinning the body. This is done once per grounded record.
+            const auto count = path.points.size();
+            const auto pair = deck.smooth ? named_pair(count, sample) : replay_pair(count, sample);
+            const auto pose = deck.rig->sample_replay(pair, std::nullopt);
+            auto attachment = glm::mat4(pose.board);
+            if (pose.flip_z)
+                attachment = reversed_attachment(attachment, float(deck.rig->board_offset().z));
+            const auto model = replay_transform(path, pair, deck.smooth) * skeleton_to_recording(pose.flip_z) * attachment;
+            const auto& p = model[3];
+            const auto snow = cover.trail_at(p.x, p.z);
+            if (!snow.softness || !snow.width_scale) {
+                break_contact();
+                return std::nullopt;
+            }
+            const auto& before = path.points[previous];
+            return append_contact({p.x, p.z}, {body.x - before.x, body.y - before.y, body.z - before.z},
+                                  glm::mat3(model), snow, impact, sample, deck.half_extent);
+        }
         return append(grid, cover, path.points[sample], path.points[previous], path.orientations[sample],
                       airborne, impact, double(sample));
     }
@@ -468,7 +494,7 @@ void press_recorded(PowderField& field, std::span<const SnowStroke> strokes, dou
 } // namespace
 
 void ReplayMarks::load(const CourseSource& source, const Trajectory& recording, const GroundSurface* surface,
-                       unsigned palette, bool wobble_snow) {
+                       unsigned palette, bool wobble_snow, RecordedDeck deck) {
     const auto count = recording.points.size();
     if (count != recording.orientations.size())
         throw std::runtime_error("Comparison requires an original v5 replay");
@@ -489,7 +515,7 @@ void ReplayMarks::load(const CourseSource& source, const Trajectory& recording, 
         PersistentTrail trail(source, *surface, count, wobble_snow);
         if (wobble_snow) strokes_.reserve(count);
         for (std::size_t sample = 0; sample < count; ++sample) {
-            if (const auto stroke = trail.append_recorded(source.grid, source.cover, recording, sample))
+            if (const auto stroke = trail.append_recorded(source.grid, source.cover, recording, sample, deck))
                 strokes_.push_back(*stroke);
             remember(trail.mesh);
         }
@@ -584,6 +610,7 @@ struct LiveSnow::Data {
     struct ReviewMarks {
         struct End { unsigned chunks = 0, indices = 0, segments = 0; };
         const Trajectory* path = nullptr;
+        RecordedDeck deck;
         std::vector<End> ends;
         std::vector<SnowStroke> strokes;
         double cursor = 0;
@@ -615,17 +642,18 @@ struct LiveSnow::Data {
         if (trail) trail->clear();
     }
 
-    void seek_review(const ReviewFrame& frame) {
+    void seek_review(const ReviewFrame& frame, PoseSampler* rig = nullptr) {
         const auto& path = frame.path;
         if (!review || review->path != &path) {
             reset_persistent();
             review.emplace().path = &path;
+            if (rig) review->deck = {rig, half_extent};
         }
         review->cursor = std::min(double(frame.cursor), double(path.points.size() - 1));
         const auto through = std::size_t(review->cursor);
         for (auto sample = review->ends.size(); sample <= through; ++sample) {
             const auto before = trail->mesh.segments;
-            if (const auto stroke = trail->append_recorded(grid, cover, path, sample))
+            if (const auto stroke = trail->append_recorded(grid, cover, path, sample, review->deck))
                 review->strokes.push_back(*stroke);
             const auto& mesh = trail->mesh;
             dirty |= mesh.segments != before;
@@ -671,7 +699,8 @@ struct LiveSnow::Data {
         dirty = false;
     }
 
-    void step_persistent(glm::vec3 position, const glm::mat3& basis, bool airborne, bool live_deck = false) {
+    void step_persistent(glm::vec3 position, const glm::mat3& basis, bool airborne, bool live_deck = false,
+                         const glm::mat4* drawn_deck = nullptr) {
         if (!trail) return;
         const TrackPoint point{position.x, position.y, position.z};
         const auto& previous = samples ? history[(samples - 1) % landing_lookback] : point;
@@ -680,7 +709,8 @@ struct LiveSnow::Data {
         const auto before = trail->mesh.segments;
         const auto tick = double(processed_ticks++);
         const auto stroke = live_deck
-            ? trail->append_live_deck(grid, support, point, previous, basis, landed ? &oldest : nullptr, tick, half_extent)
+            ? trail->append_live_deck(grid, support, point, previous, basis, landed ? &oldest : nullptr, tick,
+                                      half_extent, drawn_deck)
             : trail->append(grid, cover, point, previous, basis, airborne,
                             landed ? landing_impact(grid, point, previous, basis, &oldest) : 0, tick);
         if (stroke) {
@@ -717,11 +747,11 @@ LiveSnow::LiveSnow(const CourseSource& source, const CourseScene& scene, BoardTr
     : data_(std::make_unique<Data>(source, scene, tracks, powder, wind, board_half_extent, rider_trail_rig, detail)) {}
 LiveSnow::~LiveSnow() = default;
 
-void LiveSnow::reset(const ReviewFrame* review) {
+void LiveSnow::reset(const ReviewFrame* review, PoseSampler* review_rig) {
     auto& data = *data_;
     data.support.reset();
     data.review.reset();
-    if (review && data.wobble()) data.seek_review(*review);
+    if (review && data.wobble()) data.seek_review(*review, review_rig);
     else data.reset_persistent();
     data.emitting = true;
     data.remote_resets = data.live_recoveries = 0;
@@ -746,7 +776,19 @@ void LiveSnow::reposition() {
     else data.break_persistent_contact();
 }
 
-void LiveSnow::step(const LiveRide& ride, bool emitting) {
+void LiveSnow::step(LiveRide& ride) {
+    const auto& frame = ride.frame();
+    if (!data_->wobble() || frame.airborne || frame.falling) return step(ride, true);
+    // Same previous translation and current orientation as the drawn player.
+    // The solver skips skinning; clearance and settling only move the deck in Y.
+    ride.draw_pose(std::nullopt);
+    glm::mat4 world(frame.rotation);
+    world[3] = glm::vec4(ride.draw_origin(), 1.f);
+    const auto deck = world * ride.sampler().live_board();
+    step(ride, true, &deck);
+}
+
+void LiveSnow::step(const LiveRide& ride, bool emitting, const glm::mat4* drawn_deck) {
     auto& data = *data_;
     if (auto& marks = data.rider_marks) {
         const auto generation = ride.recovery_count();
@@ -771,7 +813,7 @@ void LiveSnow::step(const LiveRide& ride, bool emitting) {
         // Use one support solve for the trench, the powder launch and the visible board.
         data.support = separated ? std::nullopt :
             deck_snow_contact(data.grid, data.cover, board.position, axes, data.half_extent);
-        data.step_persistent(board.position, axes, separated, true);
+        data.step_persistent(board.position, axes, separated, true, drawn_deck);
     } else {
         data.step_persistent(frame.display_position(), frame.rotation, frame.airborne);
     }

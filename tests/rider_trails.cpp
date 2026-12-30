@@ -427,14 +427,39 @@ void wobble_stamps(CourseSource& source, const CourseScene& scene) {
     marks.press(actual, end);
     expected.clear({0, 0}, end, 0, 0);
     constexpr float softness = snow_weight / 255.f, pad = .55f - .14f;
-    expected.press({{13.f, 5.f - pad}, {13.f, 5.f + pad}, .14f, softness * (.30f + .35f * .5f + .5f),
-                    0.f, softness, landing});
-    expected.press({{3.f, 5.f - pad}, {3.f, 5.f + pad}, .14f, softness * .30f, 0.f, 0.f, warp});
-    expected.press({{4.5f, 5.f - pad}, {4.5f, 5.f + pad}, .14f, softness * (.30f + .35f * .5f),
-                    0.f, 0.f, end});
+    const auto stamp = [&](float x, float pressure, float impact, double tick) {
+        expected.press({{x, 5.f}, {x, 5.f}, .14f, softness * pressure, 0.f, softness * impact, tick,
+                        {0.f, pad}, {0.f, pad}});
+    };
+    stamp(13.f, .30f + .35f * .5f + .5f, 1.f, landing);
+    stamp(3.f, .30f, 0.f, warp);
+    stamp(4.5f, .30f + .35f * .5f, 0.f, end);
     require(std::ranges::equal(actual.pixels(), expected.pixels()) && actual.active() > 0,
             "Landing stamps changed, or an airborne cut carried impact into the next touchdown");
     source.cover.map = nullptr;
+}
+
+void wobble_pivot(CourseSource& source, const CourseScene& scene) {
+    // No change to the body's path or speed. The board rotates in place,
+    // sweeping the tail to the left and nose to the right of the old bed.
+    Trajectory route;
+    route.points = {{8, 0, 7.75f}, {8, 0, 8}, {8, 0, 8}};
+    route.orientations = {glm::mat3(1.f), glm::mat3(1.f),
+                          glm::mat3(.6f, 0, -.8f, 0, 1, 0, .8f, 0, .6f)};
+    route.no_contact.assign(3, 0);
+    ReplayMarks marks;
+    marks.load(source, route, &scene.ground_surface, 0, true);
+    PowderField field;
+    const auto pressed = [&](double tick, float x, float z) {
+        field.clear({0, 0}, tick, 0, 0);
+        marks.press(field, tick);
+        constexpr auto pitch = PowderField::size / PowderField::extent;
+        return field.pixels()[4 * (unsigned(z * pitch) * PowderField::size + unsigned(x * pitch))] < 128;
+    };
+    require(!pressed(1, 7.66f, 7.76f) && pressed(2, 7.66f, 7.76f) && pressed(2, 8.34f, 8.24f),
+            "The track stayed on the body line instead of sweeping the turned deck");
+    require(!pressed(2, 8.34f, 7.76f) && !pressed(1, 7.66f, 7.76f),
+            "The deck pressed the wrong diagonal or retained future tail tracks on rewind");
 }
 
 void wobble_reversal(CourseSource& source, const CourseScene& scene, TrailPictures& renderer) {
@@ -757,6 +782,7 @@ void recorded_powder(const fs::path& root) {
     require(snow.prepare_tracks().empty(), "Restart retained persistent tracks from an earlier ride");
     wobble_review(source, scene, renderer, rig);
     wobble_recovery(source, scene, renderer, rig);
+    wobble_pivot(source, scene);
     wobble_reversal(source, scene, renderer);
     wobble_stamps(source, scene);
     offset_deck_recovery(game, grid);

@@ -70,6 +70,8 @@ public:
     // Upload the optional deck/sole coating before renderer.beginFrame().
     void set_board_snow_coat(const CourseScene& scene, const BoardSnowMap& map);
     void set_powder_settle(float depth);
+    // Horizontal centre of the prepared local/recorded deck before vertical clearance.
+    glm::vec2 snow_footprint() const;
     // Replace a promoted trial ghost without uploading another copy of its mesh.
     void replace_ghost(const Installation& game, std::vector<ReplayAnimation> animations, glm::vec4 tint);
     // Upload all changed poses before queuing the scene. OpenGL mesh updates

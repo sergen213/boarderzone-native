@@ -183,7 +183,9 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--[no-]ray-reflections]       Static reflections; falls back to the original environment maps.
     [--[no-]ray-denoise]           Spatial filtering for ray bounce and reflections only.
     [--ray-samples 1|4|8]          Rays per enabled effect (default 1). Requires Vulkan KHR ray queries.
-    [--dump-frame NEW.png] [--benchmark FRAMES [--profile-frames]]
+    [--dump-frame NEW.png] [--benchmark FRAMES [--profile-frames] [--benchmark-window]]
+    --benchmark-window shows the otherwise hidden benchmark and requests VSync.
+    Cannot be combined with --headless, --paused, --dump-frame or --export-video.
     [--export-video NEW.mkv [--video-fps FPS] [--video-frames COUNT]]
   --benchmark-all-tracks FRAMES    Measure the same weather on all installed courses
   --preview FILE.hx                Orbit a raw mesh in the diagnostic viewer
@@ -486,7 +488,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                    option == "--hud" || option == "--hud-scale" || option == "--sunlight" ||
                    option == "--camera" || option == "--distance" || option == "--compare" ||
                    option == "--wind" || option == "--tracks" || option == "--original-tracks" || option == "--benchmark" ||
-                   option == "--profile-frames" ||
+                   option == "--profile-frames" || option == "--benchmark-window" ||
                    option == "--snow-density" || option == "--powder" || option == "--smooth-camera" || option == "--haze" ||
                    option == "--no-tracks" || option == "--no-powder" ||
                    option == "--fine-powder" || option == "--no-fine-powder" ||
@@ -622,6 +624,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                 view.comparisons.push_back(std::move(key));
             } else if (option == "--benchmark") view.benchmark_frames = numeric(argument(), 1, 36000);
             else if (option == "--profile-frames") view.profile_frames = true;
+            else if (option == "--benchmark-window") view.benchmark_window = true;
             else if (option == "--no-snow") view.snow = false;
             else if (option == "--no-lamps") view.lamps = false;
             else if (option == "--sunlight") view.sunlight = numeric(argument(), 0, 200);
@@ -682,6 +685,12 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                 else view.seconds = numeric(argument(), 0.0, 86400.0);
             }
         }
+    }
+    if (view.benchmark_window) {
+        if (menu_result || command != "--view-course" || !view.benchmark_frames)
+            throw std::runtime_error("--benchmark-window requires standalone --view-course with --benchmark");
+        if (headless || view.paused || !capture.empty() || !view.video.empty())
+            throw std::runtime_error("--benchmark-window cannot be combined with --headless, --paused, --dump-frame or --export-video");
     }
     if (view.course_cameras) {
         if (command != "--view-course")

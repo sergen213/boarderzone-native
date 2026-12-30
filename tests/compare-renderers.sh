@@ -18,13 +18,30 @@ status=0
     >/dev/null 2>"$work/invalid-budget" || status=$?
 (( status == 1 ))
 grep -q -- '--ray-samples' "$work/invalid-budget"
+window=(--game-dir "$game" --view-course "$course/resource_config.txt" --weather night
+        --width 160 --height 90 --recording "$course/replays/replay_1.dat" --sample 1796.5
+        --benchmark 5 --benchmark-window --profile-frames)
+status=0
+"$program" "${window[@]}" --renderer=opengl --headless >/dev/null 2>"$work/invalid-window" || status=$?
+(( status == 1 ))
+grep -q -- '--benchmark-window' "$work/invalid-window"
 for backend in opengl vulkan; do
     prefix=$work/$backend
+    # The private Xvfb display tests present-to-present timing, not monitor scanout.
+    "$program" "${window[@]}" --renderer="$backend" >"$prefix-window.json"
+    jq -e --arg backend "$backend" '.renderer == $backend and .benchmark_window == true and
+        .video_driver == "x11" and has("display_refresh_hz") and .frames == 5 and
+        (.presentation_interval_ms | type == "array" and length == 5 and .[0] == null and
+            all(.[1:][]; type == "number" and . > 0)) and
+        (.frame_profile | map(.sample)) == [1796.5, 1797.5, 1798.5, 1799.5, 1800.5]' \
+        "$prefix-window.json" >/dev/null
     "$program" "${with_rider[@]}" --renderer="$backend" --sample 1800.5 --dump-frame "$prefix.png" >"$prefix.json"
     "$program" "${with_rider[@]}" --renderer="$backend" --sample 1798.5 --benchmark 3 --profile-frames \
         --dump-frame "$prefix-sequential.png" >"$prefix-sequential.json"
     cmp "$prefix.png" "$prefix-sequential.png"
     jq -e '.frames == 3 and (.frame_ms | length) == .frames and (.gpu_ms | length) == .frames and
+        (has("benchmark_window") or has("video_driver") or has("display_refresh_hz") or
+            has("presentation_interval_ms") | not) and
         (.gpu_ms | map(select(. != null)) | length) == .gpu_timing_samples and
         (.gpu_source_frame | type == "array") and (.gpu_source_frame | length) == .frames and
         (.gpu_source_frame | map(select(. != null)) | unique | length) == .gpu_timing_samples and
@@ -137,6 +154,26 @@ for backend in opengl vulkan; do
         (map({sample,camera_eye,camera_forward,hud}) | .[0] == .[1])' \
         "$prefix-post.json" "$prefix-post-step.json" >/dev/null
     printf '%s: independent world lighting controls and post-cut MSAA agree\n' "$backend"
+    # The deck is diagonal here. Below the tail (outside the rider and
+    # its shadow), x=500..539 is cut snow; x=630..659 is outside the bed.
+    # A darkened strip following just the rider's centre reverses the two.
+    tilted=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"
+            --recording "$course/replays/replay_0.dat" --sample 4149.5 --camera 1 --weather day
+            --rider data/characters/akiko/plrcnf.txt data/boards/board_1/boardcnf.txt
+            --headless --width 1280 --height 720 --enhanced --no-powder)
+    for track in tracks no-tracks; do
+        "$program" "${tilted[@]}" "--$track" --dump-frame "$prefix-tail-$track.png" >"$prefix-tail-$track.json"
+    done
+    magick "$prefix-tail-no-tracks.png" "$prefix-tail-tracks.png" -alpha off -compose MinusSrc -composite \
+        -crop 160x40+500+676 +repage -colorspace Gray -depth 8 gray:- | od -An -v -tu1 |
+        awk '{
+            for (i=1; i<=NF; ++i) {
+                x=n++ % 160
+                if (x < 40) tail += $i
+                if (x >= 130) centre += $i
+            }
+        } END { exit !(n == 6400 && tail / 1600 > 20 && centre / 1200 < 10) }'
+    printf '%s: off-axis cut follows the tail, not the body centre\n' "$backend"
     # Replay_0 returns to ground at 8738. Exercise both the held-in-place
     # cut and the moving cloud, independently of each other and of snowfall.
     landing=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"
@@ -205,9 +242,10 @@ for backend in opengl vulkan; do
     printf '%s: carved surface, touchdown cloud and direct seek agree\n' "$backend"
     # This live board crosses mixed snow and rock. Old or rival tracks
     # alone must not pass: measure the local deck and compare the actual cut.
-    ride=(--game-dir "$game" --play-course "$course/resource_config.txt" --renderer="$backend"
-          --rider data/characters/akiko/plrcnf.txt data/boards/board_1/boardcnf.txt --name Player
-          --headless --weather night --width 704 --height 440 --arcade --arcade-seed 17 --sample 795 --enhanced)
+    arcade=(--game-dir "$game" --play-course "$course/resource_config.txt" --renderer="$backend"
+            --rider data/characters/akiko/plrcnf.txt data/boards/board_1/boardcnf.txt --name Player
+            --headless --width 704 --arcade --arcade-seed 17 --enhanced)
+    ride=("${arcade[@]}" --weather night --height 440 --sample 795)
     "$program" "${ride[@]}" --dump-frame "$prefix-ride.png" >"$prefix-ride.json"
     "$program" "${ride[@]}" --no-tracks --dump-frame "$prefix-firm.png" >"$prefix-firm.json"
     jq -se '.[0].airborne == false and .[0].falling == false and .[0].board_settle_mm > 0 and
@@ -227,6 +265,37 @@ for backend in opengl vulkan; do
             (map({position, velocity, board_origin, field}) | .[0] == .[1])' \
             "$prefix-ride.json" "$prefix-budget.json" >/dev/null
     fi
+    # In the 16:9 chase view the tail ends at y=318. Compare only the snow
+    # below it, away from the HUD, with no spray to stand in for the wake.
+    wake=("${arcade[@]}" --weather day --height 396 --sample 650 --no-powder)
+    "$program" "${wake[@]}" --tracks --dump-frame "$prefix-wake.png" >"$prefix-wake.json"
+    "$program" "${wake[@]}" --no-tracks --dump-frame "$prefix-untouched.png" >"$prefix-untouched.json"
+    jq -se 'all(.[]; .airborne == false and .falling == false and .powder_particles == 0) and
+        .[0].board_settle_mm > 0 and .[1].snow_contact_cells == 0 and
+        (map({position, velocity, board_origin, field}) | .[0] == .[1])' \
+        "$prefix-wake.json" "$prefix-untouched.json" >/dev/null
+    # Pair the two grayscale scanlines. Require a continuous dark cut (>5%)
+    # and a brighter lateral rim (>2%) together on at least half the rows.
+    magick "$prefix-untouched.png" "$prefix-wake.png" -crop 128x60+304+330 +repage +append \
+        -colorspace gray -depth 8 gray:- | od -An -v -tu1 -w256 | awk -v backend="$backend" '
+        {
+            dark = bright = cut = rim = 0
+            for (x = 1; x <= 128; ++x) {
+                loss = $x - $(x + 128)
+                center = x >= 40 && x <= 88
+                dark = center && loss >= 13 ? dark + 1 : 0
+                bright = !center && loss <= -6 ? bright + 1 : 0
+                if (dark >= 6) cut = 1
+                if (bright >= 3) rim = 1
+            }
+            cuts += cut
+            rims += rim
+            paired += cut && rim
+        }
+        END {
+            printf "%s: daylight wake: %d cut, %d rim, %d paired of %d rows\n", backend, cuts, rims, paired, NR
+            exit !(NR == 60 && paired >= 30)
+        }'
     # Facets stay fixed on the snow instead of drawing new random points
     # every frame. The same patch in daylight must actually reflect light.
     sun=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"

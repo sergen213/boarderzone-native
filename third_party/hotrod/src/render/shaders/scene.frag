@@ -502,8 +502,9 @@ float fieldWeight(vec2 uv)
 
 // Gradients resolve even the small ridges between displaced vertices. A
 // positive stored height is a rise, whereas world Y increases downwards.
-vec3 contactSnow(vec2 uv, inout vec2 slope)
+vec3 contactSnow(vec2 uv, inout vec2 slope, out float bend)
 {
+    bend = 0.0;
     float weight = fieldWeight(uv);
     if (weight <= 0.0) return vec3(0.0);
     vec4 cell = textureLod(snowField, uv, 0.0);
@@ -512,8 +513,15 @@ vec3 contactSnow(vec2 uv, inout vec2 slope)
     float rear = textureLodOffset(snowField, uv, 0.0, ivec2(0, -1)).r;
     float front = textureLodOffset(snowField, uv, 0.0, ivec2(0, 1)).r;
     vec2 perMeter = vec2(textureSize(snowField, 0)) * frame.snowWindow.z;
+    // Compression flattens the wind crust, not the board's own edge.
+    vec3 mark = vec3(cell.r * 2.0 - 256.0 / 255.0, cell.gb) * weight;
+    slope *= 1.0 - .8 * smoothstep(.0, .32, mark.y);
     slope += .20 * weight * perMeter * vec2(right - left, front - rear);
-    return vec3(cell.r * 2.0 - 256.0 / 255.0, cell.gb) * weight;
+    // Change of slope across one texel. A concave wall sees less sky;
+    // a loose convex shoulder catches light even under the night fill.
+    vec2 curvature = vec2(left + right, front + rear) - 2.0 * cell.r;
+    bend = clamp(.40 * weight * dot(perMeter, curvature), -1.0, 1.0);
+    return mark;
 }
 
 // Adapt the Wobble FX ground's ball/sky occlusion to the displayed deck.
@@ -609,8 +617,9 @@ vec3 powderSurface(vec3 up, vec3 view, out vec3 powderLightLoss)
     vec2 rise = transpose(wind) * (slopes(ledge.xy) + .46 * slopes(bank.xy));
     rise *= .72 + .65 * loose;
     vec3 mark = vec3(0.0);
+    float bend = 0.0;
     if (draw.snowEffects.w > .5)
-        mark = contactSnow((vWorld.xz - frame.snowWindow.xy) * frame.snowWindow.z, rise);
+        mark = contactSnow((vWorld.xz - frame.snowWindow.xy) * frame.snowWindow.z, rise, bend);
     vec3 drift = normalize(up - vec3(rise.x, 0.0, rise.y) * abs(up.y));
     float openness = ledge.a * mix(.75, 1.0, bank.a);
     float patchiness = smoothstep(.26, .70, mix(ledge.b, bank.b, .35));
@@ -641,7 +650,7 @@ vec3 powderSurface(vec3 up, vec3 view, out vec3 powderLightLoss)
             gaps += sides.z * c.z;
         }
         float closeUp = 1.0 - smoothstep(.35, .95, distanceToEye);
-        float detail = grain * (.62 + .55 * patchiness);
+        float detail = grain * (.62 + .55 * patchiness) * (1.0 - 1.6 * mark.y);
         tip *= detail * (1.0 + .35 * closeUp);
         pits = mix(1.0, mix(.50 + .84 * gaps, .40 + 1.02 * gaps, closeUp), .65 * detail);
     }
@@ -666,9 +675,14 @@ vec3 powderSurface(vec3 up, vec3 view, out vec3 powderLightLoss)
     float relief = clamp(.12 * (ledge.b - .5) + .075 * (bank.b - .5) + .18 * (drift.y - fine.y), -.22, .14);
     // Translate the relative linear-light response into the course's
     // display-space vertex lighting. Less of the sky reaches a deep cut.
-    float hollow = smoothstep(.0, .48, -mark.x);
+    // A board loads a broad, shallow bed. Resolve centimetre cuts instead
+    // of waiting for the depth of a full landing. Keep the groove visible
+    // under baked lamps, where perturbing the sun normal alone does nothing.
+    float depth = max(0.0, -mark.x);
+    float hollow = depth / (depth + .14);
     float grainLight = max(.02, (1.02 + relief) * pits);
-    vec3 contactLight = mix(vec3(1.0), vec3(.80, .86, .96), hollow) * (1.0 + .075 * mark.z);
+    vec3 contactLight = mix(vec3(1.0), vec3(.59, .68, .79), hollow);
+    contactLight *= (1.0 - .32 * bend) * (1.0 + .16 * mark.z);
     vec3 color = sqrt(clamp(response, vec3(.28), vec3(1.45)) * grainLight) * contactLight;
 
     float transmission = pastCloud(vWorld);

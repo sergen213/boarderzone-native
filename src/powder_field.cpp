@@ -19,6 +19,18 @@ float smooth(float low, float high, float x) {
 
 bool finite(glm::vec2 p) { return std::isfinite(p.x) && std::isfinite(p.y); }
 
+float dot(glm::vec2 a, glm::vec2 b) { return a.x * b.x + a.y * b.y; }
+float cross(glm::vec2 a, glm::vec2 b) { return a.x * b.y - a.y * b.x; }
+
+float pile(float t) {
+    return t * std::exp(1.f - t) * (1.f - smooth(4.f, 6.f, t));
+}
+
+float bed_floor(float depth, float u) {
+    // The demo's rounded ball underside, broadened into the board's flatter bed.
+    return -depth * std::min(1.f, 1.1f * std::sqrt(std::max(0.f, 1.f - u * u)));
+}
+
 float bounded(float value, float min, float max) {
     return std::isnan(value) ? 0.f : std::clamp(value, min, max);
 }
@@ -60,6 +72,7 @@ bool same_point(glm::vec2 a, glm::vec2 b) {
 bool same_stroke(const SnowStroke& a, const SnowStroke& b) {
     const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
     return same_point(a.from, b.from) && same_point(a.to, b.to) &&
+           same_point(a.from_axis, b.from_axis) && same_point(a.to_axis, b.to_axis) &&
            bits(a.half_width) == bits(b.half_width) && bits(a.pressure) == bits(b.pressure) &&
            bits(a.edge) == bits(b.edge) && bits(a.impact) == bits(b.impact) &&
            std::bit_cast<std::uint64_t>(a.tick) == std::bit_cast<std::uint64_t>(b.tick);
@@ -157,7 +170,9 @@ void PowderField::press(const SnowStroke& stroke) {
     if (!finite(stroke.from) || !finite(stroke.to) || !finite(low_) || !std::isfinite(stroke.tick) ||
         !std::isfinite(tick_) || stroke.tick <= tick_ - max_age_ticks || !(stroke.half_width > 0.f)) return;
     const glm::vec2 direction = stroke.to - stroke.from;
-    if (direction.x * direction.x + direction.y * direction.y > extent * extent)
+    const float reach2 = std::max(dot(stroke.from_axis, stroke.from_axis), dot(stroke.to_axis, stroke.to_axis));
+    if (!finite(stroke.from_axis) || !finite(stroke.to_axis) || reach2 > extent * extent ||
+        dot(direction, direction) > extent * extent)
         return; // A discontinuity must not cut across a tile.
     if (stroke.tick > tick_) {
         tick_ = stroke.tick;
@@ -167,16 +182,167 @@ void PowderField::press(const SnowStroke& stroke) {
     if (pressure == 0.f && impact == 0.f) return;
     const float width = bounded(stroke.half_width, cell_width, .75f) * (1.f + .45f * impact);
     const glm::vec2 a = stroke.from - low_, b = stroke.to - low_;
-    const float room = width * 1.18f * 4.3f + .3f; // Broken rim tail plus a settling halo.
+    // A swinging tip may reach the tile even when both centres are outside.
+    const float room = std::sqrt(reach2) + width * 1.18f * 4.3f + .3f;
     if (std::min(a.x, b.x) > extent + room || std::min(a.y, b.y) > extent + room ||
         std::max(a.x, b.x) < -room || std::max(a.y, b.y) < -room) return;
     sorted_ &= strokes_.empty() || strokes_.back().tick <= stroke.tick;
-    strokes_.push_back({a, b, width, pressure, bounded(stroke.edge, -1.f, 1.f), impact, stroke.tick});
+    strokes_.push_back({a, b, width, pressure, bounded(stroke.edge, -1.f, 1.f), impact, stroke.tick,
+                        stroke.from_axis, stroke.to_axis});
     dirty_ = true;
 }
 
+PowderField::Contact& PowderField::touch(std::uint16_t cell) {
+    auto& contact = contacts_[cell];
+    if (!contact.used) {
+        contact.used = true;
+        const auto x = world_x_ + cell % side, z = world_z_ + cell / side;
+        contact.coarse = patch(x, z);
+        contact.grains = grain(x, z);
+        touched_.push_back(cell);
+    }
+    return contact;
+}
+
+void PowderField::displace(std::uint16_t cell, double tick, float floor, float pushed) {
+    auto& contact = contacts_[cell];
+    const auto old = aged(contact.snow, static_cast<float>((tick - contact.tick) * .01), cell);
+    Snow pressed = old;
+    if (floor < 0.f) {
+        if (floor >= old.rise) return;
+        pressed.rise = floor;
+        pressed.pack = std::max(old.pack, .35f * smooth(0.f, .06f, old.rise - floor));
+        pressed.loose *= .82f;
+    } else {
+        const float ragged = .22f + .98f * smooth(-.5f, .6f, contact.coarse) + .42f * std::max(0.f, contact.grains);
+        const float deposit = pushed * ragged;
+        pressed.rise = std::min(height_limit, old.rise + deposit);
+        pressed.loose = std::min(1.f, old.loose + deposit * 40.f);
+    }
+    if (pressed.rise != old.rise || pressed.pack != old.pack || pressed.loose != old.loose) {
+        contact.snow = pressed;
+        contact.tick = tick;
+    }
+}
+
+void PowderField::sweep_board(const SnowStroke& stroke, float travel) {
+    const auto delta = stroke.to - stroke.from;
+    const float width = stroke.half_width;
+    const float start = std::sqrt(dot(stroke.from_axis, stroke.from_axis));
+    const float finish = std::sqrt(dot(stroke.to_axis, stroke.to_axis));
+    const auto forward = start > 0.f ? stroke.from_axis / start : stroke.to_axis / finish;
+    const auto last = finish > 0.f ? stroke.to_axis / finish : forward;
+    const float turn = forward == last ? 0.f : std::atan2(cross(forward, last), dot(forward, last));
+    // Rotate the spine, not a quad joining the old and new tips. Even at a
+    // fixed centre the tips trace arcs and leave two unswept sectors.
+    const float swing = std::abs(turn) * std::max(start, finish) + std::abs(finish - start);
+    const float pitch = .5f * width;
+    // Overlapping lengths of an axially sliding deck are already continuous.
+    const float advance = std::max(std::abs(cross(forward, delta)), travel - std::min(start, finish));
+    const int steps = std::max(1, static_cast<int>(std::ceil((swing + advance) / pitch)));
+    blades_.clear();
+    glm::vec2 low = stroke.from, high = stroke.from;
+    for (int step = 0; step <= steps; ++step) {
+        const float t = static_cast<float>(step) / steps;
+        auto axis = step == steps ? last : forward;
+        if (step && step < steps && turn != 0.f) {
+            axis = forward * std::cos(t * turn) + glm::vec2(-forward.y, forward.x) * std::sin(t * turn);
+        }
+        const auto center = step == steps ? stroke.to : stroke.from + delta * t;
+        const float reach = std::lerp(start, finish, t);
+        blades_.push_back({center, axis, reach});
+        const glm::vec2 span(std::abs(axis.x) * reach, std::abs(axis.y) * reach);
+        low.x = std::min(low.x, center.x - span.x);
+        low.y = std::min(low.y, center.y - span.y);
+        high.x = std::max(high.x, center.x + span.x);
+        high.y = std::max(high.y, center.y + span.y);
+        if (travel == 0.f && swing == 0.f) break;
+    }
+
+    const bool sliding = stroke.impact == 0.f && (travel > 0.f || swing > 0.f);
+    const float p = stroke.pressure;
+    const float load = sliding ? p * (2.f - p) : p;
+    const float deep = std::min(height_limit, .13f * load + .095f * stroke.impact);
+    const float ploughed = std::lerp(.30f, .17f, p);
+    const float room = width * 4.3f + .3f;
+    const float bed_limit2 = (width + .028f) * (width + .028f);
+    const auto edge_load = [&](float across) { return stroke.edge * std::clamp(across / pitch, -1.f, 1.f); };
+    const auto depth_at = [&](float edge) { return std::min(height_limit, deep * (1.f + .45f * edge)); };
+    const int x0 = clipped_cell(low.x - room), x1 = clipped_cell(high.x + room);
+    const int z0 = clipped_cell(low.y - room), z1 = clipped_cell(high.y + room);
+    for (int z = z0; z <= z1; ++z) {
+        for (int x = x0; x <= x1; ++x) {
+            const glm::vec2 point((x + .5f) * cell_width, (z + .5f) * cell_width);
+            // Clamp to the deepest underside, not necessarily the nearest
+            // spine: the loaded edge may have swept through this cell first.
+            const auto cell = static_cast<std::uint16_t>(z * side + x);
+            float radius2 = room * room, lateral = 0.f, along = 0.f, rough = 0.f, floor = 0.f;
+            const Blade* nearest = nullptr;
+            for (const auto& blade : blades_) {
+                const auto offset = point - blade.center;
+                const float across = cross(blade.forward, offset);
+                const float axial = dot(blade.forward, offset);
+                const float beyond = std::max(0.f, std::abs(axial) - blade.reach);
+                const float d2 = across * across + beyond * beyond;
+                if (d2 >= room * room) continue;
+                if (!nearest) {
+                    const auto& contact = touch(cell);
+                    rough = .028f * (.72f * contact.coarse + .28f * contact.grains);
+                }
+                if (d2 < bed_limit2) {
+                    const float radius = std::sqrt(d2);
+                    const float d = std::max(0.f, radius + rough * smooth(.45f, .95f, radius / width));
+                    if (d < width) floor = std::min(floor, bed_floor(depth_at(edge_load(across)), d / width));
+                }
+                if (d2 >= radius2) continue;
+                radius2 = d2;
+                lateral = across;
+                along = axial;
+                nearest = &blade;
+            }
+            if (!nearest) continue;
+            if (floor < 0.f) {
+                displace(cell, stroke.tick, floor, 0.f);
+                continue;
+            }
+            if (!sliding && stroke.impact == 0.f) continue;
+            // Outside the union only the nearest boundary rolls a rim.
+            const float d = std::sqrt(radius2) + rough;
+            const float edge = edge_load(lateral);
+            const float depth = depth_at(edge);
+            const float outward = (d - width * .96f) / (.012f + width * .54f);
+            if (outward >= 6.f || depth <= .002f) continue;
+            float pushed = .052f * stroke.impact;
+            if (sliding) {
+                // Sliding along the deck meters one shoulder over a full
+                // board length. Side slip and pivot move each section by
+                // a different amount; the advancing flank rolls that snow.
+                const auto axis = nearest->forward;
+                const float reach = nearest->reach;
+                const float a = dot(point - stroke.from, axis), b = dot(point - stroke.to, axis);
+                const float span = reach + width;
+                const float slide = std::abs(std::clamp(a, -span, span) - std::clamp(b, -span, span));
+                const float sideways = cross(axis, delta) + turn * std::clamp(along, -reach, reach);
+                const float roll = lateral * sideways >= 0.f || std::abs(along) >= span ? std::abs(sideways) : 0.f;
+                const float amount = std::min(1.f, slide / (2.f * span) + roll / (2.f * width));
+                pushed = ploughed * depth * (1.f + .55f * edge) * amount;
+            }
+            if (pushed > 0.f) displace(cell, stroke.tick, 0.f, pushed * pile(outward));
+        }
+    }
+}
+
 void PowderField::rasterize(const SnowStroke& stroke) {
-    const auto a = stroke.from, b = stroke.to;
+    auto a = stroke.from, b = stroke.to;
+    if (dot(stroke.from_axis, stroke.from_axis) > 0.f || dot(stroke.to_axis, stroke.to_axis) > 0.f) {
+        if (stroke.impact == 0.f || a != b || stroke.from_axis != stroke.to_axis) {
+            sweep_board(stroke, std::sqrt(dot(b - a, b - a)));
+            return;
+        }
+        // A planted landing is the original tail-to-nose impact stamp.
+        a -= stroke.from_axis;
+        b += stroke.to_axis;
+    }
     const glm::vec2 direction = b - a;
     const float length2 = direction.x * direction.x + direction.y * direction.y;
     const float inverse_length2 = length2 > 1e-8f ? 1.f / length2 : 0.f;
@@ -184,10 +350,14 @@ void PowderField::rasterize(const SnowStroke& stroke) {
     const glm::vec2 left = inverse_length2 != 0.f
         ? glm::vec2(-direction.y, direction.x) / length : glm::vec2(0);
     const float width = stroke.half_width;
-    const float deep = std::min(height_limit, .13f * stroke.pressure + .095f * stroke.impact);
-    // Like the ball's first contact, a landing presses down without travelling
-    // through snow. The span is the length of the deck being planted, not travel.
+    // Soft snow yields readily under a sliding board, then packs down. A
+    // landing already includes its vertical impulse and spans the deck, not travel.
     const float travel = stroke.impact > 0.f ? 0.f : length;
+    const float p = stroke.pressure;
+    const float load = travel > 0.f ? p * (2.f - p) : p;
+    const float deep = std::min(height_limit, .13f * load + .095f * stroke.impact);
+    // The edge ploughs loose powder sideways; more of a hard press goes into packing.
+    const float ploughed = std::lerp(.30f, .17f, p);
     const float dropped = .20f * stroke.impact;
     const float room = width * 1.18f * 4.3f + .3f;
     const int z0 = clipped_cell(std::min(a.y, b.y) - room), z1 = clipped_cell(std::max(a.y, b.y) + room);
@@ -213,53 +383,27 @@ void PowderField::rasterize(const SnowStroke& stroke) {
             const float mouth = width * (1.f + .18f * heel_to_toe);
             const float local_depth = std::min(height_limit, deep * (1.f + .45f * heel_to_toe));
             const auto cell = static_cast<std::uint16_t>(z * side + x);
-            auto& contact = contacts_[cell];
-            if (!contact.used) {
-                contact.used = true;
-                contact.coarse = patch(world_x_ + x, world_z_ + z);
-                contact.grains = grain(world_x_ + x, world_z_ + z);
-                touched_.push_back(cell);
-            }
+            const auto& contact = touch(cell);
             const float rough = .028f * (.72f * contact.coarse + .28f * contact.grains);
             const float d = std::max(0.f, radius + rough * smooth(.45f, .95f, radius / mouth));
             const float outward = (d - mouth * .96f) / (.012f + mouth * .54f);
             if (outward >= 6.f) continue;
-            const auto old = aged(contact.snow, static_cast<float>((stroke.tick - contact.tick) * .01), cell);
-            Snow pressed = old;
             if (d < mouth) {
-                const float u = d / mouth;
-                // The demo's rounded ball underside, broadened into the board's flatter bed.
-                const float floor = -local_depth * std::min(1.f, 1.1f * std::sqrt(std::max(0.f, 1.f - u * u)));
-                if (floor < old.rise) {
-                    pressed.rise = floor;
-                    pressed.pack = std::max(old.pack, .35f * smooth(0.f, .06f, old.rise - floor));
-                    pressed.loose *= .82f;
-                }
+                displace(cell, stroke.tick, bed_floor(local_depth, d / mouth), 0.f);
             } else if (local_depth > .002f) {
                 // tracks.mjs: each pass pushes loose snow onto the existing
                 // surface, including an earlier rut. Integrate the swept length
                 // inside one mouth diameter so splitting a pass adds no mass.
-                const auto pile = [](float t) {
-                    return t * std::exp(1.f - t) * (1.f - smooth(4.f, 6.f, t));
-                };
                 float pushed = dropped > 0.f ? .26f * dropped * pile(outward) : 0.f;
                 if (travel > 0.f && std::abs(lateral) + rough >= mouth) {
                     const float along_m = projection * travel;
                     const float moved = std::min(travel, along_m + mouth) - std::max(0.f, along_m - mouth);
                     if (moved > 0.f) {
                         const float side = (std::abs(lateral) + rough - mouth * .96f) / (.012f + mouth * .54f);
-                        pushed += .17f * local_depth * (1.f + .55f * heel_to_toe) * moved / (2.f * mouth) * pile(side);
+                        pushed += ploughed * local_depth * (1.f + .55f * heel_to_toe) * moved / (2.f * mouth) * pile(side);
                     }
                 }
-                if (pushed == 0.f) continue;
-                const float ragged = .22f + .98f * smooth(-.5f, .6f, contact.coarse) + .42f * std::max(0.f, contact.grains);
-                const float deposit = pushed * ragged;
-                pressed.rise = std::min(height_limit, old.rise + deposit);
-                pressed.loose = std::min(1.f, old.loose + deposit * 40.f);
-            }
-            if (pressed.rise != old.rise || pressed.pack != old.pack || pressed.loose != old.loose) {
-                contact.snow = pressed;
-                contact.tick = stroke.tick;
+                if (pushed != 0.f) displace(cell, stroke.tick, 0.f, pushed);
             }
         }
     }

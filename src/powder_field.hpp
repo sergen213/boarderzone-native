@@ -14,6 +14,9 @@ struct SnowStroke {
     float half_width; // Metres.
     float pressure, edge, impact; // Edge [-1,1] loads (-dz,dx); others [0,1].
     double tick; // Absolute 100 Hz game time.
+    // Projected centre-to-nose spines, excluding the rounded ends. Edge
+    // follows the spine, or the path for a line stroke (both axes zero).
+    glm::vec2 from_axis{0}, to_axis{0};
 };
 
 // Wobble FX's dimensionless deposition amount per second at normal time.
@@ -46,15 +49,20 @@ private:
         bool used = false;
     };
     struct Sample { Snow snow; float settle = 0, bury = 0, gain = 0; };
+    struct Blade { glm::vec2 center, forward; float reach; };
 
     void clear_pixels();
     void discard_raster();
     void rasterize(const SnowStroke& stroke);
+    void sweep_board(const SnowStroke& stroke, float travel);
+    Contact& touch(std::uint16_t cell);
+    void displace(std::uint16_t cell, double tick, float floor, float pushed);
     Snow aged(Snow snow, float seconds, std::uint16_t cell) const;
     float shelter(std::uint16_t cell, float rise) const;
     void slump();
     void spread_refill();
 
+    std::vector<Blade> blades_;
     std::vector<SnowStroke> strokes_;
     // Normally contacts_ covers this many strokes in the current queue.
     // After clear() on the same tile, they cover previous_strokes_ until the

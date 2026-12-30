@@ -758,6 +758,11 @@ bool RiderModel::prepare_remote(PoseSampler& display_rig, const RemoteRider& rid
     return data_->remote_deck_world.has_value();
 }
 
+glm::vec2 RiderModel::snow_footprint() const {
+    const auto p = (data_->placement * data_->axes) * data_->attachment[3];
+    return {p.x, p.z};
+}
+
 std::optional<hr::render::DeckOccluder> RiderModel::deck_occluder() const { return data_->deck_occluder(); }
 std::optional<unsigned> RiderModel::draw(LightOcclusion* occlusion) const { return data_->draw(occlusion); }
 std::optional<unsigned> RiderModel::draw_ghost(float opacity_scale) const {
