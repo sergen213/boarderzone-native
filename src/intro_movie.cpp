@@ -100,14 +100,8 @@ public:
     }
 };
 
-struct AudioDevice {
-    AudioSubsystem audio;
-    SDL_AudioDeviceID id = audio.open_device();
-    ~AudioDevice() { SDL_CloseAudioDevice(id); }
-};
-
 struct Soundtrack {
-    AudioDevice device;
+    AudioSubsystem audio;
     const SDL_AudioSpec spec;
     std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream;
     const std::uint64_t bytes_per_second, total;
@@ -119,10 +113,13 @@ struct Soundtrack {
           stream(SDL_CreateAudioStream(&spec, &spec), SDL_DestroyAudioStream),
           bytes_per_second(format.sample_rate * format.channels * 2), total(format.sample_frames * format.channels * 2),
           track(movie, IntroDecoder::Stream::audio, total, (format.sample_rate / 20) * format.channels * 2) {
-        if (!stream || !SDL_PauseAudioDevice(device.id) || !SDL_SetAudioStreamGain(stream.get(), gain) ||
-            !SDL_BindAudioStream(device.id, stream.get())) audio_error("Cannot prepare opening movie sound");
+        if (!stream) audio_error("Cannot create opening movie stream");
+        audio.open_device();
+        if (!SDL_PauseAudioDevice(audio.device()) || !SDL_SetAudioStreamGain(stream.get(), gain) ||
+            !SDL_BindAudioStream(audio.device(), stream.get())) audio_error("Cannot prepare opening movie sound");
     }
     std::uint64_t played() {
+        audio.update_output(stream.get());
         const int queued = SDL_GetAudioStreamQueued(stream.get());
         if (queued < 0) audio_error("Cannot read opening movie clock");
         const auto consumed = submitted - queued;
@@ -179,7 +176,7 @@ struct IntroMovie::Playback {
         if (!video.consume([&](Buffer& next, std::size_t) { picture.swap(next); })) return Step::waiting;
         if (!start) {
             start = now;
-            if (sound && !SDL_ResumeAudioDevice(sound->device.id)) audio_error("Cannot start intro audio");
+            if (sound && !SDL_ResumeAudioDevice(sound->audio.device())) audio_error("Cannot start intro audio");
         }
         last_frame = now;
         ++frames;

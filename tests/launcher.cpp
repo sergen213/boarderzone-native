@@ -161,6 +161,21 @@ bool post_effects(const QStringList& args, bool bloom, bool auto_exposure) {
     return args.contains("--bloom") == bloom && args.contains("--auto-exposure") == auto_exposure;
 }
 
+bool check_frame_limit(boarder::GraphicsEditor& launcher, boarder::ViewOptions& view, int fps) {
+    const auto matches = [fps](const QStringList& args) {
+        const auto index = args.indexOf("--frame-limit");
+        if (!fps) return index < 0;
+        return index >= 0 && args.value(index + 1).toInt() == fps && args.lastIndexOf("--frame-limit") == index;
+    };
+    boarder::apply_live_graphics(view);
+    if (view.frame_limit_fps != fps || !matches(boarder::live_graphics_arguments())) return false;
+    QStringList ride, replay, rider;
+    launcher.append_course_arguments(ride, CourseLaunch::Ride);
+    launcher.append_course_arguments(replay, CourseLaunch::Replay);
+    launcher.append_rider_arguments(rider);
+    return matches(ride) && matches(replay) && matches(rider);
+}
+
 bool check_default_graphics(QSettings& settings) {
     boarder::ViewOptions live;
     boarder::apply_live_graphics(live);
@@ -236,6 +251,8 @@ bool check_graphics(QWidget* window) {
     auto* flakes = field(launcher, "Flakes relative to course");
     QComboBox *light_snow = nullptr, *detail = nullptr, *powder = nullptr;
     auto* resolution = launcher->findChild<QComboBox*>("resolution");
+    auto* frame_limit = launcher->findChild<QSpinBox*>("frameLimit");
+    if (!frame_limit || !frame_limit->isEnabled() || frame_limit->value() != frame_limit->minimum()) return false;
     auto* foliage = checkbox(launcher, "Filter tree edges");
     auto* transparent = checkbox(launcher, "Filter other transparent scenery");
     auto* rays = checkbox(launcher, "Ray-traced shadows");
@@ -448,6 +465,7 @@ bool check_graphics(QWidget* window) {
     bloom->click();
     reflections->click();
     fov->setValue(76);
+    frame_limit->setValue(40);
     launcher->save();
     const auto cinematic = boarder::live_graphics_arguments();
     boarder::apply_live_graphics(network);
@@ -477,6 +495,7 @@ bool check_graphics(QWidget* window) {
             auto* dialog = QApplication::activeModalWidget();
             if (!dialog) return;
             auto* angle = field(dialog, "Vertical field of view");
+            auto* menu_limit = dialog->findChild<QSpinBox*>("frameLimit");
             auto* menu_tracks = dialog->findChild<QComboBox*>("boardTracks");
             auto* scale = field(dialog, "HUD scale");
             auto* tree_option = checkbox(dialog, "Filter tree edges");
@@ -505,6 +524,7 @@ bool check_graphics(QWidget* window) {
             }
             auto* buttons = dialog->findChild<QDialogButtonBox*>();
             if (!angle || angle->value() != 76 || !scale || !scale->isEnabled() || !ray_option ||
+                !menu_limit || !menu_limit->isEnabled() || menu_limit->value() != 40 ||
                 !sky_option || sky_option->isChecked() || !budget || budget->currentData().toInt() != 1 ||
                 !bounce_option || bounce_option->isChecked() || !reflection_option || !reflection_option->isChecked() ||
                 !denoise_option || !denoise_option->isEnabled() || denoise_option->isChecked() ||
@@ -521,6 +541,7 @@ bool check_graphics(QWidget* window) {
                 return;
             }
             angle->setValue(88);
+            menu_limit->setValue(60);
             original_preset->setCurrentText("Low");
             menu_tracks->setCurrentText("Original");
              scenery->setCurrentText("1200");
@@ -549,6 +570,8 @@ bool check_graphics(QWidget* window) {
         if (!edited) return false;
         launcher->refresh();
         if (fov->value() != (action == QDialogButtonBox::Cancel ? 68 : 88)) return false;
+        const int fps = action == QDialogButtonBox::Cancel ? 40 : 60;
+        if (frame_limit->value() != fps || !check_frame_limit(*launcher, network, fps)) return false;
         if (detail->currentText() != (action == QDialogButtonBox::Cancel ? "Custom" : "Low")) return false;
         if (tracks->currentText() != (action == QDialogButtonBox::Cancel ? "Persistent" : "Original")) return false;
          if (visibility->currentText() != (action == QDialogButtonBox::Cancel ? "450" : "1200")) return false;
@@ -742,7 +765,9 @@ bool check_graphics(QWidget* window) {
     course_fog->setCurrentText("Original");
     fov->setValue(20);
     fov->stepDown();
+    frame_limit->setValue(frame_limit->minimum());
     launcher->save();
+    if (!check_frame_limit(*launcher, network, 0)) return false;
     const auto restored = boarder::live_graphics_arguments();
     boarder::apply_live_graphics(network);
     if (!restored.contains("--fov") || restored.value(restored.indexOf("--fov") + 1) != "original") return false;

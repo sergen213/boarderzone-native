@@ -72,6 +72,7 @@ public:
     // Every enabled simulation tick, using the completed eye before camera advance.
     // Only observer mode 1 selects camera_mode. Missing wind resources return silence.
     WindGains update_wind(glm::vec3 eye, double surface_height, bool camera_mode = false);
+    void update_output();            // Once per frame, even when simulation is paused.
     void pause(bool paused);         // Solo pause stops the sample clock too.
     void pause_network(bool paused); // Freeze wind gains, but leave its loops running.
     // Reset race voices without restarting course wind. Zero keeps the current roster.

@@ -1,3 +1,4 @@
+#include "frame_pacer.hpp"
 #include "simulation_clock.hpp"
 
 #include <iostream>
@@ -97,6 +98,40 @@ void cycle_gate() {
           "Suppressed gameplay cycles changed the host schedule");
 }
 
+void paced_frames() {
+    SimulationClock clock;
+    auto start = steady_clock::time_point{} + 7s;
+    const auto origin = start;
+    // Switch away from 40 with half an input tick still outstanding.
+    for (int fps : {40, 60, 120, 144, 165, 240, 40}) {
+        FramePacer pacer(fps);
+        const auto segment = start;
+        const int frames = 2 * fps + (fps == 40 ? 1 : 0);
+        for (int i = 1; i <= frames; ++i) {
+            const auto next = pacer.schedule(start);
+            check(next == segment + 1'000'000'000ns * i / fps, "Frame cap drifted across deadlines");
+            const auto batch = clock.advance(next - start);
+            const auto first = (start - origin) / 10ms;
+            check(batch.first_input_tick == first && batch.first_state_tick == first &&
+                  batch.dispatches == (next - origin) / 10ms - first &&
+                  batch.remainder == (next - origin) % 10ms, "Frame cap changed input or race time");
+            start = next;
+        }
+    }
+}
+
+void pacing_stalls() {
+    const auto start = steady_clock::time_point{} + 2s;
+    check(FramePacer(0).schedule(start) == start, "Default presentation imposed a deadline");
+    FramePacer pacer(40);
+    check(pacer.schedule(start) == start + 25ms, "First power-saving frame had the wrong interval");
+    check(pacer.schedule(start + 27ms) == start + 50ms, "Wake jitter accumulated into frame time");
+    check(pacer.schedule(start + 75ms) == start + 100ms, "Missed deadline caused a frame burst");
+    const auto resumed = start + 5min;
+    check(pacer.schedule(resumed) == resumed + 25ms && pacer.schedule(resumed + 25ms) == resumed + 50ms,
+          "Suspension left stale frame deadlines");
+}
+
 void schedules() {
     const auto report = inspect_simulation_clock();
     for (const auto& schedule : report.at("schedules")) {
@@ -108,6 +143,9 @@ void schedules() {
 } // namespace
 
 int main() {
-    try { boundaries(); consecutive_stalls(); large_gap(); finish_runout(); cycle_gate(); schedules(); }
+    try {
+        boundaries(); consecutive_stalls(); large_gap(); finish_runout(); cycle_gate(); schedules();
+        paced_frames(); pacing_stalls();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

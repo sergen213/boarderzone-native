@@ -1,6 +1,7 @@
 #include "course_view.hpp"
 #include "detail_arguments.hpp"
 #include "follow_camera.hpp"
+#include "frame_pacer.hpp"
 #include "ride_surface.hpp"
 #include "keyboard_bindings.hpp"
 #include "ride_device.hpp"
@@ -1235,8 +1236,10 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     CourseBenchmark benchmark(options);
     const bool measuring = options.benchmark_frames > 0;
     int timed_frames = 0;
+    FramePacer pacer(!frame_limit || options.benchmark_window ? options.frame_limit_fps : 0);
     auto previous = Clock::now();
     while (!viewer.quit) {
+        pacer.wait();
         if (measuring) benchmark.previous = Clock::now();
         double elapsed = 0;
         if (!frame_limit) {
@@ -1390,6 +1393,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     benchmark.report(report, renderer);
     if (options.benchmark_window) {
         report["benchmark_window"] = true;
+        report["frame_limit_fps"] = options.frame_limit_fps;
         report["video_driver"] = SDL_GetCurrentVideoDriver();
         const auto output = SDL_GetDisplayForWindow(view.display.window());
         const auto* mode = SDL_GetCurrentDisplayMode(output);
@@ -3002,12 +3006,15 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         // Deliberately keep any explicit recovery until a slot can accept it.
         return true;
     };
+    FramePacer pacer(options.frame_limit_fps);
     Clock::time_point previous{};
     while (!quit) {
         const bool first_grid = !view.frame_limit && view.frames == 0;
         if (!view.frame_limit) {
+            pacer.wait();
             view.display.pump_menu();
             music->update();
+            if (audio) audio->sound.update_output();
             bool reset_time = paused || first_grid;
             SDL_Event event;
             while (!quit && SDL_PollEvent(&event)) {

@@ -23,6 +23,8 @@ struct ViewOptions {
     fs::path capture;
     int width = 1280, height = 720;
     bool size_in_pixels = false;
+    static constexpr int min_frame_limit_fps = 30, max_frame_limit_fps = 1000;
+    int frame_limit_fps = 0; // Zero leaves pacing to the display.
     double sample = 0;
     int benchmark_frames = 0;
     bool profile_frames = false;

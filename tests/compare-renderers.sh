@@ -25,11 +25,15 @@ status=0
 "$program" "${window[@]}" --renderer=opengl --headless >/dev/null 2>"$work/invalid-window" || status=$?
 (( status == 1 ))
 grep -q -- '--benchmark-window' "$work/invalid-window"
+status=0
+"$program" "${window[@]}" --frame-limit 29 >/dev/null 2>"$work/invalid-cap" || status=$?
+(( status == 1 ))
+grep -q -- '--frame-limit' "$work/invalid-cap"
 for backend in opengl vulkan; do
     prefix=$work/$backend
     # The private Xvfb display tests present-to-present timing, not monitor scanout.
-    "$program" "${window[@]}" --renderer="$backend" >"$prefix-window.json"
-    jq -e --arg backend "$backend" '.renderer == $backend and .benchmark_window == true and
+    "$program" "${window[@]}" --renderer="$backend" --frame-limit 40 >"$prefix-window.json"
+    jq -e --arg backend "$backend" '.renderer == $backend and .benchmark_window == true and .frame_limit_fps == 40 and
         .video_driver == "x11" and has("display_refresh_hz") and .frames == 5 and
         (.presentation_interval_ms | type == "array" and length == 5 and .[0] == null and
             all(.[1:][]; type == "number" and . > 0)) and

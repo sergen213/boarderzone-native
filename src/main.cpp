@@ -164,6 +164,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--hud] [--hud-scale SCALE]      Show recorded time and speed (0.5–2×)
     [--renderer=opengl|vulkan] [--width N] [--height N] [--size-in-pixels] [--fov original|DEGREES]
     Original vertical FOV is 73.74 degrees. Manual range: 20–120.
+    [--frame-limit FPS]           Limit visible 3D views to 30–1000 FPS (0: display default)
     [--classic|--enhanced|--preset classic|classic-plus|enhanced|low|medium|high|ultra|cinematic]
     [--game-detail installed|low|standard|high|very-high|custom] Original detail, independent of --preset
     [--visibility-width original|N]  Scenery visibility cube width (100–1200); set after preset
@@ -437,6 +438,12 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
         else if (option == "--profile") profile = argument();
         else if (option == "--safe-mode" || option == "--no-mods") safe_mode = true;
         else if (option == "--size-in-pixels") view_option = view.size_in_pixels = true;
+        else if (option == "--frame-limit") {
+            view_option = true;
+            view.frame_limit_fps = numeric(argument(), 0, ViewOptions::max_frame_limit_fps);
+            if (view.frame_limit_fps && view.frame_limit_fps < ViewOptions::min_frame_limit_fps)
+                throw std::runtime_error("--frame-limit requires 0 or 30–1000 FPS");
+        }
         else if (option == "--width" || option == "--height" || option == "--fov" || option == "--paused" ||
                  option == "--speed" || option == "--enhanced" || option == "--classic" ||
                  option == "--msaa" || option == "--anisotropy" || option == "--preset" || option == "--game-detail") {

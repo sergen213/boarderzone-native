@@ -44,6 +44,13 @@ struct NumberSetting {
 };
 constexpr NumberSetting width_setting{"windowWidth", 64, 8192, 1280};
 constexpr NumberSetting height_setting{"windowHeight", 64, 8192, 720};
+// Reserve one spin-box step below the supported range for Display default.
+constexpr int display_default = ViewOptions::min_frame_limit_fps - 1;
+constexpr NumberSetting frame_limit{"frameLimit", display_default, ViewOptions::max_frame_limit_fps, display_default};
+
+int frame_limit_fps(int selection) {
+    return selection == display_default ? 0 : selection;
+}
 
 QSize read_resolution(const QSettings& settings) {
     if (!settings.contains(width_setting.key) && !settings.contains(height_setting.key)) return {};
@@ -101,6 +108,7 @@ MenuPresentation read_presentation(const QSettings& settings) {
 struct Graphics {
     int renderer, camera, course_fog;
     QSize resolution;
+    int frame_limit_fps;
     GraphicsQuality quality;
     int vertical_fov, flakes, extra_haze, light, hud_percent, crosswind;
     bool snow, lamps, replay_hud;
@@ -190,7 +198,7 @@ Graphics read_graphics(const QSettings& settings) {
     std::optional<bool> powder;
     if (settings.contains("powder")) powder = settings.value("powder").toBool();
     return {index("renderer", renderers), index("camera", cameras), index("courseFog", override_choices),
-            read_resolution(settings), read_quality(settings),
+            read_resolution(settings), frame_limit_fps(frame_limit.read(settings)), read_quality(settings),
             fov.read(settings), density.read(settings), haze.read(settings), sunlight.read(settings),
             hud_scale.read(settings), wind.read(settings), settings.value("snow", true).toBool(),
             settings.value("lamps", true).toBool(), settings.value("replayHud", true).toBool(), tracks, powder,
@@ -199,6 +207,7 @@ Graphics read_graphics(const QSettings& settings) {
 
 void write_graphics(QSettings& settings, const Graphics& graphics, bool edit_replay_hud) {
     settings.setValue("renderer", renderers.at(graphics.renderer));
+    settings.setValue(frame_limit.key, graphics.frame_limit_fps);
     if (graphics.resolution.isEmpty()) {
         settings.remove(width_setting.key);
         settings.remove(height_setting.key);
@@ -257,6 +266,7 @@ Graphics merge_graphics(const Graphics& previous, Graphics draft, const Graphics
     accept_change(&Graphics::camera);
     accept_change(&Graphics::course_fog);
     accept_change(&Graphics::resolution);
+    accept_change(&Graphics::frame_limit_fps);
     accept_change(&Graphics::vertical_fov);
     accept_change(&Graphics::flakes);
     accept_change(&Graphics::extra_haze);
@@ -286,8 +296,9 @@ Graphics merge_graphics(const Graphics& previous, Graphics draft, const Graphics
     return draft;
 }
 
-void append_renderer(QStringList& args, int renderer, QSize resolution, const GraphicsQuality& quality) {
+void append_renderer(QStringList& args, int renderer, QSize resolution, int limit_fps, const GraphicsQuality& quality) {
     if (renderer) args << "--renderer=" + renderers.at(renderer).toLower();
+    if (limit_fps) args << "--frame-limit" << QString::number(limit_fps);
     args << "--size-in-pixels" << "--width" << QString::number(resolution.width())
          << "--height" << QString::number(resolution.height())
          << "--anisotropy" << QString::number(quality.anisotropy) << "--msaa" << QString::number(quality.samples);
@@ -302,7 +313,8 @@ void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::
                    const QScreen* screen) {
     using CourseLaunch = GraphicsEditor::CourseLaunch;
     const bool board_motion = mode != CourseLaunch::Terrain;
-    append_renderer(args, graphics.renderer, resolve_resolution(graphics.resolution, screen), graphics.quality);
+    append_renderer(args, graphics.renderer, resolve_resolution(graphics.resolution, screen),
+                    graphics.frame_limit_fps, graphics.quality);
     append_detail(args, graphics.original);
     if (mode == CourseLaunch::CourseCameras) args << "--course-cameras";
     // The viewer keeps camera 1 by default; a static preview has no rider.
@@ -377,6 +389,7 @@ struct GraphicsEditor::Form final : QWidget {
     QComboBox* visibility = new QComboBox;
     QComboBox* course_fog = new QComboBox;
     QComboBox* resolution = new QComboBox;
+    QSpinBox* limit_fps;
     ScreenResolutions resolutions;
     QMetaObject::Connection window_screen_changed, screen_geometry_changed;
     QComboBox* light_snow = new QComboBox;
@@ -439,6 +452,11 @@ struct GraphicsEditor::Form final : QWidget {
         resolution->setAccessibleName("Resolution");
         resolution->setToolTip("Automatic uses the current screen resolution. Fixed sizes do not change when you move to another screen.");
         layout->addRow("Resolution", resolution);
+        limit_fps = number("Frame limit", frame_limit, " FPS");
+        limit_fps->setObjectName(frame_limit.key);
+        limit_fps->setSpecialValueText("Display default");
+        limit_fps->setToolTip("Enter a frame rate such as 40 or 60 FPS. Step below 30 FPS to restore "
+                              "Display default, which adds no frame limit.");
         original_preset->addItems({"Installed", "Low", "Standard", "High", "Very High", "Custom"});
         original_preset->setAccessibleName("Original graphics preset");
         layout->addRow("Original graphics preset", original_preset);
@@ -607,7 +625,7 @@ struct GraphicsEditor::Form final : QWidget {
         connect(powder, &QComboBox::currentIndexChanged, this, enable_fine_powder);
         enable_fine_powder();
 
-        QString help = "Modern presets leave resolution, weather and field of view unchanged. "
+        QString help = "Modern presets leave resolution, frame limit, weather and field of view unchanged. "
                        "The Automatic renderer tries Vulkan first, then OpenGL.";
         if (context == Context::Launcher) {
             setObjectName("graphicsPanel");
@@ -638,7 +656,8 @@ struct GraphicsEditor::Form final : QWidget {
 
     Graphics selection(const OriginalGraphics& original) const {
         return {renderer->currentIndex(), camera->currentIndex(), course_fog->currentIndex(),
-                resolution->currentData().toSize(), quality(), vertical_fov->value(), flakes->value(),
+                resolution->currentData().toSize(), frame_limit_fps(limit_fps->value()), quality(),
+                vertical_fov->value(), flakes->value(),
                 extra_haze->value(), light->value(), hud_percent->value(), crosswind->value(),
                 snow->isChecked(), lamps->isChecked(), replay_hud ? replay_hud->isChecked() : saved.replay_hud,
                 tracks->currentIndex() ? std::optional(BoardTracks(tracks->currentIndex() - 1)) : std::nullopt,
@@ -768,6 +787,7 @@ struct GraphicsEditor::Form final : QWidget {
     void display(const Graphics& value) {
         renderer->setCurrentIndex(value.renderer);
         display_resolutions(value.resolution);
+        limit_fps->setValue(value.frame_limit_fps ? value.frame_limit_fps : display_default);
         original_preset->setCurrentIndex(int(value.original.preset));
         display_quality(value.quality);
         camera->setCurrentIndex(value.camera);
@@ -827,7 +847,8 @@ void GraphicsEditor::save() {
 
 void GraphicsEditor::append_rider_arguments(QStringList& arguments) const {
     append_renderer(arguments, form_->renderer->currentIndex(),
-                    resolve_resolution(form_->resolution->currentData().toSize(), screen()), form_->quality());
+                    resolve_resolution(form_->resolution->currentData().toSize(), screen()),
+                    frame_limit_fps(form_->limit_fps->value()), form_->quality());
     append_detail(arguments, form_->selected_detail(read_original_graphics(form_->settings)));
 }
 
@@ -880,6 +901,7 @@ void apply_live_graphics(ViewOptions& view, const QScreen* screen) {
     view.width = resolution.width();
     view.height = resolution.height();
     view.size_in_pixels = true;
+    view.frame_limit_fps = graphics.frame_limit_fps;
     view.camera = graphics.camera ? std::optional(graphics.camera) : std::nullopt;
     view.vertical_fov = graphics.vertical_fov == original_lens ? original_vertical_fov : float(graphics.vertical_fov);
     view.wind = graphics.crosswind;

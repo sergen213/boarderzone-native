@@ -264,7 +264,10 @@ SDL_AudioSpec source_format(const Source& source) {
 AudioSubsystem::AudioSubsystem() {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) audio_error("Cannot initialize SDL audio");
 }
-AudioSubsystem::~AudioSubsystem() { SDL_QuitSubSystem(SDL_INIT_AUDIO); }
+AudioSubsystem::~AudioSubsystem() {
+    close_device();
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
 
 namespace {
 std::string preferred_output;
@@ -277,8 +280,7 @@ auto playback_devices() {
 
 // Resolve only at open, while the player's SDL audio reference is live.
 // A device can disappear between enumeration and open, or refuse the open.
-auto open_output(auto open, const char* operation, std::string& warning) {
-    warning.clear();
+SDL_AudioDeviceID open_output(const SDL_AudioSpec* spec, std::string& warning) {
     if (!preferred_output.empty()) {
         const auto devices = playback_devices();
         if (!devices) {
@@ -287,7 +289,7 @@ auto open_output(auto open, const char* operation, std::string& warning) {
             for (auto* id = devices.get(); *id; ++id) {
                 const auto* name = SDL_GetAudioDeviceName(*id);
                 if (!name || preferred_output != name) continue;
-                if (auto result = open(*id)) {
+                if (auto result = SDL_OpenAudioDevice(*id, spec)) {
                     reported_fallback = false;
                     warning.clear();
                     return result;
@@ -297,10 +299,10 @@ auto open_output(auto open, const char* operation, std::string& warning) {
             if (warning.empty()) warning = "Audio output “" + preferred_output + "” is unavailable.";
         }
     }
-    auto result = open(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    auto result = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, spec);
     if (!result) {
         if (!warning.empty()) audio_error(warning + " Cannot open the system default");
-        audio_error(operation);
+        audio_error("Cannot open audio playback");
     }
     if (!warning.empty()) {
         warning += " Using the system default.";
@@ -331,9 +333,73 @@ std::vector<std::string> audio_outputs() {
     return names;
 }
 
-std::uint32_t AudioSubsystem::open_device() {
-    return open_output([](SDL_AudioDeviceID id) { return SDL_OpenAudioDevice(id, nullptr); },
-                       "Cannot open downhill playback", output_warning);
+void AudioSubsystem::open_device(const SDL_AudioSpec* spec) {
+    device_ = open_output(spec, output_warning);
+    if (!preferred_output.empty() && output_warning.empty()) {
+        if (!SDL_AddEventWatch(watch_device, this)) audio_error("Cannot monitor audio output");
+        watching_ = true;
+    }
+}
+
+void AudioSubsystem::close_device() {
+    if (watching_) {
+        SDL_RemoveEventWatch(watch_device, this);
+        watching_ = false;
+    }
+    if (device_) SDL_CloseAudioDevice(std::exchange(device_, 0));
+}
+
+bool AudioSubsystem::watch_device(void* context, SDL_Event* event) {
+    // A disconnected named logical device keeps consuming samples silently.
+    // Event watches can run on another thread; move streams on the player thread.
+    auto& audio = *static_cast<AudioSubsystem*>(context);
+    if (event->type == SDL_EVENT_AUDIO_DEVICE_REMOVED && event->adevice.which == audio.device_)
+        audio.removed_ = true;
+    return true;
+}
+
+bool AudioSubsystem::needs_fallback() {
+    if (!watching_) return false;
+    // SDL delivers pending audio notifications when events are pumped.
+    // Standalone playback and Qt previews don't have an SDL video loop.
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_PumpEvents();
+    return removed_ && SDL_GetTicks() >= retry_after_;
+}
+
+void AudioSubsystem::use_default(std::span<SDL_AudioStream*> streams) {
+    const auto replacement = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr);
+    const auto failed = [&] {
+        if (!retry_after_) {
+            output_warning = "Audio output disconnected. Cannot switch to the system default: " +
+                             std::string(SDL_GetError());
+            std::cerr << output_warning << '\n';
+        }
+        // The replacement route may not be ready when the old one disappears.
+        retry_after_ = SDL_GetTicks() + 1000;
+        if (replacement) SDL_CloseAudioDevice(replacement);
+    };
+    if (!replacement || (SDL_AudioDevicePaused(device_) && !SDL_PauseAudioDevice(replacement))) {
+        failed();
+        return;
+    }
+    if (!streams.empty()) {
+        const auto count = static_cast<int>(streams.size());
+        SDL_UnbindAudioStreams(streams.data(), count);
+        if (!SDL_BindAudioStreams(replacement, streams.data(), count)) {
+            failed();
+            SDL_BindAudioStreams(device_, streams.data(), count);
+            return;
+        }
+    }
+    close_device();
+    device_ = replacement;
+    output_warning = "Audio output disconnected. Using the system default.";
+    if (!reported_fallback) std::cerr << output_warning << '\n';
+    reported_fallback = true;
+}
+
+void AudioSubsystem::update_output(SDL_AudioStream* stream) {
+    if (needs_fallback()) use_default({&stream, 1});
 }
 
 std::vector<SoundEntry> music_playlist(const Installation& game, PlaylistUse use) {
@@ -495,9 +561,12 @@ struct SoundPlayback::State {
           CueRange cd_audio = {})
         : source(open_source(file, group, rate, layout, cd_audio)),
           spec(source_format(source)),
-          stream(open_output([this](SDL_AudioDeviceID id) {
-                     return SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
-                 }, "Cannot open audio playback", audio.output_warning), SDL_DestroyAudioStream) {
+          stream(SDL_CreateAudioStream(&spec, &spec), SDL_DestroyAudioStream) {
+        if (!stream) audio_error("Cannot create audio stream");
+        // The single-call SDL_OpenAudioDeviceStream forbids rebinding.
+        audio.open_device(&spec);
+        if (!SDL_PauseAudioDevice(audio.device()) || !SDL_BindAudioStream(audio.device(), stream.get()))
+            audio_error("Cannot prepare audio playback");
         if (!SDL_PutAudioStreamData(stream.get(), first.data(), static_cast<int>(first.size_bytes())))
             audio_error("Cannot queue audio");
     }
@@ -548,6 +617,7 @@ struct SoundPlayback::State {
 
     bool update(float volume, Loop loop) {
         auto* output = stream.get();
+        audio.update_output(output);
         if (volume != gain) {
             if (!SDL_SetAudioStreamGain(output, volume)) audio_error("Cannot adjust audio volume");
             gain = volume;
@@ -567,7 +637,7 @@ struct SoundPlayback::State {
             // An empty stream doesn't mean the device has played the last buffer.
             SDL_AudioSpec device;
             int frames;
-            if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(output), &device, &frames))
+            if (!SDL_GetAudioDeviceFormat(audio.device(), &device, &frames))
                 audio_error("Cannot query playback device");
             finish = now + (2000ULL * frames + device.freq - 1) / device.freq;
             return true;
@@ -592,7 +662,7 @@ struct SoundPlayback::State {
         // After flush the next reading switches to converted bytes.
         last_pending = flushed ? 0 : pending;
         if (!started) {
-            if (!SDL_ResumeAudioStreamDevice(output)) audio_error("Cannot start playback");
+            if (!SDL_ResumeAudioDevice(audio.device())) audio_error("Cannot start playback");
             started = true;
         }
         return true;
@@ -691,7 +761,8 @@ void MenuSoundPlayer::stop() {
 }
 
 void SoundPlayback::pause(bool paused) {
-    const auto device = SDL_GetAudioStreamDevice(state_->stream.get());
+    state_->audio.update_output(state_->stream.get());
+    const auto device = state_->audio.device();
     if (!(paused ? SDL_PauseAudioDevice(device) : SDL_ResumeAudioDevice(device)))
         audio_error("Cannot pause or resume audio");
     if (!paused) state_->last_progress = SDL_GetTicks();

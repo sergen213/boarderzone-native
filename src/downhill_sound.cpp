@@ -505,7 +505,6 @@ struct DownhillSound::State {
     std::map<std::size_t, StationaryVoice> collisions, gates;
     Milliseconds milliseconds;
     std::uint64_t race_start;
-    SDL_AudioDeviceID device;
     SDL_AudioSpec sample_mix{SDL_AUDIO_F32, 2, 0};
     bool network_paused = false;
 
@@ -526,19 +525,17 @@ struct DownhillSound::State {
         } catch (const std::runtime_error& error) {
             std::cerr << "Race gate audio unavailable: " << error.what() << '\n';
         }
-        device = audio.open_device();
+        audio.open_device();
         SDL_AudioSpec output;
-        if (!SDL_GetAudioDeviceFormat(device, &output, nullptr)) {
-            SDL_CloseAudioDevice(device);
+        if (!SDL_GetAudioDeviceFormat(audio.device(), &output, nullptr))
             audio_error("Cannot read downhill playback format");
-        }
         sample_mix.freq = output.freq;
     }
-    ~State() { SDL_CloseAudioDevice(device); }
+    ~State() { audio.close_device(); }
 
     template<std::size_t N>
     void bind_ride_samples(SampleChannel* (&starts)[N], std::size_t pending = N) {
-        if (!network_paused) bind_samples(device, starts, pending);
+        if (!network_paused) bind_samples(audio.device(), starts, pending);
     }
 
     const Sample& sample(std::string_view file) {
@@ -648,7 +645,7 @@ DownhillSound::DownhillSound(const Installation& game, Milliseconds clock, float
 }
 DownhillSound::~DownhillSound() = default;
 void DownhillSound::set_effects_gain(float gain) { state_->effects_gain = gain; }
-std::uint32_t DownhillSound::device() const { return state_->device; }
+std::uint32_t DownhillSound::device() const { return state_->audio.device(); }
 std::string_view DownhillSound::output_warning() const { return state_->audio.output_warning; }
 unsigned DownhillSound::update(const RideAudioUpdate& update, std::size_t slot) { return state_->update(update, slot); }
 
@@ -765,6 +762,16 @@ WindGains DownhillSound::update_wind(glm::vec3 eye, double surface_height, bool 
     if (!has_wind()) return {};
     if (state_->network_paused) return state_->wind->gains;
     return state_->wind->update(eye, surface_height, camera_mode, state_->effects_gain);
+}
+
+void DownhillSound::update_output() {
+    auto& state = *state_;
+    if (!state.audio.needs_fallback()) return;
+    std::vector<SDL_AudioStream*> streams;
+    for (const auto* channel : state.channels)
+        if (channel && (!state.network_paused || (state.wind && state.wind->owns(channel))))
+            streams.push_back(channel->stream.get());
+    state.audio.use_default(streams);
 }
 
 void DownhillSound::pause(bool paused) {

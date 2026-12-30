@@ -5,9 +5,14 @@
 #include "installation.hpp"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <span>
+
+struct SDL_AudioSpec;
+struct SDL_AudioStream;
+union SDL_Event;
 
 namespace boarder {
 // The encoded payload borrows the input. Each byte is one G.711 sample;
@@ -72,8 +77,22 @@ struct AudioSubsystem {
     ~AudioSubsystem();
     AudioSubsystem(const AudioSubsystem&) = delete;
     AudioSubsystem& operator=(const AudioSubsystem&) = delete;
-    std::uint32_t open_device(); // Caller closes the SDL logical playback device.
+    void open_device(const SDL_AudioSpec* spec = nullptr);
+    void close_device();
+    std::uint32_t device() const { return device_; }
+    // Only explicitly selected devices need intervention. Move all bound
+    // streams together, leaving deliberately detached voices alone.
+    bool needs_fallback();
+    void use_default(std::span<SDL_AudioStream*> streams);
+    void update_output(SDL_AudioStream* stream);
     std::string output_warning;
+
+private:
+    static bool watch_device(void* context, SDL_Event* event);
+    std::uint32_t device_ = 0;
+    bool watching_ = false;
+    std::atomic<bool> removed_ = false;
+    std::uint64_t retry_after_ = 0;
 };
 [[noreturn]] void audio_error(const std::string& operation);
 

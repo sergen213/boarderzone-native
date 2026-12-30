@@ -168,7 +168,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_media PRIVATE hr_render)
     target_sources(test_sound PRIVATE src/ride_music.cpp src/music_session.cpp)
     target_link_libraries(test_sound PRIVATE SDL3::SDL3 Qt6::Core)
-    target_link_options(test_sound PRIVATE "LINKER:--wrap=SDL_OpenAudioDeviceStream")
+    target_link_options(test_sound PRIVATE "LINKER:--wrap=SDL_BindAudioStream")
     target_link_libraries(test_downhill_sound PRIVATE SDL3::SDL3)
     foreach(suite IN ITEMS desktop_entry display_modes ride_device keyboard_bindings gamepad gamepad_navigation menu_keys replay_snapshot
                            event_standings ceremony_timing network_summary track_validation)

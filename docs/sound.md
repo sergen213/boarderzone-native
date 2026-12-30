@@ -4,7 +4,7 @@ Open the sound browser from the launcher after loading a game. It uses the same 
 
 The effects, voices and music controls change playback independently and are saved in the launcher's user settings, not the game folder. Effects and voices start at 50%, music at 75%. The browser multiplies the slider setting by the clip's configured volume when present. The command-line players use unity gain, so check your device volume first.
 
-Choose **Audio output** to route previews, menus and rides to a named device. **System default** follows the normal system routing. **Refresh outputs** rescans devices after a reconnect. Changing or refreshing the output restarts a playing preview. If the saved device is unavailable, playback tries the default without replacing your choice.
+Choose **Audio output** to route previews, menus and rides to a named device. **System default** follows the normal system routing. If the named device is missing or disconnects during playback, the game tries the system default without replacing your saved choice. A switch can briefly interrupt the sound. **Refresh outputs** rescans devices after a reconnect. Changing or refreshing the output restarts a playing preview.
 
 In the original **Options → Sound** menu, choose one of five levels from Off to full volume with the arrows and Enter, or hold a volume button to preview it. Drag off the button to hear the previous level again. Release on the button to save the change or outside to cancel. **Sound** sets effects and voices together; **Music** changes music only. Opening this page leaves finer adjustments from the sound browser intact.
  

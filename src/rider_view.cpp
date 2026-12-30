@@ -1,4 +1,5 @@
 #include "rider_view.hpp"
+#include "frame_pacer.hpp"
 #include "pose.hpp"
 #include "rider_model.hpp"
 
@@ -31,8 +32,10 @@ nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
     scene.sun.color = glm::vec3(0.65f);
     scene.ambient = glm::vec3(0.55f);
     scene.shadows = false;
+    FramePacer pacer(options.frame_limit_fps);
     while (!stopping) {
         if (!capture) {
+            pacer.wait();
             const auto now = std::chrono::steady_clock::now();
             if (!paused) seconds = std::fmod(seconds + std::chrono::duration<double>(now - previous).count() * options.speed, duration);
             previous = now;

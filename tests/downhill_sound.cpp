@@ -1582,6 +1582,15 @@ void race_playback() {
     publish_listener(sound, {{}, {0, 0, 1}, {10, 0, 0}});
     check(dispatch(400, 4000) == 1, "Shared start did not play on the crossing step");
     check(!dispatch(401, 4010), "Stale crossing played on the following step");
+    SDL_Event removed{};
+    removed.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+    removed.adevice.which = sound.device();
+    check(SDL_PushEvent(&removed), "Cannot signal ride output removal");
+    sound.update_output();
+    check(sound.device() != removed.adevice.which && SDL_AudioDevicePaused(sound.device()) &&
+              sound.output_warning().contains("system default") && audio_output() == outputs.front(),
+          "Ride output disconnect lost the pause state or replaced the saved device");
+    monitor.attach(sound);
     monitor.capture(sound, 110);
     monitor.expect(20, 1, 0, "Wrong gate sample, base volume or channel");
     monitor.expect(65, 1, 0, "Gate sample did not retain the file rate");

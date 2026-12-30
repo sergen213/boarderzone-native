@@ -28,11 +28,12 @@ namespace {
 constexpr float faded_menu_level = .5f * (12.f / 64);
 
 struct PostmixProbe;
-thread_local const PostmixProbe* postmix_probe = nullptr;
+thread_local PostmixProbe* postmix_probe = nullptr;
 
 struct PostmixProbe {
     SDL_AudioPostmixCallback record;
     void* target;
+    SDL_AudioStream* stream = nullptr;
 
     PostmixProbe(SDL_AudioPostmixCallback callback, void* data) : record(callback), target(data) { postmix_probe = this; }
     ~PostmixProbe() { postmix_probe = nullptr; }
@@ -64,20 +65,14 @@ struct MenuPcm {
 };
 } // namespace
 
-extern "C" SDL_AudioStream* SDLCALL __real_SDL_OpenAudioDeviceStream(
-    SDL_AudioDeviceID device, const SDL_AudioSpec* spec, SDL_AudioStreamCallback callback, void* userdata);
+extern "C" bool SDLCALL __real_SDL_BindAudioStream(SDL_AudioDeviceID device, SDL_AudioStream* stream);
 
-// Observe the real logical device's PCM without changing its source, gain,
-// or timing, and without requiring SDL's optional disk backend.
-extern "C" SDL_AudioStream* SDLCALL __wrap_SDL_OpenAudioDeviceStream(
-    SDL_AudioDeviceID device, const SDL_AudioSpec* spec, SDL_AudioStreamCallback callback, void* userdata) {
-    auto* stream = __real_SDL_OpenAudioDeviceStream(device, spec, callback, userdata);
-    if (stream && postmix_probe && !SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(stream),
-                                                              postmix_probe->record, postmix_probe->target)) {
-        SDL_DestroyAudioStream(stream);
-        return nullptr;
-    }
-    return stream;
+// Observe the real logical device while it is still paused.
+extern "C" bool SDLCALL __wrap_SDL_BindAudioStream(SDL_AudioDeviceID device, SDL_AudioStream* stream) {
+    if (!__real_SDL_BindAudioStream(device, stream)) return false;
+    if (!postmix_probe) return true;
+    postmix_probe->stream = stream;
+    return !postmix_probe->record || SDL_SetAudioPostmixCallback(device, postmix_probe->record, postmix_probe->target);
 }
 
 namespace {
@@ -485,10 +480,26 @@ void custom_music(const Fixture& fixture) {
     check(!outputs.empty() && !outputs.front().empty(), "No named dummy playback output");
     set_audio_output(outputs.front());
     {
+        const PostmixProbe observe(nullptr, nullptr);
         SoundPlayback pcm(folder.require(songs[0].key), songs[0].group);
         check(pcm.output_warning().empty(), "Named dummy output fell back to the default");
         check(pcm.rate() == 48000 && pcm.channels() == 2 && pcm.update(.3f, true),
               "Custom WAV ignored source format or failed to loop");
+        pcm.pause(true);
+        const auto before = SDL_GetAudioStreamDevice(observe.stream);
+        const auto queued = SDL_GetAudioStreamQueued(observe.stream);
+        SDL_Event removed{};
+        removed.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+        removed.adevice.which = before;
+        check(SDL_PushEvent(&removed), "Cannot signal output removal");
+        pcm.pause(true);
+        const auto after = SDL_GetAudioStreamDevice(observe.stream);
+        check(after && after != before && SDL_AudioDevicePaused(after) && queued > 0 &&
+                  SDL_GetAudioStreamQueued(observe.stream) == queued && audio_output() == outputs.front() &&
+                  pcm.output_warning().contains("system default"),
+              "Device removal lost the paused music queue or replaced the preferred output");
+        pcm.pause(false);
+        check(!SDL_AudioDevicePaused(after) && pcm.update(.3f, true), "Music did not resume on the replacement");
     }
     {
         const auto missing = outputs.front() + " (disconnected)";

@@ -193,6 +193,8 @@ For a chronological plot, redirect a benchmark to JSON, then run `python3 tools/
 
 For a single `--view-course` run, `--benchmark N` accepts up to 36,000 frames (six minutes at one recording tick per frame). The all-track limit stays at 6,000 per course. Use the recording's sample count to avoid measuring repeated frames at the end.
 
+In the launcher's **3D settings** or **Options → Graphics → Display and effects**, set **Frame limit** to 40 FPS to save power on a handheld, or 60 FPS for a smoother ride. The display default adds no cap. From the command line use `--frame-limit 40` (30–1000 FPS, or 0 for the display default). The limit applies to visible rides, 3D previews and windowed benchmarks. It doesn't change the 100 Hz race clock, the speed of a recording, or the frame rate of exported video. A cap is a ceiling, not a guarantee that the hardware can sustain it.
+
 Benchmarks normally use a hidden window without requesting VSync. Add `--benchmark-window` to a single-course benchmark to show the replay and request VSync. The window doesn't request keyboard focus. Closing it interrupts the run. Don’t combine it with `--headless`, `--paused`, a frame capture or video export.
 
 A windowed run reports the SDL `video_driver`, the final display’s nominal `display_refresh_hz` if known, and `presentation_interval_ms`. The first interval is `null`; each later value measures elapsed time between returns from presenting consecutive frames, including preparation and event handling. These are application timings, not evidence that the monitor displayed every frame. The replay still advances one recording tick per submission.
