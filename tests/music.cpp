@@ -77,7 +77,7 @@ void mono_music(const Fixture& fixture) {
           "A mono loop did not restart at the first block");
 }
 
-void menu_music_wrap(const Fixture& fixture) {
+void installed_music_wrap(const Fixture& fixture) {
     auto first = "\x17\x42\x00\x04\x63\x06\x00\x00\x00\x00\x00\x00\x19"s;
     first.resize(1024, '\0');
     const auto second = "\x17\x42\x0e\x00\x6c\x06\x9c\xff\x00\x64\x00\x00\x79\x4b"s;
@@ -112,10 +112,10 @@ void menu_music_wrap(const Fixture& fixture) {
         };
         check_pass(payload);
         for (int repeat = 0; repeat < 2; ++repeat) {
-            track.wrap_menu();
+            track.wrap_stream();
             check_pass(missing ? missing : payload);
         }
-        track.wrap_menu();
+        track.wrap_stream();
         track.rewind();
         check_pass(payload);
     }
@@ -123,7 +123,7 @@ void menu_music_wrap(const Fixture& fixture) {
     // No second header to resume at: a one-frame file must remain playable on repeat.
     boarder::MusicTrack tiny(fixture.write(header + '\x79', "tiny.adp"));
     for (int pass = 0; pass < 2; ++pass) {
-        if (pass) tiny.wrap_menu();
+        if (pass) tiny.wrap_stream();
         check(std::ranges::equal(tiny.next(), std::array{-89, 99}) && tiny.next().empty(),
               "Tiny menu track did not restart cleanly");
     }
@@ -216,7 +216,7 @@ int main() {
     try {
         music(Fixture{});
         mono_music(Fixture{});
-        menu_music_wrap(Fixture{});
+        installed_music_wrap(Fixture{});
         music_gain();
         return 0;
     } catch (const std::exception& error) {

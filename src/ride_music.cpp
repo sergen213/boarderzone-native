@@ -124,8 +124,9 @@ void RideMusic::play(const SoundEntry& entry) {
 void RideMusic::update() {
     if (!playback_) return;
     try {
-        // G 10107fa0 requests a looping stream, not an auto-advancing playlist.
-        if (playback_->update(volume_, true)) return;
+        // G US 10107fa0 / EU 10107f00 request repeat. HMG_Sound 10007977
+        // rewinds the file but keeps the decoder. Custom files start fresh.
+        if (custom_ ? playback_->update(volume_, true) : playback_->update_installed_music(volume_)) return;
     } catch (const std::runtime_error& error) {
         std::cerr << "Cannot stream " << current_ << ": " << error.what() << '\n';
     }

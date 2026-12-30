@@ -86,7 +86,7 @@ void MusicTrack::rewind() {
     resume_at_second_block_ = false;
 }
 
-void MusicTrack::wrap_menu() {
+void MusicTrack::wrap_stream() {
     // HMG_Sound rewinds the compressed input, not the pending IMA payload.
     // Only carry across a known boundary: don't search arbitrary bytes for
     // a plausible header if the first block is short or the carry exceeds it.

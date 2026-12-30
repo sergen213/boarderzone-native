@@ -185,21 +185,25 @@ void menu_music_availability(const Fixture& fixture) {
     reject([&] { unavailable.set_master(0); }, "Cannot initialize SDL audio");
 }
 
+std::string stereo_block(unsigned char predictor_high, std::size_t frames = 1012) {
+    std::string bytes = "\x17\x42\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00"s;
+    const auto length = bytes.size() + frames;
+    bytes[2] = static_cast<char>(length & 0xff);
+    bytes[3] = static_cast<char>(length >> 8);
+    bytes[7] = bytes[10] = static_cast<char>(predictor_high);
+    unsigned char checksum = 0;
+    for (unsigned char byte : bytes) checksum += byte;
+    bytes[4] = static_cast<char>(checksum);
+    bytes.resize(length, '\0');
+    return bytes;
+}
+
 void menu_music_muted_start(const Fixture& fixture) {
     constexpr auto track = "data/music/menu.adp";
-    const auto block = [](unsigned char predictor_high) {
-        std::string bytes = "\x17\x42\x00\x04\x00\x06\x00\x00\x00\x00\x00\x00"s;
-        bytes[7] = bytes[10] = static_cast<char>(predictor_high);
-        unsigned char checksum = 0;
-        for (unsigned char byte : bytes) checksum += byte;
-        bytes[4] = static_cast<char>(checksum);
-        bytes.resize(1024, '\0');
-        return bytes;
-    };
     // 64 blocks of 1012 stereo frames, about 2.94 seconds. The first 12
     // have a negative predictor, the rest positive; code 0 at step 0
     // keeps the predictor constant. The loop boundary is audible in PCM.
-    const auto intro = block(0xc0), body = block(0x40);
+    const auto intro = stereo_block(0xc0), body = stereo_block(0x40);
     std::string bytes;
     bytes.reserve(64 * intro.size());
     for (int i = 0; i < 64; ++i) bytes += i < 12 ? intro : body;
@@ -596,6 +600,80 @@ void short_music_loops(const Fixture& fixture) {
         }
     }
     check(one_shot.audible, "Short one-shot completed without playing");
+}
+
+struct RideLoopPcm {
+    // Source frames inside plateaus, independent of postmix rate and buffer size.
+    const std::array<int, 6>& positions;
+    std::array<std::array<float, 2>, 6> samples{};
+    std::size_t next = 0;
+    double frame = 0;
+    std::atomic<bool> done{false};
+
+    static void SDLCALL record(void* target, const SDL_AudioSpec* spec, float* buffer, int bytes) {
+        auto& pcm = *static_cast<RideLoopPcm*>(target);
+        if (spec->channels != 2 || pcm.next == pcm.positions.size()) return;
+        const double step = 44100. / spec->freq;
+        const auto count = static_cast<std::size_t>(bytes) / sizeof(float);
+        for (std::size_t i = 0; i < count; i += 2) {
+            if (pcm.frame == 0 && std::abs(buffer[i]) < .05f) continue;
+            if (pcm.frame >= pcm.positions[pcm.next]) {
+                pcm.samples[pcm.next++] = {buffer[i], buffer[i + 1]};
+                if (pcm.next == pcm.positions.size()) {
+                    pcm.done.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+            pcm.frame += step;
+        }
+    }
+
+    bool matches(std::size_t point, float left, float right) const {
+        constexpr float scale = (14.f / 64) / 32768; // 0.3 * 0.75, quantized.
+        return std::abs(samples[point][0] - left * scale) < .001f &&
+               std::abs(samples[point][1] - right * scale) < .001f;
+    }
+};
+
+void ride_music_wrap(const Fixture& fixture, std::size_t block_frames, std::size_t tail_frames,
+                     const std::array<int, 6>& positions, float carry_left, float carry_right) {
+    constexpr auto key = "data/music/wrap.adp";
+    auto tail = stereo_block(0xc0, block_frames);
+    tail.resize(12 + tail_frames);
+    std::fill_n(tail.end() - 7, 7, '\x77'); // End both channels at step index 56.
+    fixture.write(key, stereo_block(0x40, block_frames) + tail);
+    fixture.write("data/music/music_config.txt", R"(Music { filename = "data/music/wrap.adp"; volume = 0.3; };)");
+    const Installation game(fixture.root);
+    const auto play = [&](RideLoopPcm& pcm, std::string_view expected) {
+        RideMusicCounters counters;
+        const PostmixProbe observe(RideLoopPcm::record, &pcm);
+        RideMusic ride(game, false, .75f, counters);
+        check(ride.song() == expected, "Wrong ride music source for the ADP wrap");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!pcm.done.load(std::memory_order_acquire)) {
+            check(std::chrono::steady_clock::now() < deadline, "No stereo output through two ride music wraps");
+            ride.update();
+            SDL_Delay(5);
+        }
+    };
+    RideLoopPcm installed{positions}, custom{positions};
+    play(installed, key);
+    QSettings settings("boarderzone-native", "viewer");
+    settings.setValue(ride_music_directory_key, QString::fromStdString((fixture.root / "data/music").string()));
+    play(custom, "wrap.adp");
+    settings.remove(ride_music_directory_key);
+
+    for (const auto* pcm : {&installed, &custom})
+        check(pcm->matches(0, 16384, 16384) && pcm->matches(1, -16384, -16384),
+              "Ride music did not play the same intro and partial tail");
+    // Decoding the first header as nibbles then zeroes settles at a
+    // distinct left/right plateau. The next valid header restores the tail.
+    const auto carry = [&](std::size_t point) { return installed.matches(point, carry_left, carry_right); };
+    check(carry(2) && installed.matches(3, -16384, -16384) && carry(4) && carry(5),
+          "Installed ride music lost the unfinished stereo block or its next header boundary");
+    check(custom.matches(2, 16384, 16384) && custom.matches(3, 16384, 16384) &&
+          custom.matches(4, -16384, -16384) && custom.matches(5, 16384, 16384),
+          "Custom ride music did not restart the first block on both wraps");
 }
 
 void library(const Fixture& fixture) {
@@ -1006,6 +1084,10 @@ int main(int argc, char** argv) {
         wave_streams(Fixture{});
         custom_music(Fixture{});
         short_music_loops(Fixture{});
+        // Two refills: carry starts at 1268 and 2280; custom restarts at 1268 and 2536.
+        ride_music_wrap(Fixture{}, 1012, 256, {512, 1140, 1700, 2140, 2410, 2800}, -4340, 9743);
+        // One tiled refill: carry starts at 640 and 1120; custom restarts at 640 and 1280.
+        ride_music_wrap(Fixture{}, 480, 160, {240, 560, 800, 1040, 1220, 1360}, -4876, 1657);
         configured_mono_music(Fixture{});
         cd_ride_music(Fixture{});
         ride_music(Fixture{});

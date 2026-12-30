@@ -506,10 +506,10 @@ struct SoundPlayback::State {
         return std::visit([](auto& track) { return track.next(); }, source);
     }
 
-    enum class Loop { none, file, menu };
+    enum class Loop { none, file, installed };
 
     void rewind(Loop loop) {
-        if (loop == Loop::menu) std::get<MusicTrack>(source).wrap_menu();
+        if (loop == Loop::installed) std::get<MusicTrack>(source).wrap_stream();
         else std::visit([](auto& track) { track.rewind(); }, source);
         flushed = false;
         finish = 0;
@@ -529,6 +529,13 @@ struct SoundPlayback::State {
         // A whole song can be as short as one stereo frame. Tile complete
         // cycles once if even 16 reads wouldn't fill the playback queue.
         if (!first.empty() && first.size_bytes() * refill_blocks <= std::size_t(target)) {
+            // With a short final ADP block, the repeated cycle can be
+            // different from the intro. Tile only the repeated samples.
+            if (loop == Loop::installed) {
+                rewind(loop);
+                first = next();
+                if (first.size_bytes() * refill_blocks > std::size_t(target)) return first;
+            }
             const auto copies = 1 + target / (first.size_bytes() * refill_blocks);
             short_loop.reserve(copies * first.size());
             for (std::size_t i = 0; i < copies; ++i)
@@ -603,7 +610,7 @@ SoundPlayback::~SoundPlayback() = default;
 bool SoundPlayback::update(float gain, bool repeat) {
     return state_->update(gain, repeat ? State::Loop::file : State::Loop::none);
 }
-void SoundPlayback::update_menu(float gain) { state_->update(gain, State::Loop::menu); }
+bool SoundPlayback::update_installed_music(float gain) { return state_->update(gain, State::Loop::installed); }
 
 float MenuSoundSample::playback_gain(float master_gain) const {
     // The sample handle multiplies the two floats before truncating to a

@@ -88,8 +88,8 @@ public:
     SoundPlayback(const fs::path& file, const SoundEntry& entry);
     ~SoundPlayback();
     bool update(float gain, bool repeat);
-    // The original menu loops the compressed input, not the decoded song.
-    void update_menu(float gain);
+    // Installed ADP streams loop the compressed input, not the decoded song.
+    bool update_installed_music(float gain);
     // Suspend a started stream. Do not feed it again until resumed.
     void pause(bool paused);
     int rate() const;
