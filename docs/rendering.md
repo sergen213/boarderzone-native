@@ -97,7 +97,7 @@ Additional **3D settings** (off or unchanged by default):
 - Falling snow honors `texture_use_mipmap` independently of the flake shadow setting. The original flake draw path does not submit shadows for individual flakes. Like the original, the renderer extends each flake upward from its projected anchor.
 - The selected track style and spray switch override the installed player's settings. `ai_trail=0` and `ai_particles=0` in the installed graphics configuration suppress Original tracks and spray respectively for computer riders only. `ai_lit=0` uses model-space lighting for them. Network riders retain the player's settings. The top-level frame counts are for the local rider; `rival_effects` lists the other connected lanes separately.
  
-Vulkan 1.3 is tried first, then OpenGL 4.5. `--renderer=opengl` and `--renderer=vulkan` never fall back. Both share shaders and receive the same draw list. A display is required even for hidden PNG readback. Output must be a new file. `--benchmark N` submits N frames at successive recorded sample positions, holding at the end. The JSON includes last-frame draw counts and mean submission and presentation time; GPU timings are only reported if available. Neither the benchmark nor a renderer comparison establishes parity with Windows.
+Vulkan 1.3 is tried first, then OpenGL 4.5. `--renderer=opengl` and `--renderer=vulkan` never fall back. Both share shaders and receive the same draw list. For hidden benchmarks or PNG readback without a display, set `SDL_VIDEO_DRIVER=offscreen` on systems with that SDL driver. In this mode Vulkan renders directly into a texture without creating a presentation surface or swapchain. Output must be a new file. `--benchmark N` submits N frames at successive recorded sample positions, holding at the end. The JSON includes last-frame draw counts and mean submission and presentation time; GPU timings are only reported if available. Neither the benchmark nor a renderer comparison establishes parity with Windows.
 
 ### Graphics presets
 
@@ -119,6 +119,8 @@ Vulkan 1.3 is tried first, then OpenGL 4.5. `--renderer=opengl` and `--renderer=
 | `cinematic` | 16× | 4× | Yes | Yes | Yes | Yes |
 
 Every preset enables the course’s lamp halos by default. A saved opt-out still takes precedence when you reopen the launcher. Enhanced, Ultra and Cinematic enable terrain ambient occlusion and board contact shadows. Enhanced and Cinematic also add snow bounce lighting and Wobble FX snow. No preset enables ray tracing.
+
+**Bloom** (`--bloom`) spreads bright highlights into nearby pixels. **Auto exposure** (`--auto-exposure`) brightens dark scenes or reduces glare using the current picture, before the HUD. Neither uses previous frames, so pausing, seeking or cutting to another camera does not carry over a brightness adjustment. Both are optional SDR effects, not HDR output. They cannot restore detail already clipped in the source picture. All presets leave both off. Use `--no-bloom` or `--no-auto-exposure` to disable them independently.
 
 For carved tracks, choose **3D settings → Modern graphics preset → Enhanced** and **Board tracks → Persistent**. On the command line use `--enhanced --tracks --powder`. `--enhanced` and `--classic` select their named presets. Put a preset before individual overrides, for example `--preset high --no-shadows --msaa 2 --width 2560 --height 1440`. Filtering and sample counts are requests, not measured hardware capabilities.
 
@@ -150,15 +152,17 @@ Classic reads `player_shadow` from the installation's graphics settings. Low tur
 
 ### Optional ray shadows
 
-Use `--renderer=vulkan --ray-shadows` for directional shadows from static opaque scenery and terrain. `--ray-occlusion` independently shades ground where nearby geometry blocks the sky. It replaces the terrain horizon shading rather than applying it twice. Board contact shading is separate. Neither ray option is part of a preset.
+Use `--renderer=vulkan --ray-shadows` for directional shadows from static opaque scenery and terrain. `--ray-occlusion` independently shades ground where nearby geometry blocks the sky. It replaces terrain horizon shading rather than applying it twice. Board contact shading is separate.
 
-Both use Vulkan 1.3 with KHR ray queries, acceleration structures, deferred host operations and buffer device addresses. On OpenGL or unsupported hardware the game warns and substitutes shadow maps for directional rays and terrain occlusion for sky rays. `--no-ray-shadows --no-ray-occlusion` disables both. Classic alone skips the extra device features and geometry.
+`--ray-bounce` replaces the baked snow bounce with a single bounce of light from static surfaces. `--ray-reflections` adds reflections on snow and reflective materials. These effects use an approximate color per triangle, not a second rendering of the entire scene. Moving riders aren't in the ray scene. `--ray-denoise` filters these two effects spatially, without reusing previous frames. It does not enable tracing by itself.
+
+All four effects use Vulkan 1.3 with KHR ray queries, acceleration structures, deferred host operations and buffer device addresses. On OpenGL or unsupported hardware the game warns and uses shadow maps, terrain occlusion, baked snow bounce or existing environment reflections instead. Prefix an option with `--no-` to turn it off. No preset requests tracing; Classic alone skips the extra device features and geometry.
 
 Use `--shadows` as well to include nearby moving riders and alpha-tested foliage in the shadow map. Overlapping shadows do not combine to darken a surface twice. Directional rays check the first 160 world units toward the light, fading out between 160 and 200 units of view depth. Sunlight at zero skips directional rays, not sky occlusion.
 
-Choose `--ray-samples 1`, `4` or `8` **per enabled effect**. One ray gives a hard shadow or checks straight up from the local slope. Higher settings sample across the sun or the sky hemisphere. Sky rays reach eight units and fade out between 48 and 80 units of view depth. Samples stay fixed across frames, without temporal accumulation, denoising, reflections or global illumination. Increasing the budget alone does not turn on ray tracing.
+Choose `--ray-samples 1`, `4` or `8` **per enabled effect**. One shadow ray gives a hard edge and one sky ray checks straight up from the local slope. Higher settings sample across the sun or the sky hemisphere. Sky rays reach eight units and fade out between 48 and 80 units of view depth. Increasing the budget alone does not turn on ray tracing.
 
-Capture reports distinguish `requested_ray_shadows`, `requested_ray_occlusion` and `requested_ray_samples` from `ray_shadows`, `ray_occlusion`, `ray_samples`, `terrain_occlusion` and `dynamic_shadows` actually used. `ray_samples` is zero with neither ray path active; the two effects share `ray_triangles`.
+Capture reports distinguish requests (`requested_ray_*`) from `ray_shadows`, `ray_occlusion`, `ray_bounce`, `ray_reflections`, `ray_denoise` and `ray_samples` actually used. `ray_samples` is zero when no rays are active; all four effects share `ray_triangles`. Check `terrain_occlusion`, `snow_bounce` and `dynamic_shadows` for raster alternatives.
 
 ### Weather
 
@@ -186,14 +190,17 @@ Use `--benchmark-all-tracks N` instead of `--view-course` to measure every insta
 
 For a chronological plot, redirect a benchmark to JSON, then run `python3 tools/frame_times.py < run.json > times.svg`. The graph accepts either one course or the all-track array. Frame numbers start at 1. `gpu_ms` and `gpu_pass_ms` are reported when the result arrives. The chart uses `gpu_source_frame` to put each delayed measurement on the submission it timed. Older reports without that field are plotted in arrival order. A gap means no reading, not zero time.
 
-For a single `--view-course` run add `--profile-frames` to `--benchmark N` to get `frame_profile`, in submission order. Each entry gives the recording sample, CPU stage times, visibility, draw and triangle counts, cumulative uploads and builds, and available memory readings. Difference consecutive counters to isolate a spike; the first includes loading. Reading memory after submission is outside the CPU timer but may change how far the GPU gets before the next frame. Compare timings with the option off.
+For a single `--view-course` run, `--benchmark N` accepts up to 36,000 frames (six minutes at one recording tick per frame). The all-track limit stays at 6,000 per course. Use the recording's sample count to avoid measuring repeated frames at the end.
+
+Add `--profile-frames` to a single-course benchmark to get `frame_profile`, in submission order. Each entry gives the recording sample, CPU stage times, visibility, draw and triangle counts, cumulative uploads and builds, and available memory readings. Difference consecutive counters to isolate a spike; the first includes loading. Reading memory after submission is outside the CPU timer but may change how far the GPU gets before the next frame. Compare timings with the option off.
 
 - `frame_ms` runs from frame acquisition through submission and presentation. `mean_cpu_ms` splits that interval into passes and lists earlier `prepare` work separately. Deferred rendering, waits and queue flushes can fall in a later pass. These are CPU wall times, not per-pass GPU durations.
+- In an OpenGL benchmark, if four frames of timer results are still outstanding, the next frame waits for the oldest result before reusing its slot. That wait counts toward frame acquisition. Ordinary play does not wait for timing queries. Up to four measurements may still be pending when a run ends.
 - `gpu_pass_ms` lines up with the delayed readings in `gpu_ms`. Each available entry adds up draw batches for `shadow`, `scene` and `sprites` separately, in milliseconds. Zero means the measured frame spent no measurable time in that category. A missing measurement is `null`, including when a frame exceeds the pass query capacity. These intervals need not add up to the whole frame: clears, transfers, resolves and presentation are not separate draw batches.
 - `last_frame_draws` separates scene, shadow and sprite draws. It sums to `draw_calls`; visibility and triangle counts describe the last frame, not the whole benchmark.
 - `camera_eye` is the final camera position in world coordinates, not the rider’s `display_position`. `camera_forward`, `camera_right` and `camera_up` are the three world-space directions used for the picture, including bank. Each is an `[x, y, z]` array. Compare those values, the field of view and the framebuffer dimensions before attributing a picture difference to textures.
 - `uploads` totals texture and mesh creations and uploaded bytes, including updates and CPU-generated mips. Powder updates count the rows transferred, including the area cleared when the cloud moves or shrinks. These are not live allocations. `builds` counts OpenGL shader compilation and program linking or Vulkan shader module and graphics pipeline creation. Vulkan cache hits count application pipeline lookups, not driver hits.
-- `process_rss_kib` is current process RSS. `device_heap_usage_bytes`, when available on Vulkan, is a driver estimate over device-local heaps. It is not a sum of asset sizes or necessarily dedicated VRAM.
+- `process_rss_kib` is current process RSS. On Vulkan, `device_heap_usage_bytes` and `device_heap_budget_bytes` report the driver's estimated usage and current budget across device-local heaps. They can include shared memory. The budget may change during a run and is not the card's installed VRAM. Both fields are omitted when unavailable.
 
 In a four-frame Village Easy landing with fine powder and wind, updating the affected cloud rows reduced total texture transfers from 63,659,716 to 48,152,836 bytes. The last picture on each software renderer matched its own full-upload reference exactly. A seven-frame moving wake saved only 3.4% because it occupied more of the volume. These are transfer measurements, not hardware frame rates.
 
@@ -219,7 +226,7 @@ python3 tools/compare_frames.py gl-scenes vk-scenes scene-diff
 
 Inspect each `report.json`, then open `scene-diff/index.html` for the pairs and white changed-pixel masks. `metrics.json` records counts. The comparison is exact by default; different renderers can legitimately differ. Use `--max-changed-pixels N` for an explicit allowance per image. Missing, extra or differently sized frames still fail. You can also supply matching trees of privately captured menu, rider, HUD or original-game PNGs. Match camera, frame, settings, dimensions and edition yourself. Keep all images and reports private.
 
-The comparison requests both ray effects on OpenGL and checks their raster fallbacks. On a lavapipe build with ray-query support, set `BOARDERZONE_TEST_RAY_QUERIES=1` to require active Vulkan ray effects and compare sampling budgets and camera cuts.
+The comparison requests all four ray effects on OpenGL and checks their raster fallbacks. On a lavapipe build with ray-query support, set `BOARDERZONE_TEST_RAY_QUERIES=1` to require active Vulkan ray effects and compare sampling budgets and camera cuts.
  
 ## Original game menus
 

@@ -137,6 +137,7 @@ struct Material {
     bool powderCloud = false;
     float snowClock = 0;
     bool contactReceiver = false; // Terrain receives sky occlusion from boards and nearby geometry.
+    bool snowReceiver = false; // Soft terrain can also receive rough reflections.
     TextureHandle powderLight = 0; // Snow receives sun transmission from the airborne powder atlas.
 };
 
@@ -208,6 +209,8 @@ struct SceneParams {
     glm::vec3 shadowCenter{0.0f};
     float shadowRadius = 25.0f;
     int shadowRays = 0, skyRays = 0; // Zero disables that effect independently of the shadow map.
+    int bounceRays = 0, reflectionRays = 0;
+    bool denoiseRays = false;
     glm::vec4 snowWindow{0.f}; // map XZ minimum, inverse extent, refill per second
     std::array<DeckOccluder, kMaxDeckOccluders> decks{};
     unsigned deckCount = 0;
@@ -245,15 +248,18 @@ struct FrameStats {
     std::uint64_t gpuFrameAge = 0;
 };
 
-// Cumulative for one renderer, including startup. Payload sizes exclude
-// staging overhead. Unsupported memory/cache measurements stay negative.
+// Counters include startup and exclude staging overhead from payload sizes.
+// Unsupported memory/cache measurements stay negative.
 struct RendererProfile {
     std::uint64_t textureUploadBytes = 0, meshUploadBytes = 0;
     std::uint64_t textureCreates = 0, meshCreates = 0;
     std::uint64_t shaderBuilds = 0, pipelineBuilds = 0;
     double shaderBuildMs = 0, pipelineBuildMs = 0;
     std::int64_t pipelineCacheHits = -1; // application lookup hits, not driver cache
-    std::int64_t deviceHeapUsageBytes = -1; // driver-reported local heap usage
+    // Driver snapshot at profile() time, summed over device-local heaps.
+    // These may include shared memory; budget is not physical VRAM capacity.
+    std::int64_t deviceHeapUsageBytes = -1;
+    std::int64_t deviceHeapBudgetBytes = -1;
 };
 
 struct Capabilities {
@@ -271,15 +277,28 @@ struct InitOptions {
     bool uiSharp = false;    // canvas sprites: sharp-bilinear magnification (settings.json renderer.uiFilter "sharp")
     bool rayShadows = false;
     bool profilePasses = false;
+    bool bloom = false;
+    bool autoExposure = false;
 };
 
 // Optional, one static scene per renderer. Submit opaque world-space triangle
 // triples before the first frame. Alpha-tested and moving casters stay raster.
 class RayShadows {
 public:
-    virtual void buildShadowScene(std::span<const glm::vec3> triangles) = 0;
+    // Optional RGB8 diffuse color per triangle, alpha marks terrain.
+    virtual void buildShadowScene(std::span<const glm::vec3> triangles,
+                                  std::span<const std::uint32_t> radiance) = 0;
 protected:
     ~RayShadows() = default;
+};
+
+// Snapshot and composite the resolved world exactly once, before drawing
+// any overlays. HUD instruments can themselves use 3D scene geometry.
+class WorldComposite {
+public:
+    virtual void compositeWorld() = 0;
+protected:
+    ~WorldComposite() = default;
 };
 
 // Complete waits for this frame's rendering, not for display scanout.
@@ -292,6 +311,7 @@ public:
     virtual Backend backend() const = 0;
     virtual const Capabilities& capabilities() const = 0;
     virtual RayShadows* rayShadows() { return nullptr; }
+    virtual WorldComposite* worldComposite() { return nullptr; }
 
     virtual TextureHandle createTexture(const TextureDesc& desc) = 0;
     virtual void updateTexture(TextureHandle h, std::span<const std::uint8_t> rgba) = 0; // same size

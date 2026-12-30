@@ -1,6 +1,6 @@
 # hr_render_gl: OpenGL 4.5 core backend. Shaders are the shared GLSL in src/render/shaders, embedded as strings.
 set(HR_SHADER_DIR ${PROJECT_SOURCE_DIR}/src/render/shaders)
-set(HR_GL_SHADERS scene.vert scene.frag shadow.vert shadow.frag sprite.vert sprite.frag)
+set(HR_GL_SHADERS scene.vert scene.frag shadow.vert shadow.frag sprite.vert sprite.frag post.vert post.frag)
 list(TRANSFORM HR_GL_SHADERS PREPEND ${HR_SHADER_DIR}/ OUTPUT_VARIABLE HR_GL_SHADER_PATHS)
 set(HR_GL_SHADER_CPP ${CMAKE_CURRENT_BINARY_DIR}/gl_shaders.cpp)
 add_custom_command(

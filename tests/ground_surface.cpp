@@ -62,7 +62,7 @@ void make_course(const fs::path& root) {
         Material_Entry { Config_Entry { material_file="snow.txt"; }; };
         Material_Entry { Config_Entry { material_file="void.txt"; }; };
     )");
-    write(root / "snow.txt", R"(texture_file="pixel.tga"; texture_u=.25; texture_v=.5; texture_u_offset=.125;)");
+    write(root / "snow.txt", R"(texture_file="pixel.tga"; texture_u=.25; texture_v=.5; texture_u_offset=.125; snow_depth=1;)");
     write(root / "void.txt", R"(material_name="Void material"; texture_file="pixel.tga";)");
     constexpr std::array<std::uint8_t, 22> tga{
         0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x28, 0xa0, 0xa0, 0xa0, 0xff};
@@ -91,6 +91,7 @@ void stride_lighting(const Installation& game, TextureLibrary& textures, GroundP
     scene.lighting.ambient = glm::vec3(.125f);
     scene.lighting.sun.color = glm::vec3(0);
     scene.shadow_triangles.emplace();
+    scene.shadow_radiance.emplace();
 
     constexpr unsigned seam_x = 4, odd_near_z = 17;
     std::array<GroundSample, 17> seam{};
@@ -114,6 +115,8 @@ void stride_lighting(const Installation& game, TextureLibrary& textures, GroundP
             middle.at(middle.columns, middle.rows).paint.first == 0 && far.at(far.columns, far.rows).paint.first == 0 &&
             near.seam_paint.back().first == 0,
             "Displayed and sidewall paint at the terminal sample did not use their own mip");
+    require(surface.palette[0].snow && !surface.palette[1].snow,
+            "Flat painted snow lost its bounce receiver or Void inherited one from its contact defaults");
     const auto ambient_only = vertex_color(scene.lighting.ambient);
     const auto expected_seam = vertex_color(ground_light(
         {seam_x * 4.f, seam[seam_x].height, odd_near_z * 2.f}, seam[seam_x].normal, scene,
@@ -123,7 +126,8 @@ void stride_lighting(const Installation& game, TextureLibrary& textures, GroundP
             surface.seam_colors[(odd_near_z / 2) * (middle.columns + 1) + seam_x] == expected_seam,
             "Odd seam colors lost their own world row, stride, or prelight");
     require(surface.palette[0].scale == glm::vec2(.25f, .5f) && surface.palette[0].offset.x == .125f &&
-            surface.palette[0].texture && surface.palette[1].void_surface && scene.shadow_triangles->empty(),
+            surface.palette[0].texture && surface.palette[1].void_surface && scene.shadow_triangles->empty() &&
+            scene.shadow_radiance->empty(),
             "The Void display layer cast shadows or the resident palette lost its texture transform");
 }
 
@@ -311,12 +315,50 @@ void occlusion_fallback(const Installation& game, TextureLibrary& textures, Grou
     require(valley(true, true, true) == shaded, "Rejected ray scene lost the terrain occlusion fallback");
 }
 
+void bounce_fallback(const Installation& game, TextureLibrary& textures, GroundPictures& renderer) {
+    HeightField grid{16, 16, .75f, {}};
+    for (unsigned z = 0; z < grid.rows; ++z)
+        for (int x = -8; x < 8; ++x) grid.heights.push_back(-.25f * x * x);
+    CourseSource source{game, grid, {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
+    const auto valley = [&](bool rays, bool raster) {
+        CourseScene scene;
+        scene.lighting.sun.color = glm::vec3(0);
+        scene.lighting.ambient = glm::vec3(.6f);
+        scene.snow_bounce = raster;
+        if (rays) {
+            scene.shadow_triangles.emplace();
+            scene.shadow_radiance.emplace();
+            scene.shadow_inputs = 3 * 3'145'728;
+            scene.lighting.bounceRays = 4;
+        }
+        build_ground(source, scene, false);
+        if (rays)
+            require(!scene.shadow_triangles && !scene.shadow_radiance && !scene.lighting.bounceRays,
+                    "Budget rejection left secondary rays attached to a partial scene");
+        return scene.ground_surface.levels[0].at(9, 8).color;
+    };
+    const auto reflected = valley(false, true);
+    require(reflected != valley(false, false) && reflected == valley(true, false),
+            "Budget rejection lost the painted snow's raster bounce");
+}
+
 void custom_lattice(const Installation& game, TextureLibrary& textures, GroundPictures& renderer) {
     const HeightField grid{16, 16, .75f, std::vector<float>(16 * 16, 2.f)};
     CourseSource source{game, grid, {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
     CourseScene scene;
     scene.ground_detail = GroundDetail::read({}, 2);
     scene.shadow_triangles.emplace();
+    scene.shadow_radiance.emplace();
+    scene.lighting.ambient = {0, .25f, .5f};
+    scene.lighting.sun.color = {};
+    // Only the upper-right vertex of the first quad lies within range.
+    auto& lamp = scene.lamps.emplace_back();
+    lamp.light.position = {.75f, 1.5f, 0};
+    lamp.light.color = {1, 0, 0};
+    lamp.light.range = .6f;
+    lamp.intensity = 1;
+    const LampGrid::Lamp footprint{lamp.light.position.x, lamp.light.position.z, lamp.light.range};
+    scene.lamp_grid = LampGrid(std::span(&footprint, 1));
     build_ground(source, scene, false);
     const auto& surface = scene.ground_surface;
     require(surface.step == .75f && scene.ground_detail.levels() == 1 && surface.levels[1].points.empty() &&
@@ -326,6 +368,10 @@ void custom_lattice(const Installation& game, TextureLibrary& textures, GroundPi
     require(casters.size() == 16 * 16 * 6 && casters[0] == glm::vec3(0, 2, 0) &&
             casters[2] == glm::vec3(.75f, 2, .75f) && casters[casters.size() - 2] == glm::vec3(12.f, 2, 12.f),
             "Static level-zero shadow coverage lost the custom course extent or diagonal");
+    const auto& hits = *scene.shadow_radiance;
+    require(hits.size() == casters.size() / 3 && hits[0] == 0xff7f3f55u && hits[1] == 0xff7f3f00u &&
+            hits[2] == hits[0] && hits[3] == hits[0] && hits.back() == hits[1],
+            "Terrain hits lost their near-vertex lamps, diagonal order or ground flag");
 }
 } // namespace
 
@@ -341,6 +387,7 @@ int main() try {
     unit_control_lattice(game, textures, renderer);
     custom_lattice(game, textures, renderer);
     occlusion_fallback(game, textures, renderer);
+    bounce_fallback(game, textures, renderer);
     powder_layers(root, renderer);
     make_course(root);
     authored_course(root, renderer);

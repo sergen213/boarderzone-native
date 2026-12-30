@@ -55,11 +55,15 @@ for backend in opengl vulkan; do
                 [$rows[][$key]] | all(.[]; nonnegative) and . == sort));
         . as $report | .frame_profile as $frames |
         ($frames | type == "array") and ($frames | map(.sample)) == [1798.5, 1799.5, 1800.5] and
+        (has("device_heap_usage_bytes") == has("device_heap_budget_bytes")) and
+        (if has("device_heap_budget_bytes") then
+            .renderer == "vulkan" and (.device_heap_budget_bytes | count and . > 0)
+         else true end) and
         all(range(.frames); . as $i | $frames[$i] |
             (.cpu_ms | keys) == ($report.mean_cpu_ms | keys) and all(.cpu_ms[]; nonnegative) and
             (((.cpu_ms | del(.prepare) | add) - $report.frame_ms[$i]) | fabs) < 0.00001 and
             all(draws[]; count) and
-            (. as $frame | all("process_rss_kib", "device_heap_usage_bytes"; . as $key |
+            (. as $frame | all("process_rss_kib", "device_heap_usage_bytes", "device_heap_budget_bytes"; . as $key |
                 if $report | has($key) then $frame[$key] | count else $frame | has($key) | not end))) and
         all(.mean_cpu_ms | keys[]; . as $stage |
             (([$frames[].cpu_ms[$stage]] | add) / $report.frames - $report.mean_cpu_ms[$stage] | fabs) < 0.00001) and
@@ -105,6 +109,34 @@ for backend in opengl vulkan; do
         .[2].hud.speed_kmh > 0 and .[2].hud.speed_kmh < 100' \
         "$prefix-cut-8308.json" "$prefix-cut-8308.5.json" "$prefix-cut-8309.5.json" >/dev/null
     printf '%s: recovery holds the eye without stopping the clock\n' "$backend"
+    # Meter the world before the HUD, including when the final image must
+    # resolve multisampling. A cut must not inherit the old frame's light.
+    # 4198.5 looks into the lamp pool. The dark turn at 1800.5 has
+    # no qualifying highlights and cannot be a positive bloom control.
+    for effect in no-bloom bloom auto-exposure; do
+        "$program" "${with_rider[@]}" --renderer="$backend" --sample 4198.5 "--$effect" \
+            --dump-frame "$prefix-$effect.png" >"$prefix-$effect.json"
+        if [[ $effect == no-bloom ]]; then continue; fi
+        magick "$prefix-no-bloom.png" "$prefix-$effect.png" -compose difference -composite \
+            -colorspace gray -threshold 1% -format '%[fx:mean]\n' info: |
+            awk '$1 > .0001 {visible=1} END {exit !visible}'
+    done
+    jq -se '(map({bloom, auto_exposure}) ==
+            [{bloom:false,auto_exposure:false},{bloom:true,auto_exposure:false},{bloom:false,auto_exposure:true}]) and
+        (map({sample,camera_eye,camera_forward,hud}) | .[0] == .[1] and .[1] == .[2])' \
+        "$prefix-no-bloom.json" "$prefix-bloom.json" "$prefix-auto-exposure.json" >/dev/null
+    "$program" "${recovery[@]}" --sample 8309.5 --bloom --auto-exposure --no-bloom --no-auto-exposure \
+        --dump-frame "$prefix-light-off.png" >"$prefix-light-off.json"
+    cmp "$prefix-cut-8309.5.png" "$prefix-light-off.png"
+    post=("${recovery[@]}" --width 513 --height 289 --msaa 4 --bloom --auto-exposure)
+    "$program" "${post[@]}" --sample 8309.5 --dump-frame "$prefix-post.png" >"$prefix-post.json"
+    "$program" "${post[@]}" --sample 8308.5 --benchmark 2 \
+        --dump-frame "$prefix-post-step.png" >"$prefix-post-step.json"
+    cmp "$prefix-post.png" "$prefix-post-step.png"
+    jq -se 'all(.[]; .bloom and .auto_exposure) and .[1].frames == 2 and
+        (map({sample,camera_eye,camera_forward,hud}) | .[0] == .[1])' \
+        "$prefix-post.json" "$prefix-post-step.json" >/dev/null
+    printf '%s: independent world lighting controls and post-cut MSAA agree\n' "$backend"
     # Replay_0 returns to ground at 8738. Exercise both the held-in-place
     # cut and the moving cloud, independently of each other and of snowfall.
     landing=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"
@@ -152,6 +184,21 @@ for backend in opengl vulkan; do
             -colorspace gray -threshold 2% -format '%[fx:mean]\n' info: | awk '$1 > .0001 {visible=1} END {exit !visible}'
     done
     "$program" "${landing[@]}" --sample 8736.5 --benchmark 11 --dump-frame "$prefix-touchdown.png" >"$prefix-touchdown.json"
+    if [[ $backend = opengl ]]; then
+        # Only the tail of the four-slot timer ring may still be outstanding.
+        jq -e '
+            def measured: type == "number" and . >= 0;
+            . as $report | .frames == 11 and .gpu_timing_samples >= .frames - 4 and
+            all(.gpu_ms, .gpu_pass_ms, .gpu_source_frame; type == "array" and length == $report.frames) and
+            (.gpu_source_frame | map(select(. != null))) == [range(1; .gpu_timing_samples + 1)] and
+            all(range(.frames); . as $i |
+                $report.gpu_source_frame[$i] as $source |
+                $report.gpu_ms[$i] as $total | $report.gpu_pass_ms[$i] as $passes |
+                if $source == null then $total == null and $passes == null
+                else ($i + 1 - $source) as $age | $age >= 1 and $age <= 4 and
+                    all($total, $passes.shadow, $passes.scene, $passes.sprites; measured)
+                end)' "$prefix-touchdown.json" >/dev/null
+    fi
     jq -se 'map({board_snow_mean, board_snow_coat, powder_mist, powder_clumps}) | .[0] == .[1]' \
         "$prefix-both.json" "$prefix-touchdown.json" >/dev/null
     cmp "$prefix-both.png" "$prefix-touchdown.png"
@@ -234,6 +281,12 @@ for backend in opengl vulkan; do
             .terrain_occlusion and .ray_occlusion == false and .ray_samples == 0 and .ray_triangles == 0 and
             .dynamic_shadows == false and .ray_shadows == false' "$prefix-sky.json" >/dev/null
         cmp "$prefix.png" "$prefix-sky.png"
+        "$program" "${with_rider[@]}" --renderer=opengl --sample 1800.5 --no-snow-bounce \
+            --ray-bounce --ray-reflections --ray-denoise --dump-frame "$prefix-indirect.png" >"$prefix-indirect.json"
+        jq -e '.renderer == "opengl" and .requested_ray_bounce and .requested_ray_reflections and
+            .requested_ray_denoise and .snow_bounce and .ray_bounce == false and .ray_reflections == false and
+            .ray_denoise == false and .ray_samples == 0 and .ray_triangles == 0' "$prefix-indirect.json" >/dev/null
+        cmp "$prefix.png" "$prefix-indirect.png"
     elif [[ ${BOARDERZONE_TEST_RAY_QUERIES:-0} = 1 ]]; then
         rays=("${with_rider[@]}" --renderer=vulkan --sample 1800.5)
         "$program" "${rays[@]}" --ray-shadows --dump-frame "$prefix-ray.png" >"$prefix-ray.json"
@@ -259,13 +312,24 @@ for backend in opengl vulkan; do
             -colorspace gray -threshold 0.3% -format '%[fx:mean]\n' info: | awk '$1 > .00001 {visible=1} END {exit !visible}'
         magick "$prefix-sky-4.png" "$prefix-sky-8.png" -compose difference -composite \
             -colorspace gray -threshold 0.3% -format '%[fx:mean]\n' info: | awk '$1 > .00001 {visible=1} END {exit !visible}'
-        # Cross the same recovery cut with both effects. No pre-cut image
+        # Each indirect effect must change the world on its own.
+        for effect in bounce reflections; do
+            "$program" "${rays[@]}" "--ray-$effect" --ray-samples 4 \
+                --dump-frame "$prefix-$effect.png" >"$prefix-$effect.json"
+            jq -e --arg effect "$effect" '.["ray_" + $effect] and .ray_samples == 4 and
+                .ray_triangles > 0 and .ray_denoise == false and (.ray_bounce != .ray_reflections) and
+                (.snow_bounce != .ray_bounce)' "$prefix-$effect.json" >/dev/null
+            magick "$prefix.png" "$prefix-$effect.png" -compose difference -composite \
+                -colorspace gray -format '%[fx:maxima]\n' info: | awk '$1 > .01 {visible=1} END {exit !visible}'
+        done
+        # Cross the same recovery cut with all four effects. No pre-cut image
         # may survive into the frame that a direct seek would have produced.
-        cut=("${recovery[@]}" --ray-shadows --ray-occlusion --ray-samples 4)
+        cut=("${recovery[@]}" --ray-shadows --ray-occlusion --ray-bounce --ray-reflections --ray-denoise --ray-samples 4)
         "$program" "${cut[@]}" --sample 8309.5 --dump-frame "$prefix-cut-ray.png" >"$prefix-cut-ray.json"
         "$program" "${cut[@]}" --sample 8308.5 --benchmark 2 \
             --dump-frame "$prefix-cut-step.png" >"$prefix-cut-step.json"
-        jq -se '.[2].frames == 2 and (.[1:] | all(.[]; .ray_shadows and .ray_occlusion and .ray_samples == 4)) and
+        jq -se '.[2].frames == 2 and (.[1:] | all(.[]; .ray_shadows and .ray_occlusion and
+            .ray_bounce and .ray_reflections and .ray_denoise and .ray_samples == 4)) and
             (map({sample, camera_eye, camera_forward, hud}) | .[0] == .[1] and .[1] == .[2])' \
             "$prefix-cut-8309.5.json" "$prefix-cut-ray.json" "$prefix-cut-step.json" >/dev/null
         cmp "$prefix-cut-ray.png" "$prefix-cut-step.png"

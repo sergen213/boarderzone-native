@@ -53,6 +53,7 @@ FrameUBO makeFrameUBO(const SceneParams& p, bool shadowMapValid)
     f.haze = p.haze;
     f.snowWindow = p.snowWindow;
     f.powderOrigin = p.powderOrigin;
+    f.secondaryRays = glm::ivec4(p.bounceRays, p.reflectionRays, int(p.denoiseRays), 0);
     f.fogParams = glm::vec4(p.fogStart, p.fogEnd, p.fogEnd > p.fogStart ? 1.0f : 0.0f, float(p.mountainFog));
     // Shadow bias is computed in the shader in world units from the texel size and the light angle (scene.frag
     // sunShadow); y converts world units to the map's depth (range 4r).
@@ -95,8 +96,9 @@ DrawUBO makeDrawUBO(const DrawItem& item)
     // Receivers of sun shadows and spot lights: lit draws and every depth-writing (opaque / alpha-tested) one.
     d.snowPowder = m.snowPowder;
     const bool coated = m.snowField && m.snowCoatHalfExtent.x > 0.f;
+    const float receiver = m.snowReceiver ? 2.f : float(m.contactReceiver);
     const auto snowFieldParams = coated ? -m.snowCoatHalfExtent
-                                       : glm::vec2(float(m.contactReceiver), float(m.snowField != 0));
+                                       : glm::vec2(receiver, float(m.snowField != 0));
     d.snowEffects = glm::vec4(m.powderCloud ? -1.f : float(m.snowRibbon), m.snowClock, snowFieldParams);
     const int second = m.secondTexture && !m.snowPowder && !m.powderCloud ? (m.decalBlend ? 2 : 1) : 0;
     const int env = m.envTexture && !m.snowPowder ? (m.envMapping == EnvMapping::ReflectionLerp ? 2 : 1) : 0;

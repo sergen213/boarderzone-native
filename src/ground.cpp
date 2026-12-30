@@ -283,8 +283,17 @@ void cache_ground(const CourseSource& source, CourseScene& scene, unsigned colum
     }
 }
 
-void cache_ground_casters(const CourseScene& scene, std::vector<glm::vec3>& casters) {
+template<bool Radiance>
+void cache_ground_casters(CourseScene& scene, std::vector<glm::vec3>& casters) {
     const auto& surface = scene.ground_surface;
+    const auto cast = [&](glm::vec3 p, glm::vec3 q, glm::vec3 r,
+                          const GroundPoint& a, const GroundPoint& b, const GroundPoint& c) {
+        if (!append_shadow_triangle(casters, p, q, r)) return;
+        if constexpr (Radiance) {
+            const auto light = triangle_light(a.color, b.color, c.color);
+            scene.shadow_radiance->push_back(glm::packUnorm4x8(glm::vec4(light, 1)));
+        }
+    };
     const auto& near = surface.levels[0];
     for (unsigned z = 0; z < near.rows; ++z) {
         for (unsigned x = 0; x < near.columns; ++x) {
@@ -296,8 +305,8 @@ void cache_ground_casters(const CourseScene& scene, std::vector<glm::vec3>& cast
             if (pair.base == pair.overlay && surface.palette[pair.base].void_surface) continue;
             const float left = x * surface.step, right = (x + 1) * surface.step;
             const float top = z * surface.step, bottom = (z + 1) * surface.step;
-            append_shadow_triangle(casters, {left, a.height, top}, {right, b.height, top}, {right, c.height, bottom});
-            append_shadow_triangle(casters, {left, a.height, top}, {right, c.height, bottom}, {left, d.height, bottom});
+            cast({left, a.height, top}, {right, b.height, top}, {right, c.height, bottom}, a, b, c);
+            cast({left, a.height, top}, {right, c.height, bottom}, {left, d.height, bottom}, a, c, d);
         }
     }
 }
@@ -324,6 +333,16 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         throw std::runtime_error("Terrain exceeds ground mesh budget");
     if (step != 2 || columns % 4 || rows % 4) scene.ground_detail = {};
     scene.ground_surface.step = step;
+    // Resolve the combined budget before binding materials: the raster
+    // fallback needs the installed snow albedo as well as the horizon.
+    auto* casters = scene.shadow_batch(std::size_t(columns) * rows * 6);
+    if (!casters) {
+        scene.lighting.skyRays = 0;
+        if (scene.lighting.bounceRays) {
+            scene.lighting.bounceRays = 0;
+            scene.snow_bounce = true;
+        }
+    }
     std::vector<GroundPaint> paint;
     const bool legacy_preview = palette.binary.empty() && course_mode(resource_key(source.config)) == CourseMode::Preview &&
         !source.game.files().contains(resource_key(palette.configs.front()));
@@ -370,12 +389,9 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         source.cover.trail_width[i] = materials[i].trail_width;
         source.cover.spray[i] = materials[i].spray;
         scene.ground_surface.palette[i] = {materials[i].scale, materials[i].offset, materials[i].texture,
-                                           materials[i].void_surface, materials[i].powder};
+                                           materials[i].void_surface, materials[i].powder,
+                                           !materials[i].void_surface && materials[i].softness > 0};
     }
-    // Resolve the combined scenery + terrain budget before lighting the
-    // first row. A rejected ray scene still needs its baked sky fallback.
-    auto* casters = scene.shadow_batch(std::size_t(columns) * rows * 6);
-    if (!casters) scene.lighting.skyRays = 0;
     if (occlusion && !scene.lighting.skyRays) {
         const TerrainOcclusion horizon(grid);
         cache_ground(source, scene, columns, rows, materials, paint,
@@ -384,6 +400,8 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         cache_ground(source, scene, columns, rows, materials, paint,
                      [&](float, float) { return scene.lighting.ambient; });
     }
-    if (casters) cache_ground_casters(scene, *casters);
+    if (!casters) return;
+    if (scene.shadow_radiance) cache_ground_casters<true>(scene, *casters);
+    else cache_ground_casters<false>(scene, *casters);
 }
 } // namespace boarder

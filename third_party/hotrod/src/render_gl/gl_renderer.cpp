@@ -24,6 +24,8 @@ extern const char* const hr_gl_shader_shadow_vert;
 extern const char* const hr_gl_shader_shadow_frag;
 extern const char* const hr_gl_shader_sprite_vert;
 extern const char* const hr_gl_shader_sprite_frag;
+extern const char* const hr_gl_shader_post_vert;
+extern const char* const hr_gl_shader_post_frag;
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY
 #define GL_TEXTURE_MAX_ANISOTROPY 0x84FE
@@ -178,7 +180,7 @@ void applyBlend(BlendMode b)
     glEnable(GL_BLEND);
 }
 
-class GlRenderer final : public IRenderer {
+class GlRenderer final : public IRenderer, public WorldComposite {
 public:
     GlRenderer(SDL_Window* window, const InitOptions& opts) : window_(window), opts_(opts) {}
     ~GlRenderer() override;
@@ -201,6 +203,8 @@ public:
     void setViewport(const Rect& r) override;
     void setScene(const SceneParams& p) override;
     void draw(const DrawItem& item) override;
+    WorldComposite* worldComposite() override { return postProg_ ? this : nullptr; }
+    void compositeWorld() override;
     void setCanvas(glm::vec2 canvasSize, const Rect& windowRect) override;
     void sprite(const Sprite& s) override;
     void endFrame(FrameSync sync) override;
@@ -219,6 +223,7 @@ private:
     GLuint beginPassTimer(GpuPass pass);
     bool ensureTargets(int w, int h);
     void destroyTargets();
+    GLuint mainTarget() const { return msFbo_ ? msFbo_ : fbo_; }
     void bindMainTarget();
     void setScissorRect(const Rect& r) const; // window pixels, top-left origin
     void drawMesh(const DrawItem& item);
@@ -241,6 +246,7 @@ private:
     Capabilities caps_;
 
     GLuint sceneProg_ = 0, shadowProg_ = 0, spriteProg_ = 0;
+    GLuint postProg_ = 0, postVao_ = 0, postUbo_ = 0;
     GLuint whiteTex_ = 0, boundSnowField_ = 0, boundPowderLight_ = 0;
     GLuint frameUbo_ = 0, drawUbo_ = 0, spriteUbo_ = 0;
     GLint uboAlign_ = 256;
@@ -249,6 +255,8 @@ private:
     int width_ = 0, height_ = 0;
     GLuint fbo_ = 0, colorTex_ = 0, depthRb_ = 0;
     GLuint msFbo_ = 0, msColorRb_ = 0, msDepthRb_ = 0;
+    GLuint postTex_ = 0;
+    std::vector<GLuint> postFbos_; // one colour-only attachment per world mip level
     GLuint shadowFbo_ = 0, shadowTex_ = 0;
 
     GLuint spriteVao_ = 0, spriteVbo_ = 0;
@@ -360,6 +368,15 @@ bool GlRenderer::init(std::string& error)
     spriteProg_ = compileProgram(hr_gl_shader_sprite_vert, hr_gl_shader_sprite_frag, profile_, error);
     if (!sceneProg_ || !shadowProg_ || !spriteProg_)
         return false;
+    if (opts_.bloom || opts_.autoExposure) {
+        postProg_ = compileProgram(hr_gl_shader_post_vert, hr_gl_shader_post_frag, profile_, error);
+        if (!postProg_)
+            return false;
+        glCreateVertexArrays(1, &postVao_); // fullscreen triangle from gl_VertexID
+        const SpritePC pc{glm::vec4(opts_.bloom ? 1.0f : 0.0f, opts_.autoExposure ? 1.0f : 0.0f, 0.0f, 0.0f)};
+        glCreateBuffers(1, &postUbo_);
+        glNamedBufferData(postUbo_, sizeof pc, &pc, GL_STATIC_DRAW);
+    }
 
     glCreateTextures(GL_TEXTURE_2D, 1, &whiteTex_);
     glTextureStorage2D(whiteTex_, 1, GL_RGBA8, 1, 1);
@@ -424,15 +441,17 @@ GlRenderer::~GlRenderer()
     destroyTargets();
     for (const auto& timer : timers_)
         glDeleteQueries(timerCapacity(), timer.ids.data());
-    const GLuint bufs[] = {frameUbo_, drawUbo_, spriteUbo_, spriteVbo_};
-    glDeleteBuffers(4, bufs);
+    const GLuint bufs[] = {frameUbo_, drawUbo_, spriteUbo_, spriteVbo_, postUbo_};
+    glDeleteBuffers(5, bufs);
     glDeleteVertexArrays(1, &spriteVao_);
+    glDeleteVertexArrays(1, &postVao_);
     glDeleteFramebuffers(1, &shadowFbo_);
     const GLuint texs[] = {shadowTex_, whiteTex_};
     glDeleteTextures(2, texs);
     glDeleteProgram(sceneProg_);
     glDeleteProgram(shadowProg_);
     glDeleteProgram(spriteProg_);
+    glDeleteProgram(postProg_);
     for (const auto& [k, s] : isoSamplers_)
         glDeleteSamplers(1, &s);
     SDL_GL_DestroyContext(ctx_);
@@ -677,6 +696,12 @@ void GlRenderer::destroyTargets()
 {
     const GLuint fbos[] = {fbo_, msFbo_};
     glDeleteFramebuffers(2, fbos);
+    if (!postFbos_.empty()) {
+        glDeleteFramebuffers(GLsizei(postFbos_.size()), postFbos_.data());
+        postFbos_.clear();
+    }
+    glDeleteTextures(1, &postTex_);
+    postTex_ = 0;
     glDeleteTextures(1, &colorTex_);
     const GLuint rbs[] = {depthRb_, msColorRb_, msDepthRb_};
     glDeleteRenderbuffers(3, rbs);
@@ -689,8 +714,6 @@ bool GlRenderer::ensureTargets(int w, int h)
     if (w == width_ && h == height_ && fbo_)
         return true;
     destroyTargets();
-    width_ = w;
-    height_ = h;
     glCreateTextures(GL_TEXTURE_2D, 1, &colorTex_);
     glTextureStorage2D(colorTex_, 1, GL_RGBA8, w, h);
     glCreateRenderbuffers(1, &depthRb_);
@@ -707,14 +730,36 @@ bool GlRenderer::ensureTargets(int w, int h)
         glNamedFramebufferRenderbuffer(msFbo_, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msColorRb_);
         glNamedFramebufferRenderbuffer(msFbo_, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, msDepthRb_);
     }
-    const GLuint target = msFbo_ ? msFbo_ : fbo_;
-    return glCheckNamedFramebufferStatus(target, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
-           glCheckNamedFramebufferStatus(fbo_, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (glCheckNamedFramebufferStatus(fbo_, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+        (msFbo_ && glCheckNamedFramebufferStatus(msFbo_, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE))
+        return false;
+    if (postProg_) {
+        GLsizei levels = 1;
+        for (int size = std::max(w, h); size > 1 && (opts_.autoExposure || levels < 5); size /= 2)
+            ++levels;
+        glCreateTextures(GL_TEXTURE_2D, 1, &postTex_);
+        glTextureStorage2D(postTex_, levels, GL_RGBA8, w, h);
+        glTextureParameteri(postTex_, GL_TEXTURE_MAX_LEVEL, levels - 1);
+        glTextureParameteri(postTex_, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTextureParameteri(postTex_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(postTex_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(postTex_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        postFbos_.resize(levels);
+        glCreateFramebuffers(levels, postFbos_.data());
+        for (GLint level = 0; level < levels; ++level) {
+            glNamedFramebufferTexture(postFbos_[level], GL_COLOR_ATTACHMENT0, postTex_, level);
+            if (glCheckNamedFramebufferStatus(postFbos_[level], GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                return false;
+        }
+    }
+    width_ = w;
+    height_ = h;
+    return true;
 }
 
 void GlRenderer::bindMainTarget()
 {
-    glBindFramebuffer(GL_FRAMEBUFFER, msFbo_ ? msFbo_ : fbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, mainTarget());
 }
 
 void GlRenderer::setScissorRect(const Rect& r) const
@@ -750,11 +795,15 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
         auto& timer = timers_[(queryIndex_ + k) % kTimerQueries];
         if (!timer.pending)
             continue;
-        // The frame end is issued last, after every pass timestamp in this slot.
-        GLint avail = 0;
-        glGetQueryObjectiv(timer.ids[1], GL_QUERY_RESULT_AVAILABLE, &avail);
-        if (!avail)
-            continue;
+        // A benchmark must read the oldest sample before reusing its slot.
+        // Otherwise a GPU more than one lap behind can lose every slow frame.
+        // Interactive draws never wait for timing data.
+        if (k != 0 || !opts_.profilePasses) {
+            GLint avail = 0;
+            glGetQueryObjectiv(timer.ids[1], GL_QUERY_RESULT_AVAILABLE, &avail);
+            if (!avail)
+                break; // Later timestamps on this context cannot be ready yet.
+        }
         std::array<std::uint64_t, PassQueries::maxQueries> stamps;
         const auto count = timer.passes.queryCount();
         for (unsigned i = 0; i < count; ++i) {
@@ -773,7 +822,7 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
         timer.pending = false;
         break;
     }
-    // A still-pending query in this slot is simply restarted (its result is dropped).
+    // Outside benchmarks a still-pending query can be discarded.
     auto& timer = timers_[queryIndex_];
     timer.pending = false;
     timer.passes.reset();
@@ -820,6 +869,45 @@ void GlRenderer::draw(const DrawItem& item)
         queue_.push_back(item);
         meshes_[item.mesh - 1].queued = true;
     }
+}
+
+void GlRenderer::compositeWorld()
+{
+    if (!inFrame_)
+        return;
+    flush();
+    const GLuint sceneEnd = beginPassTimer(GpuPass::scene);
+    glDisable(GL_SCISSOR_TEST);
+    // Resolve or copy without flipping: both offscreen images are top-down. Use the same
+    // linear reductions as Vulkan, including when an odd extent halves to an even one.
+    int w = width_, h = height_;
+    glBlitNamedFramebuffer(mainTarget(), postFbos_[0], 0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    for (std::size_t level = 1; level < postFbos_.size(); ++level) {
+        const int nextW = std::max(w / 2, 1), nextH = std::max(h / 2, 1);
+        glBlitNamedFramebuffer(postFbos_[level - 1], postFbos_[level], 0, 0, w, h, 0, 0, nextW, nextH,
+                               GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        w = nextW;
+        h = nextH;
+    }
+
+    // Write back into the normal target, retaining depth and MSAA for the HUD.
+    bindMainTarget();
+    glViewport(0, 0, width_, height_);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glUseProgram(postProg_);
+    glBindVertexArray(postVao_);
+    glBindBufferBase(GL_UNIFORM_BUFFER, kUboSprite, postUbo_);
+    glBindTextureUnit(kUnitBase, postTex_);
+    glBindSampler(kUnitBase, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    ++stats_.drawCalls;
+    ++stats_.triangles;
+    endPassTimer(sceneEnd);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
 }
 
 void GlRenderer::setCanvas(glm::vec2 canvasSize, const Rect& windowRect)

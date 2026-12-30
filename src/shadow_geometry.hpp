@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
+#include <glm/packing.hpp>
 #include <glm/vec3.hpp>
 #include <limits>
 #include <numbers>
@@ -14,16 +16,22 @@ namespace boarder {
 // outer control near 1e31: retain it for raster compatibility, not for a BVH.
 inline bool shadow_coordinate(float value) { return std::abs(value) <= 65536.f; }
 
-inline void append_shadow_triangle(std::vector<glm::vec3>& triangles, glm::vec3 a, glm::vec3 b, glm::vec3 c) {
+inline bool append_shadow_triangle(std::vector<glm::vec3>& triangles, glm::vec3 a, glm::vec3 b, glm::vec3 c) {
     const auto valid = [](glm::vec3 p) {
         return shadow_coordinate(p.x) && shadow_coordinate(p.y) && shadow_coordinate(p.z);
     };
-    if (!valid(a) || !valid(b) || !valid(c)) return;
+    if (!valid(a) || !valid(b) || !valid(c)) return false;
     const auto area = glm::cross(b - a, c - a);
-    if (glm::dot(area, area) <= 1e-12f) return;
+    if (glm::dot(area, area) <= 1e-12f) return false;
     triangles.push_back(a);
     triangles.push_back(b);
     triangles.push_back(c);
+    return true;
+}
+
+// The raster path interpolates the already clamped, packed vertex lights.
+inline glm::vec3 triangle_light(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+    return glm::vec3(glm::unpackUnorm4x8(a) + glm::unpackUnorm4x8(b) + glm::unpackUnorm4x8(c)) / 3.f;
 }
 
 struct SnowPatch {

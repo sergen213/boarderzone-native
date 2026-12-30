@@ -125,8 +125,13 @@ constexpr std::pair<const char*, bool GraphicsQuality::*> quality_switches[] = {
     {"lampHalos", &GraphicsQuality::lamp_halos},
     {"rayShadows", &GraphicsQuality::ray_shadows},
     {"rayOcclusion", &GraphicsQuality::ray_occlusion},
+    {"rayBounce", &GraphicsQuality::ray_bounce},
+    {"rayReflections", &GraphicsQuality::ray_reflections},
+    {"rayDenoise", &GraphicsQuality::ray_denoise},
     {"snowBounce", &GraphicsQuality::snow_bounce},
     {"snowGlints", &GraphicsQuality::snow_glints},
+    {"bloom", &GraphicsQuality::bloom},
+    {"autoExposure", &GraphicsQuality::auto_exposure},
     {"driftingSnow", &GraphicsQuality::drifting_snow},
     {"clouds", &GraphicsQuality::clouds},
     {"mountainFog", &GraphicsQuality::mountain_fog},
@@ -321,9 +326,14 @@ void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::
     args << (graphics.quality.lamp_halos ? "--lamp-halos" : "--no-lamp-halos");
     if (graphics.quality.ray_shadows) args << "--ray-shadows";
     if (graphics.quality.ray_occlusion) args << "--ray-occlusion";
+    args << (graphics.quality.ray_bounce ? "--ray-bounce" : "--no-ray-bounce");
+    args << (graphics.quality.ray_reflections ? "--ray-reflections" : "--no-ray-reflections");
+    args << (graphics.quality.ray_denoise ? "--ray-denoise" : "--no-ray-denoise");
     if (graphics.quality.ray_samples != 1) args << "--ray-samples" << QString::number(graphics.quality.ray_samples);
     if (graphics.quality.snow_bounce) args << "--snow-bounce";
     args << (graphics.quality.snow_glints ? "--snow-glints" : "--no-snow-glints");
+    if (graphics.quality.bloom) args << "--bloom";
+    if (graphics.quality.auto_exposure) args << "--auto-exposure";
     args << (graphics.quality.wobble_snow ? "--wobble-snow" : "--no-wobble-snow");
     if (graphics.quality.deck_clearance) args << "--deck-clearance";
     if (graphics.quality.fade_ghosts) args << "--fade-ghosts";
@@ -381,9 +391,14 @@ struct GraphicsEditor::Form final : QWidget {
     QCheckBox* fine_powder = new QCheckBox("Fine powder");
     QCheckBox* ray_shadows = new QCheckBox("Ray-traced shadows");
     QCheckBox* ray_occlusion = new QCheckBox("Ray-traced occlusion");
+    QCheckBox* ray_bounce = new QCheckBox("Ray-traced bounce lighting");
+    QCheckBox* ray_reflections = new QCheckBox("Ray-traced reflections");
+    QCheckBox* ray_denoise = new QCheckBox("Denoise bounce lighting and reflections");
     QComboBox* ray_samples = new QComboBox;
     QCheckBox* snow_bounce = new QCheckBox("Snow bounce lighting");
     QCheckBox* snow_glints = new QCheckBox("Sun glints on snow");
+    QCheckBox* bloom = new QCheckBox("Bloom");
+    QCheckBox* auto_exposure = new QCheckBox("Auto exposure");
     QCheckBox* wobble_snow = new QCheckBox("Wobble FX snow surface");
     QCheckBox* deck_clearance = new QCheckBox("Keep the board above the visible snow");
     QCheckBox* fade_ghosts = new QCheckBox("Fade ghosts that obscure your rider");
@@ -484,18 +499,25 @@ struct GraphicsEditor::Form final : QWidget {
         layout->addRow(ray_shadows);
         ray_occlusion->setToolTip("Trace how much sky reaches the ground instead of using baked terrain occlusion.");
         layout->addRow(ray_occlusion);
+        ray_bounce->setToolTip("Light surfaces with color bounced from nearby terrain and scenery.");
+        layout->addRow(ray_bounce);
+        ray_reflections->setToolTip("Reflect nearby terrain and scenery using approximate surface colors.");
+        layout->addRow(ray_reflections);
+        ray_denoise->setToolTip("Reduce grain in ray-traced bounce lighting and reflections only.");
+        layout->addRow(ray_denoise);
         for (int count : ray_sample_counts) ray_samples->addItem(QString::number(count), count);
         ray_samples->setAccessibleName("Ray samples");
-        ray_samples->setToolTip("Rays per pixel for each enabled effect. More rays soften shadows and cost more GPU time.");
+        ray_samples->setToolTip("Rays per pixel for each enabled effect. More rays reduce noise but cost more GPU time.");
         auto* ray_budget = new QHBoxLayout;
         ray_budget->addWidget(new QLabel("Ray samples"));
         ray_budget->addWidget(ray_samples);
         ray_budget->addStretch();
         layout->addRow(ray_budget);
-        auto* shadow_help = new QLabel("Ray tracing covers static geometry only. Without Vulkan KHR ray queries, "
-                                       "the game uses shadow maps or terrain ambient occlusion for the selected effects.");
-        shadow_help->setWordWrap(true);
-        layout->addRow(shadow_help);
+        auto* ray_help = new QLabel("Rays trace only the static course, not riders or moving objects. "
+                                    "Without Vulkan ray queries, the selected effects use shadow maps, terrain "
+                                    "occlusion, snow bounce lighting or the game's environment maps instead.");
+        ray_help->setWordWrap(true);
+        layout->addRow(ray_help);
         contact_shadows->setToolTip("Soft ambient shading beneath the board, independent of dynamic shadows and snow effects.");
         layout->addRow(contact_shadows);
         wobble_snow->setToolTip("Carve wind-shaped snow, kick up powder and collect snow on the deck. "
@@ -505,6 +527,16 @@ struct GraphicsEditor::Form final : QWidget {
         layout->addRow(fade_ghosts);
         layout->addRow(snow_bounce);
         layout->addRow(snow_glints);
+        auto* effects = new QHBoxLayout;
+        effects->addWidget(bloom);
+        effects->addWidget(auto_exposure);
+        effects->addStretch();
+        layout->addRow(effects);
+        auto* effects_help = new QLabel("Bloom adds a soft glow around highlights. Auto exposure adjusts the "
+                                        "course image to the light in the scene, not your screen brightness. "
+                                        "Neither effect changes the HUD.");
+        effects_help->setWordWrap(true);
+        layout->addRow(effects_help);
         layout->addRow(smooth);
         layout->addRow(clear_replay_camera);
         layout->addRow(smooth_rider);
@@ -557,10 +589,17 @@ struct GraphicsEditor::Form final : QWidget {
             connect(box, &QComboBox::currentIndexChanged, this, &Form::match_preset);
         for (auto* box : {foliage_mips, transparent_mips, clear_replay_camera, smooth_rider, shadows,
                           contact_shadows, powder_shadows,
-                          smooth, occlusion, halos, ray_shadows, ray_occlusion, snow_bounce, snow_glints,
-                          drifting_snow, clouds, mountain_fog,
+                          smooth, occlusion, halos, ray_shadows, ray_occlusion, ray_bounce, ray_reflections,
+                          ray_denoise, snow_bounce, snow_glints,
+                          bloom, auto_exposure, drifting_snow, clouds, mountain_fog,
                           wobble_snow, fine_powder, deck_clearance, fade_ghosts})
             connect(box, &QCheckBox::toggled, this, &Form::match_preset);
+        const auto enable_ray_denoise = [this] {
+            ray_denoise->setEnabled(ray_bounce->isChecked() || ray_reflections->isChecked());
+        };
+        connect(ray_bounce, &QCheckBox::toggled, this, enable_ray_denoise);
+        connect(ray_reflections, &QCheckBox::toggled, this, enable_ray_denoise);
+        enable_ray_denoise();
         const auto enable_fine_powder = [this] {
             fine_powder->setEnabled(wobble_snow->isChecked() && override_values[powder->currentIndex()] != false);
         };
@@ -639,7 +678,12 @@ struct GraphicsEditor::Form final : QWidget {
                 .fade_ghosts = fade_ghosts->isChecked(),
                 .visibility_width = visibility->currentData().toInt(),
                 .ray_occlusion = ray_occlusion->isChecked(),
-                .ray_samples = ray_samples->currentData().toInt()};
+                .ray_samples = ray_samples->currentData().toInt(),
+                .bloom = bloom->isChecked(),
+                .auto_exposure = auto_exposure->isChecked(),
+                .ray_bounce = ray_bounce->isChecked(),
+                .ray_reflections = ray_reflections->isChecked(),
+                .ray_denoise = ray_denoise->isChecked()};
     }
 
     void match_preset() {
@@ -663,9 +707,14 @@ struct GraphicsEditor::Form final : QWidget {
         halos->setChecked(value.lamp_halos);
         ray_shadows->setChecked(value.ray_shadows);
         ray_occlusion->setChecked(value.ray_occlusion);
+        ray_bounce->setChecked(value.ray_bounce);
+        ray_reflections->setChecked(value.ray_reflections);
+        ray_denoise->setChecked(value.ray_denoise);
         ray_samples->setCurrentIndex(ray_samples->findData(value.ray_samples));
         snow_bounce->setChecked(value.snow_bounce);
         snow_glints->setChecked(value.snow_glints);
+        bloom->setChecked(value.bloom);
+        auto_exposure->setChecked(value.auto_exposure);
         wobble_snow->setChecked(value.wobble_snow);
         fine_powder->setChecked(value.fine_powder);
         deck_clearance->setChecked(value.deck_clearance);

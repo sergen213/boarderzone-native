@@ -2,6 +2,9 @@
 #ifdef RAY_SHADOWS
 #extension GL_EXT_ray_query : require
 layout(set = 0, binding = 2) uniform accelerationStructureEXT staticWorld;
+layout(std430, set = 0, binding = 3) readonly buffer StaticRadiance {
+    uint hitColors[];
+};
 #endif
 // Shared by both backends (Vulkan: glslc --target-env=vulkan1.3 predefines VULKAN).
 // Equations are specified in docs/RENDERING.md; keep both in sync.
@@ -39,6 +42,7 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 snowWindow;
     DeckOccluder decks[8];
     vec4 powderOrigin;
+    ivec4 secondaryRays; // diffuse count, glossy count, spatial filter, reserved
 } frame;
 
 layout(std140, BIND(1, 0, 1)) uniform DrawUBO {
@@ -193,6 +197,81 @@ float staticSkyLoss(vec3 up)
             loss += 1.0 - smoothstep(0.0, reach, rayQueryGetIntersectionTEXT(ray, true));
     }
     return .5 * (1.0 - fade) * loss / float(count);
+}
+
+// The single opaque geometry has one display-space diffuse proxy per
+// triangle, in BLAS order. Unlike visibility, we need the nearest hit.
+// Return premultiplied linear light and its weight; a miss replaces nothing.
+vec4 staticRadiance(vec3 origin, vec3 direction, float reach, bool ground)
+{
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, staticWorld, gl_RayFlagsOpaqueEXT, 0xff, origin, .025, direction, reach);
+    rayQueryProceedEXT(ray);
+    if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return vec4(0.0);
+    float t = rayQueryGetIntersectionTEXT(ray, true);
+    vec4 hit = unpackUnorm4x8(hitColors[rayQueryGetIntersectionPrimitiveIndexEXT(ray, true)]);
+    // The undisplaced terrain may cross the receiving LOD or the lip
+    // of a cut. Reject near ground-on-ground hits, not nearby scenery.
+    float weight = 1.0 - smoothstep(0.0, reach, t);
+    if (ground && hit.a > .5)
+        weight *= smoothstep(.4, 1.2, t);
+    return vec4(hit.rgb * hit.rgb, 1.0) * weight;
+}
+
+// Two adjacent fragment-quad taps, no extra traces or history. Use fine
+// differences of pixel parity to orient the differences even if a quad
+// starts on an odd pixel. Limit sharing across steep slopes and creases.
+vec4 filterRadiance(vec4 center, vec3 normal)
+{
+    vec2 parity = mod(floor(gl_FragCoord.xy), 2.0);
+    vec2 side = (1.0 - 2.0 * parity) * vec2(dFdxFine(parity.x), dFdyFine(parity.y));
+    vec3 dx = dFdxFine(vWorld), dy = dFdyFine(vWorld);
+    vec3 nx = dFdxFine(normal), ny = dFdyFine(normal);
+    vec2 separation = 4.0 * vec2(dot(dx, dx), dot(dy, dy)) + 16.0 * vec2(dot(nx, nx), dot(ny, ny));
+    vec2 w = 1.0 - smoothstep(vec2(0.0), vec2(1.0), separation);
+    vec4 delta = side.x * w.x * dFdxFine(center) + side.y * w.y * dFdyFine(center);
+    // Never bleed a reflection onto an all-miss pixel.
+    return center.a > 0.0 ? center + delta / (2.0 + w.x + w.y) : center;
+}
+
+vec4 gatherLight(vec3 normal, vec3 axis, bool ground, bool glossy, int count, float amount)
+{
+    vec4 light = vec4(0.0);
+    float fade = 1.0 - smoothstep(48.0, 80.0, vViewDepth);
+    if (amount > 0.0 && fade > 0.0) {
+        // Lift clear of even the deepest .20 m trench. Use the broad
+        // normal, never a camera flip or the sparkling crust on snow.
+        vec3 origin = vWorld + normal * (ground ? .22 : .03);
+        mat2x3 disk;
+        if (count > 1)
+            disk = diskBasis(axis);
+        for (int i = 0; i < count; ++i) {
+            vec3 direction = axis;
+            if (count > 1) {
+                vec2 p = diskOffset(i, count);
+                // Cosine-weighted diffuse hemisphere or a narrow glossy
+                // lobe. Keep the entire lobe above the receiver.
+                if (glossy)
+                    p *= min(ground ? .16 : .08, dot(normal, axis));
+                direction = disk * p + axis * sqrt(1.0 - dot(p, p));
+            }
+            light += staticRadiance(origin, direction, glossy ? 64.0 : 12.0, ground);
+        }
+        light *= fade / float(count);
+    }
+    if (frame.secondaryRays.z != 0)
+        light = filterRadiance(light, normal);
+    return light * amount;
+}
+
+// Transfer part of the existing light budget instead of stacking a
+// second reflection over the original. Match powder's square/sqrt curve.
+vec3 transferLight(vec3 color, vec4 light, vec3 tint)
+{
+    if (light.a == 0.0)
+        return color;
+    return sqrt(color * color * (1.0 - light.a) + tint * tint * light.rgb);
 }
 #endif
 
@@ -845,6 +924,46 @@ void main()
     }
     if (draw.snowEffects.z < 0.0)
         tex.rgb = coatedDeck(tex.rgb);
+
+#ifdef RAY_SHADOWS
+    vec4 indirect = vec4(0.0), glossy = vec4(0.0);
+    bool ground = draw.snowEffects.z > .5;
+    // Course and rider reflections are separate additive EyeSphere or
+    // EyeNormal passes using baseTex, not the generic envTex path.
+    bool mapped = draw.flags0.w == BLEND_SUM && (draw.flags1.y == 1 || draw.flags1.y == 2);
+    bool snow = draw.snowEffects.z > 1.5;
+    bool bounce = ground && frame.secondaryRays.x > 0;
+    bool reflectWorld = frame.secondaryRays.y > 0 &&
+                        (snow || mapped || (draw.flags1.z != 0 && draw.params.x > 0.0));
+    if (bounce || reflectWorld) {
+        vec3 up = normalize(vNormal);
+        float paint = ground ? vUv1.y : 1.0;
+        if (bounce)
+            indirect = gatherLight(up, up, true, false, frame.secondaryRays.x, paint > 0.0 ? .25 : 0.0);
+        if (reflectWorld) {
+            vec3 eye = normalize(frame.cameraPos.xyz - vWorld);
+            if (!ground && dot(up, eye) < 0.0)
+                up = -up;
+            float amount = .65;
+            if (snow) {
+                float facing = dot(up, eye);
+                float lit = dot(vColor.rgb, vec3(.3, .5, .2)) / max(paint, .001);
+                amount = .12 * smoothstep(.0, .2, lit) * (1.0 - smoothstep(.0, .65, facing));
+                if (facing <= 0.0 || paint <= 0.0)
+                    amount = 0.0;
+            }
+            glossy = gatherLight(up, reflect(-eye, up), ground, true, frame.secondaryRays.y, amount);
+        }
+        // Keep the face derivative out of the filter's inputs and both
+        // derivatives in uniform control flow, before any alpha discard.
+        if (ground && groundSeam()) {
+            indirect = vec4(0.0);
+            glossy = vec4(0.0);
+        }
+        if (mapped)
+            tex.rgb = transferLight(tex.rgb, glossy, vec3(1.0));
+    }
+#endif
     tex *= draw.color;
     vec4 base = tex * vColor;
     if (draw.flags1.x != 0) {
@@ -888,6 +1007,13 @@ void main()
         vec3 sky = tex.rgb * max(frame.ambient.rgb, vec3(0.0)) * vUv1.y;
         rgb -= plainSkyLoss * min(rgb, sky);
     }
+#ifdef RAY_SHADOWS
+    if (ground) {
+        // Apply paint coverage exactly once, including the additive pass.
+        rgb = transferLight(rgb, indirect, min(tex.rgb, vec3(1.0)) * vUv1.y);
+        rgb = transferLight(rgb, glossy, vec3(vUv1.y));
+    }
+#endif
 
     if (draw.flags0.y != 0) {
         vec3 L = -frame.sunDir.xyz;
@@ -921,16 +1047,21 @@ void main()
     }
 
     if (draw.flags1.z != 0) {
-        vec3 R = mat3(frame.view) * reflect(-V, N);
-        if (draw.flags1.z == 2) {
-            // D3D camera-space reflection vector (per vertex, vEnvUv) used directly as (u, v); the sampler wraps.
-            rgb = mix(rgb, textureLod(envTex, vEnvUv, 0.0).rgb, draw.params.x);
-        } else {
+        vec2 euv = vEnvUv; // D3D camera-space reflection vector used directly; the sampler wraps.
+        if (draw.flags1.z != 2) {
             // Sphere map lookup with the view-space reflection vector (classic GL_SPHERE_MAP, v = 0 at top).
+            vec3 R = mat3(frame.view) * reflect(-V, N);
             float m = max(2.0 * sqrt(R.x * R.x + R.y * R.y + (R.z + 1.0) * (R.z + 1.0)), 1e-5);
-            vec2 euv = vec2(R.x / m + 0.5, 0.5 - R.y / m);
-            rgb += textureLod(envTex, euv, 0.0).rgb * draw.params.x;
+            euv = vec2(R.x / m + 0.5, 0.5 - R.y / m);
         }
+        vec3 environment = textureLod(envTex, euv, 0.0).rgb;
+#ifdef RAY_SHADOWS
+        environment = transferLight(environment, glossy, vec3(1.0));
+#endif
+        if (draw.flags1.z == 2)
+            rgb = mix(rgb, environment, draw.params.x);
+        else
+            rgb += environment * draw.params.x;
     }
 
     // Port time of day: pre-lit colours (no lights, or vertexColorLit) carry baked daylight and are scaled by the

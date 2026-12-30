@@ -79,6 +79,8 @@ The collision spline and the triangles drawn near the rider are different surfac
 
 The displayed pose is different. Reconstructing the vertices submitted for frame 2,573 put ten below the near mesh. Enabling board clearance raised the deck and rider together by 22.28 mm, leaving less than 0.001 mm of numerical overlap. This is a display correction, not a change to the collision surface or independent foot placement.
 
+At a recovery, neighboring positions can be tens of metres apart. In one US Alpine Air replay the rider reset across 42.56 m. The board passed more than a metre below the reconstructed surface using either the original game's submitted transforms or the native ones. This is a transition between positions, not a continuous ride through the terrain. Across 24 matched frames from grab to recovery the submitted board origins differed by at most 0.035 mm when both used the original recording. An independently generated recording gave slightly different leg adjustments at two of those frames.
+
 The three physical probes are not deck vertices. Matching their heights does not establish visual clearance, and the measured intersection alone does not justify adding a lift to the rider. These measurements use the native near mesh, not a recovered Windows camera or terrain detail selection.
 
 ### Ground vibration

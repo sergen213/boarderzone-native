@@ -141,6 +141,7 @@ struct CourseScene {
         }
     }
     std::optional<std::vector<glm::vec3>> shadow_triangles; // World-space triples, only during course load.
+    std::optional<std::vector<std::uint32_t>> shadow_radiance; // One packed diffuse color per accepted triangle.
     std::size_t shadow_inputs = 0;
 
     // Bound both expansion of repeated instances and storage (108 MiB at
@@ -150,14 +151,17 @@ struct CourseScene {
         constexpr std::size_t limit = 3 * 3'145'728;
         if (vertices > limit - shadow_inputs) {
             shadow_triangles.reset();
+            shadow_radiance.reset();
             warnings.insert("Ray shadows disabled: course exceeds the shadow geometry budget");
             return nullptr;
         }
         shadow_inputs += vertices;
         auto& output = *shadow_triangles;
         const auto needed = output.size() + vertices;
-        if (needed > output.capacity())
+        if (needed > output.capacity()) {
             output.reserve(std::min(limit, std::max(needed, 2 * output.capacity())));
+            if (shadow_radiance) shadow_radiance->reserve(output.capacity() / 3);
+        }
         return &output;
     }
 };
@@ -168,7 +172,8 @@ public:
     TextureLibrary(const Installation& game, render::IRenderer& renderer, TextureChoice choice = {},
                    bool enable_mipmaps = true, bool smooth_mips = false);
     render::MipFilter mesh_filter(const std::vector<Setting>& settings) const;
-    const QImage& image(std::string_view game_path); // top-down RGBA8888, throws for missing/unsupported input
+    // Top-down RGBA8888; use the same format as the upload to share its decoded pixels.
+    const QImage& image(std::string_view game_path, std::string_view format = {});
     // A zero axis retains the source extent; callers validate authored overrides.
     // Mips also require the library-wide option.
     render::TextureHandle texture(std::string_view game_path, std::string_view format = {}, std::array<int, 2> extent = {},

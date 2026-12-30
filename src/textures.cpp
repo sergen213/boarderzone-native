@@ -218,8 +218,8 @@ TextureLibrary::Entry& TextureLibrary::cached(const TextureFile& file, std::stri
     return cache_.emplace(CacheKey{name, precision, extent}, Entry{std::move(image), source_extent}).first->second;
 }
 
-const QImage& TextureLibrary::image(std::string_view game_path) {
-    return cached(texture_file(game_, game_path, choice_), {}).image;
+const QImage& TextureLibrary::image(std::string_view game_path, std::string_view format) {
+    return cached(texture_file(game_, game_path, choice_), format).image;
 }
 
 render::TextureHandle TextureLibrary::texture(std::string_view game_path, std::string_view format,

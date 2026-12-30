@@ -29,6 +29,7 @@ std::string folded(std::string name) {
 
 struct Batch {
     MeshSurface surface;
+    const QImage* ray_paint = nullptr; // Borrow the cached opaque base during placement.
     MeshCoefficients coefficients;
     std::vector<render::Vertex> vertices;
     std::vector<std::uint32_t> indices;
@@ -49,6 +50,19 @@ struct Batch {
         for (auto& v : vertices) v.normal = mesh_unit_normal(v.normal);
     }
 };
+
+// One diffuse sample per accepted face, not the additive environment pass.
+// Accumulate in double so even extreme finite HX coordinates wrap safely.
+vec3 painted_centroid(const QImage& image, glm::vec2 a, glm::vec2 b, glm::vec2 c) {
+    const auto texel = [](double sum, int extent) {
+        const double uv = sum / 3;
+        return std::min(int((uv - std::floor(uv)) * extent), extent - 1);
+    };
+    const int x = texel(double(a.x) + b.x + c.x, image.width());
+    const int y = texel(double(a.y) + b.y + c.y, image.height());
+    const auto* rgb = image.constScanLine(y) + x * 4;
+    return vec3(rgb[0], rgb[1], rgb[2]) / 255.f;
+}
 
 struct ModelPart {
     Batch mesh;
@@ -306,6 +320,11 @@ class Scenery {
             if (batch.vertices.empty()) continue;
             try {
                 batch.surface = mesh_surface(source_.textures, bindings.entries[i], two_sided, alpha_weighted_mips);
+                if (scene_.shadow_radiance && batch.surface.base.blend == render::BlendMode::Opaque &&
+                    batch.surface.base.baseTexture) {
+                    const auto& material = *bindings.entries[i];
+                    batch.ray_paint = &source_.textures.image(text(material, "texture"), mesh_texture_format(material));
+                }
                 batch.coefficients = coefficients;
                 if (baked) batch.recalculate_normals();
             } catch (const std::runtime_error& error) {
@@ -526,16 +545,43 @@ class Scenery {
         if (vertices_.size() >= 65536 || indices_.size() >= 262144) flush();
     }
 
+    vec3 hit_color(const Batch& batch, const glm::mat4* model, const render::Vertex& a,
+                   const render::Vertex& b, const render::Vertex& c) const {
+        if (batch.ray_paint) {
+            const auto paint = painted_centroid(*batch.ray_paint, a.uv0, b.uv0, c.uv0);
+            return paint * triangle_light(a.color, b.color, c.color);
+        }
+        // The unassigned SurRender material has no vertex prelight. Use
+        // its fixed ambient/sun scales, not the camera's changing lamp list.
+        const auto normal = a.normal + b.normal + c.normal;
+        const auto n = mesh_unit_normal(model ? glm::mat3(*model) * normal : normal);
+        const auto& light = scene_.lighting;
+        const auto scale = batch.surface.base.lightScale;
+        const float incidence = std::max(0.f, glm::dot(n, -light.sun.direction));
+        return light.ambient * scale.x + light.sun.color * (scale.y * incidence);
+    }
+
+    template<bool Radiance>
+    void cast_faces(const Batch& batch, const glm::mat4* model, std::vector<vec3>& out) {
+        const auto world = [&](vec3 p) { return model ? vec3(*model * vec4(p, 1)) : p; };
+        for (std::size_t i = 0; i < batch.indices.size(); i += 3) {
+            const auto& a = batch.vertices[batch.indices[i]];
+            const auto& b = batch.vertices[batch.indices[i + 1]];
+            const auto& c = batch.vertices[batch.indices[i + 2]];
+            if (!append_shadow_triangle(out, world(a.position), world(b.position), world(c.position))) continue;
+            if constexpr (Radiance) {
+                const auto color = hit_color(batch, model, a, b, c);
+                scene_.shadow_radiance->push_back(glm::packUnorm4x8(vec4(color, 0)));
+            }
+        }
+    }
+
     void cast_shadows(const Batch& batch, const glm::mat4* model = nullptr) {
         if (batch.surface.base.blend != render::BlendMode::Opaque) return;
         auto* out = scene_.shadow_batch(batch.indices.size());
         if (!out) return;
-        const auto world = [&](std::size_t i) {
-            const auto& p = batch.vertices[batch.indices[i]].position;
-            return model ? vec3(*model * vec4(p, 1)) : p;
-        };
-        for (std::size_t i = 0; i < batch.indices.size(); i += 3)
-            append_shadow_triangle(*out, world(i), world(i + 1), world(i + 2));
+        if (scene_.shadow_radiance) cast_faces<true>(batch, model, *out);
+        else cast_faces<false>(batch, model, *out);
     }
 
     Prototype load_shadow_marker(const std::string& name) {
@@ -720,6 +766,7 @@ class Scenery {
                 auto& local = mesh.parts[i];
                 if (fit) {
                     fitted_.surface = local.mesh.surface;
+                    fitted_.ray_paint = local.mesh.ray_paint;
                     fitted_.coefficients = local.mesh.coefficients;
                     fitted_.indices = local.mesh.indices;
                     fitted_.vertices.resize(local.mesh.vertices.size());
@@ -911,6 +958,7 @@ class Scenery {
                 if (chunk.vertices.empty()) {
                     order.push_back(&chunk);
                     chunk.surface = batch.surface;
+                    chunk.ray_paint = batch.ray_paint;
                     chunk.coefficients = batch.coefficients;
                 }
                 const auto start = std::uint32_t(chunk.vertices.size());

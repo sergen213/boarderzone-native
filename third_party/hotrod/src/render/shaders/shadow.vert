@@ -34,6 +34,7 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 snowWindow;
     DeckOccluder decks[8];
     vec4 powderOrigin;
+    ivec4 secondaryRays;
 } frame;
 
 layout(std140, BIND(1, 0, 1)) uniform DrawUBO {

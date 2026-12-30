@@ -34,6 +34,7 @@ struct GroundPaletteEntry {
     hr::render::TextureHandle texture = 0;
     bool void_surface = false;
     float powder = 0; // Positive only for layers using the replacement snow material.
+    bool snow = false; // Authored soft paint, independent of the replacement material.
 };
 
 struct GroundSurface {

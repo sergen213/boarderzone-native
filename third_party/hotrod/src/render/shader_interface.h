@@ -37,10 +37,11 @@ struct FrameUBO {
     glm::vec4 snowWindow;
     DeckOccluder decks[kMaxDeckOccluders];
     glm::vec4 powderOrigin;
+    glm::ivec4 secondaryRays; // diffuse, glossy, spatial filter, reserved
 };
 static_assert(sizeof(DeckOccluder) == 3 * 16);
 static_assert(sizeof(FrameUBO) == 3 * 64 + 8 * 16 + 32 * kMaxPointLights + 16 + 48 * kMaxSpotLights + 32
-                                 + 48 * kMaxDeckOccluders + 16);
+                                 + 48 * kMaxDeckOccluders + 32);
 
 struct DrawUBO {
     glm::mat4 model;

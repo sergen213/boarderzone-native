@@ -171,6 +171,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--[no-]light-snow] [--[no-]replay-clearance] [--[no-]smooth-rider] [--[no-]shadows] [--[no-]smooth-camera]
     [--[no-]foliage-mips] [--[no-]transparent-mips]
     [--[no-]terrain-occlusion] [--[no-]lamp-halos] [--[no-]snow-bounce] [--[no-]snow-glints]
+    [--[no-]bloom] [--[no-]auto-exposure]  SDR highlights and scene brightness, before the HUD
     [--[no-]contact-shadows] [--[no-]powder-shadows] [--[no-]wobble-snow] [--[no-]fine-powder]
     [--[no-]deck-clearance] [--[no-]fade-ghosts]
     [--[no-]drifting-snow] [--[no-]clouds] [--[no-]mountain-fog]
@@ -178,8 +179,10 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     Drifting snow needs nonzero --wind. --no-snow disables falling flakes only.
     [--[no-]ray-shadows]           Static sun shadows; falls back to shadow maps.
     [--[no-]ray-occlusion]         Local sky occlusion on the ground; falls back to terrain ambient occlusion.
-    [--ray-samples 1|4|8]          Rays per enabled effect (default 1); higher counts soften shadows.
-                                   Neither effect is enabled by the sample count. Both require Vulkan KHR ray queries.
+    [--[no-]ray-bounce]            Indirect light; falls back to raster snow bounce.
+    [--[no-]ray-reflections]       Static reflections; falls back to the original environment maps.
+    [--[no-]ray-denoise]           Spatial filtering for ray bounce and reflections only.
+    [--ray-samples 1|4|8]          Rays per enabled effect (default 1). Requires Vulkan KHR ray queries.
     [--dump-frame NEW.png] [--benchmark FRAMES [--profile-frames]]
     [--export-video NEW.mkv [--video-fps FPS] [--video-frames COUNT]]
   --benchmark-all-tracks FRAMES    Measure the same weather on all installed courses
@@ -497,8 +500,13 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                    option == "--transparent-mips" || option == "--no-transparent-mips" ||
                    option == "--terrain-occlusion" || option == "--no-terrain-occlusion" ||
                    option == "--lamp-halos" || option == "--no-lamp-halos" ||
+                   option == "--bloom" || option == "--no-bloom" ||
+                   option == "--auto-exposure" || option == "--no-auto-exposure" ||
                    option == "--ray-shadows" || option == "--no-ray-shadows" ||
                    option == "--ray-occlusion" || option == "--no-ray-occlusion" || option == "--ray-samples" ||
+                   option == "--ray-bounce" || option == "--no-ray-bounce" ||
+                   option == "--ray-reflections" || option == "--no-ray-reflections" ||
+                   option == "--ray-denoise" || option == "--no-ray-denoise" ||
                    option == "--snow-bounce" || option == "--no-snow-bounce" ||
                    option == "--snow-glints" || option == "--no-snow-glints" ||
                    option == "--wobble-snow" || option == "--no-wobble-snow" ||
@@ -562,10 +570,20 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                 view.quality.terrain_occlusion = option == "--terrain-occlusion";
             else if (option == "--lamp-halos" || option == "--no-lamp-halos")
                 view.quality.lamp_halos = option == "--lamp-halos";
+            else if (option == "--bloom" || option == "--no-bloom")
+                view.quality.bloom = option == "--bloom";
+            else if (option == "--auto-exposure" || option == "--no-auto-exposure")
+                view.quality.auto_exposure = option == "--auto-exposure";
             else if (option == "--ray-shadows" || option == "--no-ray-shadows")
                 view.quality.ray_shadows = option == "--ray-shadows";
             else if (option == "--ray-occlusion" || option == "--no-ray-occlusion")
                 view.quality.ray_occlusion = option == "--ray-occlusion";
+            else if (option == "--ray-bounce" || option == "--no-ray-bounce")
+                view.quality.ray_bounce = option == "--ray-bounce";
+            else if (option == "--ray-reflections" || option == "--no-ray-reflections")
+                view.quality.ray_reflections = option == "--ray-reflections";
+            else if (option == "--ray-denoise" || option == "--no-ray-denoise")
+                view.quality.ray_denoise = option == "--ray-denoise";
             else if (option == "--ray-samples") {
                 const int samples = numeric(argument(), 1, 8);
                 if (samples != 1 && samples != 4 && samples != 8)
@@ -602,7 +620,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                 if (std::ranges::contains(view.comparisons, key))
                     throw std::runtime_error("Select distinct comparison recordings");
                 view.comparisons.push_back(std::move(key));
-            } else if (option == "--benchmark") view.benchmark_frames = numeric(argument(), 1, 6000);
+            } else if (option == "--benchmark") view.benchmark_frames = numeric(argument(), 1, 36000);
             else if (option == "--profile-frames") view.profile_frames = true;
             else if (option == "--no-snow") view.snow = false;
             else if (option == "--no-lamps") view.lamps = false;

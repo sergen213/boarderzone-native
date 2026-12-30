@@ -781,9 +781,9 @@ void baked_level_lighting() {
     std::ofstream(data / "general/system_classes.txt") << "resource_handler { object_default_x_angle=0; }";
     std::ofstream(data / "general/day/object_classes.txt");
     std::ofstream(data / "material.txt")
-        << "material { material_name=\"frame.tga\"; texture=\"data/frame.tga\"; }\n"
-           "material { material_name=\"not_defined\"; texture=\"data/frame.tga\"; }\n";
-    constexpr char pixel[] = "\0\0\2\0\0\0\0\0\0\0\0\0\1\0\1\0\x18\x20\xff\xff\xff";
+        << "material { material_name=\"frame.tga\"; texture=\"data/frame.tga\"; tex_format=\"4444\"; }\n"
+           "material { material_name=\"not_defined\"; texture=\"data/frame.tga\"; tex_format=\"8888\"; }\n";
+    constexpr char pixel[] = "\0\0\2\0\0\0\0\0\0\0\0\0\1\0\1\0\x18\x20\xff\xff\x1f";
     std::ofstream(data / "frame.tga", std::ios::binary).write(pixel, sizeof(pixel) - 1);
 
     constexpr std::array<surrender::Position, 6> split_positions{
@@ -824,6 +824,8 @@ void baked_level_lighting() {
     CourseScene scene;
     scene.lighting.ambient = {};
     scene.lighting.sun.color = {};
+    scene.shadow_triangles.emplace();
+    scene.shadow_radiance.emplace();
     build_scenery(source, scene);
     if (!scene.warnings.empty()) throw std::runtime_error("Baked lighting fixture: " + *scene.warnings.begin());
     const auto lit = [&](std::size_t index) {
@@ -836,6 +838,18 @@ void baked_level_lighting() {
     require(lit(0) && lit(1), "Both material batches should receive the visual level's point light");
     require(lit(2), "A rotated level should use its world AABB midpoint, not its transformed local midpoint");
     require(lit(3), "A fitted level should test the point light against its fitted height");
+    const auto& hits = *scene.shadow_radiance;
+    require(scene.shadow_triangles->size() == 12 && hits.size() == 4,
+            "Rigid or fitted geometry lost a static hit");
+    for (unsigned i = 0; i < hits.size(); ++i) {
+        const auto& draw = scene.objects.at(i).draw;
+        const auto& colors = renderer.mesh_colors.at(draw.mesh - 1);
+        unsigned red = 0;
+        for (unsigned j = 0; j < 3; ++j) red += colors.at(draw.firstIndex + j) & 255u;
+        const unsigned paint = i == 1 ? 0x1f : 0x11; // Full precision vs 4444 expansion.
+        require(hits[i] == (red * paint + 382) / 765,
+                "Static hit lost its painted format, placement light, primitive order or non-ground flag");
+    }
 }
 
 void live_caster_faces() {
@@ -852,10 +866,12 @@ void live_caster_faces() {
     std::ofstream(data / "material.txt") << "material { material_name=\"frame.tga\"; texture=\"data/frame.tga\"; }";
     constexpr char pixel[] = "\0\0\2\0\0\0\0\0\0\0\0\0\1\0\1\0\x18\x20\xff\xff\xff";
     std::ofstream(data / "frame.tga", std::ios::binary).write(pixel, sizeof(pixel) - 1);
-    constexpr std::array<surrender::Position, 6> positions{
+    constexpr std::array<surrender::Position, 7> positions{
         plane_positions[0], plane_positions[1], plane_positions[2], surrender::Position{10,0,8},
-        surrender::Position{10,0,8}, surrender::Position{17,0,8}};
-    constexpr std::array<surrender::Triangle, 2> faces{plane_faces[0], surrender::Triangle{3,4,5}};
+        surrender::Position{10,0,8}, surrender::Position{17,0,8}, surrender::Position{1,-1,0}};
+    // The leading collinear face survives conversion, unlike the repeated-position tail.
+    constexpr std::array<surrender::Triangle, 3> faces{
+        surrender::Triangle{0,6,1}, plane_faces[0], surrender::Triangle{3,4,5}};
     write_plane(data / "plane.hx", positions, faces);
 
     const Installation game(fixture.root);
@@ -868,7 +884,14 @@ void live_caster_faces() {
     ShadowBake bake(grid, vec3(0,-1,0), width, height, depth);
     source.shadow_bake = &bake;
     CourseScene scene;
+    scene.shadow_triangles.emplace();
+    scene.shadow_radiance.emplace();
+    scene.lighting.ambient = {.25f, .5f, .75f};
+    scene.lighting.sun.color = {};
     build_scenery(source, scene);
+    require(scene.shadow_inputs == 6 && scene.shadow_triangles->size() == 3 &&
+            scene.shadow_radiance->size() == 1 && scene.shadow_radiance->front() == 0x00bf7f3fu,
+            "A collinear face consumed a hit or changed the surviving placement's light");
     require(depth[2 * width + 6] == 255, "A valid live polygon did not cast");
     require(depth[6 * width + 13] == 0, "A live polygon discarded during model conversion still cast");
 }
@@ -959,8 +982,13 @@ void fence_batch_order() {
     CourseScene scene;
     scene.lighting.ambient = {.25f, .5f, .75f};
     scene.lighting.sun.color = {};
+    scene.shadow_triangles.emplace();
+    scene.shadow_radiance.emplace();
     build_scenery(source, scene);
     if (!scene.warnings.empty()) throw std::runtime_error("Fence fixture: " + *scene.warnings.begin());
+    require(scene.shadow_triangles->size() == 3 && scene.shadow_radiance->size() == 1 &&
+            scene.shadow_radiance->front() == 0x00bf7f3fu,
+            "Translucent panels cast rays or the opaque panel lost its fitted light");
 
     using enum render::BlendMode;
     constexpr std::array expected{AlphaCoverage, Opaque, AlphaBlend, Sum};

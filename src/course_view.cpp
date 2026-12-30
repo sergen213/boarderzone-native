@@ -119,9 +119,12 @@ public:
         render::InitOptions settings;
         settings.vsync = !batch;
         settings.profilePasses = options.benchmark_frames > 0;
+        settings.bloom = options.quality.bloom;
+        settings.autoExposure = options.quality.auto_exposure;
         settings.anisotropy = float(options.quality.anisotropy);
         settings.msaaSamples = options.quality.samples;
-        settings.rayShadows = options.quality.ray_occlusion || (options.quality.ray_shadows && options.sunlight > 0);
+        settings.rayShadows = options.quality.ray_occlusion || options.quality.ray_bounce ||
+                              options.quality.ray_reflections || (options.quality.ray_shadows && options.sunlight > 0);
         std::string failures;
         for (const auto backend : {Backend::Vulkan, Backend::OpenGL}) {
             if (!options.renderer.empty() && options.renderer != render::backendName(backend)) continue;
@@ -442,6 +445,7 @@ struct CourseBenchmark {
                             {"pipelines", profile.pipelineBuilds}, {"pipeline_ms", profile.pipelineBuildMs}};
         if (profile.pipelineCacheHits >= 0) result["builds"]["pipeline_cache_hits"] = profile.pipelineCacheHits;
         if (profile.deviceHeapUsageBytes >= 0) result["device_heap_usage_bytes"] = profile.deviceHeapUsageBytes;
+        if (profile.deviceHeapBudgetBytes >= 0) result["device_heap_budget_bytes"] = profile.deviceHeapBudgetBytes;
     }
 
     void report(nlohmann::json& result, const render::IRenderer& renderer) {
@@ -594,17 +598,24 @@ struct CoursePresentation {
             auto* rays = display.renderer->rayShadows();
             const bool directional = glm::dot(lighting.sun.color, lighting.sun.color) > 0;
             const bool ray_sun = options.quality.ray_shadows && directional;
-            if (ray_sun || options.quality.ray_occlusion) {
+            const bool secondary = options.quality.ray_bounce || options.quality.ray_reflections;
+            if (ray_sun || options.quality.ray_occlusion || secondary) {
                 if (rays) {
                     scene.shadow_triangles.emplace();
+                    if (secondary) scene.shadow_radiance.emplace();
+                    if (options.quality.ray_bounce) lighting.bounceRays = options.quality.ray_samples;
                     if (options.quality.ray_occlusion) lighting.skyRays = options.quality.ray_samples;
                 } else {
                     if (ray_sun) scene.warnings.insert("Vulkan ray queries unavailable; using shadow maps instead");
                     if (options.quality.ray_occlusion)
                         scene.warnings.insert("Vulkan ray queries unavailable; using terrain occlusion instead");
+                    if (options.quality.ray_bounce)
+                        scene.warnings.insert("Vulkan ray queries unavailable; using snow bounce instead");
+                    if (options.quality.ray_reflections)
+                        scene.warnings.insert("Vulkan ray queries unavailable; keeping original reflections");
                 }
             }
-            scene.snow_bounce = options.quality.snow_bounce;
+            scene.snow_bounce = !lighting.bounceRays && (options.quality.snow_bounce || options.quality.ray_bounce);
             scene.wobble_snow = options.quality.wobble_snow;
             if (options.quality.deck_clearance) scene.display_ground = &terrain;
             ground_width = quality.visibility_width;
@@ -647,14 +658,19 @@ struct CoursePresentation {
             if (scene.shadow_triangles) {
                 auto& vertices = *scene.shadow_triangles;
                 if (!vertices.empty()) {
-                    rays->buildShadowScene(vertices);
+                    std::span<const std::uint32_t> colors;
+                    if (scene.shadow_radiance) colors = *scene.shadow_radiance;
+                    rays->buildShadowScene(vertices, colors);
+                    if (options.quality.ray_reflections) lighting.reflectionRays = options.quality.ray_samples;
+                    lighting.denoiseRays = secondary && options.quality.ray_denoise;
                     ray_triangles = vertices.size() / 3;
                     if (ray_sun) lighting.shadowRays = options.quality.ray_samples;
                 } else {
-                    lighting.skyRays = 0;
+                    lighting.skyRays = lighting.bounceRays = 0;
                     scene.warnings.insert("No opaque triangles for ray queries");
                 }
                 scene.shadow_triangles.reset();
+                scene.shadow_radiance.reset();
             }
             lighting.shadows = directional && (options.quality.shadows || (ray_sun && !lighting.shadowRays));
             lighting.shadowStrength = (lighting.shadows || lighting.shadowRays) ? 0.5f : 0.f;
@@ -906,6 +922,7 @@ struct CoursePresentation {
         if (options.quality.drifting_snow && options.wind != 0)
             visible_drifts = drift.draw(renderer, scene.lighting, grid, snow_cover, seconds, options.wind);
         snowfall.draw(renderer, scene, time, options.wind);
+        if (auto* composite = renderer.worldComposite()) composite->compositeWorld();
     }
 
     void present(render::FrameSync sync = render::FrameSync::deferred) {
@@ -1004,12 +1021,20 @@ struct CoursePresentation {
         report["smooth_rider"] = options.quality.smooth_rider;
         const auto& light = scene.lighting;
         report["dynamic_shadows"] = light.shadows;
+        report["bloom"] = options.quality.bloom;
+        report["auto_exposure"] = options.quality.auto_exposure;
         report["requested_ray_shadows"] = options.quality.ray_shadows;
         report["ray_shadows"] = light.shadowRays != 0;
         report["requested_ray_occlusion"] = options.quality.ray_occlusion;
         report["ray_occlusion"] = light.skyRays != 0;
         report["requested_ray_samples"] = options.quality.ray_samples;
-        report["ray_samples"] = std::max(light.shadowRays, light.skyRays);
+        report["requested_ray_bounce"] = options.quality.ray_bounce;
+        report["requested_ray_reflections"] = options.quality.ray_reflections;
+        report["requested_ray_denoise"] = options.quality.ray_denoise;
+        report["ray_bounce"] = light.bounceRays != 0;
+        report["ray_reflections"] = light.reflectionRays != 0;
+        report["ray_denoise"] = light.denoiseRays;
+        report["ray_samples"] = std::max({light.shadowRays, light.skyRays, light.bounceRays, light.reflectionRays});
         report["ray_triangles"] = ray_triangles;
         report["snow_bounce"] = scene.snow_bounce;
         report["wobble_snow"] = scene.crystals != 0;
