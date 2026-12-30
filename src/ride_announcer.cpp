@@ -118,7 +118,8 @@ void RideAnnouncer::update() {
     if (paused_) return;
     try {
         // G 1010c8d0 dequeues only after the previous sample has stopped.
-        if (clock_ == Clock::simulation) {
+        const bool simulated = clock_ == Clock::simulation;
+        if (simulated) {
             if (ticks_left_ && --ticks_left_) {
                 if (current_ && !current_->update(gain_, false)) current_.reset();
                 return;
@@ -129,7 +130,7 @@ void RideAnnouncer::update() {
         auto key = std::move(pending_.front());
         pending_.pop_front();
         const auto& file = game_.require(key);
-        if (clock_ == Clock::simulation) {
+        if (simulated) {
             ticks_left_ = duration_ticks(key, file);
             last_clip_ = std::move(key);
             ++starts_;
@@ -137,7 +138,7 @@ void RideAnnouncer::update() {
         }
         current_.emplace(file, SoundGroup::voices);
         current_->update(gain_, false);
-        if (clock_ == Clock::device) {
+        if (!simulated) {
             last_clip_ = std::move(key);
             ++starts_;
         }
