@@ -78,19 +78,24 @@ RideMap::RideMap(const CourseSource& source) {
     if (layout_.size.x <= 0 || layout_.marker_size <= 0)
         throw std::runtime_error("Invalid Map dimensions: " + source.config);
 
-    constexpr auto default_texture_format = "4444";
-    const auto format = text(map, "texture_format", default_texture_format);
+    // G 100201e3 / 10020665 pass 0 as the last Get_Texture argument.
+    // HMG 10012a2a reads that byte for setMipmap, not the preceding 1.
+    // The stock 4444 request selects RGBA8: sr 100320c5 chooses from
+    // srDD_OpenGL 10006010, whose only RGBA entry is 10006060.
+    const auto picture = [&](std::string_view path, std::string_view format) {
+        if (format == "4444") format = "8888";
+        return source.textures.texture(path, format, {}, false);
+    };
     const auto path = source.directory + "map.tga";
     // G 10020082..100200ee: probe the bare path before asking for a texture,
     // which may then resolve a quality variant. Failure only omits the picture.
     const auto file = source.game.files().find(path);
     if (file != source.game.files().end() && std::ifstream(file->second, std::ios::binary))
-        map_ = source.textures.texture(path, format); // G 100201fe
+        map_ = picture(path, text(map, "texture_format", "4444"));
 
-    // G 100205d3 / 10020680: plrN always uses 4444, not the course map format.
+    // G 100205d3 / 10020680: plrN always requests 4444, not the course map format.
     for (unsigned i = 0; i < markers_.size(); ++i)
-        markers_[i] = source.textures.texture("data/general/map/plr" + std::to_string(i) + ".tga",
-                                              default_texture_format);
+        markers_[i] = picture("data/general/map/plr" + std::to_string(i) + ".tga", "4444");
 
     // Canvas sprites are axis-aligned. Share one screen-space quad so the
     // boards can rotate continuously without resampling or uploading per tick.

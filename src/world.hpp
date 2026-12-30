@@ -172,7 +172,7 @@ public:
     // A zero axis retains the source extent; callers validate authored overrides.
     // Mips also require the library-wide option.
     render::TextureHandle texture(std::string_view game_path, std::string_view format = {}, std::array<int, 2> extent = {},
-                                  bool mipmaps = true);
+                                  bool mipmaps = true, render::MipRounding rounding = render::MipRounding::UpForExactHalves);
     void mark_cutout(render::TextureHandle texture) { cutouts_.insert(texture); }
     void load_coverage(LightOcclusion& occlusion) const;
 private:
@@ -184,7 +184,8 @@ private:
     struct Entry {
         QImage image;
         std::array<int, 2> source_extent;
-        std::array<render::TextureHandle, 2> handles{}; // base-only and mipmapped uploads of the same pixels
+        // Base-only, then one upload per MipRounding, all sharing the decoded image.
+        std::array<render::TextureHandle, 4> handles{};
     };
     // Keys borrow the installation's normalized names; an unchanged axis is zero.
     using CacheKey = std::tuple<std::string_view, TexturePrecision, std::array<int, 2>>;
@@ -197,7 +198,8 @@ struct MeshSurface {
     ReflectionPass reflection;
 };
 
-MeshSurface mesh_surface(TextureLibrary& textures, const std::vector<Setting>* settings, bool two_sided);
+MeshSurface mesh_surface(TextureLibrary& textures, const std::vector<Setting>* settings, bool two_sided,
+                         bool alpha_weighted_mips = false);
 
 struct CourseSource {
     const Installation& game;
@@ -215,6 +217,8 @@ struct CourseSource {
     ShadowBake* shadow_bake = nullptr; // Active only while placing objects for a missing map.
     const CourseLight light = course_light(level);
     std::uint32_t placement_seed = 1;
+    bool foliage_mips = false;
+    bool transparent_mips = false;
 };
 
 glm::vec3 ground_light(const glm::vec3& p, const glm::vec3& normal, const CourseScene& scene,

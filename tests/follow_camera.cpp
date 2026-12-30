@@ -46,6 +46,8 @@ void check_first_person() {
     markers.head = {.25f,-.6f,0};
     const auto tilted = update(false);
     check(tilted.roll > .18f && tilted.roll < .2f && near(tilted.eye, {1.25f,8.4f,-1}), "Head bank or reset");
+    const auto head_up = glm::normalize(glm::vec3(.25f,-1.3f,0));
+    check(near(glm::mat3(camera_view_matrix(tilted)) * head_up, {0,1,0}), "Head tilt did not define screen up");
 }
 
 void check_sparse_camera() {
@@ -56,7 +58,7 @@ void check_sparse_camera() {
     const auto turn = camera.step({}, {8,0,0}, flat);
     check(near(start.eye, {1,0,-2}) && near(turn.eye, {-2,0,-1}) &&
           near(turn.forward, glm::normalize(glm::vec3(2,0,1))) &&
-          std::abs(turn.roll - .1f / std::sqrt(5.f)) < 1e-6f, "Sparse chase camera lost its aim or bank");
+          std::abs(turn.roll + .1f / std::sqrt(5.f)) < 1e-6f, "Sparse chase camera lost its aim or bank");
 
     FirstPersonCamera head({{"parent_bone", "fps", {}}});
     head.update_markers([] { return HeadMarkers{{0,-.5f,0}, {}, {}, {}}; });
@@ -172,13 +174,13 @@ void check_filters() {
     const glm::vec3 first_look(first_line.x / 2, 0, .75f + first_line.z / 4);
     check(near(turn.eye, -2.f * first_line) && near(turn.forward, glm::normalize(first_look)),
           "Observer and target filters applied to wrong vectors");
-    check(turn.roll == -.4f, "First bank should bypass the zero-history filter and clamp");
+    check(turn.roll == .4f, "First bank should bypass the zero-history filter and clamp");
     const auto back = camera.step({}, {0,0,8}, flat);
     const auto second_line = glm::normalize(glm::vec3(1,0,4));
     const glm::vec3 second_look((first_look.x + second_line.x) / 2, 0, first_look.z * .75f + second_line.z / 4);
     check(near(back.eye, -2.f * second_line) && near(back.forward, glm::normalize(second_look)),
           "Normalized output fed back into history");
-    check(std::abs(back.roll + .2f) < 1e-6f, "Roll was filtered before limiting the bank");
+    check(std::abs(back.roll - .2f) < 1e-6f, "Roll was filtered before limiting the bank");
 }
 
 void check_reversal() {
@@ -201,9 +203,9 @@ void check_reversal() {
     const auto lifted = camera.step({2,10,2}, {0,0,-8}, flat);
     check(near(lifted.eye, {2,8,2}) && near(lifted.forward, {0,1,0}),
           "Terrain did not rescue a cancelled observer before radius restoration");
-    check(lifted.roll == -.4f, "Vertical view did not take the lower bank limit");
+    check(lifted.roll == .4f, "Vertical view did not take the lower observer roll limit");
     const auto level = camera.step({}, {0,0,8}, flat);
-    check(std::abs(level.roll + .3f) < 1e-6f, "Vertical view poisoned subsequent bank filtering");
+    check(std::abs(level.roll - .3f) < 1e-6f, "Vertical view poisoned subsequent bank filtering");
 }
 
 void check_geometry() {
@@ -228,6 +230,20 @@ void check_geometry() {
     const auto incline = sloped.step({}, {0,3,4}, flat);
     check(near(incline.eye, {1,-2.6f,-1.8f}) && near(incline.forward, glm::normalize(glm::vec3(-1,2.4f,3.2f))),
           "Offsets did not use the sloping right/down/forward frame");
+}
+
+void check_chase_bank() {
+    // The level right axis sees 3/5 of the travel direction. The original
+    // observer stores +0.3 radians and turns camera right towards level up.
+    ChaseCamera camera({{"offset", "{3,-12,-4}", {}}, {"roll_scale", ".5", {}}});
+    const auto pose = camera.step({}, {0,0,8}, flat);
+    const glm::mat3 view(camera_view_matrix(pose));
+    const auto right = glm::vec3(4,0,3) / 5.f;
+    const auto up = glm::vec3(-36,-25,48) / 65.f;
+    const auto forward = glm::vec3(-3,12,4) / 13.f;
+    const float c = std::cos(.3f), s = std::sin(.3f);
+    check(near(view * right, {c,-s,0}) && near(view * up, {s,c,0}) && near(view * forward, {0,0,-1}),
+          "Chase view did not invert the observer's local bank on a pitched bearing");
 }
 
 void check_view_matrix() {
@@ -401,7 +417,7 @@ void check_recorded_reversal() {
 int main() {
     try {
         check_velocity(); check_velocity_restore(); check_observer_settings(); check_filters(); check_reversal(); check_geometry();
-        check_view_matrix(); check_recording(); check_recorded_reversal(); check_first_person(); check_sparse_camera();
+        check_view_matrix(); check_chase_bank(); check_recording(); check_recorded_reversal(); check_first_person(); check_sparse_camera();
         check_recorded_head_seek();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

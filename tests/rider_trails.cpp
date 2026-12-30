@@ -123,6 +123,8 @@ void check_strip(const TrailPictures& renderer, const render::DrawItem& draw, co
                  float x, float width, float lift, float repeat, unsigned alpha) {
     const auto near = [](float lhs, float rhs) { return std::abs(lhs - rhs) < .00001f; };
     require(renderer.textures.at(draw.material.baseTexture - 1) == texture, "Wrong texture in the drawn rider mark");
+    require(draw.submitInOrder && draw.material.blend == render::BlendMode::AlphaBlend &&
+            draw.material.depthTest && !draw.material.depthWrite, "Snowmark may cover the deck or block the rider");
     const auto& vertices = renderer.vertices.at(draw.mesh);
     require(vertices.size() >= 6, "Rider mark is missing its moving section");
     const auto row = std::span(vertices).last(3);
@@ -275,7 +277,6 @@ void persistent_tracks(CourseSource& source, TrailPictures& renderer) {
 }
 
 void rider_marks(const fs::path& root) {
-    make_assets(root);
     const Installation game(root);
     TrailPictures renderer;
     TextureLibrary textures(game, renderer);
@@ -643,7 +644,7 @@ void recorded_powder(const fs::path& root) {
     const auto seek = [&](std::size_t tick) {
         effects.seek(grid, source.cover, recording, tick);
         renderer.draws.clear();
-        return effects.draw(renderer).particles;
+        return effects.draw(renderer, 0).particles;
     };
     const auto z = [&](unsigned puff) {
         return renderer.vertices.at(renderer.draws.at(0).mesh).at(4 * puff).position.z;
@@ -661,6 +662,24 @@ void recorded_powder(const fs::path& root) {
     require(seek(6) == 2 && std::array{z(0), z(1)} == sequential,
             "Repeated drawing aged recorded powder");
     require(seek(7) == 2, "The odd final record replaced its segment's flight state");
+
+    // A landing can have both a surface strip and airborne snow in one frame.
+    {
+        BoardEffects landing;
+        landing.load(source, scene, true, true, 0, {.25f, .5f}, &rig);
+        renderer.draws.clear();
+        const auto before = renderer.mesh_writes;
+        require(!landing.draw_board_trail(renderer) && renderer.draws.empty() && renderer.mesh_writes == before,
+                "Empty board marks uploaded or submitted a mesh");
+        landing.seek(grid, source.cover, recording, 5);
+        const auto segments = landing.draw_board_trail(renderer);
+        require(segments && renderer.draws.size() == 1 && renderer.draws.front().submitInOrder,
+                "Landing marks did not draw alone before the rider");
+        const auto stats = landing.draw(renderer, segments);
+        require(stats.trail_segments == segments && stats.particles == 2 && renderer.draws.size() == 2 &&
+                !renderer.draws.back().submitInOrder && renderer.draws.front().mesh != renderer.draws.back().mesh,
+                "Late powder pass lost particles or repeated the landing strip");
+    }
 
     // A results actor emits using this dispatch's contact and motion, but
     // from the already-published board. The cone takes effect afterward.
@@ -682,7 +701,7 @@ void recorded_powder(const fs::path& root) {
         effects.present();
         if (tick < 4) continue;
         renderer.draws.clear();
-        require(effects.draw(renderer).particles == 1, "A cone transition aged or emitted powder on the wrong tick");
+        require(effects.draw(renderer, 0).particles == 1, "A cone transition aged or emitted powder on the wrong tick");
         require(std::abs(z(0) - (tick == 4 ? 7.f : 7.1f)) < 1e-4f,
                 "Review powder used the next board or the wrong segment velocity");
     }
@@ -691,19 +710,19 @@ void recorded_powder(const fs::path& root) {
     effects.present(); // An empty paint cannot replace the initial sampling handshake.
     for (unsigned i = 0; i < 4; ++i) review_step(4, .01f);
     effects.present();
-    require(effects.draw(renderer).particles == 0, "Dispatches armed grounded powder before the first nonempty paint");
+    require(effects.draw(renderer, 0).particles == 0, "Dispatches armed grounded powder before the first nonempty paint");
 
     review_step(4, -.01f);
     review_step(4, 0);
     review_step(4, -.02f);
     effects.present();
     renderer.draws.clear();
-    require(effects.draw(renderer).particles == 2 &&
+    require(effects.draw(renderer, 0).particles == 2 &&
             std::abs(z(0) - 7.2f) < 1e-4f && std::abs(z(1) - 7.f) < 1e-4f,
             "Paused or reverse review dispatches changed the birth count or batched ages");
     effects.present();
     renderer.draws.clear();
-    require(effects.draw(renderer).particles == 2 &&
+    require(effects.draw(renderer, 0).particles == 2 &&
             std::abs(z(0) - 7.2f) < 1e-4f && std::abs(z(1) - 7.f) < 1e-4f,
             "A second paint aged powder without an intervening dispatch");
 
@@ -804,9 +823,9 @@ void powder_billboards(const fs::path& root) {
         effects.load(source, scene, false, true, 0, {.25f, .5f}, &rig);
 
         effects.seek(grid, source.cover, recording, 3);
-        require(effects.draw(renderer).particles == 0 && renderer.draws.empty(), "Empty powder pool drew a quad");
+        require(effects.draw(renderer, 0).particles == 0 && renderer.draws.empty(), "Empty powder pool drew a quad");
         effects.seek(grid, source.cover, recording, 5);
-        require(effects.draw(renderer).particles == 2 && renderer.draws.size() == 1, "Powder puffs split across draws");
+        require(effects.draw(renderer, 0).particles == 2 && renderer.draws.size() == 1, "Powder puffs split across draws");
         const auto& draw = renderer.draws.front();
         const auto& material = draw.material;
         const auto& vertices = renderer.vertices.at(draw.mesh);
@@ -846,6 +865,7 @@ int main() try {
     QTemporaryDir directory;
     require(directory.isValid(), "Cannot create rider trail fixture");
     const fs::path root(directory.path().toStdString());
+    make_assets(root);
     rider_marks(root);
     recorded_powder(root);
     wobble_touchdown(root);

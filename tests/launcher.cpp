@@ -1,9 +1,12 @@
+#include "asset_recovery.hpp"
+#include "course_project.hpp"
 #include "course_view.hpp"
 #include "detail_arguments.hpp"
 #include "detail_settings.hpp"
 #include "display_modes.hpp"
 #include "graphics_menu.hpp"
 #include "installation.hpp"
+#include "material_audio_editor.hpp"
 #include "score_table.hpp"
 #include "snapshot.hpp"
 #include <QAbstractItemModel>
@@ -143,11 +146,17 @@ bool check_camera_preference(boarder::GraphicsEditor& launcher, QComboBox& camer
            camera_argument(arguments(CourseLaunch::Replay)) == "1";
 }
 
+bool scenery_filters(const QStringList& args, bool trees, bool other) {
+    return args.contains("--foliage-mips") == trees && args.contains("--no-foliage-mips") != trees &&
+           args.contains("--transparent-mips") == other && args.contains("--no-transparent-mips") != other;
+}
+
 bool check_default_graphics(QSettings& settings) {
     boarder::ViewOptions live;
     boarder::apply_live_graphics(live);
     const auto args = boarder::live_graphics_arguments();
-    if (live.quality != boarder::enhanced_quality || !args.contains("--wobble-snow") ||
+    if (live.quality != boarder::enhanced_quality || !scenery_filters(args, false, false) ||
+        !args.contains("--wobble-snow") ||
         !args.contains("--snow-glints") || !args.contains("--contact-shadows")) return false;
 
     settings.setValue("quality", "Classic");
@@ -217,6 +226,8 @@ bool check_graphics(QWidget* window) {
     auto* flakes = field(launcher, "Flakes relative to course");
     QComboBox *light_snow = nullptr, *detail = nullptr, *powder = nullptr;
     auto* resolution = launcher->findChild<QComboBox*>("resolution");
+    auto* foliage = checkbox(launcher, "Filter tree edges");
+    auto* transparent = checkbox(launcher, "Filter other transparent scenery");
     auto* rays = checkbox(launcher, "Ray-traced shadows");
     auto* contact = checkbox(launcher, "Board contact shadows");
     auto* powder_shadows = checkbox(launcher, "Powder cloud shadows");
@@ -248,8 +259,10 @@ bool check_graphics(QWidget* window) {
         if (box->accessibleName() == "Light falling snow") light_snow = box;
     }
     if (!fov || !resolution || !preset || !filter || !aa || !rays || !bounce || !glints) return false;
-    // An older Enhanced setting does not opt in to the new lighting or fine powder.
+    // An older Enhanced setting does not opt in to newer effects.
     const auto legacy = boarder::live_graphics_arguments();
+    if (!foliage || foliage->isChecked() || !transparent || transparent->isChecked() ||
+        !scenery_filters(legacy, false, false)) return false;
     if (glints->isChecked() || !legacy.contains("--no-snow-glints") || !contact || contact->isChecked() ||
         !legacy.contains("--no-contact-shadows") || !powder_shadows || powder_shadows->isChecked() ||
         !legacy.contains("--no-powder-shadows") || legacy.contains("--powder-shadows") ||
@@ -268,7 +281,10 @@ bool check_graphics(QWidget* window) {
     course_fog->setCurrentText("On");
     for (const auto& choice : boarder::graphics_presets) {
         rays->setChecked(true);
+        foliage->setChecked(true);
+        transparent->setChecked(true);
         preset->activated(preset->findText(choice.label));
+        if (foliage->isChecked() || transparent->isChecked()) return false;
         if (visibility->currentData().toInt() != choice.quality.visibility_width) return false;
         if (rays->isChecked() || bounce->isChecked() != choice.quality.snow_bounce) return false;
         if (glints->isChecked() != (choice.key == "enhanced" || choice.key == "cinematic")) return false;
@@ -292,6 +308,12 @@ bool check_graphics(QWidget* window) {
         !enhanced.contains("--powder-shadows") || enhanced.contains("--no-powder-shadows") ||
         !enhanced.contains("--wobble-snow") || !enhanced.contains("--fade-ghosts") ||
         !enhanced.contains("--deck-clearance")) return false;
+    for (auto* option : {foliage, transparent}) {
+        option->click();
+        if (preset->currentText() != "Custom") return false;
+        option->click();
+        if (preset->currentText() != "Enhanced") return false;
+    }
     contact->click();
     if (preset->currentText() != "Custom") return false;
     contact->click();
@@ -349,10 +371,13 @@ bool check_graphics(QWidget* window) {
     if (preset->currentText() != "Custom") return false;
     filter->setCurrentIndex(0);
     if (preset->currentText() != "Custom" || aa->currentText() != "4×") return false;
+    foliage->click();
     fov->setValue(76);
     launcher->save();
     const auto cinematic = boarder::live_graphics_arguments();
     boarder::apply_live_graphics(network);
+    if (!network.quality.foliage_mips || network.quality.transparent_mips ||
+        !scenery_filters(cinematic, true, false)) return false;
     if (!network.quality.fine_powder || !cinematic.contains("--fine-powder") ||
         cinematic.contains("--no-fine-powder")) return false;
     if (!cinematic.contains("--tracks") || cinematic.contains("--original-tracks")) return false;
@@ -375,6 +400,8 @@ bool check_graphics(QWidget* window) {
             auto* angle = field(dialog, "Vertical field of view");
             auto* menu_tracks = dialog->findChild<QComboBox*>("boardTracks");
             auto* scale = field(dialog, "HUD scale");
+            auto* tree_option = checkbox(dialog, "Filter tree edges");
+            auto* other_option = checkbox(dialog, "Filter other transparent scenery");
             auto* ray_option = checkbox(dialog, "Ray-traced shadows");
             auto* contact_option = checkbox(dialog, "Board contact shadows");
             auto* powder_shadow_option = checkbox(dialog, "Powder cloud shadows");
@@ -391,6 +418,7 @@ bool check_graphics(QWidget* window) {
             }
             auto* buttons = dialog->findChild<QDialogButtonBox*>();
             if (!angle || angle->value() != 76 || !scale || !scale->isEnabled() || !ray_option ||
+                !tree_option || !tree_option->isChecked() || !other_option || other_option->isChecked() ||
                 !menu_tracks || menu_tracks->currentText() != "Persistent" ||
                 !original_preset || original_preset->currentText() != "Custom" ||
                 !scenery || scenery->currentText() != "450" ||
@@ -410,6 +438,8 @@ bool check_graphics(QWidget* window) {
             intro->setCurrentText("Skip");
             motion->setChecked(true);
             focus->setChecked(true);
+            tree_option->click();
+            other_option->click();
             ray_option->click();
             contact_option->click();
             glint_option->click();
@@ -430,7 +460,9 @@ bool check_graphics(QWidget* window) {
         if (menu.highlight_focus != (action == QDialogButtonBox::Ok) || menu.highlight_focus != menu.reduce_motion ||
             menu.size_percent != (menu.highlight_focus ? 75 : 100)) return false;
         if (rays->isChecked() != (action == QDialogButtonBox::Ok) || !bounce->isChecked()) return false;
-        if (glints->isChecked() != (action == QDialogButtonBox::Cancel) ||
+        if (foliage->isChecked() != (action == QDialogButtonBox::Cancel) ||
+            transparent->isChecked() != (action == QDialogButtonBox::Ok) ||
+            glints->isChecked() != (action == QDialogButtonBox::Cancel) ||
             contact->isChecked() != (action == QDialogButtonBox::Cancel) ||
             powder_shadows->isChecked() != (action == QDialogButtonBox::Cancel) ||
             fine_powder->isChecked() != (action == QDialogButtonBox::Cancel)) return false;
@@ -458,6 +490,7 @@ bool check_graphics(QWidget* window) {
         path_preview.contains("--no-fine-powder")) return false;
      if (path_preview.value(path_preview.indexOf("--visibility-width") + 1) != "1200") return false;
     const auto live = boarder::live_graphics_arguments();
+    if (!scenery_filters(live, false, true)) return false;
     if (live.contains("--weather") || !live.contains("--original-tracks") || live.contains("--tracks") ||
         !live.contains("--powder") ||
         !live.contains("--terrain-occlusion") || !live.contains("--lamp-halos") ||
@@ -475,28 +508,62 @@ bool check_graphics(QWidget* window) {
     if (quality.visibility_width != 1200 || live.value(live.indexOf("--visibility-width") + 1) != "1200") return false;
     if (network.width != 3440 || network.height != 1440 || quality.samples != 4 || quality.anisotropy != 1 ||
         quality.light_snow != true || !quality.shadows || !quality.clear_replay_camera || !quality.smooth_rider ||
+        quality.foliage_mips || !quality.transparent_mips ||
         !quality.smooth_camera || !quality.terrain_occlusion || !quality.lamp_halos ||
         !quality.ray_shadows || !quality.snow_bounce || quality.snow_glints || quality.contact_shadows ||
         quality.powder_shadows || quality.fine_powder ||
         !quality.drifting_snow || !quality.mountain_fog || !quality.clouds || network.wind != -7 ||
         !live.contains("--light-snow") || !replay.contains("--smooth-rider")) return false;
 
-    // Play saves the launcher form. It must retain a newer in-game graphics change
-    // without losing an unrelated adjustment that was pending in the launcher.
+    // Tree filtering, anisotropy and wind are pending in the launcher;
+    // the other scenery filter and glints changed in game.
+    // Both editors changed MSAA: the game wins on return, the launcher on direct Play.
     QSettings newer("boarderzone-native", "viewer");
-    newer.setValue("snowGlints", true);
-    newer.sync();
-    wind->setValue(-5);
-    launcher->save();
-    boarder::apply_live_graphics(network);
-    QStringList next_ride;
-    launcher->append_course_arguments(next_ride, CourseLaunch::Ride);
-    if (!glints->isChecked() || !network.quality.snow_glints || network.wind != -5 ||
-        !next_ride.contains("--snow-glints") || next_ride.contains("--no-snow-glints")) return false;
+    for (bool refresh : {true, false}) {
+        const int filtering = refresh ? 4 : 8;
+        const int crosswind = refresh ? -6 : -5;
+        const bool snow_glints = refresh;
+        const int samples = refresh ? 1 : 2;
+        filter->setCurrentText(refresh ? "4×" : "8×");
+        wind->setValue(crosswind);
+        aa->setCurrentText("2×");
+        foliage->click();
+        newer.setValue("transparentMips", !refresh);
+        newer.setValue("snowGlints", snow_glints);
+        newer.setValue("msaa", refresh ? 1 : 4);
+        newer.sync();
+        if (refresh) {
+            launcher->refresh();
+            if (!foliage->isChecked() || transparent->isChecked()) return false;
+            if (filter->currentText() != "4×" || wind->value() != crosswind ||
+                !glints->isChecked() || aa->currentText() != "Off") return false;
+        }
+        launcher->save();
+        boarder::apply_live_graphics(network);
+        if (foliage->isChecked() != refresh || transparent->isChecked() != !refresh ||
+            network.quality.foliage_mips != refresh || network.quality.transparent_mips != !refresh) return false;
+        if (glints->isChecked() != snow_glints || network.quality.snow_glints != snow_glints ||
+            network.quality.anisotropy != filtering || network.quality.samples != samples ||
+            network.wind != crosswind) return false;
+        for (auto mode : {CourseLaunch::Ride, CourseLaunch::Replay, CourseLaunch::Terrain, CourseLaunch::CourseCameras}) {
+            QStringList args;
+            launcher->append_course_arguments(args, mode);
+            if (!scenery_filters(args, refresh, !refresh)) return false;
+            if (!args.contains(snow_glints ? "--snow-glints" : "--no-snow-glints") ||
+                args.contains(snow_glints ? "--no-snow-glints" : "--snow-glints") ||
+                args.value(args.indexOf("--anisotropy") + 1) != QString::number(filtering) ||
+                args.value(args.indexOf("--msaa") + 1) != QString::number(samples) ||
+                args.value(args.indexOf("--wind") + 1) != QString::number(crosswind)) return false;
+        }
+    }
 
+    foliage->click();
+    launcher->save();
+    if (!scenery_filters(boarder::live_graphics_arguments(), true, true)) return false;
     preset->activated(preset->findText("Classic"));
     launcher->save();
     const auto classic = boarder::live_graphics_arguments();
+    if (!scenery_filters(classic, false, false)) return false;
     if (classic.value(classic.indexOf("--visibility-width") + 1) != "original" ||
         !classic.contains("--lamp-halos") || classic.contains("--no-lamp-halos")) return false;
     boarder::apply_live_graphics(network);
@@ -606,6 +673,112 @@ bool capture(QWidget& widget, const char* path) {
 void press_key(QWidget& widget, Qt::Key key) {
     QKeyEvent event(QEvent::KeyPress, key, Qt::NoModifier);
     QApplication::sendEvent(&widget, &event);
+}
+
+const char* check_surface_sound_history(QWidget* window) {
+    const auto project = QFileInfo(game_directory).dir().filePath("studio");
+    const boarder::CourseProject course(game_directory.toStdString(), village.toStdString(), project.toStdString());
+    const auto recovery = [&] { return boarder::AssetRecovery(course, boarder::StudioAsset::sound); };
+    QString overlay, original_au, saved_au;
+    QByteArray saved;
+    const auto unchanged = [&] {
+        QFile file(overlay);
+        return file.open(QIODevice::ReadOnly) && file.readAll() == saved;
+    };
+    const auto exercise = [&](QDialog* editor, bool restored) -> const char* {
+        auto* source = editor->findChild<QComboBox*>("materialAudio_riding_source");
+        auto* volume = editor->findChild<QLineEdit*>("materialAudio_riding_volume");
+        auto* undo = editor->findChild<QPushButton*>("materialAudioUndo");
+        auto* redo = editor->findChild<QPushButton*>("materialAudioRedo");
+        auto* save = editor->findChild<QPushButton*>("materialAudioSave");
+        if (!source || !volume || !undo || !redo || !save || !volume->isEnabled() || source->count() < 2)
+            return "Surface sounds must offer an editable riding cue and history controls";
+        const auto type_volume = [&](const QString& text) {
+            volume->setFocus();
+            volume->selectAll();
+            for (const auto ch : text) {
+                QKeyEvent key(QEvent::KeyPress, ch.unicode(), Qt::NoModifier, QString(ch));
+                QApplication::sendEvent(volume, &key);
+            }
+        };
+        const auto cue = [&](const QString& au, const QString& level) {
+            return source->currentText() == au && volume->text() == level;
+        };
+        const auto confirm = [editor](QMessageBox::StandardButton answer) {
+            QTimer::singleShot(0, editor, [answer] {
+                if (auto* prompt = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                    if (auto* button = prompt->button(answer)) button->click();
+                    else prompt->reject();
+                }
+            });
+        };
+        if (!restored) {
+            original_au = source->currentText();
+            const auto original_volume = volume->text();
+            const bool first = source->currentIndex() == 0;
+            press_key(*source, first ? Qt::Key_Down : Qt::Key_Up);
+            saved_au = source->currentText();
+            type_volume("0.73");
+            if (saved_au == original_au || !cue(saved_au, "0.73") ||
+                !click_visible(undo) || !cue(saved_au, original_volume) ||
+                !click_visible(undo) || !cue(original_au, original_volume) ||
+                undo->isEnabled() || save->isEnabled() || recovery().pending())
+                return "Undo must revert typed volume as one step, then the AU, clearing recovery";
+            if (!click_visible(redo) || !cue(saved_au, original_volume) ||
+                !click_visible(redo) || !cue(saved_au, "0.73") || !recovery().pending())
+                return "Redo must restore the AU and volume in order and autosave the draft";
+            overlay = QDir(project).filePath(QString::fromStdString(std::string(recovery().key())));
+            if (QFile::exists(overlay)) return "Sound history published a material before Save";
+            confirm(QMessageBox::Save);
+            QFile file(overlay);
+            if (!click_visible(save) || recovery().pending() || !file.open(QIODevice::ReadOnly))
+                return "Saving surface sounds must publish the material and clear the draft";
+            saved = file.readAll();
+            press_key(*source, first ? Qt::Key_Up : Qt::Key_Down);
+            type_volume("0.42");
+            if (!cue(original_au, "0.42") || !recovery().pending() || !unchanged())
+                return "A second sound draft must not replace the saved material";
+            return nullptr;
+        }
+        if (!cue(original_au, "0.42") || !click_visible(undo) || !cue(saved_au, "0.73") ||
+            undo->isEnabled() || save->isEnabled() || recovery().pending() || !unchanged())
+            return "One Undo must restore both saved sound fields after recovery";
+        if (!click_visible(redo) || !cue(original_au, "0.42") || redo->isEnabled() ||
+            !recovery().pending() || !unchanged() || !click_visible(undo))
+            return "One Redo must recover the complete sound draft without publishing it";
+        type_volume("0.54");
+        if (!cue(saved_au, "0.54") || redo->isEnabled() || !recovery().pending() || !unchanged())
+            return "A divergent volume edit must invalidate the recovered redo";
+        confirm(QMessageBox::Discard);
+        if (!click_visible(editor->findChild<QPushButton*>("materialAudioClose")) ||
+            editor->isVisible() || recovery().pending() || !unchanged())
+            return "Discard must remove the sound draft but preserve the saved material";
+        return nullptr;
+    };
+
+    for (bool restored : {false, true}) {
+        const char* error = "Surface sound editor did not open";
+        QObject session;
+        const auto inspect = [&] {
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                error = exercise(dialog, restored);
+                // End the first session without invoking Close/Discard, as on interruption.
+                if (dialog->isVisible()) dialog->accept();
+            }
+        };
+        if (restored) {
+            QTimer::singleShot(0, &session, [&] {
+                auto* prompt = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                if (!prompt) return inspect();
+                QTimer::singleShot(0, &session, inspect);
+                if (auto* restore = prompt->defaultButton()) restore->click();
+                else prompt->reject();
+            });
+        } else QTimer::singleShot(0, &session, inspect);
+        boarder::edit_material_audio(window, course);
+        if (error) return error;
+    }
+    return nullptr;
 }
 
 bool tab_has_name(const QTabWidget& tabs, int index, const QString& name) {
@@ -1211,6 +1384,7 @@ void drive_launcher() {
                 if (status->text() == "Loading preview…") return;
                 if (const auto* error = check_catalog_pages(*window, *tabs)) return fail(error);
                 timer->stop();
+                if (const auto* error = check_surface_sound_history(window)) return fail(error);
                 if (const auto* error = check_home_actions(window, *source)) return fail(error);
                 checked_home = true;
                 timer->start();

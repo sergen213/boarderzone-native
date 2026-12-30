@@ -118,6 +118,7 @@ public:
     Display(const ViewOptions& options, bool batch, const char* title) {
         render::InitOptions settings;
         settings.vsync = !batch;
+        settings.profilePasses = options.benchmark_frames > 0;
         settings.anisotropy = float(options.quality.anisotropy);
         settings.msaaSamples = options.quality.samples;
         settings.rayShadows = options.quality.ray_shadows && options.sunlight > 0;
@@ -388,12 +389,16 @@ struct CourseBenchmark {
     std::array<double, count> total{};
     Clock::time_point previous;
     std::vector<double> frame_ms;
-    std::vector<double> gpu_ms;
+    struct GpuSample {
+        double total_ms;
+        std::array<double, 3> pass_ms;
+    };
+    std::vector<GpuSample> gpu_samples;
 
     explicit CourseBenchmark(int frames) {
-        if (frames) {
+        if (frames > 0) {
             frame_ms.reserve(frames);
-            gpu_ms.reserve(frames);
+            gpu_samples.reserve(frames);
         }
     }
 
@@ -412,9 +417,14 @@ struct CourseBenchmark {
         // Preserve order for graphs before sorting for nearest-rank percentiles.
         result["frame_ms"] = frame_ms;
         auto& gpu = result["gpu_ms"] = nlohmann::json::array();
-        for (double ms : gpu_ms) {
+        auto& passes = result["gpu_pass_ms"] = nlohmann::json::array();
+        for (const auto& [ms, pass_ms] : gpu_samples) {
             if (ms >= 0) gpu.push_back(ms);
             else gpu.push_back(nullptr);
+            const auto& [shadow, scene, sprites] = pass_ms;
+            if (ms >= 0 && shadow >= 0 && scene >= 0 && sprites >= 0)
+                passes.push_back({{"shadow", shadow}, {"scene", scene}, {"sprites", sprites}});
+            else passes.push_back(nullptr);
         }
         std::ranges::sort(frame_ms);
         const auto percentile = [&](unsigned percent) {
@@ -483,6 +493,7 @@ struct CoursePresentation {
     int width = 0, height = 0, frames = 0;
     glm::vec3 submitted_camera_eye{};
     GroundDraw terrain;
+    GroundVisibilityCache ground_visibility;
     std::size_t visible_objects = 0;
     float ground_width = CourseQuality{}.visibility_width;
     float visibility_width = 0;
@@ -514,6 +525,8 @@ struct CoursePresentation {
                                 *display.renderer};
             source.cover.map = ride_materials;
             source.placement_seed = placement_seed;
+            source.foliage_mips = options.quality.foliage_mips;
+            source.transparent_mips = options.quality.transparent_mips;
             load_lighting(source, scene, options.course_fog.value_or(quality.enable_fog));
             auto& lighting = scene.lighting;
             lighting.sun.color *= options.sunlight * .01f;
@@ -619,6 +632,7 @@ struct CoursePresentation {
         if (!SDL_GetWindowSizeInPixels(display.window(), &current_width, &current_height))
             throw std::runtime_error(SDL_GetError());
         if (width != current_width || height != current_height) {
+            ground_visibility.reset();
             width = current_width;
             height = current_height;
             if (width && height) renderer.resize(width, height);
@@ -689,7 +703,13 @@ struct CoursePresentation {
         const auto clip_from_world = lighting.projection * lighting.view;
         const Frustum frustum(clip_from_world);
         scene.occlusion.begin(pose.eye, pose.forward, original_near_clip);
-        const GroundVisibility ground(ground_width, scene.ground_detail, pose.eye, lighting.view, lighting.projection);
+        // Only a live course has the preceding Paints. A DAT seek or
+        // standalone capture must not depend on the frames rendered before
+        // it. Expanded visibility and reframed cameras need fresh coverage.
+        if (time.replay || frame_limit || options.quality.visibility_width || options.quality.smooth_camera)
+            ground_visibility.reset();
+        const auto& ground = ground_visibility.update(ground_width, scene.ground_detail, pose.eye,
+                                                      lighting.view, lighting.projection);
         terrain.prepare(renderer, scene, ground, pose.eye, clip_from_world);
         // Clearance and sinking depend on this frame's triangles. Resolve
         // them before setScene so the light follows the mesh, not the probes.
@@ -934,6 +954,8 @@ struct CoursePresentation {
         report["visible_drifts"] = visible_drifts;
         report["snow_glints"] = options.quality.snow_glints;
         report["submitted_glints"] = submitted_glints;
+        report["foliage_mips"] = options.quality.foliage_mips;
+        report["transparent_mips"] = options.quality.transparent_mips;
         report["terrain_occlusion"] = options.quality.terrain_occlusion;
         report["contact_shadows"] = options.quality.contact_shadows;
         report["contact_boards"] = light.deckCount;
@@ -1093,7 +1115,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     if (!frame_limit) gamepad.emplace();
     double submit_ms = 0, gpu_ms = 0;
     CourseBenchmark benchmark(options.benchmark_frames);
-    const bool measuring = options.benchmark_frames != 0;
+    const bool measuring = options.benchmark_frames > 0;
     int timed_frames = 0;
     auto previous = Clock::now();
     while (!viewer.quit) {
@@ -1172,6 +1194,11 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (viewer.show_riders && !first_person() && surface.primary && viewer.sample < route.size())
             surface.visible[surface.count++] = surface.primary;
         if (!view.begin(camera, {viewer.sample, true}, surface, measuring ? &benchmark : nullptr)) continue;
+        const unsigned board_marks = effects.draw_board_trail(renderer);
+        if (rider_trails) {
+            rider_trails->seek(grid, view.snow_cover, riders.front().recording, std::size_t(viewer.sample));
+            rider_trails->draw(renderer);
+        }
         if (viewer.show_riders) {
             for (const auto& rider : visible_riders) {
                 if (!rider.model || viewer.sample >= rider.recording.points.size()) continue;
@@ -1182,13 +1209,9 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (measuring) benchmark.mark(CourseBenchmark::riders);
         drawn_segments = 0;
         for (const auto& trail : marks) drawn_segments += trail.draw(renderer, viewer.sample);
-        board_stats = effects.draw(renderer);
+        board_stats = effects.draw(renderer, board_marks);
         if (view.cloud) view.cloud->draw(renderer);
         drawn_segments += board_stats.trail_segments;
-        if (rider_trails) {
-            rider_trails->seek(grid, view.snow_cover, riders.front().recording, std::size_t(viewer.sample));
-            rider_trails->draw(renderer);
-        }
         if (measuring) benchmark.mark(CourseBenchmark::tracks);
         view.weather(grid, {viewer.sample, true});
         if (measuring) benchmark.mark(CourseBenchmark::weather);
@@ -1210,7 +1233,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (measuring) {
             benchmark.mark(CourseBenchmark::present, end);
             benchmark.frame_ms.push_back(elapsed_ms);
-            benchmark.gpu_ms.push_back(stats.gpuMs);
+            benchmark.gpu_samples.emplace_back(stats.gpuMs, stats.gpuPassMs);
         }
         if (stats.gpuMs >= 0) { gpu_ms += stats.gpuMs; ++timed_frames; }
         if (!options.video.empty()) {
@@ -1431,7 +1454,7 @@ struct PaceRider {
         : path(read_replay_motion(file, !simulate_only, simulate_only ? nullptr : &poses)),
           clock(path.points), pair(clock.pair_at(0)), body(path.points.front()) {}
 
-    std::optional<std::size_t> sample(const LiveFrame& player) const { return clock.sample_at(player.tick); }
+    std::optional<std::size_t> sample(std::size_t tick) const { return clock.sample_at(tick); }
 
     void observe(std::size_t completed, const RecoveryView& observer, RecordedRiderTrails* trails,
                  const HeightField& grid, const SnowCover& cover) {
@@ -1502,6 +1525,12 @@ struct RiderEffects {
         tracks = snow->prepare_tracks();
     }
 
+    void draw_marks() {
+        if (!snow) return;
+        stats.trail_segments = snow->draw_board_trail();
+        rider_trail_stats = snow->draw_rider_trails();
+    }
+
     void draw(CoursePresentation& view) {
         shadow.draw();
         segments = 0;
@@ -1514,8 +1543,7 @@ struct RiderEffects {
                 segments += strip.segments;
             }
         }
-        stats = snow ? snow->draw_effects() : BoardEffectStats{};
-        rider_trail_stats = snow ? snow->draw_rider_trails() : RiderTrailStats{};
+        if (snow) stats = snow->draw_effects(stats.trail_segments);
         segments += stats.trail_segments;
     }
 
@@ -1676,6 +1704,15 @@ struct TimeTrial : PaceRider {
     TimeTrial(const fs::path& file, bool simulate_only, unsigned number, std::string_view recording, bool is_numbered)
         : PaceRider(file, simulate_only), slot(number), key(recording), numbered(is_numbered) {}
 
+    std::optional<GhostTiming> timing(const LiveRide& ride) const {
+        if (numbered) return ride.measure_numbered_ghost(path);
+        // Validate the entire DAT, but never time a finish beyond the
+        // live actor's last playable pair (a zero segment or unpaired tail).
+        const auto measured = ride.measure_ghost(path);
+        if (!sample(measured.finish_tick)) return std::nullopt;
+        return measured;
+    }
+
     glm::vec4 tint(std::size_t count) const {
         auto color = count == 1 ? glm::vec4(.35f,.85f,1,1) : ghost_colors.at(slot);
         color.a = .5f;
@@ -1690,7 +1727,7 @@ struct TimeTrial : PaceRider {
             deltas.push_back(timing && player.results[i] > 0 ?
                              json(timing->delta_centiseconds(i, player.results[i])) : json(nullptr));
         }
-        const auto index = sample(player);
+        const auto index = sample(player.tick);
         return {{"sample", index ? json(*index) : json(nullptr)},
                 {"rider", path.rider.empty() ? "" : decode_player_text(path.rider)},
                 {"start_tick", timing ? json(timing->start_tick) : json(nullptr)},
@@ -1899,7 +1936,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     const auto add_ghost = [&](const fs::path& path, unsigned slot, std::string_view key, bool numbered) {
         const auto index = trials.size();
         auto& trial = trials.emplace_back(path, options.simulate_only, slot, key, numbered);
-        clocks[index] = {trial.slot, numbered ? ride.measure_numbered_ghost(trial.path) : ride.measure_ghost(trial.path)};
+        clocks[index] = {trial.slot, trial.timing(ride)};
     };
     const auto numbered_replay_key = [&](unsigned slot) {
         return directory + "replays/replay_" + std::to_string(slot) + ".dat";
@@ -1964,7 +2001,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (saved_route_points) report["ai_route"] = {{"key", route_key}, {"points", saved_route_points}};
         if (options.time_qualifier) report["mode"] = "experimental_time_qualification";
         if (guide) {
-            const auto index = guide->sample(ride.frame());
+            const auto index = guide->sample(ride.frame().tick);
             report["guide"] = {{"recording", directory + "replays/guide.dat"}, {"samples", guide->path.points.size()},
                                {"sample", guide->visible() && index ? nlohmann::json(*index) : nlohmann::json(nullptr)}};
         }
@@ -2489,7 +2526,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 if (!slot) continue;
                 auto& next = trials[count];
                 next = TimeTrial(book->ghost(game, *slot), false, *slot, numbered_replay_key(*slot), true);
-                clocks[count] = {*slot, ride.measure_numbered_ghost(next.path)};
+                clocks[count] = {*slot, next.timing(ride)};
                 ++count;
             }
             trials.erase(trials.begin() + count, trials.end());
@@ -2659,6 +2696,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         board_coat.reset();
         review_coat.reset();
         if (view.interaction) view.interaction->invalidate();
+        view.ground_visibility.reset();
         refresh_pace_riders(promoted_slot);
         if (guide) guide->restart(false);
         if (guide_trails) guide_trails->restart(false);
@@ -2704,7 +2742,6 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         camera.change_view(next);
         if (retained_ride) retained_ride->select_club_view(next);
         if (!camera.shot) {
-            camera.director.reset();
             camera.refresh(ride);
             pose_dirty = true;
         }
@@ -2893,7 +2930,10 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     continue;
                 }
                 if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) continue;
-                const bool use_bindings = command == SDLK_UNKNOWN && accepting_ride_controls();
+                // Review has its own camera and speed keys, but restarting
+                // the ride must never steal an assigned riding or Menu key.
+                const bool restart_key = event.key.key == SDLK_F5 || event.key.key == SDLK_R;
+                const bool use_bindings = command == SDLK_UNKNOWN && (accepting_ride_controls() || restart_key);
                 const auto shortcut = use_bindings ? keyboard.shortcut(event.key, device != ControlDevice::mouse)
                                                     : event.key.key;
                 // A single SDL pump can straddle the automatic results switch.
@@ -2919,10 +2959,11 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     gamepad->set_ride_sampling(false);
                     gamepad->clear_vibration();
                     mouse.capture(false);
-                    if (!network) {
-                        paused = true;
-                        if (audio) audio->sound.pause(true);
-                    } else vote_for_menu();
+                    // The original menu suspends ride updates, not the
+                    // mixer. Leave existing voices and wind running. An
+                    // explicit Space pause still holds the audio device.
+                    if (!network) paused = true;
+                    else vote_for_menu();
                     break;
                 case SDLK_RETURN:
                     if (network || review_unavailable || (!playback && !ride.frame().terminal()) || running_out()) break;
@@ -2962,7 +3003,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     live_view(shortcut);
                     break;
                 }
-                case SDLK_F5: // Replay receives raw keys, not the live shortcut map.
+                case SDLK_F5:
                 case SDLK_R:
                     if (keyboard.original_timing() || !can_restart()) break;
                     restart_shortcut();
@@ -3207,6 +3248,14 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (!view.begin(pose, time, surface)) continue;
         time.cycles = pending_cycles;
         preseek = pending_cycles = 0;
+        // Original snow marks blend without writing depth. Draw them
+        // before the solid board, even when the raised strip is closer.
+        local_effects.draw_marks();
+        for (int i = 0; i < rival_count; ++i)
+            if (!players || !players->disconnected(rivals[i]->lane)) effects_for(i).draw_marks();
+        for (auto& marks : ghost_trails)
+            if (marks) marks->draw(*view.display.renderer);
+        if (guide_trails) guide_trails->draw(*view.display.renderer);
         for (unsigned i = 0; i < surface.count; ++i) view.draw_rider(*surface.visible[i]);
         // Keep the original visibility, trails and clock independent of this
         // final material adjustment. Only a submitted local model is protected.
@@ -3235,9 +3284,6 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             const auto lane = rivals[i]->lane;
             if (!players || !players->disconnected(lane)) effects_for(i).draw(view);
         }
-        for (auto& marks : ghost_trails)
-            if (marks) marks->draw(*view.display.renderer);
-        if (guide_trails) guide_trails->draw(*view.display.renderer);
         view.weather(ride.terrain(), time);
         std::string_view status;
         if (players) {

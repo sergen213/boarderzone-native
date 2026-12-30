@@ -3,6 +3,7 @@
 #include "ground_spans.hpp"
 #include "ground_strip.hpp"
 #include <array>
+#include <optional>
 
 namespace boarder {
 class GroundVisibility {
@@ -32,5 +33,18 @@ private:
 
     std::array<Polygon, 3> bands_;
     std::array<unsigned, 3> submission_order_{0, 1, 2};
+};
+
+// One continuous view. The owner resets on a seek or a change of course,
+// ground width, detail, viewport or projection.
+class GroundVisibilityCache {
+public:
+    const GroundVisibility& update(float width, GroundDetail detail, glm::vec3 eye,
+                                   const glm::mat4& view, const glm::mat4& projection);
+    void reset() { visibility_.reset(); }
+
+private:
+    std::optional<GroundVisibility> visibility_;
+    glm::vec3 eye_{}, forward_{};
 };
 } // namespace boarder

@@ -172,6 +172,9 @@ void detail::TrailDrawing::create(render::IRenderer& renderer, const TrailSettin
                                   render::Material material, const char* label) {
     renderer_ = &renderer;
     draw_.material = material;
+    // G 1004f65a registers board, hand and body strips alike. Their
+    // transparent snow material must not sort past the solid rider deck.
+    draw_.submitInOrder = true;
     vertices_.resize(3 * (settings.segments + 1) * (settings.retained + 1));
     indices_.resize(12 * settings.segments * (settings.retained + 1));
     draw_.mesh = renderer.createMesh({.vertices = vertices_, .indices = indices_, .dynamic = true, .debugName = label});
@@ -1022,9 +1025,13 @@ void BoardEffects::seek(const HeightField& grid, const SnowCover& cover, const T
     }
 }
 
-BoardEffectStats BoardEffects::draw(render::IRenderer& renderer) {
+unsigned BoardEffects::draw_board_trail(render::IRenderer& renderer) {
+    return marks_ ? marks_->draw(renderer, *scene_) : 0;
+}
+
+BoardEffectStats BoardEffects::draw(render::IRenderer& renderer, unsigned trail_segments) {
     BoardEffectStats result;
-    if (marks_) result.trail_segments = marks_->draw(renderer, *scene_);
+    result.trail_segments = trail_segments;
     if (pool_) result.particles = draw_dust(renderer);
     if (trail_ && trail_->stream()) draw_stream(renderer, *trail_->stream(), result);
     if (plume_) {

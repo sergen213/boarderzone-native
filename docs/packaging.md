@@ -81,7 +81,7 @@ sudo apt install qt6-svg-plugins qt6-xdgdesktopportal-platformtheme desktop-file
   librsvg2-bin squashfs-tools tar zstd
 ```
 
-Use either the combined Qt Wayland platform or the split generic and EGL plugins provided by that build's Qt. Check the `GLIBC_` and `GLIBCXX_` requirements in `RELEASE-NOTES.txt` before copying a build to another machine. The shared payload covers the launcher, bundled libraries and plugins, not the graphics drivers. The AppImage runtime is listed separately and is not required for the archive. Rebuild for an older baseline rather than replacing system libraries.
+Use either the combined Qt Wayland platform or the split generic and EGL plugins provided by that build's Qt. Check the `GLIBC_`, `GLIBCXX_` and declared x86 CPU requirements in `RELEASE-NOTES.txt` before copying a build to another machine. A missing CPU declaration does not guarantee baseline compatibility. The list of direct system dependencies includes optional plugins but not libraries they open at runtime or graphics drivers. The AppImage runtime is listed separately and is not required for the archive. Rebuild for an older baseline rather than replacing system libraries.
 
 **Running the Debian-built package:** use a desktop system with X11 or Wayland, OpenGL, fonts, ALSA and PipeWire client libraries. The package is not a self-contained operating system. For minimal Debian or Ubuntu installations, see also the [ZIP converter requirement](import.md#what-to-select). Debian 13 and Ubuntu 26.04 could not load the earlier Arch build; the [compatibility checks](progress.md#release-gate-audit) apply only to the tested binaries.
 

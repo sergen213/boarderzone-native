@@ -110,18 +110,23 @@ ShadowPlacement ShadowPlacement::recorded(const Trajectory& path, ReplayPair pai
 std::array<glm::vec3, 4> ShadowPlacement::place(std::span<glm::vec3> markers, const BoardFrame& board,
                                               glm::vec2 half_extent) const {
     for (auto& marker : markers) marker = basis * marker;
-    return board_shadow_offsets(board, half_extent, board_origin);
+    return board_shadow_offsets(board, half_extent, cast_origin);
 }
 
 glm::vec3 stream_shadow_receiver(const HeightField& grid, glm::vec3 point, glm::vec3 toward_light) {
     return trace_ride_surface(grid, point, toward_light, 4, 50, .01f);
 }
 
-std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, glm::vec3 origin,
+std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, const ShadowPlacement& placement,
                            std::span<const glm::vec3> points, std::span<const ShadowLink> links,
                            const std::array<glm::vec3, 4>& board, std::span<ShadowCorner> output) {
     std::size_t count = 0;
     const bool sun = light.intensity == std::numeric_limits<float>::max();
+    // Sun strips precede the board query (100a7756); lamp strips follow
+    // it (100a80dc). Both sets of rays read the updated position (100a7cb6,
+    // 100a8775), even when no body links survived and only the board casts.
+    const auto& origin = placement.cast_origin;
+    const auto& strip_origin = sun ? placement.origin : origin;
     const auto emit = [&](glm::vec3 offset) {
         const auto point = origin + offset;
         auto p = trace_ride_surface(grid, point, receiver_ray(light.position, point, origin, offset, sun), 2, 40, .02f);
@@ -136,7 +141,7 @@ std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, gl
         return glm::vec3(glm::cross(glm::dvec3(a), glm::dvec3(b)));
     };
     const auto projected = [&](glm::vec3 v) {
-        return cross(light.direction, cross(v - origin, light.direction));
+        return cross(light.direction, cross(v - strip_origin, light.direction));
     };
     // G 100a8330: orient the strip in the light plane but extend the
     // unprojected endpoints, so every corner casts its own terrain ray.

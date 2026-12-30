@@ -15,6 +15,7 @@
 #include <SDL3/SDL.h>
 
 #include "render/canvas.h"
+#include "render/pass_queries.h"
 #include "render/shader_interface.h"
 
 extern const char* const hr_gl_shader_scene_vert;
@@ -52,6 +53,18 @@ constexpr GLuint kUnitBase = 0, kUnitSecond = 1, kUnitEnv = 2, kUnitShadow = 3;
 constexpr GLuint kUnitSnowField = 4, kUnitPowderLight = 5;
 constexpr int kTimerQueries = 4;
 
+struct GlTimerSlot {
+    std::array<GLuint, PassQueries::maxQueries> ids{};
+    PassQueries passes;
+    bool pending = false;
+};
+
+void endPassTimer(GLuint endQuery)
+{
+    if (endQuery)
+        glQueryCounter(endQuery, GL_TIMESTAMP);
+}
+
 struct GlTexture {
     GLuint id = 0;
     std::uint32_t w = 0, h = 0, levels = 1;
@@ -66,6 +79,7 @@ struct GlMesh {
     GLenum mode = GL_TRIANGLES;
     GLenum usage = GL_STATIC_DRAW;
     bool fixedIndices = false;
+    bool queued = false;
 };
 
 struct SpriteBatch {
@@ -201,6 +215,8 @@ private:
     void flush();
     void flushScene();
     void flushSprites();
+    GLsizei timerCapacity() const { return opts_.profilePasses ? PassQueries::maxQueries : 2; }
+    GLuint beginPassTimer(GpuPass pass);
     bool ensureTargets(int w, int h);
     void destroyTargets();
     void bindMainTarget();
@@ -236,10 +252,8 @@ private:
     GLuint shadowFbo_ = 0, shadowTex_ = 0;
 
     GLuint spriteVao_ = 0, spriteVbo_ = 0;
-    std::array<GLuint, 2 * kTimerQueries> queries_{};
-    std::array<bool, kTimerQueries> queryPending_{};
+    std::array<GlTimerSlot, kTimerQueries> timers_{};
     int queryIndex_ = 0;
-    double lastGpuMs_ = -1.0;
 
     std::vector<GlTexture> textures_;
     std::map<std::uint32_t, GLuint> isoSamplers_; // by mag filter / wrap
@@ -387,7 +401,8 @@ bool GlRenderer::init(std::string& error)
     for (GLuint a = 0; a < 3; ++a)
         glVertexArrayAttribBinding(spriteVao_, a, 0);
 
-    glCreateQueries(GL_TIMESTAMP, queries_.size(), queries_.data());
+    for (auto& timer : timers_)
+        glCreateQueries(GL_TIMESTAMP, timerCapacity(), timer.ids.data());
     glFrontFace(GL_CCW);
     glDisable(GL_FRAMEBUFFER_SRGB);
     glDisable(GL_DITHER);
@@ -407,7 +422,8 @@ GlRenderer::~GlRenderer()
         glDeleteBuffers(1, &m.ibo);
     }
     destroyTargets();
-    glDeleteQueries(queries_.size(), queries_.data());
+    for (const auto& timer : timers_)
+        glDeleteQueries(timerCapacity(), timer.ids.data());
     const GLuint bufs[] = {frameUbo_, drawUbo_, spriteUbo_, spriteVbo_};
     glDeleteBuffers(4, bufs);
     glDeleteVertexArrays(1, &spriteVao_);
@@ -633,7 +649,10 @@ void GlRenderer::updateMesh(MeshHandle h, std::span<const Vertex> v, std::span<c
     if (m.fixedIndices && !i.empty())
         throw std::invalid_argument("Cannot update fixed mesh indices");
 
-    flush(); // queued draws must see the old contents, including when only vertices change
+    // An earlier draw of this mesh must see the old contents. Uploading
+    // an unrelated decal must not split the scene's shadow caster set.
+    if (m.queued)
+        flush();
     uploadMeshVertices(m, v);
     if (!m.fixedIndices)
         uploadMeshIndices(m, i);
@@ -708,6 +727,9 @@ void GlRenderer::setScissorRect(const Rect& r) const
 
 bool GlRenderer::beginFrame(const glm::vec4& clearColor)
 {
+    // A skipped frame must not publish the previous sample again.
+    lastStats_.gpuMs = -1.0;
+    lastStats_.gpuPassMs.fill(-1.0);
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     if (lost_ || w <= 0 || h <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED))
@@ -722,28 +744,36 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
 
     // Pair timestamps: the first elapsed-time query on a cold software
     // context can return time since boot. Never count a stale result twice.
-    lastGpuMs_ = -1.0;
+    stats_ = {};
     for (int k = 0; k < kTimerQueries; ++k) {
-        const int q = (queryIndex_ + k) % kTimerQueries;
-        if (!queryPending_[q])
+        auto& timer = timers_[(queryIndex_ + k) % kTimerQueries];
+        if (!timer.pending)
             continue;
+        // The frame end is issued last, after every pass timestamp in this slot.
         GLint avail = 0;
-        glGetQueryObjectiv(queries_[2 * q + 1], GL_QUERY_RESULT_AVAILABLE, &avail);
+        glGetQueryObjectiv(timer.ids[1], GL_QUERY_RESULT_AVAILABLE, &avail);
         if (!avail)
             continue;
-        GLuint64 start = 0, end = 0;
-        glGetQueryObjectui64v(queries_[2 * q], GL_QUERY_RESULT, &start);
-        glGetQueryObjectui64v(queries_[2 * q + 1], GL_QUERY_RESULT, &end);
-        if (start && end >= start)
-            lastGpuMs_ = double(end - start) / 1e6;
-        queryPending_[q] = false;
+        std::array<std::uint64_t, PassQueries::maxQueries> stamps;
+        const auto count = timer.passes.queryCount();
+        for (unsigned i = 0; i < count; ++i) {
+            GLuint64 stamp = 0;
+            glGetQueryObjectui64v(timer.ids[i], GL_QUERY_RESULT, &stamp);
+            stamps[i] = stamp;
+        }
+        if (stamps[0] && stamps[1] >= stamps[0]) {
+            stats_.gpuMs = double(stamps[1] - stamps[0]) / 1e6;
+            if (opts_.profilePasses)
+                stats_.gpuPassMs = timer.passes.durations(std::span(stamps).first(count), 1e-6);
+        }
+        timer.pending = false;
         break;
     }
     // A still-pending query in this slot is simply restarted (its result is dropped).
-    glQueryCounter(queries_[2 * queryIndex_], GL_TIMESTAMP);
-    queryPending_[queryIndex_] = true;
-
-    stats_ = {};
+    auto& timer = timers_[queryIndex_];
+    timer.pending = false;
+    timer.passes.reset();
+    glQueryCounter(timer.ids[0], GL_TIMESTAMP);
     inFrame_ = true;
     pass_ = Pass::None;
     scene_ = {};
@@ -782,8 +812,10 @@ void GlRenderer::draw(const DrawItem& item)
         flush();
         pass_ = Pass::Scene;
     }
-    if (item.mesh && item.mesh <= meshes_.size() && meshes_[item.mesh - 1].vao)
+    if (item.mesh && item.mesh <= meshes_.size() && meshes_[item.mesh - 1].vao) {
         queue_.push_back(item);
+        meshes_[item.mesh - 1].queued = true;
+    }
 }
 
 void GlRenderer::setCanvas(glm::vec2 canvasSize, const Rect& windowRect)
@@ -842,6 +874,18 @@ void GlRenderer::drawMesh(const DrawItem& item)
                       : m.mode == GL_TRIANGLE_STRIP && count >= 3 ? count - 2 : 0;
 }
 
+GLuint GlRenderer::beginPassTimer(GpuPass pass)
+{
+    if (!opts_.profilePasses)
+        return 0;
+    auto& timer = timers_[queryIndex_];
+    const auto first = timer.passes.reserve(pass);
+    if (!first)
+        return 0;
+    glQueryCounter(timer.ids[first], GL_TIMESTAMP);
+    return timer.ids[first + 1];
+}
+
 void GlRenderer::flushScene()
 {
     if (queue_.empty())
@@ -874,6 +918,7 @@ void GlRenderer::flushScene()
         glDisable(GL_BLEND);
         glUseProgram(shadowProg_);
         const auto beforeShadow = stats_.drawCalls;
+        const GLuint shadowEnd = beginPassTimer(GpuPass::shadow);
         for (std::size_t i = 0; i < queue_.size(); ++i) {
             const DrawItem& it = queue_[i];
             if (!castsShadow(it.material))
@@ -882,6 +927,7 @@ void GlRenderer::flushScene()
             bindTexture(kUnitBase, it.material.baseTexture, it.material.anisotropic);
             drawMesh(it);
         }
+        endPassTimer(shadowEnd);
         stats_.shadowDrawCalls += stats_.drawCalls - beforeShadow;
         bindMainTarget();
     }
@@ -892,6 +938,7 @@ void GlRenderer::flushScene()
     glBindTextureUnit(kUnitShadow, shadowTex_);
     glEnable(GL_DEPTH_TEST);
     drawOrder(queue_, order_);
+    const GLuint sceneEnd = beginPassTimer(GpuPass::scene);
     for (const std::uint32_t i : order_) {
         const DrawItem& it = queue_[i];
         const Material& m = it.material;
@@ -911,7 +958,9 @@ void GlRenderer::flushScene()
         bindFieldTexture(kUnitPowderLight, m.powderLight, boundPowderLight_);
         bindDraw(i);
         drawMesh(it);
+        meshes_[it.mesh - 1].queued = false;
     }
+    endPassTimer(sceneEnd);
     glDepthMask(GL_TRUE);
     queue_.clear();
 }
@@ -933,6 +982,7 @@ void GlRenderer::flushSprites()
     glBindVertexArray(spriteVao_);
     glBindBufferBase(GL_UNIFORM_BUFFER, kUboSprite, spriteUbo_);
     float lastAlphaTest = -1.0f;
+    const GLuint spritesEnd = beginPassTimer(GpuPass::sprites);
     for (const SpriteBatch& b : spriteBatches_) {
         const float alphaTest = b.blend == BlendMode::AlphaTest ? 1.0f : 0.0f;
         if (alphaTest != lastAlphaTest) {
@@ -946,6 +996,7 @@ void GlRenderer::flushSprites()
         ++stats_.drawCalls;
         stats_.triangles += b.count / 3;
     }
+    endPassTimer(spritesEnd);
     stats_.spriteDrawCalls += std::uint32_t(spriteBatches_.size());
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
@@ -962,9 +1013,14 @@ void GlRenderer::endFrame(FrameSync sync)
     glDisable(GL_SCISSOR_TEST);
     if (msFbo_)
         glBlitNamedFramebuffer(msFbo_, fbo_, 0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    glQueryCounter(queries_[2 * queryIndex_ + 1], GL_TIMESTAMP);
+    auto& timer = timers_[queryIndex_];
+    glQueryCounter(timer.ids[1], GL_TIMESTAMP);
+    timer.pending = true;
     glFlush(); // swaps of hidden windows may not flush, which would starve the timer queries
     queryIndex_ = (queryIndex_ + 1) % kTimerQueries;
+    // Bind the drawable so Mesa revalidates its size after a resize. A named
+    // blit alone can leave the window clipped to its previous extent.
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     // Only the window framebuffer is bottom-up. Keep readback and shadow textures top-down.
     glBlitNamedFramebuffer(fbo_, 0, 0, 0, width_, height_, 0, height_, width_, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     SDL_GL_SwapWindow(window_);
@@ -975,7 +1031,6 @@ void GlRenderer::endFrame(FrameSync sync)
             return;
         }
     }
-    stats_.gpuMs = lastGpuMs_;
     lastStats_ = stats_;
     hasFrame_ = true;
 }

@@ -29,7 +29,7 @@ enum class TextureFormat : std::uint8_t { RGBA8 };
 // Linear uses level zero; BilinearMip samples four texels from the nearest mip.
 enum class Filter : std::uint8_t { Nearest, Linear, Trilinear, BilinearMip };
 enum class Wrap : std::uint8_t { Repeat, Clamp, Mirror };
-enum class MipRounding : std::uint8_t { Nearest, UpForExactHalves };
+enum class MipRounding : std::uint8_t { Nearest, UpForExactHalves, AlphaWeighted };
 
 struct TextureDesc {
     std::uint32_t width = 0;
@@ -151,6 +151,9 @@ struct DrawItem {
     // the center, normal the half-right vector and (uv0, uv1.x) half-up.
     // Indices 0..3 select the four corners in perimeter order.
     std::uint32_t quadInstances = 0;
+    // Layered terrain and decals blend in place before later opaque
+    // geometry. This changes ordering only, not depth writes or casting.
+    bool submitInOrder = false;
 };
 
 struct DirectionalLight {
@@ -234,6 +237,8 @@ struct FrameStats {
     // Subsets of drawCalls, in the same completed frame.
     std::uint32_t shadowDrawCalls = 0;
     std::uint32_t spriteDrawCalls = 0;
+    // Shadow, scene and sprite batches from the same delayed sample as gpuMs.
+    std::array<double, 3> gpuPassMs{-1, -1, -1};
 };
 
 // Cumulative for one renderer, including startup. Payload sizes exclude
@@ -261,6 +266,7 @@ struct InitOptions {
     float anisotropy = 1.0f; // 1 = off, like the original D3D8 game (port enhancement: settings.json)
     bool uiSharp = false;    // canvas sprites: sharp-bilinear magnification (settings.json renderer.uiFilter "sharp")
     bool rayShadows = false;
+    bool profilePasses = false;
 };
 
 // Optional, one static scene per renderer. Submit opaque world-space triangle

@@ -155,13 +155,32 @@ private:
                const Settings& observer, std::optional<int> camera, float distance, bool clearance, bool full);
     void reset_view(std::size_t index);
     void reset_views(bool use_initial_view);
+    float switch_fade(std::size_t outgoing) const;
+    void end_preview();
     void select_rider_view(glm::vec3 position, bool falling);
-    void aim(const LiveRide& ride, bool sample_velocity);
+    void aim(const LiveRide& ride, bool advance);
+    void observe_live_skin(const LiveRide& ride, bool advance);
+    ChasePose live_head_pose(const LiveRide& ride, FirstPersonCamera& camera) const;
     void aim_review(const ReviewFrame& frame, PoseSampler& sampler, bool advance);
     ChasePose chase_pose(glm::vec3 position, bool advance = true);
     const HeightField& terrain_;
     CameraVelocity velocity_;
     glm::vec3 mean_velocity_{0};
+    // A paused switch replaces only the visible view. The next observer
+    // update selects from the last actual sample, even after several previews.
+    struct RiderView {
+        std::size_t active;
+        ChasePose pose;
+    };
+    std::optional<RiderView> before_preview_;
+    // A first-person observer hides the model for the next actor pass.
+    // Its helper cadence must not change the board probes or another observer.
+    struct LiveSkin {
+        unsigned placement, actor_phase, phase;
+        bool hidden = false;
+        std::optional<ReplayAnimation> pending{};
+    };
+    std::optional<LiveSkin> live_skin_;
     const PoseSampler* review_marker_sampler_ = nullptr;
     std::optional<std::size_t> review_marker_record_;
     HeadMarkers review_markers_{};

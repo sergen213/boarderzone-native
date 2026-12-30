@@ -10,7 +10,7 @@
 namespace boarder {
 struct ChasePose {
     glm::vec3 eye, forward;
-    float roll; // Radians about local +Z, applied after constructing the look basis.
+    float roll; // Displayed bank in radians, positive when level right projects upwards.
 };
 
 glm::mat4 camera_view_matrix(const ChasePose& pose);
@@ -77,7 +77,7 @@ private:
     float radius_, minimum_height_, direction_fade_, safe_distance_;
     float roll_scale_, roll_max_, roll_weight_;
     glm::vec3 heading_{0, 0, 1}, observer_{0}, look_{0}, eye_{0};
-    float roll_ = 0;
+    float roll_ = 0; // Original observer filter, before conversion to displayed bank.
 };
 
 // A race view of a v5 recording, not the replay director. The points and

@@ -10,6 +10,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QGridLayout>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
@@ -24,6 +25,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -134,7 +136,30 @@ class MaterialAudioEditor final : public QDialog {
     struct Row { QComboBox* source; QLineEdit *volume, *frequency; };
     std::array<Row, events.size()> rows_;
     QLabel* status_ = new QLabel(this);
+    QPushButton* undo_ = new QPushButton(tr("Undo"), this);
+    QPushButton* redo_ = new QPushButton(tr("Redo"), this);
     QPushButton* save_ = new QPushButton(tr("Save to project"), this);
+
+    // Source indices (including -1) are stable until reload. Keep text verbatim:
+    // an unfinished multiplier is a valid draft even when it cannot be saved.
+    struct Values {
+        int source;
+        QString volume, frequency;
+        bool operator==(const Values&) const = default;
+    };
+    using Snapshot = std::array<Values, events.size()>;
+    std::deque<Snapshot> history_;
+    std::size_t cursor_ = 0;
+    QLineEdit* typing_ = nullptr;
+
+    Snapshot snapshot() const {
+        Snapshot values;
+        for (std::size_t i = 0; i < rows_.size(); ++i) {
+            const auto& row = rows_[i];
+            values[i] = {row.source->currentIndex(), row.volume->text(), row.frequency->text()};
+        }
+        return values;
+    }
 
     void updateState() {
         if (active_ < 0) return;
@@ -148,14 +173,15 @@ class MaterialAudioEditor final : public QDialog {
             if (row.volume->text() != cue.volume.value || row.frequency->text() != cue.frequency.value) dirty = true;
         }
         setWindowModified(dirty);
+        undo_->setEnabled(cursor_ != 0);
+        redo_->setEnabled(cursor_ + 1 < history_.size());
         save_->setEnabled(dirty && !missing);
         status_->setText(!material.error.isEmpty() ? material.error :
                          missing ? tr("Choose a playable AU for each unavailable source before saving.") :
                          dirty ? tr("Unsaved surface sounds") : tr("No unsaved edits"));
     }
 
-    void changed() {
-        if (active_ < 0) return;
+    void syncDraft() {
         updateState();
         const auto& current = materials_[active_];
         recovery_.sync(isWindowModified(), current.key, [&] {
@@ -170,6 +196,59 @@ class MaterialAudioEditor final : public QDialog {
             }
             return data;
         });
+    }
+
+    void changed(QLineEdit* edit = nullptr) {
+        if (active_ < 0) return;
+        auto next = snapshot();
+        history_.resize(cursor_ + 1);
+        if (edit && edit == typing_) history_.pop_back();
+        typing_ = nullptr;
+        if (history_.back() != next) {
+            history_.push_back(std::move(next));
+            if (history_.size() > 257) history_.pop_front(); // Current state plus 256 undo steps.
+            typing_ = edit;
+        }
+        cursor_ = history_.size() - 1;
+        syncDraft();
+    }
+
+    void replay(std::size_t index) {
+        typing_ = nullptr;
+        cursor_ = index;
+        for (std::size_t i = 0; i < rows_.size(); ++i) {
+            const auto& row = rows_[i];
+            const auto& values = history_[cursor_][i];
+            if (row.source->currentIndex() != values.source) {
+                const QSignalBlocker guard(row.source);
+                row.source->setCurrentIndex(values.source);
+                row.source->setToolTip(row.source->currentText());
+            }
+            const auto fill = [](QLineEdit* edit, const QString& text) {
+                if (edit->text() == text) return;
+                const QSignalBlocker guard(edit);
+                edit->setText(text);
+            };
+            fill(row.volume, values.volume);
+            fill(row.frequency, values.frequency);
+        }
+        syncDraft();
+    }
+
+    // A focused line edit would otherwise undo its own text out of order.
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) {
+            const auto* key = static_cast<QKeyEvent*>(event);
+            const bool redo = key->matches(QKeySequence::Redo) ||
+                              key->keyCombination() == (Qt::CTRL | Qt::Key_Y) ||
+                              key->keyCombination() == (Qt::CTRL | Qt::SHIFT | Qt::Key_Z);
+            if (redo || key->matches(QKeySequence::Undo)) {
+                event->accept();
+                if (event->type() == QEvent::KeyPress) (redo ? redo_ : undo_)->click();
+                return true;
+            }
+        }
+        return QDialog::eventFilter(watched, event);
     }
 
     void restore(std::string_view key, std::string_view data) {
@@ -197,6 +276,9 @@ class MaterialAudioEditor final : public QDialog {
         }
         recovery::check_recovery(data.empty());
         active_ = index;
+        // The recovery slot still owns this draft; don't publish it again on open.
+        history_.push_back(snapshot());
+        cursor_ = 1;
         updateState();
         recovery::check_recovery(isWindowModified());
     }
@@ -222,6 +304,10 @@ class MaterialAudioEditor final : public QDialog {
             fill(row.frequency, cue.frequency);
         }
         active_ = index;
+        typing_ = nullptr;
+        history_.clear();
+        history_.push_back(snapshot());
+        cursor_ = 0;
         updateState();
     }
 
@@ -331,12 +417,14 @@ public:
     MaterialAudioEditor(QWidget* parent, const CourseProject& course)
         : QDialog(parent), course_(course), recovery_(parent, course, StudioAsset::sound) {
         setObjectName("materialAudioEditor");
+        installEventFilter(this);
         setWindowTitle(tr("Surface sounds[*] — Boarder Zone Studio"));
         auto* layout = new QVBoxLayout(this);
         auto* shared = new QLabel(tr("Edits affect every track sharing this material while this project is active."), this);
         shared->setWordWrap(true);
         layout->addWidget(shared);
         palette_->setObjectName("materialAudioPalette");
+        palette_->installEventFilter(this);
         palette_->setAccessibleName(tr("Ground material"));
         palette_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         layout->addWidget(palette_);
@@ -359,6 +447,7 @@ public:
             grid->addWidget(new QLabel(labels[i], this), line, 0);
             auto* source = new QComboBox(this);
             source->setObjectName(prefix + "_source");
+            source->installEventFilter(this);
             source->setAccessibleName(tr("%1 source").arg(labels[i]));
             source->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
             source->setMinimumContentsLength(16);
@@ -371,7 +460,11 @@ public:
                 edit->setObjectName(prefix + suffix);
                 edit->setAccessibleName(label);
                 edit->setMaximumWidth(fontMetrics().horizontalAdvance("0000000000"));
-                connect(edit, &QLineEdit::textChanged, this, [this] { changed(); });
+                edit->installEventFilter(this);
+                connect(edit, &QLineEdit::textChanged, this, [this, edit] {
+                    changed(edit->isModified() ? edit : nullptr);
+                });
+                connect(edit, &QLineEdit::editingFinished, this, [this] { typing_ = nullptr; });
                 grid->addWidget(edit, line, column);
                 return edit;
             };
@@ -398,10 +491,19 @@ public:
         auto* close = new QPushButton(tr("Close"), this);
         close->setObjectName("materialAudioClose");
         connect(close, &QPushButton::clicked, this, [this] { reject(); });
+        undo_->setObjectName("materialAudioUndo");
+        redo_->setObjectName("materialAudioRedo");
+        connect(undo_, &QPushButton::clicked, this, [this] { replay(cursor_ - 1); });
+        connect(redo_, &QPushButton::clicked, this, [this] { replay(cursor_ + 1); });
         save_->setObjectName("materialAudioSave");
         save_->setShortcut(QKeySequence::Save);
         connect(save_, &QPushButton::clicked, this, [this] { save(); });
-        for (auto* button : {refresh, save_, close}) button->setAutoDefault(false);
+        for (auto* button : {undo_, redo_, refresh, save_, close}) {
+            button->setAutoDefault(false);
+            button->installEventFilter(this);
+        }
+        actions->addWidget(undo_);
+        actions->addWidget(redo_);
         actions->addWidget(refresh);
         actions->addStretch();
         actions->addWidget(save_);

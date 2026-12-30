@@ -323,6 +323,8 @@ Big Air and Halfpipe qualifiers and Exhibition use the course's random sequence 
 
 On both installations, Village Big Air qualification and Halfpipe Exhibition reproduced the marks and saved standings when replayed with a different profile clock. A fresh clock changed the rival marks. Returning to the track just after the Big Air finish also changed the rival marks without changing the player's crossing report. These checks passed in Release and under ASan/UBSan.
 
+Three US Alpine first heats matched the Windows rider’s movement, finish clock, all 30 score fields and six places in each heat. The two Big Air falls scored 0.951174 without a grab and 1.321256 with a grab for 74 of 75 airborne samples. In Halfpipe the rider launched 3.275 m from wall 1, inside the 3.6 m limit, held the grab for 186 of 187 samples and fell after a flip and a half-turn. The score was 2.523298, fifth of six. The comparisons started with the observed rival draw state; they do not establish the same random sequence from startup.
+
 In the other two combinations, Alpine Big Air Exhibition and Halfpipe qualification, neutral controls finished with zero points. Replaying each recording reproduced all six rows and the saved files on both installations. US OpenGL and European Vulkan finish captures also matched their respective silent results, not each other's pictures. Separately, the US Canyon Run Time Race retained all 4,490 observed random states, including 301 ride-out updates.
 
 An original US Alpine Big Air qualification at sunset matched 2,524 controller-poll random states, all 2,523 available rider positions, both sides of 388 snow updates and all six score rows by heat slot. The player held Jump on ticks 1056–1183, crossed after 2,501 updates and rode out for 23 more. The original roster was not retained, so this does not establish rival identity or final standings. The comparison used the measured Windows Paint schedule, not native display timing. Audio output was not compared.
@@ -374,6 +376,7 @@ The race ranks riders before playback. Other heats and the next weather use the 
 - On a Day run with measured speech clocks and Paint times, all 796 six-rider samples and 1,592 Paints still agreed through update 31,840. The next movement, before another Paint, reached `B99B8F72`. All six riders had crossed; scoring spent no more draws.
 - Starting from the six posted rows and the observed random state just before scoring, all 18 clock words, eligibility flags and twelve Club 1 places and points matched. The player finished fifth in 332.34 seconds. Minna’s missing finish used two draws and became 339.34. The original admitted 399 replay updates over 20 Paints, then offered Frozen Stream in cloudy weather. This comparison did not reconstruct the preceding ride.
 - In a separate early retirement, the scorer made 15 draws for the five opponents. The next event was Frozen Stream at night. Starting at that scorer boundary, native reload and Windows export reproduced the original explicit Save, including all 36 riders and all 2,094 bytes of `Savegame_0.sav`. Retire alone returned to the Club without writing a Windows save. The native profile still checkpoints each completed round.
+- After Quit on a US Village ceremony round, acknowledging the results did not write the numbered Windows save or its index. The Medium unlock reached disk separately on exit. The native profile checkpoints when the ceremony is acknowledged. The old save format could not restore the qualifying grid, so these two finishes are not a promotion comparison.
 
 A US Night capture caught the first results Paint before any replay movement. With the measured incoming camera basis and previous box center, the zero eye reproduced the new center and all 384 random draws for the 128 flakes. The original stopped with an exception after that Paint; this is not a full snowy replay comparison.
 
@@ -418,6 +421,22 @@ In a new US Village Easy project, **New track** created `ridge_north` with 33 AI
 Both editions passed the native start and temporary championship round-trip checks. With explicit software OpenGL and Vulkan, the four-frame replay probes also submitted a rider and visible terrain. The overall result is **PARTIAL**, not a Windows comparison. The missing-installation case returned **BLOCKED** and a nonzero exit.
 
 ## Presentation checks
+
+**Airborne pose.** At a US Alpine Big Air grab, the original and native replay used the same two movement samples, 1,146 and 1,147, with zero interpolation. The submitted body position and orientation matched. The board differed by 0.031 mm and at most 0.00135°; both hands and feet were within 0.00027 mm in the rider's coordinate system. Five other frames used different interpolation phases and were excluded. This does not establish a match at the [Village Ramp stance change](poses.md#board-clearance).
+
+**Village at night.** At the first US Time Attack swap, 20 cycles after launch, Classic matched the stationary rider and camera at 800×600. Restoring terrain lighting on grouped fences, the original map sampling and the centered start caption reduced mean absolute RGB error from 8.16 to 2.22 out of 255 on both Mesa renderers. The stone wall went from 39.72 to 1.67.
+
+In a separate turn at tick 1,010 the position, velocity, contact, timer, camera eye and direction matched. The original blends the raised trail **before** drawing the opaque board. Correcting this order and using the right positions for shadow projection reduced the board crop error from 129.88 to 0.44, the shadow from 22.56 to 3.05 and the entire frame from 4.53 to 3.37. A separate 15×17 board crop at tick 1,009 matched exactly. This is not a whole-frame match: a direct seek without previous terrain detail levels still has brighter lamp pools.
+
+At the US finish on tick 13,849, the five live readings matched: 02:14:55, leader 01:48:65, gap +00:25:90, countdown −25 and 101 km/h. The accelerated frame dump already shows Results, so the comparison excludes both sets of instruments. Keeping the reflection independent of cloth shading reduced finish banner error from 18.03 to 14.58. The lettering still looks softer; the banner's animation history was not matched.
+
+**Camera banking.** A US Alpine chase-to-first-person switch matched the eye before and after the change, with maximum camera basis error below 0.0000002. In 12,072 nonzero archived chase and course camera samples, applying the observer’s bank to the recorded direction reproduced the basis within 0.0000003. This tests the bank convention independently of the rider’s simulated motion.
+
+Switching between chase cameras previews the view without moving the camera filters or starting the fade a tick early. With F2 at update 386, all 458 US Alpine samples matched the original eye, direction, bank and seven active filter values. The maximum camera basis difference was below 0.00000024.
+
+In a US Village Halfpipe automatic replay, both cameras cut from a fixed view to the moving rail at update 657, between displayed updates 656 and 658. All 678 samples agreed on the selected shot, eye, direction, bank and current filter values. The five projection coefficients matched at 800×600. The original's separate velocity history was not recorded in this comparison.
+
+**Braking.** With Craig on Board 2 at Village Easy at night, 1,401 US motion steps matched the original after countdown. Backward began at tick 414, Left at 419. The board covered 51.19748 units before slowing to 0.5 units/s or less at 1,050, remaining grounded through confirmation at 1,074. All eight presentation schedules agreed. A separate 1,400-step recording with Cant also matched, but broke ground contact before stopping.
 
 **Live HUD comparisons.** The same-clock Village capture now reads `Player` against `penguy`. Across both editions an installed name, a saved empty string and an explicit name gave three distinct captions. Comparing a changed `0` glyph with the original changed 2,960 pixels on each backend, all within the numeric readouts. The missed-checkpoint test retained `00:00:23` during runout but awarded no time. In two private 585-tick network rounds (one per edition), the OpenGL host and Vulkan guest each drew both riders and confirmed checksum 319083782. These were capped rounds, not full finishes.
 
@@ -606,6 +625,43 @@ Across nine downhill tracks and six Ramp and Halfpipe sites, four lighting varia
 **Audio.** On both installations `--test-audio` reproduced Village Easy gate starts at ticks 393, 2,794, 9,995 and 13,503. The 44,100 Hz dummy output matched 21,228 sample pairs per beep, including the finish. Adjacent crossings at 2,795 and 9,996 were suppressed. A separate spatial check started the beep on the right at 22/64 gain. Turning around moved the sound to the left at full gain. In a channel test, pausing after 1,024 frames and replacing the rider's line started the replacement at resume frame zero. It ended at 1,764; the independent impact played its remaining 3,386 frames. This does not measure a speaker, device switch or original mixed race. Only the European installation supplies the nine race tracks.
 
 ## Release gate audit
+
+**Course coverage.** Each edition has a native finish for every authored lighting condition (day, cloudy, sunset and night) on nine downhill tracks, three Big Air venues, three Halfpipes and Practice. The 128 combinations include direct simulations and archived runs across builds. All downhill finishes have ordered gate times, and all trick events have positive scores. This is not a menu playthrough of every combination or a Windows comparison. Special is a preview only.
+
+**Practice, Guide rider off and on.** In both editions, Akiko rode Practice / Easy at night on the Rossignol Stylus from the main menu. An external driver used each edition’s course line to steer by keyboard. With **Enable Guide Rider** checked, a second rider on a separate board moved ahead of Akiko. Each Guide setting survived exit.
+
+| Edition | In-game Guide | Checkpoint 1 | Checkpoint 2 | Finish |
+|---|---|---:|---:|---:|
+| US | Off | 29.251 s | 58.096 s | 83.489 s |
+| US | On | 43.079 s | 72.817 s | 98.053 s |
+| European | Off | 30.601 s | 60.136 s | 84.520 s |
+| European | On | 26.221 s | 55.887 s | 80.309 s |
+
+These are cumulative internal times, not the targets shown on the HUD. Steering and recovery inputs differed. In all four runs the alternate second-checkpoint plane did not replace the split. Automatic replay showed no standings. **Return To Menu** restored the same main menu with Practice selected. No fresh profile gained a record, ghost or Championship save. These native software OpenGL runs are separate from the recorded-input comparisons above.
+
+**Time Attack, saved opponents.** In each edition a sixth-place Village Easy night finish posted a time without offering a ghost. With Guide and opponents off, the next finish qualified. After saving, exiting and relaunching, the TOP5 menu offered that run. Selecting it and the Guide produced comparison clocks at both checkpoints and the finish.
+
+| Edition | Saved time | Ghost slot in TOP5 | Rematch time | HUD gap at finish |
+|---|---:|---:|---:|---:|
+| US | 126.77 s | Fourth | 125.93 s | −0.84 s |
+| European | 130.09 s | Fifth | 124.39 s | −5.70 s |
+
+Declining a second ghost kept the faster time but left the original recording and its slot unchanged. Both files passed replay verification after the rematch. The European ghost was still selectable even though its time now ranked sixth overall. The TOP5 counts **recordings**, not all times.
+
+In separate Village Easy trials, returning to the track across the first checkpoint left that split missing. Both editions registered the second checkpoint and finish, reported a missed checkpoint and entered replay without posting a result. Existing times and recordings stayed unchanged. The run was also slower than the fifth recording.
+
+**Local replay controls.** Both editions opened a saved 13,454-sample Village Easy recording from Tracks. Pause, forward and reverse speeds, single-sample and one-second steps, camera changes, free flight, End and Home worked. Esc restored Tracks with the local entry still selected. Neither the recording nor any score changed.
+
+**Championship and Exhibition menus.** In both editions, F5 restarted pre-race Practice. Leaving it and reopening the player preserved the six starting positions and locked board. Next Race started downhill without requalifying. Confirmed Quit in an ordinary race returned directly to Main. On the third race the Club results appeared first; only confirming them published the next save. Separate Exhibition runs advanced both Air and Pipe twice, including a fallen Air landing and a zero for a non-wall Pipe attempt. Each **Next Event** advanced the appropriate counter without changing downhill points.
+
+**Arcade, menu to menu.** On fresh profiles in both editions, Arcade → Race → Village Easy at night required no unlock. Akiko on the Rossignol Stylus passed the countdown, start, both checkpoints and finish under live keyboard control on software OpenGL. **Return To Menu** restored each edition’s Arcade screen with Race selected, pixel for pixel. Each game saved a local time without creating a Championship save or awarding points. These are separate native runs, not matched Windows comparisons.
+
+| Edition | Finish HUD | Automatic replay | Estimated finish |
+|---|---|---|---|
+| US | `02:14:43` | Player fifth of six, `02:14,42` | Vincent sixth, `02:22,36` |
+| European | `02:15:31` | Player fourth of six, `02:15,30` | Vincent fifth, `02:16,30` |
+
+In each run four rivals crossed the finish. In the European race Vincent’s estimated time placed him ahead of Ulrika, who crossed the line. The results table truncates the stored time again, so the last digit can differ from the finish HUD.
 
 **Board snow.** A stationary replay fixture holds the Village Hard board at the same angle. With night snowfall at 200%, the mean coat on the top rose from zero to 0.122 after 12 seconds and 0.213 after 21 seconds; the sole stayed dry. At 21 seconds the US OpenGL and European Vulkan comparisons against spray off changed only the board region. In the unmodified Village Easy recording, peak coating went from zero in flight to 0.314 at sample 8,739.5 and back to zero at 8,770. The landing, direct seek and successive playback agree within each renderer. These are two-sided board measurements, not a pixel match to the Wobble FX ball.
 

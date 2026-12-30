@@ -13,6 +13,7 @@ struct GraphicsQuality {
     std::optional<bool> light_snow = std::nullopt; // Unset uses snowflakes_lit from the installation.
     bool clear_replay_camera = false, smooth_rider = false;
     bool shadows = false, contact_shadows = false, powder_shadows = false, smooth_camera = false;
+    bool foliage_mips = false, transparent_mips = false;
     bool terrain_occlusion = false, lamp_halos = true;
     bool ray_shadows = false, snow_bounce = false, snow_glints = false;
     bool drifting_snow = false, clouds = false, mountain_fog = false;

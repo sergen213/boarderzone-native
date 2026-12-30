@@ -36,11 +36,12 @@ struct HudPrompts {
             const float scale = prompt.scale(local_time);
             // G 1012de40 (EU 1012dda0): center the outer line width and
             // the font's vertical min+max, not the bitmap's rectangle.
-            // SR_UIT 1000ee50..1000f0b9: non-proportional text centers each
-            // CHS width in a DAT cell. The gap follows scaling, even on glyph 1.
+            // SR_UIT 1000ee50..1000f1fe: shift each cell by the gap before
+            // extending the line, including the first. A backwards step moves
+            // the minimum to the new maximum, leaving zero width.
             const float step = (width + base_x) * scale + gap;
-            const float extent = step * prompt.text.size() - gap;
-            float x = canvas_width / 2 + (gap - (center ? extent / 2 : 0)) * fit;
+            const float extent = center ? std::max(0.f, step * prompt.text.size()) : 0.f;
+            float x = canvas_width / 2 + (gap - extent / 2) * fit;
             const float y = canvas_height / 2 - base_y * scale * fit * (center ? .5f : 1.f);
             for (unsigned char code : prompt.text) {
                 const float offset = base_x + (width - advance(code)) / 2;

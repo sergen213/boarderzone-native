@@ -69,6 +69,8 @@ layout(location = 4) out vec4 vColor;
 layout(location = 5) out float vViewDepth;
 layout(location = 6) out vec2 vEnvUv; // ReflectionLerp: per-vertex camera-space reflection (D3D TCI), xy
 
+const int BLEND_SUM = 6;
+
 void main()
 {
     vec3 position = inPos;
@@ -103,8 +105,13 @@ void main()
     vViewDepth = -viewPos.z;
     vEnvUv = vec2(0.0);
     // Animated banners transform positions separately from the local normals.
-    if (draw.flags1.y == 2)
+    if (draw.flags1.y == 2) {
         vUv0 = 0.5 + 0.5 * (mat3(frame.view) * inNormal).xy;
+        // Envi2 shader 0x0100a033 replaces the cloth's vertex light.
+        // Keep the reflection's own tint and opacity in draw.color.
+        if (draw.flags0.y == 0 && draw.flags0.w == BLEND_SUM)
+            vColor = vec4(1.0);
+    }
     if (draw.flags1.y == 1 || draw.flags1.z == 2) {
         vec3 n = normalize(mat3(frame.view) * vNormal);
         vec3 r = reflect(normalize(viewPos.xyz), n);

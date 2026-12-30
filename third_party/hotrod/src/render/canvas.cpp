@@ -45,18 +45,37 @@ std::vector<std::vector<std::uint8_t>> buildMipChain(std::uint32_t width, std::u
     std::uint32_t w = width, h = height;
     while (w > 1 || h > 1) {
         const std::uint32_t dw = std::max(1u, w / 2), dh = std::max(1u, h / 2);
-        const unsigned bias = rounding == MipRounding::UpForExactHalves && w == 2 * dw && h == 2 * dh ? 3 : 2;
         std::vector<std::uint8_t> dst(std::size_t(dw) * dh * 4);
-        for (std::uint32_t y = 0; y < dh; ++y)
-            for (std::uint32_t x = 0; x < dw; ++x) {
-                const std::uint32_t x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
-                const std::uint32_t y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
-                for (int c = 0; c < 4; ++c) {
-                    auto at = [&](std::uint32_t xx, std::uint32_t yy) { return unsigned(src[(std::size_t(yy) * w + xx) * 4 + c]); };
-                    dst[(std::size_t(y) * dw + x) * 4 + c] =
-                        std::uint8_t((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + bias) >> 2);
+        const auto downsample = [&](auto filter) {
+            for (std::uint32_t y = 0; y < dh; ++y) {
+                const auto* top = src.data() + std::size_t(2 * y) * w * 4;
+                const auto* bottom = src.data() + std::size_t(std::min(2 * y + 1, h - 1)) * w * 4;
+                for (std::uint32_t x = 0; x < dw; ++x) {
+                    const auto left = std::size_t(2 * x) * 4;
+                    const auto right = std::size_t(std::min(2 * x + 1, w - 1)) * 4;
+                    filter(dst.data() + (std::size_t(y) * dw + x) * 4,
+                           top + left, top + right, bottom + left, bottom + right);
                 }
             }
+        };
+        if (rounding == MipRounding::AlphaWeighted) {
+            downsample([](auto* out, const auto* a, const auto* b, const auto* c, const auto* d) {
+                const unsigned alpha = a[3] + b[3] + c[3] + d[3];
+                if (!alpha)
+                    return; // Leave the zero-initialized texel transparent black.
+                for (int i = 0; i < 3; ++i) {
+                    const unsigned sum = a[i] * a[3] + b[i] * b[3] + c[i] * c[3] + d[i] * d[3];
+                    out[i] = std::uint8_t((sum + alpha / 2) / alpha);
+                }
+                out[3] = std::uint8_t((alpha + 2) >> 2);
+            });
+        } else {
+            const unsigned bias = rounding == MipRounding::UpForExactHalves && w == 2 * dw && h == 2 * dh ? 3 : 2;
+            downsample([bias](auto* out, const auto* a, const auto* b, const auto* c, const auto* d) {
+                for (int i = 0; i < 4; ++i)
+                    out[i] = std::uint8_t((a[i] + b[i] + c[i] + d[i] + bias) >> 2);
+            });
+        }
         levels.push_back(std::move(dst));
         src = levels.back();
         w = dw;

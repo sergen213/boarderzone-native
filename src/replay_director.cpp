@@ -212,13 +212,33 @@ ChasePose ReplayDirector::shot_pose(const Shot& shot, glm::vec3 position, glm::v
     // G 1000b7d1..1000b81e checks only the eye. A halfpipe lip can
     // still hide the rider. Lift the enhanced view, never the rail.
     if (enhanced_) eye.y -= sightline_rise(eye, position, terrain_);
-    const float roll = float(double(shot.roll.value) * (1.f / 180) * -3.1415925f);
+    // G 1000b83d stores -degrees in radians. The observer's local-Z
+    // rotation (1001407b) has the opposite sign to the displayed bank.
+    const float roll = float(double(shot.roll.value) * (1.f / 180) * 3.1415925f);
     const auto forward = position == eye ? glm::vec3(0, 0, 1) : unit(position - eye);
     return {eye, forward, roll};
 }
 
+namespace {
+ChasePose relative_pose(glm::vec3 position, ChasePose previous) {
+    previous.eye -= position;
+    return previous;
+}
+
+ChasePose blend_pose(glm::vec3 position, const ChasePose& relative, ChasePose chase, float seconds, double remaining) {
+    const double from = float(remaining / seconds);
+    const double to = float(1 - from);
+    const auto blend = [from, to](glm::vec3 previous, glm::vec3 current) {
+        return glm::vec3(glm::dvec3(previous) * from + glm::dvec3(current) * to);
+    };
+    return {position + blend(relative.eye, chase.eye - position),
+            unit(blend(relative.forward, chase.forward)),
+            float(relative.roll * from + chase.roll * to)};
+}
+} // namespace
+
 void ReplayDirector::begin_transition(glm::vec3 position, ChasePose previous, float seconds) {
-    relative_shot_ = {previous.eye - position, previous.forward, previous.roll};
+    relative_shot_ = relative_pose(position, previous);
     fade_seconds_ = fade_remaining_ = seconds;
 }
 
@@ -228,14 +248,7 @@ ChasePose ReplayDirector::transition(glm::vec3 position, ChasePose chase, bool a
     // The final step can go slightly past zero; it isn't clamped.
     const double remaining = double(fade_remaining_) - .01f;
     if (advance) fade_remaining_ = float(remaining);
-    const double from = float(remaining / fade_seconds_);
-    const double to = float(1 - from);
-    const auto blend = [from, to](glm::vec3 previous, glm::vec3 current) {
-        return glm::vec3(glm::dvec3(previous) * from + glm::dvec3(current) * to);
-    };
-    return {position + blend(relative_shot_.eye, chase.eye - position),
-            unit(blend(relative_shot_.forward, chase.forward)),
-            float(relative_shot_.roll * from + chase.roll * to)};
+    return blend_pose(position, relative_shot_, chase, fade_seconds_, remaining);
 }
 
 RecordedDirector::RecordedDirector(const HeightField& terrain, const Settings& objects, const Trajectory& path,
@@ -435,15 +448,51 @@ void LiveCamera::reset_view(std::size_t index) {
 
 void LiveCamera::change_view(std::size_t index) {
     selected = index;
-    reset_view(index);
+}
+
+float LiveCamera::switch_fade(std::size_t outgoing) const {
+    // G 10014ad4: leaving the first authored entry cuts immediately.
+    return views[outgoing].nearer == outgoing ? 0.f : fade;
+}
+
+void LiveCamera::end_preview() {
+    if (!before_preview_) return;
+    active = before_preview_->active;
+    pose = before_preview_->pose;
+    before_preview_.reset();
 }
 
 void LiveCamera::follow(const LiveRide& ride) {
+    end_preview();
     aim(ride, true);
 }
 
 void LiveCamera::refresh(const LiveRide& ride) {
-    aim(ride, false);
+    if (shot || selected == active || ride.frame().falling) return;
+    if (!before_preview_) before_preview_.emplace(active, pose);
+    if (selected == before_preview_->active) {
+        end_preview();
+        return;
+    }
+
+    // G 10011efd..10012202 commits only the final selection after movement.
+    // Each preview starts at that same frozen sample, never another preview.
+    active = selected;
+    observe_live_skin(ride, false);
+    if (first_person()) {
+        auto preview = *head;
+        preview.reset();
+        pose = live_head_pose(ride, preview);
+    } else {
+        auto preview = cameras[active];
+        preview.reset();
+        const auto position = ride.frame().display_position();
+        const auto chase = preview.step(position, mean_velocity_, terrain_);
+        const float seconds = switch_fade(before_preview_->active);
+        pose = seconds > 0 ? blend_pose(position, relative_pose(position, before_preview_->pose),
+                                        chase, seconds, double(seconds) - .01f)
+                           : chase;
+    }
 }
 
 void LiveCamera::observe_velocity(glm::vec3 velocity) {
@@ -458,9 +507,7 @@ void LiveCamera::select_rider_view(glm::vec3 position, bool falling) {
         // G 10011f85..100121de resets both histories without arming a fade.
         reset_view(active);
     } else {
-        // G 10014ad4: leaving the first authored entry cuts immediately.
-        const bool first = views[active].nearer == active;
-        director.begin_transition(position, pose, first ? 0.f : fade);
+        director.begin_transition(position, pose, switch_fade(active));
     }
     reset_view(next);
     active = next;
@@ -473,7 +520,48 @@ ChasePose LiveCamera::chase_pose(glm::vec3 position, bool advance) {
     return director.transition(position, preview.step(position, mean_velocity_, terrain_), false);
 }
 
-void LiveCamera::aim(const LiveRide& ride, bool sample_velocity) {
+void LiveCamera::observe_live_skin(const LiveRide& ride, bool advance) {
+    const bool fps = first_person();
+    if (!fps && !live_skin_) return;
+    const auto actor = ride.helper_pose();
+    // G 1008dc40 clears both visibility and phase on placement. The prime
+    // publishes a fresh skin even when the countdown holds the next move.
+    if (live_skin_ && live_skin_->placement != actor.placement) live_skin_.reset();
+    if (!live_skin_) {
+        if (!fps) return;
+        live_skin_.emplace(actor.placement, actor.phase, actor.phase);
+        head->set_markers(ride.head_markers(ride.foot_animation()));
+    }
+    auto& skin = *live_skin_;
+    if (advance && skin.actor_phase != actor.phase) {
+        // G 1008d9b9..1008da0d samples before leg correction, then 1008dada
+        // advances with the *previous* view's visibility, including on falls.
+        if (skin.phase == 0) {
+            if (fps) {
+                head->set_markers(ride.head_markers(actor.raw));
+                skin.pending.reset();
+            } else {
+                // Keep the held clips for re-entry without evaluating a hidden camera.
+                skin.pending = actor.raw;
+            }
+        }
+        skin.phase = LiveRide::HelperPose::next_phase(skin.phase, skin.hidden);
+        skin.actor_phase = actor.phase;
+    }
+    // G 1001272f hides the rider; 100132ec shows it without resetting phase.
+    if (advance) skin.hidden = fps;
+    if (fps && skin.pending) {
+        head->set_markers(ride.head_markers(*skin.pending));
+        skin.pending.reset();
+    }
+}
+
+ChasePose LiveCamera::live_head_pose(const LiveRide& ride, FirstPersonCamera& camera) const {
+    const auto& frame = ride.frame();
+    return camera.step(frame.display_position(), ride.camera_rotation(), mean_velocity_, frame.airborne, terrain_);
+}
+
+void LiveCamera::aim(const LiveRide& ride, bool advance) {
     const auto& frame = ride.frame();
     shot.reset();
     // G 10011cb4–10011d10: these overrides are live session only.
@@ -489,11 +577,17 @@ void LiveCamera::aim(const LiveRide& ride, bool sample_velocity) {
     const auto position = frame.display_position();
     select_rider_view(position, frame.falling);
     // G 10012210..10012238 averages published Physics velocity before either rider view.
-    if (sample_velocity) observe_velocity(ride.published_velocity());
+    if (advance) observe_velocity(ride.published_velocity());
+    observe_live_skin(ride, advance);
     if (first_person()) {
-        // G 10013dc9: a full camera matrix bypasses the chase fade.
-        head->update_markers([&] { return ride.head_markers(); });
-        pose = head->step(position, ride.camera_rotation(), mean_velocity_, frame.airborne, terrain_);
+        // G 10013dc9: a full camera matrix bypasses the chase fade. Only
+        // the post-movement observer pass commits the two direction filters.
+        if (advance) {
+            pose = live_head_pose(ride, *head);
+        } else {
+            auto preview = *head;
+            pose = live_head_pose(ride, preview);
+        }
     } else {
         pose = chase_pose(position);
     }
@@ -534,6 +628,8 @@ void LiveCamera::aim_review(const ReviewFrame& frame, PoseSampler& sampler, bool
 }
 
 void LiveCamera::reset_views(bool use_initial_view) {
+    end_preview();
+    live_skin_.reset();
     if (use_initial_view) selected = initial_view_;
     active = selected;
     reset_view(active);
@@ -546,7 +642,7 @@ void LiveCamera::reset(const LiveRide& ride) {
 
 void LiveCamera::reset(const LiveRide& ride, const CameraVelocityHistory& history) {
     reset_observer(history);
-    refresh(ride);
+    aim(ride, false);
     // A presentation preview does not consume the first rail step.
     director.reset();
 }

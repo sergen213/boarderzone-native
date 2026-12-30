@@ -194,7 +194,10 @@ ChasePose ChaseCamera::step(glm::vec3 position, glm::vec3 mean_velocity, const H
     // (zero lateral vector). The lower-limit comparison takes that case.
     const float roll = raw >= -roll_max_ ? float(std::min(raw, double(roll_max_))) : -roll_max_;
     roll_ = roll_ == 0 ? roll : float(double(roll) * roll_weight_ + double(roll_) * (1.f - roll_weight_));
-    return {eye_, forward, roll_};
+    // G 10013a9e stores the filter unchanged. G 1001407b..100140bd
+    // postmultiplies [right, up, forward] by Rz(roll), so the view
+    // projects level right with -sin(roll). FPS already measures that bank.
+    return {eye_, forward, -roll_};
 }
 
 FirstPersonCamera::FirstPersonCamera(const Settings& camera)

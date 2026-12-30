@@ -48,7 +48,9 @@ Practice, Big Air and Halfpipe show the landed trick below your speed for up to 
 
 From **Championship**, choose a player or use **Create Player** to pick a name, rider, board and stance. **Exhibition** asks for Pipe or Air first. Select a row and press **OK** to open that player's events. Windows players marked **(005)** open as new native copies after confirmation. **Delete Player** removes a native entry from the list only. It never erases saved rounds or changes Windows files.
 
-The club page shows your next venue and the standings. Choose **Next Race** to qualify by Pipe, Air or Time Race. **Skip** saves the grid and starts the race immediately, with your rider last. If you return to the club with a grid already set, **Next Race** starts that race. **Change Board** is locked until you finish. **Esc** on the club page opens **Load / Save / Quit**. Save adds a snapshot. Load returns to player selection. Neither overwrites earlier rounds.
+The club page shows your next venue and the standings. Choose **Next Race** to qualify by Pipe, Air or Time Race. **Skip** saves the grid and starts the race immediately, with your rider last. If you return to the club with a grid already set, **Next Race** starts that race. **Change Board** is locked until you finish. When it is available, leaving the board page with **Esc** keeps the displayed board. To keep your previous board, select it again before leaving.
+
+**Esc** on the club page opens **Load / Save / Quit**. Save adds a snapshot. Load returns to player selection. Neither overwrites earlier rounds.
 
 **Tools → Championship (test)** opens the profile window. Choose a name, rider and board, then **New** and a new folder outside your installation. You can also import a copy of a version 005 `Savegame_N.sav`. Choose **Resume folder** to open a native profile, **Profiles** to switch between previously opened players for this installation, or **Copy as** to continue with a different name in a new folder. A copy starts its own save history with the current progress, not earlier snapshots.
 
@@ -76,7 +78,7 @@ Arcade Race, Time Attack, Practice, Big Air, Halfpipe and Championship events au
 
 During playback, tap `-` and `=` or the numeric keypad’s `−` and `+` to change speed through a stop and into reverse. Release the keypad key before the next speed change. Space hides or shows results and Esc opens the finish menu. Press C to switch between course and rider cameras. In rider view, F1 moves nearer and F2 farther. Enter rewinds to the course cameras. On long Arcade score and time tables, hold **Up** or **Down** to scroll toward the top or bottom. The table keeps moving when you release the key.
 
-Continue resumes where you left off. Replaying does not post a second score. Press F5 or R to restart a repeatable ride from the countdown. Championship races, qualifications and Exhibition competitions cannot be restarted in place. A completed replay with a named output file also needs a new launch to record another attempt.
+Continue resumes where you left off. Replaying does not post a second score. To restart a repeatable ride from the countdown, press F5 or R (F5 only with Original timing). A key assigned to a riding action or Menu keeps that assignment instead of restarting, including during automatic replay. Championship races, qualifications and Exhibition competitions cannot be restarted in place. A completed replay with a named output file also needs a new launch to record another attempt.
 
 On a gamepad, use the shoulder buttons to slow down or speed up the results replay. Y rewinds, A toggles results, X changes camera and B opens the finish menu.
 

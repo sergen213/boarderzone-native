@@ -70,8 +70,8 @@ glm::mat4 sunLightViewProj(const SceneParams& p);
 FrameUBO makeFrameUBO(const SceneParams& p, bool shadowMapValid);
 DrawUBO makeDrawUBO(const DrawItem& item);
 
-// Indices of `items` in draw order: opaque/alpha-test, then modulate (submission order), then
-// alpha-blend/additive stable-sorted by sortDepth descending.
+// Opaque, cutout and explicitly ordered draws in submission order, then
+// modulate, then remaining blends stable-sorted by sortDepth descending.
 void drawOrder(std::span<const DrawItem> items, std::vector<std::uint32_t>& order);
 
 bool blendWritesDepth(BlendMode b);

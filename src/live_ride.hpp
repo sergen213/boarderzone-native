@@ -137,7 +137,15 @@ public:
     const BoardFrame& physics_board() const;
     // Last raw helper refresh, not the current terrain-adjusted display pose.
     const ReplayAnimation& foot_animation() const;
-    HeadMarkers head_markers() const;
+    struct HelperPose {
+        const ReplayAnimation& raw;
+        unsigned placement, phase; // Phase after this actor pass, held during countdown.
+        static unsigned next_phase(unsigned phase, bool hidden) {
+            return phase + 1 >= (hidden ? 10u : 4u) ? 0 : phase + 1;
+        }
+    };
+    HelperPose helper_pose() const;
+    HeadMarkers head_markers(const ReplayAnimation& helpers) const;
     // The geometry endpoint uses the latest captured origin (or physics
     // before any capture) and the previous physics orientation.
     glm::vec3 geometry_position() const;

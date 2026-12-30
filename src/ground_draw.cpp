@@ -236,7 +236,8 @@ void GroundDraw::submit(render::IRenderer& renderer, CourseScene& scene, double 
             if (pass >= 16) {
                 draw.material.blend = render::BlendMode::Sum;
                 draw.material.depthWrite = false;
-                draw.sortDepth = std::numeric_limits<float>::max();
+                // Finish the two-layer surface before its translucent tracks.
+                draw.submitInOrder = true;
             }
             renderer.draw(draw);
             ++draws;

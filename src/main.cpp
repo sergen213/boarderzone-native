@@ -169,6 +169,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--visibility-width original|N]  Scenery visibility cube width (100–1200); set after preset
     [--anisotropy 1|2|4|8|16] [--msaa 1|2|4] [--no-snow] [--no-lamps] [--sunlight PERCENT] [--paused]
     [--[no-]light-snow] [--[no-]replay-clearance] [--[no-]smooth-rider] [--[no-]shadows] [--[no-]smooth-camera]
+    [--[no-]foliage-mips] [--[no-]transparent-mips]
     [--[no-]terrain-occlusion] [--[no-]lamp-halos] [--[no-]snow-bounce] [--[no-]snow-glints]
     [--[no-]contact-shadows] [--[no-]powder-shadows] [--[no-]wobble-snow] [--[no-]fine-powder]
     [--[no-]deck-clearance] [--[no-]fade-ghosts]
@@ -489,6 +490,8 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                    option == "--powder-shadows" || option == "--no-powder-shadows" ||
                    option == "--light-snow" || option == "--no-light-snow" ||
                    option == "--visibility-width" ||
+                   option == "--foliage-mips" || option == "--no-foliage-mips" ||
+                   option == "--transparent-mips" || option == "--no-transparent-mips" ||
                    option == "--terrain-occlusion" || option == "--no-terrain-occlusion" ||
                    option == "--lamp-halos" || option == "--no-lamp-halos" ||
                    option == "--ray-shadows" || option == "--no-ray-shadows" ||
@@ -547,7 +550,11 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
             else if (option == "--visibility-width") {
                 const auto width = argument();
                 view.quality.visibility_width = width == "original" ? 0 : numeric(width, 100, 1200);
-            } else if (option == "--terrain-occlusion" || option == "--no-terrain-occlusion")
+            } else if (option == "--foliage-mips" || option == "--no-foliage-mips")
+                view.quality.foliage_mips = option == "--foliage-mips";
+            else if (option == "--transparent-mips" || option == "--no-transparent-mips")
+                view.quality.transparent_mips = option == "--transparent-mips";
+            else if (option == "--terrain-occlusion" || option == "--no-terrain-occlusion")
                 view.quality.terrain_occlusion = option == "--terrain-occlusion";
             else if (option == "--lamp-halos" || option == "--no-lamp-halos")
                 view.quality.lamp_halos = option == "--lamp-halos";

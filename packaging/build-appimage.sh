@@ -240,10 +240,24 @@ print_abi() {
              }'
 }
 
+# ISA "used" can include optional dispatch paths. Only "needed" is a requirement.
+print_isa() {
+    awk '/x86 ISA needed:/ {
+             sub(/^.*x86 ISA needed: */, "")
+             gsub(/,/, "")
+             for (i = 1; i <= NF; ++i) print $i
+         }' | sort -Vu | awk '{ level = $0 } END { print (level == "" ? "none declared" : level) }'
+}
 # Create the archive first: appimagetool may annotate the desktop entry.
 payload_manifest "$appdir" archive | sort > "$work/archive.manifest"
-payload_abi=$(find "$usr/bin" "$usr/lib" "$usr/plugins" -type f \
-    \( -name boarderzone-native -o -name '*.so*' \) -exec readelf --version-info --wide {} + | print_abi)
+find "$usr/bin" "$usr/lib" "$usr/plugins" -type f \
+    \( -name boarderzone-native -o -name '*.so*' \) -exec readelf --version-info --notes --dynamic {} + > "$work/elf"
+payload_abi=$(print_abi < "$work/elf")
+payload_isa=$(print_isa < "$work/elf")
+host_libs=$(awk '$2 == "(NEEDED)" { sub(/^.*\[/, ""); sub(/\]$/, ""); print }' "$work/elf" |
+    sort -u | while IFS= read -r lib; do
+        if [[ ! -f "$usr/lib/$lib" ]]; then printf '%s\n' "$lib"; fi
+    done | paste -sd ' ' -)
 tar -C "$work" --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     -cf - "$name" | zstd -q -T1 > "$work/$name.tar.zst"
 find "$appdir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
@@ -257,6 +271,7 @@ find "$appdir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
     payload_manifest "$work/image" image | sort > "$work/image.manifest"
     diff -u archive.manifest image.manifest || fail 'AppImage and portable archive payloads differ'
     runtime_abi=$(readelf --version-info --wide "$name.AppImage" | print_abi)
+    runtime_isa=$(readelf --notes "$name.AppImage" | print_isa)
     cat > RELEASE-NOTES.txt <<NOTES
 Boarder Zone Native $version — Linux $arch, development preview
 
@@ -270,19 +285,21 @@ still load, but older builds cannot open newly written version 4 snapshots.
 Local records keep your scores and optional Time trial ghosts separate from
 the original data.
 
-Start on Village Easy. Arrows ride, Ctrl jumps, Backspace recovers, Esc pauses.
+Start on Village Easy. Arrows ride, Ctrl jumps, F3 returns you to the track.
+Esc or Backspace opens the pause menu with the default keyboard bindings.
 With Joystick selected, supported gamepads rumble on snow based on the
 local rider's speed and steering. This is vibration, not force steering.
 
 For multiplayer use Tools > Network Race on a trusted LAN with matching
 native builds and game editions. Any player can pause the race by opening
 the menu, and it resumes when everyone has closed theirs. Update all peers
-to protocol 20 together. Recovery and collisions have changed. Record new inputs
-for all modes. Saved standings and original DAT replays are unaffected.
-Windows clients cannot join.
+to protocol 21 together. Connected riders can still make contact after finishing.
+Earlier network recordings are incompatible. Saved standings and original DAT
+replays are unaffected. Windows clients cannot join.
 
-Studio can create downhill variants in separate projects. Keep game-derived
-files private. Self-tests check a Village replay and solo finish plus a
+Studio can create downhill, Big Air and Halfpipe courses from scratch.
+The trick courses are standalone events. Keep game-derived files private.
+Self-tests check a Village replay and solo finish plus a
 temporary championship save. Add --test-audio to --self-test-json for silent
 gate playback, --test-loopback for a two-rider local TCP race, or
 --test-gameplay for equipment selection, a collision, Practice and Halfpipe.
@@ -300,9 +317,11 @@ The installed AppImage no longer needs the download. If you extracted the
 archive instead, keep its folder in place. For an existing installation use
 Game data > Storage > Install application shortcut. Pass --portable to keep
 data beside the app and skip the shortcut.
-ELF version needs (highest numeric versions and any named ABI requirements):
-  Shared payload (launcher, libraries and Qt plugins): $payload_abi
-  AppImage runtime (not used by the portable archive): $runtime_abi
+ELF C/C++ version needs and highest declared x86 ISA requirement:
+  Shared payload (launcher, libraries and Qt plugins): $payload_abi; ISA: $payload_isa
+  AppImage runtime (not used by the portable archive): $runtime_abi; ISA: $runtime_isa
+Direct library dependencies not bundled in the payload (including plugins):
+  ${host_libs:-none declared}
 These are not distribution or CPU compatibility guarantees. Both packages
 still rely on compatible system libraries, graphics drivers, fonts, and
 a Wayland or X11 desktop session for interactive play. Rebuild in an

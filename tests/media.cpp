@@ -1,5 +1,7 @@
 #include "media.hpp"
 #include "render/canvas.h"
+#include "render/pass_queries.h"
+#include "render/shader_interface.h"
 
 #include <array>
 #include <bit>
@@ -21,6 +23,51 @@ using namespace std::string_literals;
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void surface_draw_order() {
+    using namespace hr::render;
+    // Snow, deferred spray, second paint, board trail, opaque deck,
+    // projected shadow, distant blended scenery.
+    std::array<DrawItem, 7> draws{};
+    draws[1].material.blend = BlendMode::AlphaBlend;
+    draws[2].material.blend = BlendMode::Sum;
+    draws[3].material.blend = BlendMode::AlphaBlend;
+    for (unsigned i : {2u, 3u}) {
+        draws[i].submitInOrder = true;
+        draws[i].material.depthWrite = false;
+    }
+    draws[5].material.blend = BlendMode::Modulate;
+    draws[6].material.blend = BlendMode::AlphaBlend;
+    draws[6].sortDepth = 80;
+    std::vector<std::uint32_t> order;
+    drawOrder(draws, order);
+    check(order == std::vector<std::uint32_t>{0, 2, 3, 4, 5, 6, 1},
+          "Surface layers must precede the deck without pulling the remaining blends out of depth order");
+    check(!castsShadow(draws[2].material) && !castsShadow(draws[3].material),
+          "A blended surface layer cast an opaque shadow");
+}
+
+void gpu_pass_times() {
+    using namespace hr::render;
+    PassQueries queries;
+    queries.reserve(GpuPass::scene);
+    queries.reserve(GpuPass::shadow);
+    queries.reserve(GpuPass::scene);
+    std::array<std::uint64_t, PassQueries::maxQueries> stamps{100, 200, 101, 114, 117, 121, 125, 140};
+    check(queries.durations(stamps, .25) == std::array{1., 7., 0.},
+          "Repeated scene flushes lost time or charged the shadow interval to the scene");
+    stamps[7] = 124;
+    check(queries.durations(stamps, .25)[1] < 0, "Backwards GPU time became a large positive spike");
+    stamps[7] = 140;
+    while (queries.reserve(GpuPass::sprites)) {}
+    stamps.fill(100);
+    check(queries.durations(stamps, .25)[2] < 0, "Published a partial GPU time after exhausting the query pool");
+    queries.reset();
+    queries.reserve(GpuPass::sprites);
+    stamps[1] = stamps[3] = 112;
+    check(queries.durations(stamps, .25) == std::array{0., 0., 3.},
+          "Reusing a query slot inherited the previous frame's draws");
 }
 
 struct Fixture {
@@ -237,6 +284,25 @@ void texture_mips() {
     check(buildMipChain(1, 4, thin, round_up) == thin_mips &&
           buildMipChain(4, 1, thin, round_up) == thin_mips,
           "one-dimensional mips must still duplicate the edge on the short axis");
+
+    const auto weighted = MipRounding::AlphaWeighted;
+    // The left block is a leaf edge against transparent black. On the right,
+    // red and blue contribute in a 1:3 ratio, regardless of the hidden white.
+    const std::array<std::uint8_t, 4 * 2 * 4> edge{
+        0, 255, 0, 253,  0, 0, 0, 0,  255,   0,   0, 32,  0, 2, 255, 96,
+        0,   0, 0,   0,  0, 0, 0, 0,  255, 255, 255,  0,  0, 0,   0,  0,
+    };
+    check(buildMipChain(4, 2, edge, weighted) == Levels{
+              {0, 255, 0, 63, 64, 2, 191, 32}, {22, 170, 64, 48}},
+          "weighted mips must keep leaf edges bright and use fractional opacity at every level");
+
+    const std::array<std::uint8_t, 5 * 4> strip{
+        1, 240, 64, 3,  2, 241, 61, 3,  255, 0, 0, 0,  0, 255, 255, 0,  255, 255, 255, 255,
+    };
+    const Levels weighted_strip{{2, 241, 63, 3, 0, 0, 0, 0}, {2, 241, 63, 2}};
+    check(buildMipChain(5, 1, strip, weighted) == weighted_strip &&
+          buildMipChain(1, 5, strip, weighted) == weighted_strip,
+          "weighted mips must round ties up, clear invisible blocks and retain thin and odd footprints");
 }
 
 void headers(const Fixture& fixture) {
@@ -359,6 +425,8 @@ int main() try {
     textures(fixture);
     packed_and_grayscale_targas(fixture);
     texture_mips();
+    surface_draw_order();
+    gpu_pass_times();
     headers(fixture);
     sound(fixture);
     characters(fixture);

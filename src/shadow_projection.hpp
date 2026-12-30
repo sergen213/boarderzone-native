@@ -47,9 +47,10 @@ std::array<glm::vec3, 4> board_shadow_offsets(const BoardFrame& board, glm::vec2
 struct ShadowPlacement {
     glm::vec3 origin;
     glm::mat3 basis;
-    // G 1008f270 rebases the published board at Geometry t=1; the live
-    // projection origin comes from Paint t=0 instead (G 10087fab).
-    glm::vec3 board_origin = origin;
+    // G 10087fab borrows Geometry's position scratch. The board query
+    // (100a7bf0 -> 1008f2a3) rewrites it at t=1 before any terrain rays.
+    // Only local and AI Geometry return different positions at those times.
+    glm::vec3 cast_origin = origin;
 
     static ShadowPlacement recorded(const Trajectory& path, ReplayPair pair);
     // Rotate the raw rig markers and rebase the published board corners.
@@ -61,9 +62,9 @@ struct ShadowPlacement {
 // world-space terrain receiver without the rider mesh's vertical offset.
 glm::vec3 stream_shadow_receiver(const HeightField& grid, glm::vec3 point, glm::vec3 toward_light);
 
-// Points and board are world-axis offsets from origin. Reserve four corners
+// Points and board are world-axis offsets from cast_origin. Reserve four corners
 // per link plus four for the board. Returns the number of world-space corners.
-std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, glm::vec3 origin,
+std::size_t project_shadow(const HeightField& grid, const ShadowLight& light, const ShadowPlacement& placement,
                            std::span<const glm::vec3> points, std::span<const ShadowLink> links,
                            const std::array<glm::vec3, 4>& board, std::span<ShadowCorner> output);
 } // namespace boarder

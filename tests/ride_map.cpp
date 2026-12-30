@@ -62,7 +62,9 @@ public:
     std::vector<Picture> pictures;
 
     render::TextureHandle createTexture(const render::TextureDesc& desc) override {
-        check(desc.pixels.size() == 4, "Expected a one-pixel map fixture");
+        check(desc.pixels.size() == 16, "Expected the two-by-two map fixture");
+        check(desc.filter == render::Filter::Linear && !desc.generateMips,
+              "Minifying the map or marker would average the colored texel into its transparent neighbors");
         const auto p = desc.pixels;
         uploads_.push_back({p[0], p[1], p[2], p[3]});
         return static_cast<render::TextureHandle>(uploads_.size());
@@ -95,25 +97,26 @@ public:
 void authored_map() {
     using namespace boarder;
     const Workspace fixture(std::filesystem::temp_directory_path() / "map-material");
-    const auto pixel_file = [&](const std::filesystem::path& path) {
+    const auto pixel_file = [&](const std::filesystem::path& path, std::uint8_t red = 0x5c) {
         const auto file = fixture.root / path;
         std::filesystem::create_directories(file.parent_path());
-        constexpr std::array<std::uint8_t, 22> tga{
-            0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x28, 0x93, 0x47, 0x5c, 0x76
+        const std::array<std::uint8_t, 34> tga{
+            0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 0x28, 0x93, 0x47, red, 0x76
         };
         std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(tga.data()), tga.size());
     };
     const std::string track = "data/levels/test/tracks/easy/";
     const std::string missing_map = "data/levels/test/tracks/hard/";
     pixel_file(track + "map.tga");
+    pixel_file(track + "lores/24bit/map.tga", 0x63);
     pixel_file(missing_map + "hires/24bit/map.tga");
     for (unsigned i = 0; i < 8; ++i)
         pixel_file("data/general/map/plr" + std::to_string(i) + ".tga");
     const Installation game(fixture.root);
     const HeightField grid{256, 128, 1, {}};
-    const auto pictures = [&](const std::string& directory, std::string_view map_block) {
+    const auto pictures = [&](const std::string& directory, std::string_view map_block, TextureChoice choice = {}) {
         MapPictures renderer;
-        TextureLibrary textures(game, renderer);
+        TextureLibrary textures(game, renderer, choice);
         const CourseSource source{game, grid, directory, directory + "resource_config.txt", "day",
             parse_settings("level_data.txt", map_block), textures, renderer, ModelAxes(Settings{})};
         const RideMap::Rider riders[] = {
@@ -125,29 +128,33 @@ void authored_map() {
 
     check(pictures(track, "").empty(), "A texture without a Map scene block enabled the map");
     const auto without_background = pictures(missing_map, "Map {};");
-    const std::array<std::uint8_t, 4> rgba4444{0x55, 0x44, 0x99, 0x77};
-    check(without_background.size() == 2 && without_background[0].pixel == rgba4444 &&
-          without_background[1].pixel == rgba4444 &&
+    const std::array<std::uint8_t, 4> rgba{0x5c, 0x47, 0x93, 0x76};
+    check(without_background.size() == 2 && without_background[0].pixel == rgba &&
+          without_background[1].pixel == rgba &&
           near(glm::vec2(without_background[0].model[3]), {-409.6f, -19.2f}) &&
           near(glm::vec2(without_background[1].model[3]), {-313.6f, -115.2f}),
           "A missing map picture suppressed or displaced the markers");
 
     const auto defaults = pictures(track, "Map {};");
-    check(defaults.size() == 3 && defaults[0].pixel == rgba4444 &&
+    check(defaults.size() == 3 && defaults[0].pixel == rgba &&
           near(glm::vec2(defaults[0].model[3]), {-217.6f, -115.2f}) &&
           near(glm::vec2(defaults[1].model[0]), {-25.6f, 0}),
           "Empty Map block did not use the original texture and layout defaults");
 
+    const auto standard = pictures(track, "Map { texture_format=\"4444\"; };",
+                                   {TextureResolution::low, TextureDepth::high_color});
+    check(standard.size() == 3 && standard[0].pixel == std::array<std::uint8_t, 4>{0x63, 0x47, 0x93, 0x76} &&
+          standard[1].pixel == rgba, "Stock map lost the selected quality variant or reduced its RGBA channels");
+
     const auto authored = pictures(track, "Map { bottom_y_loc=.5; item_size=.125;"
                                          " texture_format=\"565\"; size=.5; right_x_loc=.75; };");
     check(authored.size() == 3 && authored[0].pixel == std::array<std::uint8_t, 4>{0x5a, 0x45, 0x94, 0xff} &&
-          authored[1].pixel == rgba4444 && near(glm::vec2(authored[0].model[3]), {-256, -256}) &&
+          authored[1].pixel == rgba && near(glm::vec2(authored[0].model[3]), {-256, -256}) &&
           near(glm::vec2(authored[1].model[0]), {-64, 0}),
           "Authored Map fields did not reach the map picture or changed the fixed marker format");
 
     const auto empty_format = pictures(track, "Map { texture_format=\"\"; };");
-    check(!empty_format.empty() && empty_format.front().pixel == std::array<std::uint8_t, 4>{0x5c, 0x47, 0x93, 0x76},
-          "An explicitly empty texture format was replaced with the absent-field default");
+    check(!empty_format.empty() && empty_format.front().pixel == rgba, "Empty texture format reduced the map colors");
 }
 
 void ghost_markers() {

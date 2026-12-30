@@ -82,7 +82,7 @@ void recorded_placement() {
     const ShadowLight sun{{10, -999, 10}, {0, -1, 0}, {1, 1, 1}, sunlight, 0};
     const ShadowLink links[]{{0, 1, 0, 0}};
     ShadowCorner corners[8];
-    check(project_shadow(flat, sun, placement.origin, markers, links, board, corners) == 8,
+    check(project_shadow(flat, sun, placement, markers, links, board, corners) == 8,
           "Recorded caster lost body or board projection");
     const float reach = std::sqrt(2.f);
     position(corners[0].position, {10, -.15f, 10});
@@ -120,7 +120,7 @@ void recorded_caster_cadence() {
         const auto deck = caster.place(markers, contact, {1, 2});
         const ShadowLight sun{caster.origin + glm::vec3(0, -1000, 0), {0, -1, 0}, {1, 1, 1}, sunlight, 0};
         ShadowCorner corners[8];
-        check(project_shadow(flat, sun, caster.origin, markers, links, deck, corners) == 8,
+        check(project_shadow(flat, sun, caster, markers, links, deck, corners) == 8,
               "Held markers or moving board lost their shadow");
         position(corners[0].position, {marker_x, -.15f, 16});
         position(corners[4].position, {deck_x, -.15f, 18});
@@ -374,10 +374,10 @@ void rival_warp_caster() {
     std::array<glm::vec3, 2> held;
     rig.info_points(point_ids, held, pose);
     const auto foot = turn * held[0];
-    position(renderer.vertices.at(0).position, {18 + foot.x, -.15f, 16 + foot.z});
-    // The t=1 reference is x=20; the published corner is x=20.75.
-    // That offset belongs at the t=0 origin x=18, not at the board.
-    position(renderer.vertices.at(4).position, {18.75f, -.15f, 16.5f});
+    // The board query advances the caster from x=18 to x=20 for both
+    // the rotated foot and the board, without moving the visible rider.
+    position(renderer.vertices.at(0).position, {20 + foot.x, -.15f, 16 + foot.z});
+    position(renderer.vertices.at(4).position, {20.75f, -.15f, 16.5f});
 
     shadow.observe_rival_visibility(false, 1);
     paint(21, 20);
@@ -393,6 +393,17 @@ void rival_warp_caster() {
     paint(12, 12);
     check(renderer.draws == 1 && renderer.submitted == 12, "Coincident live origins must still cast a shadow");
     position(renderer.vertices.at(4).position, {12.75f, -.15f, 16.5f});
+
+    // Only the latest position is within this lamp's sphere. Replacing
+    // projected sun with a moving map must not delay the lamp caster.
+    scene.lighting.shadows = true;
+    scene.lamps.push_back({{{20, -1, 16}, {1, 1, 1}, 4}, 16});
+    constexpr LampGrid::Lamp lamps[]{{20, 16, 4}};
+    scene.lamp_grid = LampGrid(lamps);
+    paint(20, 18, turn);
+    check(renderer.submitted == 12, "Lamp selection used the previous painted position");
+    position(renderer.vertices.at(0).position, {20 + foot.x, -.15f, 16 + foot.z});
+    position(renderer.vertices.at(4).position, {20.75f, -.15f, 16.5f});
 }
 
 void strips() {
@@ -402,7 +413,7 @@ void strips() {
     const ShadowLink links[]{{0, 1, 1, 1}, {0, 3, 1, 1}, {0, 2, 1, .5f}, {2, 2, 1, 1}};
     const Board board{{{-2, 0, 3}, {2, 0, 3}, {2, 0, -3}, {-2, 0, -3}}};
     ShadowCorner corners[8];
-    check(project_shadow(flat, sun, origin, points, links, board, corners) == 8,
+    check(project_shadow(flat, sun, {origin, glm::mat3(1)}, points, links, board, corners) == 8,
           "Parallel and collapsed links must leave no gaps");
     const glm::vec3 expected[]{{15, -.15f, 17}, {15, -.15f, 15}, {18.5f, -.15f, 15.5f}, {18.5f, -.15f, 16.5f},
                                {14, -.15f, 19}, {18, -.15f, 19}, {18, -.15f, 13}, {14, -.15f, 13}};
@@ -418,7 +429,7 @@ void secondary_strip_rounding() {
     const ShadowLink links[]{{0, 1, .3f, .3f}};
     const Board board{};
     ShadowCorner corners[8];
-    check(project_shadow(flat, lamp, {0, 1, 0}, points, links, board, corners) == 8,
+    check(project_shadow(flat, lamp, {{0, 1, 0}, glm::mat3(1)}, points, links, board, corners) == 8,
           "Oblique lamp strip or board is missing");
     // The squared length is 2, so HTL stores 0x1.6a09e6p-1f for each
     // diagonal component. The longitudinal product is stored before the
@@ -429,7 +440,8 @@ void secondary_strip_rounding() {
 ShadowCorner corner(const HeightField& terrain, glm::vec3 origin, const ShadowLight& light) {
     ShadowCorner result[4];
     const Board board{{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}};
-    check(project_shadow(terrain, light, origin, {}, {}, board, result) == 4, "Missing board without links");
+    check(project_shadow(terrain, light, {origin, glm::mat3(1)}, {}, {}, board, result) == 4,
+          "Missing board without links");
     return result[0];
 }
 

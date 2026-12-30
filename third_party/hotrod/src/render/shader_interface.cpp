@@ -114,12 +114,14 @@ void drawOrder(std::span<const DrawItem> items, std::vector<std::uint32_t>& orde
     const auto isModulated = [](BlendMode blend) {
         return blend == BlendMode::Modulate || blend == BlendMode::InverseModulate;
     };
+    const auto immediate = [](const DrawItem& item) {
+        return item.submitInOrder || blendWritesDepth(item.material.blend);
+    };
     std::size_t modulated = 0;
     for (std::uint32_t i = 0; i < items.size(); ++i) {
-        const auto blend = items[i].material.blend;
-        if (blendWritesDepth(blend))
+        if (immediate(items[i]))
             order.push_back(i);
-        else if (isModulated(blend))
+        else if (isModulated(items[i].material.blend))
             ++modulated;
     }
     if (order.size() == items.size())
@@ -131,9 +133,8 @@ void drawOrder(std::span<const DrawItem> items, std::vector<std::uint32_t>& orde
     auto nextBlended = firstBlended;
     order.resize(items.size());
     for (std::uint32_t i = 0; i < items.size(); ++i) {
-        const auto blend = items[i].material.blend;
-        if (!blendWritesDepth(blend))
-            order[isModulated(blend) ? nextModulate++ : nextBlended++] = i;
+        if (!immediate(items[i]))
+            order[isModulated(items[i].material.blend) ? nextModulate++ : nextBlended++] = i;
     }
     if (order.size() - firstBlended > 1)
         std::stable_sort(order.begin() + std::ptrdiff_t(firstBlended), order.end(),

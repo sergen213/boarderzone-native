@@ -103,7 +103,7 @@ struct RiderMotion {
     float cant_angle() const { return processed_steering * .5f; }
     RideVibration vibration;
     RideLegPose feet;
-    unsigned pose_phase = 1;
+    unsigned pose_placement = 0, pose_phase = 1;
     ReplayAnimation foot_animation, display;
     struct DrawCorrections {
         glm::vec3 origin;
@@ -241,6 +241,7 @@ struct LiveRide::Data : RiderMotion {
         // after this board is resampled, its height survives in the probes.
         animator.reset(dispatch.reversed, rider, keys.steering);
         legs.reset();
+        ++pose_placement;
         pose_phase = 1;
         display = animator.current();
         refresh_feet();
@@ -558,7 +559,7 @@ struct LiveRide::Data : RiderMotion {
         if (pose_phase == 0) refresh_feet();
         // A newly visible rider may already be past phase four. G 1008eb70
         // resets after this pose; it neither takes a remainder nor resamples now.
-        if (++pose_phase >= (driver == Driver::hidden_rival ? 10u : 4u)) pose_phase = 0;
+        pose_phase = HelperPose::next_phase(pose_phase, driver == Driver::hidden_rival);
         scene.board = board_frame(rider.body, feet, sampler.board_offset(), display.flip_output_z);
         frame.display_y = legs.step(display, animator.allows_foot_probes(), feet, half_width, surface, rider, result, seed);
         if (!frame.terminal()) {
@@ -710,7 +711,12 @@ const PoseSampler& LiveRide::sampler() const { return data_->sampler; }
 const BoardConfig& LiveRide::board_config() const { return data_->board_config; }
 const BoardFrame& LiveRide::physics_board() const { return data_->scene.board; }
 const ReplayAnimation& LiveRide::foot_animation() const { return data_->foot_animation; }
-HeadMarkers LiveRide::head_markers() const { return data_->sampler.head_markers(data_->display); }
+LiveRide::HelperPose LiveRide::helper_pose() const {
+    return {data_->animator.current(), data_->pose_placement, data_->pose_phase};
+}
+HeadMarkers LiveRide::head_markers(const ReplayAnimation& helpers) const {
+    return data_->sampler.head_markers(helpers);
+}
 glm::mat3 LiveRide::camera_rotation() const {
     // G 10012744 calls the orientation accessor at alpha 1 (10084dfa).
     const auto& basis = data_->scene.previous_rotation;

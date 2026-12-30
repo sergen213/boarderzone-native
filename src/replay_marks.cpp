@@ -876,11 +876,15 @@ PowderPlume* LiveSnow::powder_plume() {
     return data_->effects ? data_->effects->powder_plume() : nullptr;
 }
 
-BoardEffectStats LiveSnow::draw_effects() {
-    return data_->effects ? data_->effects->draw(data_->renderer) : BoardEffectStats{};
+unsigned LiveSnow::draw_board_trail() {
+    return data_->effects ? data_->effects->draw_board_trail(data_->renderer) : 0;
 }
 
 RiderTrailStats LiveSnow::draw_rider_trails() {
     return data_->rider_marks ? data_->rider_marks->trails.draw(data_->renderer) : RiderTrailStats{};
+}
+
+BoardEffectStats LiveSnow::draw_effects(unsigned trail_segments) {
+    return data_->effects ? data_->effects->draw(data_->renderer, trail_segments) : BoardEffectStats{};
 }
 } // namespace boarder

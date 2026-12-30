@@ -160,9 +160,11 @@ void RiderShadow::prepare_remote(const CourseScene& scene, glm::vec3 eye, const 
 
 void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSampler& rig, const ReplayAnimation& pose,
                           const ShadowPlacement& placement, const BoardFrame& board, bool force_projected_sun) {
-    const auto origin = placement.origin;
-    const auto lod = shadow_distance_band(eye, origin, distance_squared_);
+    // G 100a75bb and 100a77dc use the Paint position for LOD and sun
+    // source. The lamp cell (100a7e88) and range test use the later origin.
+    const auto lod = shadow_distance_band(eye, placement.origin, distance_squared_);
     const auto& level = levels_[std::min(lod, levels_.size() - 1)];
+    const auto& origin = placement.cast_origin;
     auto lamps = scene.lamp_grid.at(origin.x, origin.z);
     lamps = lamps.first(std::min(lamps.size(), std::size_t(level.max_lights - 1)));
     hide();
@@ -173,7 +175,7 @@ void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSam
     const auto deck = placement.place(points, board, half_extent_);
     std::size_t used = 0;
     const auto append = [&](const ShadowLight& source) {
-        const auto count = project_shadow(*grid_, source, origin, points, level.links, deck, corners_);
+        const auto count = project_shadow(*grid_, source, placement, points, level.links, deck, corners_);
         for (const auto& corner : std::span(corners_).first(count)) {
             auto& vertex = vertices_[used++];
             vertex.position = corner.position;
@@ -184,7 +186,7 @@ void RiderShadow::project(const CourseScene& scene, glm::vec3 eye, const PoseSam
     // queries never include riders, and neither enhancement models lamps.
     if (project_sun) {
         const auto sun = -scene.lighting.sun.direction;
-        append({origin + 1000.f * sun, sun, sun_color_, std::numeric_limits<float>::max(), 0});
+        append({placement.origin + 1000.f * sun, sun, sun_color_, std::numeric_limits<float>::max(), 0});
     }
     // G 100a7fae caps the cell before the sphere test, with no backfill.
     for (const auto id : lamps) {

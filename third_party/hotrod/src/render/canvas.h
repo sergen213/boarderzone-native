@@ -29,7 +29,8 @@ void appendSpriteQuad(std::vector<SpriteVertex>& out, const Sprite& s, glm::vec2
                       const Rect& windowRect);
 
 // Full mip chain below level 0, using a 2x2 box filter. UpForExactHalves rounds up only
-// when both dimensions halve exactly. Both backends upload these same CPU-generated levels.
+// when both dimensions halve exactly. AlphaWeighted averages straight RGB by alpha and
+// rounds all channels to nearest. Both backends upload these same CPU-generated levels.
 std::vector<std::vector<std::uint8_t>> buildMipChain(std::uint32_t width, std::uint32_t height,
                                                     std::span<const std::uint8_t> rgba, MipRounding rounding);
 

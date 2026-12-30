@@ -75,7 +75,9 @@ For a live rider or computer opponent, the visible model uses the previous captu
 
 ### Board clearance
 
-The collision spline and the triangles drawn near the rider are different surfaces. In the US Village Ramp night drift observation, control reversed at frame 2,562 and the display flip followed at 2,612. At frame 2,573 the preceding update's 114.21 mm lift still applied. The corrected deck origin cleared the near mesh by 48.65 mm, but the edges did not. The two-metre triangles stood 19.72–39.90 mm above the spline at the sampled vertices. All 40 deck vertices cleared the spline by at least 5.06 mm; eight intersected the triangles. At the next frame every vertex cleared the triangles by at least 3.07 mm.
+The collision spline and the triangles drawn near the rider are different surfaces. In the US Village Ramp night drift observation, control reversed at frame 2,562 and the display flip followed at 2,612. At frame 2,573 the latest movement sample still had the preceding update's 114.21 mm lift. Its deck origin cleared the near mesh by 48.65 mm. All 40 vertices cleared the spline by at least 5.06 mm, but eight intersected the triangles by up to 15.06 mm. At the next movement sample all cleared the triangles by at least 3.07 mm.
+
+The displayed pose is different. Reconstructing the vertices submitted for frame 2,573 put ten below the near mesh. Enabling board clearance raised the deck and rider together by 22.28 mm, leaving less than 0.001 mm of numerical overlap. This is a display correction, not a change to the collision surface or independent foot placement.
 
 The three physical probes are not deck vertices. Matching their heights does not establish visual clearance, and the measured intersection alone does not justify adding a lift to the rider. These measurements use the native near mesh, not a recovered Windows camera or terrain detail selection.
 

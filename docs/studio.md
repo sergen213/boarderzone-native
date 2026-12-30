@@ -78,6 +78,8 @@ Editing preserves untouched tiles. Some original tiles store two independent wei
 
 Choose **Surface sounds**, then a material. Pick an installed AU for riding, canting, jumping or landing. Volume and frequency are multipliers, not percentages. A grey multiplier defaults to 1. **Save to project** affects every course using that material while this overlay is enabled, including the template if it shares that material. Cancel to keep editing. Reload to see changes made outside Studio. A missing material or an unavailable AU must be resolved before that material can be saved.
 
+**Undo** (Ctrl+Z) and **Redo** (Ctrl+Shift+Z or Ctrl+Y) cover sample choices and multiplier edits across all four rows of the current material. Restoring an interrupted draft counts as one edit: undo it to see the saved sounds, then redo it to bring the draft back. Saving, reloading or switching materials starts a new history.
+
 Use `--game-dir "$GAME" --overlay "$PROJECT" --ride-audio "$COURSE"` to check the active cues or `--ride-surface "$COURSE" 734 226` to inspect a spot on the map. Add `--safe-mode` to compare with the original. Use the new course key when checking a downhill variant.
 
 The US `Supreme_Game.dll` references the four sound names at `0x100c3373`, `0x100c351f`, `0x100c36bf` and `0x100c387a`. Zword shows separate riding volume and frequency reads at `0x100c3400` and `0x100c3439`, both defaulting to 1. These settings change material sound cues, not the location of a separate ambient emitter.

@@ -35,12 +35,12 @@ void prompts() {
                  });
     };
     draw(0, true, false);
-    check(glyphs == std::vector<Glyph>{{'A', 478, 361, 42, 42}, {'B', 519, 361, 42, 42}},
+    check(glyphs == std::vector<Glyph>{{'A', 481, 361, 42, 42}, {'B', 522, 361, 42, 42}},
           "Ready uses a centered fixed-cell line with individual character offsets");
     draw(0, true, false, 512, 384);
-    check(glyphs.front() == Glyph{'A', 239, 180.5f, 21, 21}, "Small canvas did not scale the entire line");
+    check(glyphs.front() == Glyph{'A', 240.5f, 180.5f, 21, 21}, "Small canvas did not scale the entire line");
     draw(0, true, false, 1600, 768);
-    check(glyphs.front().x == 766, "Wide canvas moved the prompt off center");
+    check(glyphs.front().x == 769, "Wide canvas moved the prompt off center");
     draw(2.999997615814209f, false, true); // float clock after 300 ticks
     check(glyphs.size() == 1 && std::abs(glyphs.front().width - 4199.71f) < .002f,
           "Go must use the accumulated float clock and zoom past the screen edges");
@@ -55,15 +55,15 @@ void prompts() {
     hud.ready.end_z = 1;
     draw(.5f, true, true);
     check(glyphs.size() == 3 && glyphs.front() == Glyph{'A', 517, 338, 42, 42} &&
-          glyphs.back() == Glyph{'X', 481, 338, 84, 84}, "Constant-depth or simultaneous prompt placement");
+          glyphs.back() == Glyph{'X', 486.5f, 338, 84, 84}, "Constant-depth or simultaneous prompt placement");
 
     // G 100a559c bypasses the reciprocal for equal depths. A small creation
     // scale must stay subpixel, not turn into a screen-filling final zoom.
     hud.go.start_z = hud.go.end_z = .01f;
     draw(0, false, true);
-    check(glyphs.size() == 1 && std::abs(glyphs[0].x - 500.9f) < .0001f &&
+    check(glyphs.size() == 1 && std::abs(glyphs[0].x - 501.11f) < .0001f &&
           std::abs(glyphs[0].y - 383.77f) < .0001f && std::abs(glyphs[0].width - .42f) < .00001f,
-          "Constant-depth Go must retain the original subpixel scale and the full gap");
+          "A Go cell narrower than the gap must retain its scale but contribute zero line width");
 }
 
 void authored_prompts() {
@@ -86,21 +86,29 @@ void authored_prompts() {
         glyphs.push_back({code, x, y, width, height});
     };
     hud.draw(.1f, true, false, 1024, 768, advance, sprite);
-    check(glyphs.size() == 9 && glyphs[3] == Glyph{' ', -4588, -1916, 4200, 4200} &&
-          glyphs[4] == Glyph{'R', -494, -1916, 4200, 4200},
+    check(glyphs.size() == 9 && glyphs[3] == Glyph{' ', -4585, -1916, 4200, 4200} &&
+          glyphs[4] == Glyph{'R', -491, -1916, 4200, 4200},
           "Ready at its inclusive start must retain the space and the full offscreen zoom");
 
     glyphs.clear();
+    hud.draw(.2f, true, false, 1280, 600, advance, sprite);
+    // Height limits the fit to 600/768. The R's logical center is half a
+    // fitted gap left of center; neither it nor the next E snaps in layout.
+    check(glyphs.size() == 9 && std::abs(glyphs[4].x - 572.55208f) < .001f &&
+          std::abs(glyphs[5].x - 851.06771f) < .001f,
+          "Ready must include the first gap in its centered width before viewport rounding");
+
+    glyphs.clear();
     hud.draw(2, false, true, 1024, 768, advance, sprite);
-    check(glyphs.size() == 5 && glyphs[2].code == '!' && std::abs(glyphs[2].x - 486) < .001f &&
-          std::abs(glyphs[4].x - 744) < .001f && std::abs(glyphs[2].y - 307.33333f) < .001f,
+    check(glyphs.size() == 5 && glyphs[2].code == '!' && std::abs(glyphs[2].x - 491.5f) < .001f &&
+          std::abs(glyphs[4].x - 749.5f) < .001f && std::abs(glyphs[2].y - 307.33333f) < .001f,
           "Go punctuation must be centered in full cells with an unscaled gap");
 
     glyphs.clear();
     hud.draw(2.999997615814209f, false, true, 1280, 360, advance, sprite);
     // The middle ! is centered by its CHS width, not by the 42-unit image.
     const float zoom = 99.99309f * (360.f / 768);
-    check(glyphs.size() == 5 && std::abs(glyphs[2].x - (640 - 11 * (360.f / 768) - 4.5f * zoom)) < .002f &&
+    check(glyphs.size() == 5 && std::abs(glyphs[2].x - (640 - 5.5f * (360.f / 768) - 4.5f * zoom)) < .002f &&
           std::abs(glyphs[2].y - (180 - 23 * zoom)) < .002f &&
           std::abs(glyphs[2].height - 42 * zoom) < .002f,
           "The last visible Go zoom must fit the canvas without clipping the glyph geometry");

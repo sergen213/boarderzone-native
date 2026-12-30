@@ -212,6 +212,88 @@ void scan_boundaries() {
           "round after the full interpolation, including the final row");
 }
 
+void scan_anchor() {
+    GroundVisibilityCache cache;
+    Scan bands;
+    glm::mat4 view(1), projection(1);
+    view[1][1] = view[2][2] = -1;
+
+    // The small cone from scan_boundaries crosses a grid line well before
+    // the camera moves eight units. Measure from the last scan, not each paint.
+    const auto move = [&](float x, float y = 0) {
+        cache.update(8, {}, {x, y, 0}, view, projection).scan(bands);
+    };
+    move(39);
+    move(42);
+    check(span_is(bands[0], 0, 16, 48), "a short move shifted the ground scan");
+    move(47);
+    check(span_is(bands[0], 0, 16, 48), "exactly eight units replaced the ground scan");
+    move(48);
+    check(span_is(bands[0], 0, 32, 64), "accumulated movement did not replace the ground scan");
+    move(47);
+    check(span_is(bands[0], 0, 32, 64), "the replacement scan did not become the new anchor");
+    move(47, 8);
+    check(span_is(bands[0], 0, 24, 56), "vertical travel was omitted from the scan distance");
+
+    cache.reset();
+    const auto turn = [&](float sine) {
+        view[0][0] = std::sqrt(1 - sine * sine);
+        view[2][2] = -view[0][0];
+        view[0][2] = view[2][0] = -sine;
+        cache.update(225, {}, {256, 0, 256}, view, projection).scan(bands);
+    };
+    // Equal Z components make the forward-vector difference exactly .15f.
+    turn(-.075f);
+    turn(.075f);
+    check(span_is(bands[0], 352, 240, 336), "the threshold turn replaced the scan");
+    turn(.076f);
+    check(span_is(bands[0], 352, 160, 256), "turning in place did not replace the scan");
+
+    const auto* narrow = row_at(bands[0], 320);
+    cache.reset();
+    projection[0][0] = .5f;
+    Scan resized;
+    cache.update(225, {}, {256, 0, 256}, view, projection).scan(resized);
+    const auto* wide = row_at(resized[0], 320);
+    check(narrow && wide && wide->left < narrow->left && wide->right > narrow->right,
+          "a resize reset retained the old projection's ground edges");
+}
+
+void village_lamp_spans() {
+    // Village Easy night, 800x600. Paint 767 (tick 991) supplied the last
+    // terrain scan before tick 1010. A fresh scan changes both lamp pools.
+    const auto basis = [](glm::vec3 right, glm::vec3 up, glm::vec3 forward) {
+        glm::mat4 view(1);
+        for (int i = 0; i < 3; ++i) {
+            view[i][0] = right[i];
+            view[i][1] = up[i];
+            view[i][2] = -forward[i];
+        }
+        return view;
+    };
+    const glm::vec3 eye991(714.047424f, -434.759918f, 299.296661f);
+    const auto view991 = basis({.951431036f, -.0160014313f, .307446063f},
+                               {-.197111309f, -.798783302f, .568412364f},
+                               {-.236487329f, .601406157f, .763141155f});
+    const glm::vec3 eye1010(713.070007f, -432.474823f, 302.401367f);
+    const auto view1010 = basis({.951187491f, -.0143713243f, .308278531f},
+                                {-.197572395f, -.795736790f, .572510242f},
+                                {-.237080857f, .605471969f, .759734392f});
+    glm::mat4 projection(1);
+    projection[1][1] = 4.f / 3;
+    constexpr GroundDetail standard{40, 90, 2};
+    GroundVisibilityCache cache;
+    Scan bands;
+    cache.update(225, standard, eye991, view991, projection);
+    cache.update(225, standard, eye1010, view1010, projection).scan(bands);
+    check(span_is(bands[1], 328, 576, 712) && span_is(bands[2], 360, 568, 672),
+          "the live Village view promoted the lamp pools to finer terrain");
+    cache.reset();
+    cache.update(225, standard, eye1010, view1010, projection).scan(bands);
+    check(span_is(bands[1], 328, 576, 696) && span_is(bands[2], 360, 568, 656),
+          "a fresh Village view inherited the previous lamp pool spans");
+}
+
 void scrolling() {
     constexpr glm::vec2 river(0, -.1f);
     check(ground_scroll(river, 150.75) == glm::vec2(0, -.15f), "animation followed fractional paints");
@@ -221,6 +303,14 @@ void scrolling() {
 }
 
 int main() {
-    try { layers(); light_lattices(); scan_regions(); scan_boundaries(); scrolling(); }
+    try {
+        layers();
+        light_lattices();
+        scan_regions();
+        scan_boundaries();
+        scan_anchor();
+        village_lamp_spans();
+        scrolling();
+    }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

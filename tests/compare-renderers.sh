@@ -19,6 +19,13 @@ for backend in opengl vulkan; do
     cmp "$prefix.png" "$prefix-sequential.png"
     jq -e '.frames == 3 and (.frame_ms | length) == .frames and (.gpu_ms | length) == .frames and
         (.gpu_ms | map(select(. != null)) | length) == .gpu_timing_samples and
+        (.gpu_pass_ms | type == "array") and (.gpu_pass_ms | length) == .frames and
+        (. as $report | all(range(.frames); . as $i |
+            $report.gpu_ms[$i] as $total | $report.gpu_pass_ms[$i] as $passes |
+            if $total == null then $passes == null
+            else ($passes | type == "object") and
+                all($total, $passes.shadow, $passes.scene, $passes.sprites; type == "number" and . >= 0)
+            end)) and
         (.frame_ms | sort | .[1]) == .submit_and_present_ms.p50 and
         (.frame_ms | max) == .submit_and_present_ms.max and
         ((.mean_cpu_ms | del(.prepare) | add) - .mean_submit_and_present_ms | fabs) < 0.00001 and

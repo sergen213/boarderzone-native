@@ -29,6 +29,7 @@
 #include <volk.h>
 
 #include "render/canvas.h"
+#include "render/pass_queries.h"
 #include "render/shader_interface.h"
 #include "render_vk/vk_alloc.h"
 #include "render_vk/vk_ray_scene.h"
@@ -73,6 +74,18 @@ constexpr VkDeviceSize kRingChunkSize = 8ull << 20;
 // against the GL backend with tools/rendercompare).
 constexpr VkFrontFace kFrontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 
+// Alpha rejection is in the shader; depth writes are chosen per draw.
+// Only the attachment equation distinguishes these pipelines.
+BlendMode attachmentBlend(BlendMode blend)
+{
+    switch (blend) {
+    case BlendMode::AlphaTest: return BlendMode::Opaque;
+    case BlendMode::SumCoverage: return BlendMode::Sum;
+    case BlendMode::AlphaCoverage: return BlendMode::AlphaBlend;
+    default: return blend;
+    }
+}
+
 void blendState(BlendMode b, VkPipelineColorBlendAttachmentState& cb)
 {
     auto set = [&](VkBlendFactor src, VkBlendFactor dst) {
@@ -82,9 +95,7 @@ void blendState(BlendMode b, VkPipelineColorBlendAttachmentState& cb)
         cb.colorBlendOp = cb.alphaBlendOp = VK_BLEND_OP_ADD;
     };
     switch (b) {
-    case BlendMode::SumCoverage:
     case BlendMode::Sum: set(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE); break;
-    case BlendMode::AlphaCoverage:
     case BlendMode::AlphaBlend: set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA); break;
     case BlendMode::Premultiplied: set(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA); break;
     case BlendMode::Additive: set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE); break;
@@ -227,6 +238,7 @@ struct FrameSlot {
         std::tuple<std::uint32_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, bool>;
     std::map<MaterialKey, VkDescriptorSet> set1Cache;
     VkQueryPool queries = VK_NULL_HANDLE;
+    PassQueries passQueries;
     bool submitted = false;
     bool timestamped = false;
     std::vector<std::function<void()>> garbage;
@@ -234,18 +246,21 @@ struct FrameSlot {
 
 struct PipelineKey {
     std::uint8_t kind = 0; // 0 scene, 1 shadow, 2 sprite
-    std::uint8_t blend = 0;
-    std::uint8_t cull = 0;
-    std::uint8_t depthTest = 0;
-    std::uint8_t depthWrite = 0;
+    BlendMode blend = BlendMode::Opaque;
     std::uint8_t topology = 0;
     bool instanced = false;
     std::uint32_t pack() const
     {
-        return std::uint32_t(kind) | std::uint32_t(blend) << 4 | std::uint32_t(cull) << 8 |
-               std::uint32_t(depthTest) << 12 | std::uint32_t(depthWrite) << 13 |
-               std::uint32_t(instanced) << 14 | std::uint32_t(topology) << 16;
+        return std::uint32_t(kind) | std::uint32_t(blend) << 4 |
+               std::uint32_t(instanced) << 8 | std::uint32_t(topology) << 16;
     }
+};
+
+struct DrawState {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    CullMode cull = CullMode::None;
+    bool depthTest = false;
+    bool depthWrite = false;
 };
 
 struct DrawRec {
@@ -301,7 +316,9 @@ public:
 private:
     void shutdown();
     void markLost();
-    void collectGpuTime(FrameSlot& f);
+    void collectGpuTime(FrameSlot& f, FrameStats& stats);
+    unsigned beginPassTiming(GpuPass pass);
+    void endPassTiming(unsigned first);
     bool createInstance(std::string& error);
     bool pickDevice(std::string& error);
     bool createDevice(std::string& error);
@@ -347,8 +364,7 @@ private:
     void flushScene();
     void flushSprites();
     void renderShadowMap(RingAlloc frameUbo);
-    void recordDraw(VkCommandBuffer cmd, const DrawRec& d, std::uint8_t kind, RingAlloc frameUbo, VkPipelineLayout,
-                    VkPipeline& bound);
+    void recordDraw(VkCommandBuffer cmd, const DrawRec& d, std::uint8_t kind, RingAlloc frameUbo, DrawState& bound);
 
     SDL_Window* window_ = nullptr;
     InitOptions opts_;
@@ -365,7 +381,7 @@ private:
     std::uint32_t queueFamily_ = 0;
     VkQueue queue_ = VK_NULL_HANDLE;
     Allocator alloc_;
-    bool timestampsSupported_ = false;
+    std::uint64_t timestampMask_ = 0;
     bool anisotropySupported_ = false;
     bool enableRays_ = false;
     RayScene rayScene_;
@@ -584,7 +600,8 @@ bool VkRendererImpl::pickDevice(std::string& error)
                 enableRays_ = canTrace;
                 phys_ = d;
                 queueFamily_ = q;
-                timestampsSupported_ = qp[q].timestampValidBits > 0 && p.limits.timestampComputeAndGraphics;
+                const auto bits = qp[q].timestampValidBits;
+                timestampMask_ = bits && p.limits.timestampComputeAndGraphics ? UINT64_MAX >> (64 - bits) : 0;
             }
             if (!rayQueries || canTrace) break;
         }
@@ -705,10 +722,10 @@ bool VkRendererImpl::init(SDL_Window* window, const InitOptions& opts, std::stri
         vkCreateFence(device_, &fci, nullptr, &f.fence);
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vkCreateSemaphore(device_, &sci, nullptr, &f.acquired);
-        if (timestampsSupported_) {
+        if (timestampMask_) {
             VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qci.queryCount = 2;
+            qci.queryCount = opts_.profilePasses ? PassQueries::maxQueries : 2;
             if (vkCreateQueryPool(device_, &qci, nullptr, &f.queries) != VK_SUCCESS)
                 f.queries = VK_NULL_HANDLE;
         }
@@ -1640,8 +1657,7 @@ VkPipeline VkRendererImpl::pipeline(const PipelineKey& key)
 
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = VK_POLYGON_MODE_FILL;
-    const auto cull = CullMode(key.cull);
-    rs.cullMode = cull == CullMode::Back ? VK_CULL_MODE_BACK_BIT : cull == CullMode::Front ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
+    rs.cullMode = VK_CULL_MODE_NONE;
     rs.frontFace = kFrontFace;
     rs.lineWidth = 1.0f;
 
@@ -1649,21 +1665,24 @@ VkPipeline VkRendererImpl::pipeline(const PipelineKey& key)
     ms.rasterizationSamples = key.kind == 1 ? VK_SAMPLE_COUNT_1_BIT : samples_;
 
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    // depthTest=false behaves like GL glDepthFunc(GL_ALWAYS): writes still follow depthWrite.
+    // Only shadows and sprites have fixed depth state. Scene draws
+    // always test so that GL_ALWAYS can still write depth.
     ds.depthTestEnable = VK_TRUE;
-    ds.depthWriteEnable = key.depthWrite;
-    ds.depthCompareOp = key.depthTest ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_ALWAYS;
+    ds.depthWriteEnable = key.kind == 1;
+    ds.depthCompareOp = key.kind == 1 ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_ALWAYS;
 
     VkPipelineColorBlendAttachmentState cb{};
     cb.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    blendState(BlendMode(key.blend), cb);
+    blendState(key.blend, cb);
     VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cbs.attachmentCount = key.kind == 1 ? 0 : 1;
     cbs.pAttachments = &cb;
 
-    const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                  VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                                  VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE};
     VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dsi.dynamicStateCount = 2;
+    dsi.dynamicStateCount = key.kind == 0 ? std::size(dyn) : 2;
     dsi.pDynamicStates = dyn;
 
     const VkFormat colorFmt = kColorFormat;
@@ -1817,21 +1836,54 @@ void VkRendererImpl::markLost()
     pendingTextureUploads_.clear();
 }
 
-void VkRendererImpl::collectGpuTime(FrameSlot& f)
+void VkRendererImpl::collectGpuTime(FrameSlot& f, FrameStats& stats)
 {
-    lastStats_.gpuMs = -1.0;
+    stats.gpuMs = -1.0;
+    stats.gpuPassMs.fill(-1.0);
     if (!f.submitted || !f.timestamped)
         return;
-    std::uint64_t ts[2] = {};
-    if (vkGetQueryPoolResults(device_, f.queries, 0, 2, sizeof(ts), ts, sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) ==
-        VK_SUCCESS)
-        lastStats_.gpuMs = double(ts[1] - ts[0]) * physProps_.limits.timestampPeriod * 1e-6;
     f.timestamped = false; // results consumed; the slot's next frame records new ones
+    const unsigned count = opts_.profilePasses ? f.passQueries.queryCount() : 2;
+    std::uint64_t ts[PassQueries::maxQueries];
+    // Without WAIT or PARTIAL, only SUCCESS means every recorded query is available.
+    if (vkGetQueryPoolResults(device_, f.queries, 0, count, count * sizeof(ts[0]), ts, sizeof(ts[0]),
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    // Rebase to frame start before interpreting the pairs, including across a counter wrap.
+    const auto start = ts[0];
+    for (unsigned i = 1; i < count; ++i)
+        ts[i] = (ts[i] - start) & timestampMask_;
+    ts[0] = 0;
+    const double msPerTick = physProps_.limits.timestampPeriod * 1e-6;
+    stats.gpuMs = double(ts[1]) * msPerTick;
+    if (opts_.profilePasses)
+        stats.gpuPassMs = f.passQueries.durations({ts, count}, msPerTick);
+}
+
+unsigned VkRendererImpl::beginPassTiming(GpuPass pass)
+{
+    FrameSlot& f = frames_[slot_];
+    if (!opts_.profilePasses || !f.timestamped)
+        return 0;
+    const unsigned first = f.passQueries.reserve(pass);
+    // Sample the same completion stage at both boundaries so a batch excludes prior draws.
+    if (first)
+        vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.queries, first);
+    return first;
+}
+
+void VkRendererImpl::endPassTiming(unsigned first)
+{
+    if (first) {
+        FrameSlot& f = frames_[slot_];
+        vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.queries, first + 1);
+    }
 }
 
 bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
 {
     lastStats_.gpuMs = -1.0; // A skipped frame must not publish the previous sample again.
+    lastStats_.gpuPassMs.fill(-1.0);
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     if (lost_ || w <= 0 || h <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED))
@@ -1843,7 +1895,9 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
         markLost();
         return false;
     }
-    collectGpuTime(f);
+    // Publish the retired slot's timings only when this frame reaches endFrame.
+    curStats_ = FrameStats{};
+    collectGpuTime(f, curStats_);
     for (auto& g : f.garbage)
         g();
     f.garbage.clear();
@@ -1897,8 +1951,10 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
     vkBeginCommandBuffer(f.cmd, &bi);
     f.timestamped = f.queries != VK_NULL_HANDLE;
     if (f.timestamped) {
-        vkCmdResetQueryPool(f.cmd, f.queries, 0, 2);
-        vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_NONE, f.queries, 0);
+        if (opts_.profilePasses)
+            f.passQueries.reset();
+        vkCmdResetQueryPool(f.cmd, f.queries, 0, opts_.profilePasses ? PassQueries::maxQueries : 2);
+        vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, f.queries, 0);
     }
 
     for (TextureHandle h : pendingTextureUploads_) {
@@ -1928,7 +1984,6 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
 
     clearColor_ = clearColor;
     inFrame_ = true;
-    curStats_ = FrameStats{};
     mode_ = Mode::None;
     viewport_ = {0, 0, w, h};
     draws_.clear();
@@ -2097,38 +2152,42 @@ void VkRendererImpl::flush()
 }
 
 void VkRendererImpl::recordDraw(VkCommandBuffer cmd, const DrawRec& d, std::uint8_t kind, RingAlloc frameUbo,
-                                VkPipelineLayout layout, VkPipeline& bound)
+                                DrawState& bound)
 {
+    const Material& mat = d.item.material;
     PipelineKey key;
     key.kind = kind;
     key.topology = std::uint8_t(d.topology);
     key.instanced = d.item.quadInstances != 0;
-    if (kind == 0) {
-        const Material& m = d.item.material;
-        key.blend = std::uint8_t(m.blend);
-        key.cull = std::uint8_t(m.cull);
-        key.depthTest = m.depthTest;
-        key.depthWrite = m.depthWrite && blendWritesDepth(m.blend);
-    } else {
-        key.cull = std::uint8_t(CullMode::None);
-        key.depthTest = key.depthWrite = 1;
-    }
+    if (kind == 0) key.blend = attachmentBlend(mat.blend);
     VkPipeline p = pipeline(key);
-    if (!p)
-        return;
-    if (p != bound) {
+    if (p != bound.pipeline)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        bound = p;
+    if (kind == 0) {
+        // Vulkan 1.3 dynamic state persists across scene pipeline binds.
+        // Set all three again after any fixed-state pass.
+        const bool first = bound.pipeline == VK_NULL_HANDLE;
+        const bool write = mat.depthWrite && blendWritesDepth(mat.blend);
+        if (first || bound.cull != mat.cull)
+            vkCmdSetCullMode(cmd, mat.cull == CullMode::Back ? VK_CULL_MODE_BACK_BIT :
+                                  mat.cull == CullMode::Front ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
+        if (first || bound.depthTest != mat.depthTest)
+            vkCmdSetDepthCompareOp(cmd, mat.depthTest ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_ALWAYS);
+        if (first || bound.depthWrite != write)
+            vkCmdSetDepthWriteEnable(cmd, write);
+        bound.cull = mat.cull;
+        bound.depthTest = mat.depthTest;
+        bound.depthWrite = write;
     }
+    bound.pipeline = p;
     RingAlloc du = ringAlloc(sizeof(DrawUBO), physProps_.limits.minUniformBufferOffsetAlignment);
     *static_cast<DrawUBO*>(du.ptr) = makeDrawUBO(d.item);
     VkDescriptorSet s0 = set0For(frameUbo.chunk, kind == 1);
-    const Material& mat = d.item.material;
     VkDescriptorSet s1 = set1For(du.chunk, mat.baseTexture, mat.secondTexture, mat.envTexture, mat.snowField,
                                 mat.powderLight, mat.anisotropic);
     const std::uint32_t off0 = std::uint32_t(frameUbo.offset), off1 = std::uint32_t(du.offset);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &s0, 1, &off0);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &s1, 1, &off1);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout_, 0, 1, &s0, 1, &off0);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout_, 1, 1, &s1, 1, &off1);
     vkCmdBindVertexBuffers(cmd, 0, 1, &d.vb, &d.vOff);
     if (d.indexed) {
         vkCmdBindIndexBuffer(cmd, d.ib, d.iOff, VK_INDEX_TYPE_UINT32);
@@ -2164,10 +2223,12 @@ void VkRendererImpl::renderShadowMap(RingAlloc frameUbo)
     ri.pDepthAttachment = &da;
     vkCmdBeginRendering(cmd, &ri);
     applyViewport(cmd, {0, 0, int(kShadowMapSize), int(kShadowMapSize)}, kShadowMapSize, kShadowMapSize);
-    VkPipeline bound = VK_NULL_HANDLE;
+    DrawState bound;
+    const unsigned first = beginPassTiming(GpuPass::shadow);
     for (const DrawRec& d : draws_) // casters in submission order
         if (castsShadow(d.item.material))
-            recordDraw(cmd, d, 1, frameUbo, pipeLayout_, bound);
+            recordDraw(cmd, d, 1, frameUbo, bound);
+    endPassTiming(first);
     vkCmdEndRendering(cmd);
     barrier(cmd, shadowMap_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
@@ -2188,10 +2249,12 @@ void VkRendererImpl::flushScene()
     if (shadowMap)
         renderShadowMap(fu);
     applyViewport(cmd, viewport_, targetW_, targetH_);
-    VkPipeline bound = VK_NULL_HANDLE;
+    DrawState bound;
     drawOrder(items_, order_);
+    const unsigned first = order_.empty() ? 0 : beginPassTiming(GpuPass::scene);
     for (std::uint32_t i : order_)
-        recordDraw(cmd, draws_[i], 0, fu, pipeLayout_, bound);
+        recordDraw(cmd, draws_[i], 0, fu, bound);
+    endPassTiming(first);
 }
 
 void VkRendererImpl::flushSprites()
@@ -2211,11 +2274,11 @@ void VkRendererImpl::flushSprites()
     const VkRect2D sc{{x0, y0}, {std::uint32_t(std::max(x1 - x0, 0)), std::uint32_t(std::max(y1 - y0, 0))}};
     vkCmdSetScissor(cmd, 0, 1, &sc);
     VkPipeline bound = VK_NULL_HANDLE;
+    const unsigned first = beginPassTiming(GpuPass::sprites);
     for (const SpriteBatch& b : spriteBatches_) {
         PipelineKey key;
         key.kind = 2;
-        key.blend = std::uint8_t(b.blend);
-        key.cull = std::uint8_t(CullMode::None);
+        key.blend = attachmentBlend(b.blend);
         key.topology = std::uint8_t(PrimitiveTopology::Triangles);
         VkPipeline p = pipeline(key);
         if (!p)
@@ -2238,6 +2301,7 @@ void VkRendererImpl::flushSprites()
         ++curStats_.spriteDrawCalls;
         curStats_.triangles += b.vertexCount / 3;
     }
+    endPassTiming(first);
 }
 
 void VkRendererImpl::endFrame(FrameSync sync)
@@ -2333,8 +2397,6 @@ void VkRendererImpl::endFrame(FrameSync sync)
         return;
     color_.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     haveFrame_ = true;
-    // GPU time comes from the most recently retired slot, not this submission.
-    curStats_.gpuMs = lastStats_.gpuMs;
     lastStats_ = curStats_;
     ++frameNumber_;
 }
@@ -2349,7 +2411,7 @@ bool VkRendererImpl::readback(std::vector<std::uint8_t>& rgba, int& width, int& 
     if (!createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, buf, VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
         return false;
     vkQueueWaitIdle(queue_);
-    collectGpuTime(frames_[(frameNumber_ + kFramesInFlight - 1) % kFramesInFlight]); // frame just finished
+    collectGpuTime(frames_[(frameNumber_ + kFramesInFlight - 1) % kFramesInFlight], lastStats_); // frame just finished
     immediate([&](VkCommandBuffer cmd) {
         VkBufferImageCopy c{};
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

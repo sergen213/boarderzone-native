@@ -6,6 +6,17 @@ namespace boarder {
 namespace {
 constexpr int grid = 8;
 
+// HTL 100054a0, G 100b51d1..5222: only the summed squared distance
+// spills to float. Compare against the squared float limit in double
+// so equality is retained without rounding the square root to float.
+bool exceeds_distance(glm::vec3 anchor, glm::vec3 current, float limit) {
+    const double x = double(anchor.x) - current.x;
+    const double y = double(anchor.y) - current.y;
+    const double z = double(anchor.z) - current.z;
+    const float squared = float(z * z + y * y + x * x);
+    return squared > double(limit) * limit;
+}
+
 // G 100b7040: round to an integer, then clear its low three bits. A
 // half-integer immediately below a grid line rounds to the even integer.
 float snap_vertex(float value) {
@@ -219,8 +230,7 @@ GroundVisibility::GroundVisibility(float width, GroundDetail detail, glm::vec3 e
     if (detail.quality == 1) submission_order_ = {1, 2, 0};
 
     // Convert the native right/up/back view rows to the course's X/Z
-    // projection of right/down/forward. Use this frame, including roll,
-    // rather than carrying the original's stale camera across replay seeks.
+    // projection of right/down/forward, including roll.
     const glm::vec2 center(eye.x, eye.z);
     const glm::vec2 right(view[0][0], view[2][0]), down(-view[0][1], -view[2][1]);
     const glm::vec2 forward(-view[0][2], -view[2][2]);
@@ -265,5 +275,18 @@ void GroundVisibility::scan(std::array<GroundBand, 3>& bands) const {
         band.rows.clear();
         bands_[band.level].scan(band.rows);
     }
+}
+
+const GroundVisibility& GroundVisibilityCache::update(float width, GroundDetail detail, glm::vec3 eye,
+                                                      const glm::mat4& view, const glm::mat4& projection) {
+    // G 100b5224..5298: both anchors advance together. Roll affects
+    // the footprint but does not by itself trigger a new scan definition.
+    const glm::vec3 forward(-view[0][2], -view[1][2], -view[2][2]);
+    if (!visibility_ || exceeds_distance(eye_, eye, 8.f) || exceeds_distance(forward_, forward, .15f)) {
+        visibility_.emplace(width, detail, eye, view, projection);
+        eye_ = eye;
+        forward_ = forward;
+    }
+    return *visibility_;
 }
 } // namespace boarder

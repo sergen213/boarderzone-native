@@ -118,6 +118,8 @@ constexpr std::pair<const char*, bool GraphicsQuality::*> quality_switches[] = {
     {"contactShadows", &GraphicsQuality::contact_shadows},
     {"powderShadows", &GraphicsQuality::powder_shadows},
     {"smoothCamera", &GraphicsQuality::smooth_camera},
+    {"foliageMips", &GraphicsQuality::foliage_mips},
+    {"transparentMips", &GraphicsQuality::transparent_mips},
     {"terrainOcclusion", &GraphicsQuality::terrain_occlusion},
     {"lampHalos", &GraphicsQuality::lamp_halos},
     {"rayShadows", &GraphicsQuality::ray_shadows},
@@ -234,16 +236,17 @@ enum class Merge { refresh, save };
 Graphics merge_graphics(const Graphics& previous, Graphics draft, const Graphics& disk, Merge operation) {
     // On return from the game, apply its changed fields without dropping unrelated edits.
     // Before a launch/save, a pending deliberate edit wins over a newer disk value.
+    const auto merge_field = [operation](const auto& before, auto& pending, const auto& saved) {
+        if (saved != before && (operation == Merge::refresh || pending == before))
+            pending = saved;
+    };
     const auto accept_change = [&](auto field) {
-        if ((operation == Merge::refresh || draft.*field == previous.*field) &&
-            disk.*field != previous.*field)
-            draft.*field = disk.*field;
+        merge_field(previous.*field, draft.*field, disk.*field);
     };
     accept_change(&Graphics::renderer);
     accept_change(&Graphics::camera);
     accept_change(&Graphics::course_fog);
     accept_change(&Graphics::resolution);
-    accept_change(&Graphics::quality);
     accept_change(&Graphics::vertical_fov);
     accept_change(&Graphics::flakes);
     accept_change(&Graphics::extra_haze);
@@ -256,6 +259,17 @@ Graphics merge_graphics(const Graphics& previous, Graphics draft, const Graphics
     accept_change(&Graphics::tracks);
     accept_change(&Graphics::powder);
     accept_change(&Graphics::menu);
+
+    // The preset is derived from the individual settings, not a single edit.
+    const auto accept_quality = [&](auto field) {
+        merge_field(previous.quality.*field, draft.quality.*field, disk.quality.*field);
+    };
+    accept_quality(&GraphicsQuality::anisotropy);
+    accept_quality(&GraphicsQuality::samples);
+    accept_quality(&GraphicsQuality::light_snow);
+    accept_quality(&GraphicsQuality::visibility_width);
+    for (const auto& setting : quality_switches) accept_quality(setting.second);
+
     if (operation == Merge::refresh && previous.original.preset != disk.original.preset)
         draft.original = disk.original;
     return draft;
@@ -295,6 +309,8 @@ void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::
     args << (graphics.quality.powder_shadows ? "--powder-shadows" : "--no-powder-shadows");
     if (graphics.quality.smooth_camera) args << "--smooth-camera";
     if (const auto lit = graphics.quality.light_snow) args << (*lit ? "--light-snow" : "--no-light-snow");
+    args << (graphics.quality.foliage_mips ? "--foliage-mips" : "--no-foliage-mips");
+    args << (graphics.quality.transparent_mips ? "--transparent-mips" : "--no-transparent-mips");
     if (graphics.quality.terrain_occlusion) args << "--terrain-occlusion";
     args << (graphics.quality.lamp_halos ? "--lamp-halos" : "--no-lamp-halos");
     if (graphics.quality.ray_shadows) args << "--ray-shadows";
@@ -337,6 +353,8 @@ struct GraphicsEditor::Form final : QWidget {
     QComboBox* original_preset = new QComboBox;
     QComboBox* preset = new QComboBox;
     QComboBox* filtering = new QComboBox;
+    QCheckBox* foliage_mips = new QCheckBox("Filter tree edges");
+    QCheckBox* transparent_mips = new QCheckBox("Filter other transparent scenery");
     QComboBox* antialiasing = new QComboBox;
     QComboBox* visibility = new QComboBox;
     QComboBox* course_fog = new QComboBox;
@@ -412,6 +430,10 @@ struct GraphicsEditor::Form final : QWidget {
         filtering->addItems(filters);
         filtering->setAccessibleName("Anisotropic filtering");
         layout->addRow("Anisotropic filtering", filtering);
+        foliage_mips->setToolTip("Reduce color fringes on distant branches where trees use mipmaps.");
+        transparent_mips->setToolTip("Reduce color fringes on other distant, non-animated scenery with transparency and mipmaps.");
+        layout->addRow(foliage_mips);
+        layout->addRow(transparent_mips);
         antialiasing->addItems(sampling);
         antialiasing->setAccessibleName("Anti-aliasing");
         layout->addRow("Anti-aliasing (MSAA)", antialiasing);
@@ -513,7 +535,8 @@ struct GraphicsEditor::Form final : QWidget {
         });
         for (auto* box : {filtering, antialiasing, visibility, light_snow})
             connect(box, &QComboBox::currentIndexChanged, this, &Form::match_preset);
-        for (auto* box : {clear_replay_camera, smooth_rider, shadows, contact_shadows, powder_shadows,
+        for (auto* box : {foliage_mips, transparent_mips, clear_replay_camera, smooth_rider, shadows,
+                          contact_shadows, powder_shadows,
                           smooth, occlusion, halos, ray_shadows, snow_bounce, snow_glints, drifting_snow, clouds, mountain_fog,
                           wobble_snow, fine_powder, deck_clearance, fade_ghosts})
             connect(box, &QCheckBox::toggled, this, &Form::match_preset);
@@ -579,6 +602,8 @@ struct GraphicsEditor::Form final : QWidget {
                 .contact_shadows = contact_shadows->isChecked(),
                 .powder_shadows = powder_shadows->isChecked(),
                 .smooth_camera = smooth->isChecked(),
+                .foliage_mips = foliage_mips->isChecked(),
+                .transparent_mips = transparent_mips->isChecked(),
                 .terrain_occlusion = occlusion->isChecked(),
                 .lamp_halos = halos->isChecked(),
                 .ray_shadows = ray_shadows->isChecked(),
@@ -609,6 +634,8 @@ struct GraphicsEditor::Form final : QWidget {
         contact_shadows->setChecked(value.contact_shadows);
         powder_shadows->setChecked(value.powder_shadows);
         smooth->setChecked(value.smooth_camera);
+        foliage_mips->setChecked(value.foliage_mips);
+        transparent_mips->setChecked(value.transparent_mips);
         occlusion->setChecked(value.terrain_occlusion);
         halos->setChecked(value.lamp_halos);
         ray_shadows->setChecked(value.ray_shadows);

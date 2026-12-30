@@ -119,7 +119,9 @@ public:
     void reposition();
     void seek(const HeightField& grid, const SnowCover& cover, const Trajectory& recording, std::size_t sample);
     void reset();
-    BoardEffectStats draw(render::IRenderer& renderer);
+    // Submit original marks before the rider; keep airborne effects after it.
+    unsigned draw_board_trail(render::IRenderer& renderer);
+    BoardEffectStats draw(render::IRenderer& renderer, unsigned trail_segments);
     PowderPlume* powder_plume() { return plume_ ? &*plume_ : nullptr; }
 private:
     unsigned draw_dust(render::IRenderer& renderer);

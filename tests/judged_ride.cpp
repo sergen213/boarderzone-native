@@ -882,6 +882,47 @@ void check_time(const Installation& game, Championship initial, const fs::path& 
     check_practice(game, initial, recorded.saved, directory / "practice");
 }
 
+void check_local_ghost_hold(const Installation& game, const fs::path& directory) {
+    const auto clean = game.require("data/levels/village/tracks/easy/replays/replay_0.dat");
+    const auto stopped = directory / "stopped.dat";
+    {
+        // Preserve the strict V5 markers and the entire finish. Only the even
+        // segment at sample 2000, before CP1, is unavailable to the live actor.
+        std::ifstream source(clean, std::ios::binary);
+        std::array<std::uint32_t, 6> header{};
+        source.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+        require(source && header[0] == 5 && header[1] > 2000, "Expected a Village Easy V5 ghost");
+        const auto samples = sizeof(header) + header[2] * header[3] + header[4] * header[5];
+        std::ofstream copy(stopped, std::ios::binary);
+        copy << source.seekg(0).rdbuf();
+        copy.seekp(samples + 2000 * 109 + 44);
+        constexpr std::array<char, 12> zero_xyz{};
+        copy.write(zero_xyz.data(), zero_xyz.size());
+        copy.close();
+        require(bool(copy), "Could not prepare the local ghost hold");
+    }
+
+    ViewOptions options;
+    options.course = "data/levels/village/tracks/easy/resource_config.txt";
+    options.player = "data/characters/akiko/plrcnf.txt";
+    options.board = "data/boards/board_1/boardcnf.txt";
+    options.simulate_only = options.time_attack = true;
+    options.sample = 9200; // The coasting player has crossed CP1 in both editions.
+    options.record_book = directory / "records";
+    options.local_comparisons = {clean, stopped};
+    const auto report = play_course(game, options);
+    const auto& control = report.at("ghosts").at(0);
+    const auto& held = report.at("ghosts").at(1);
+    require(control.at("finish_tick") > 0 && control.at("player_minus_ghost_centiseconds").at(0).is_number(),
+            "The intact local ghost did not supply a CP1 comparison and finish");
+    const auto missing = json::array({nullptr, nullptr, nullptr});
+    require(held.at("sample").is_null() && held.at("finish_tick").is_null() &&
+                held.at("results") == missing && held.at("player_minus_ghost_centiseconds") == missing,
+            "A stopped local ghost supplied splits or a finish from unplayed samples");
+    require(!report.contains("entry") && !fs::exists(options.record_book),
+            "Local ghost comparison published a record before the player finished");
+}
+
 void check_arcade_halfpipe(const Installation& game) {
     LiveRide rider(game, "data/levels/village/halfpipe/resource_config.txt",
                    "data/characters/akiko/plrcnf.txt", "data/boards/board_1/boardcnf.txt", "night");
@@ -1014,6 +1055,7 @@ int main(int argc, char** argv) try {
     const Installation game(argv[1]);
     check_arcade_halfpipe(game);
     const Workspace workspace(fs::temp_directory_path() / "boarder-judged-ride");
+    check_local_ghost_hold(game, workspace.root);
     Championship initial;
     initial.career = start_indexed_career(game, "Judged ride test", initial.seed);
     initial.seed = old_seed;

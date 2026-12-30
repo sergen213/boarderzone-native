@@ -301,6 +301,8 @@ void check_installed_switch(const char* root) {
     camera.change_view(camera.cameras.size());
     camera.refresh(ride);
     check(camera.first_person(), "Switch into the head camera did not bypass the chase fade");
+    // Establish the head as the outgoing sample, not just a paused preview.
+    camera.reset(ride);
     camera.change_view(2);
     camera.refresh(ride);
     check(camera.pose.eye == far.pose.eye && camera.pose.forward == far.pose.forward,
@@ -322,7 +324,7 @@ void check_installed_switch(const char* root) {
     check(camera.pose.eye == far.pose.eye && camera.pose.forward == far.pose.forward,
           "Leaving the first authored chase view armed a fade");
     camera.change_view(camera.cameras.size());
-    camera.refresh(ride);
+    camera.reset(ride);
     const auto head = camera.pose.eye;
     camera.change_view(2);
     camera.refresh(ride);
@@ -362,6 +364,94 @@ void check_installed_switch(const char* root) {
     fresh.follow(ride);
     check(shared.pose.eye == fresh.pose.eye && shared.pose.forward == fresh.pose.forward,
           "First camera step after reset used the previous run's samples");
+ 
+    // The release tick itself can still have a stationary rider. Switch
+    // while moving so an extra sample changes the filtered head direction.
+    for (int i = 0; i < 200 && ride.published_velocity() == glm::vec3(0); ++i) {
+        ride.step({});
+        shared.follow(ride);
+        fresh.follow(ride);
+    }
+    check(ride.published_velocity() != glm::vec3(0) && !shared.shot && !fresh.shot,
+          "Head preview fixture never reached a moving chase view");
+    history.restore(fresh.observer_history());
+    shared.change_view(shared.step_view(true));
+    fresh.change_view(fresh.step_view(true));
+    // Preview F1 before movement, then refresh the paused view between real
+    // samples across a full hidden-actor marker period. Only shared previews.
+    for (int i = 0; i < 12; ++i) {
+        shared.refresh(ride);
+        check(shared.first_person(), "F1 preview did not show the head view");
+        ride.step({});
+        fresh.follow(ride);
+        shared.follow(ride);
+        check(fresh.first_person() && shared.first_person() && shared.pose.eye == fresh.pose.eye &&
+              shared.pose.forward == fresh.pose.forward && shared.pose.roll == fresh.pose.roll &&
+              shared.observer_history() == fresh.observer_history(),
+              "Same-tick head preview changed the next live camera sample");
+        if (i == 0) {
+            FirstPersonCamera switched(settings.entries.at(head_view).children);
+            switched.set_markers(ride.sampler().head_markers(ride.foot_animation()));
+            const auto& frame = ride.frame();
+            const auto first = switched.step(frame.display_position(), ride.camera_rotation(),
+                                             history.update(ride.published_velocity()), frame.airborne, ride.terrain());
+            check(fresh.pose.eye == first.eye && fresh.pose.forward == first.forward && fresh.pose.roll == first.roll,
+                  "F1 did not use one post-movement update with the actor's held markers");
+        }
+    }
+ 
+    // Move from the head to Behind 1, then compare keyboard F2 previews
+    // with selecting Behind 2 only on the post-movement observer pass.
+    const auto same_pose = [](const ChasePose& a, const ChasePose& b) {
+        return a.eye == b.eye && a.forward == b.forward && a.roll == b.roll;
+    };
+    const auto advance_pair = [&] {
+        ride.step({});
+        shared.follow(ride);
+        fresh.follow(ride);
+        check(shared.active == fresh.active && same_pose(shared.pose, fresh.pose) &&
+              shared.observer_history() == fresh.observer_history(),
+              "Paused chase preview changed the post-movement camera or fade");
+    };
+    shared.change_view(shared.step_view(false));
+    fresh.change_view(fresh.step_view(false));
+    advance_pair();
+    check(shared.active == 0 && ride.published_velocity() != glm::vec3(0),
+          "F2 fixture did not reach a moving Behind 1 view");
+    const auto preview_switch = [&](bool nearer) {
+        const auto previous = shared.pose;
+        shared.change_view(shared.step_view(nearer));
+        shared.refresh(ride);
+        const auto preview = shared.pose;
+        check(shared.active == shared.selected && !same_pose(previous, preview),
+              "Paused chase switch did not change the displayed camera");
+        shared.refresh(ride);
+        check(same_pose(preview, shared.pose), "Paused refresh advanced the chase fade");
+    };
+    // F2/F2/F1/F1 while paused: neither the outward nor the return
+    // preview may supply the source pose of the next blend.
+    const auto behind_one = shared.pose;
+    preview_switch(false);
+    const auto behind_two = shared.pose;
+    preview_switch(false);
+    preview_switch(true);
+    check(same_pose(shared.pose, behind_two), "Behind 2 changed after previewing Behind 3 while paused");
+    preview_switch(true);
+    check(same_pose(shared.pose, behind_one), "Paused return did not restore Behind 1");
+    preview_switch(false);
+    fresh.change_view(fresh.step_view(false));
+    advance_pair();
+    check(shared.active == 1, "F2 did not select Behind 2");
+    const auto during_fade = shared.pose;
+    shared.refresh(ride);
+    check(same_pose(shared.pose, during_fade), "Paused refresh moved an in-progress fade");
+    preview_switch(false);
+    preview_switch(true);
+    check(same_pose(shared.pose, during_fade), "Rapid return discarded the in-progress chase fade");
+    advance_pair();
+    preview_switch(true);
+    fresh.change_view(fresh.step_view(true));
+    for (int i = 0; i < 40; ++i) advance_pair();
 
     ride.restart();
     LiveCamera pre_run(game, ride, directory, 1);
@@ -465,11 +555,14 @@ void check_rail() {
     )"));
     const auto rider = stationary({3,-5,6});
     const auto start = director.step(rider);
-    check(start.eye == glm::vec3(3,-5,1) && std::abs(start.roll + .0349066f) < 1e-6f &&
+    check(start.eye == glm::vec3(3,-5,1) && std::abs(start.roll - .0349066f) < 1e-6f &&
           std::abs(director.speed() - .77f) < 1e-6f, "First shot tick did not advance all curves");
+    // With the rail looking along +Z, positive view_roll banks right toward +Y.
+    const auto view = camera_view_matrix(start);
+    check(view[1][0] > 0 && view[0][1] > 0, "The observer mirrored the moving rail's bank");
     for (int i = 1; i < 12; ++i) director.step(rider);
     const auto held = director.step(rider);
-    check(held.eye.x == 14 && std::abs(held.roll + .418879f) < 1e-6f,
+    check(held.eye.x == 14 && std::abs(held.roll - .418879f) < 1e-6f,
           "Moving rail changed selection or rounded the fractional duration");
     check(director.step(stationary({11,-5,6})).eye.x == 12 && director.speed() == 1, "Cut retained the old rail or speed");
     check(director.step(rider).eye == start.eye, "Returning to a camera resumed an old shot");
@@ -554,11 +647,11 @@ void check_recorded_director() {
     RecordedDirector sequential(flat, shots, path, false);
     check(sequential.available(), "Recorded spectator rails were not available");
     const auto first = sequential.sample(0);
-    check(first.eye == glm::vec3(3.1875f,-5,3) && std::abs(first.roll + .0174533f) < 1e-6f,
+    check(first.eye == glm::vec3(3.1875f,-5,3) && std::abs(first.roll - .0174533f) < 1e-6f,
           "Recorded sample zero did not advance the first rail tick");
     const auto early = sequential.sample(1.25);
     const auto cut = sequential.sample(1.75);
-    check(early.eye == glm::vec3(4.3125f,-5,3) && cut.eye == glm::vec3(19.875f,-5,3) && cut.roll > 0 &&
+    check(early.eye == glm::vec3(4.3125f,-5,3) && cut.eye == glm::vec3(19.875f,-5,3) && cut.roll < 0 &&
           glm::distance(cut.forward, glm::normalize(glm::vec3(15,-5,9) - cut.eye)) < 1e-5f,
           "Fractional recorded shot did not score, zoom, and aim at the interpolated ghost");
     check(same_pose(sequential.sample(1.75), cut) && sequential.sample(2).eye.x == 20.625f &&
@@ -666,7 +759,7 @@ void check_cut_aware_recorded_rails() {
         const float zoom = second ? .5f - .0025f * elapsed : .005f * elapsed;
         const auto eye = glm::mix(rail, rider, zoom);
         check(glm::distance(pose.eye, eye) < 1e-5f &&
-              std::abs(pose.roll - glm::radians(second ? elapsed : -elapsed)) < 1e-6f,
+              std::abs(pose.roll - glm::radians(second ? -elapsed : elapsed)) < 1e-6f,
               "A cut-aware seek changed the rail's selection, travel, zoom or roll progress");
         check(glm::dot(pose.forward, glm::normalize(rider - pose.eye)) > .995f,
               "A cut-aware rail aimed between the two recorded positions");

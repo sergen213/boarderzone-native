@@ -223,13 +223,13 @@ const QImage& TextureLibrary::image(std::string_view game_path) {
 }
 
 render::TextureHandle TextureLibrary::texture(std::string_view game_path, std::string_view format,
-                                               std::array<int, 2> extent, bool mipmaps) {
+                                               std::array<int, 2> extent, bool mipmaps, render::MipRounding rounding) {
     const auto& file = texture_file(game_, game_path, choice_);
     auto& entry = cached(file, format, extent);
     // HMG US 10012405 / EU 100123c3 includes the mip request in the texture key.
     // When global mips are off both requests use the same base-only upload.
     const bool use_mips = mipmaps && filter_ != render::Filter::Linear;
-    auto& handle = entry.handles[use_mips];
+    auto& handle = entry.handles[use_mips ? 1 + static_cast<std::size_t>(rounding) : 0];
     if (handle) return handle;
     const auto& name = file.first;
     const auto& pixels = entry.image;
@@ -239,7 +239,7 @@ render::TextureHandle TextureLibrary::texture(std::string_view game_path, std::s
     desc.height = static_cast<std::uint32_t>(pixels.height());
     desc.pixels = {pixels.constBits(), static_cast<std::size_t>(pixels.sizeInBytes())};
     // SurRender's texture copy uses minify for successive exact half sizes.
-    desc.mipRounding = render::MipRounding::UpForExactHalves;
+    desc.mipRounding = use_mips ? rounding : render::MipRounding::UpForExactHalves;
     desc.filter = use_mips ? filter_ : render::Filter::Linear;
     desc.generateMips = use_mips;
     // Never filter across the opposite edge of a separate panorama panel.
@@ -279,7 +279,7 @@ void ReflectionPass::submit(render::IRenderer& renderer, const render::DrawItem&
     renderer.draw(pass);
 }
 
-MeshSurface mesh_surface(TextureLibrary& textures, const Settings* settings, bool two_sided) {
+MeshSurface mesh_surface(TextureLibrary& textures, const Settings* settings, bool two_sided, bool alpha_weighted_mips) {
     MeshSurface surface;
     auto& material = surface.base;
     if (two_sided) material.cull = render::CullMode::None;
@@ -315,9 +315,12 @@ MeshSurface mesh_surface(TextureLibrary& textures, const Settings* settings, boo
     }
     // M 1000fe70: mesh materials don't parse Memory_Texture_Config's
     // emissive_coeff etc. The visual LOD supplies its own Coeff_Info.
-    material.baseTexture = textures.texture(text(*settings, type == "additive" ? "additive_texture" : "texture"),
-                                            mesh_texture_format(*settings));
     material.mipFilter = textures.mesh_filter(*settings);
+    const bool weighted = alpha_weighted_mips && material.mipFilter != render::MipFilter::None &&
+                          (material.blend == render::BlendMode::AlphaCoverage || material.blend == render::BlendMode::AlphaBlend);
+    const auto rounding = weighted ? render::MipRounding::AlphaWeighted : render::MipRounding::UpForExactHalves;
+    material.baseTexture = textures.texture(text(*settings, type == "additive" ? "additive_texture" : "texture"),
+                                            mesh_texture_format(*settings), {}, true, rounding);
     if (test && material.depthWrite) textures.mark_cutout(material.baseTexture);
     return surface;
 }

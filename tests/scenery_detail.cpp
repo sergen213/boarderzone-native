@@ -479,6 +479,7 @@ class SceneryUploads final : public render::IRenderer {
     struct MaskUpload {
         render::Filter filter;
         bool generate_mips;
+        render::MipRounding rounding;
         std::array<std::uint8_t, 8> pixels;
     };
     static constexpr render::TextureHandle first_mask = 3;
@@ -490,7 +491,8 @@ public:
     const render::Capabilities& capabilities() const override { unexpected(); }
     render::TextureHandle createTexture(const render::TextureDesc& desc) override {
         if (desc.debugName == "data/medres/24bit/mask.tga") {
-            auto& upload = masks_.emplace_back(desc.filter, desc.generateMips, std::array<std::uint8_t, 8>{});
+            auto& upload = masks_.emplace_back(desc.filter, desc.generateMips, desc.mipRounding,
+                                              std::array<std::uint8_t, 8>{});
             require(desc.width == 2 && desc.height == 1 && desc.pixels.size() == upload.pixels.size(),
                     "Invalid cutout texture upload");
             std::ranges::copy(desc.pixels, upload.pixels.begin());
@@ -530,9 +532,8 @@ public:
     bool deviceLost() const override { unexpected(); }
 };
 
-void mesh_material_cutouts() {
-    Directory fixture;
-    const auto images = fixture.root / "data/medres/24bit";
+void write_mask(const fs::path& data) {
+    const auto images = data / "medres/24bit";
     fs::create_directories(images);
     // Top-origin BGRA. The two texels straddle the first nonzero 4444 alpha value.
     constexpr std::uint8_t tga[]{
@@ -540,11 +541,19 @@ void mesh_material_cutouts() {
         0x9f,0xb5,0xd2,0x0f, 0x9f,0xb5,0xd2,0x10,
     };
     std::ofstream(images / "mask.tga", std::ios::binary).write(reinterpret_cast<const char*>(tga), sizeof(tga));
+}
+
+void mesh_material_cutouts() {
+    Directory fixture;
+    write_mask(fixture.root / "data");
     const auto material = parse_settings("material.txt", R"(
         material { material_type="transparent"; alpha_test=1; texture="data/mask.tga"; tex_format="4444"; }
         material { material_type="transparent"; alpha_test=1; texture="data/mask.tga"; }
         material { material_type="transparent"; alpha_test=1; texture="data/mask.tga"; tex_format="4444";
                    material_mipmap=0; }
+        material { material_type="normal"; alpha_test=1; texture="data/mask.tga"; }
+        material { material_type="additive"; additive_texture="data/mask.tga"; }
+        material { material_type="normal"; texture="data/mask.tga"; envmap_texture="data/mask.tga"; }
     )");
 
     const Installation game(fixture.root);
@@ -565,6 +574,24 @@ void mesh_material_cutouts() {
             "Classic meshes must sample the nearest mip with linear texels");
     require(no_mips.mipFilter == render::MipFilter::None,
             "The texture sampler must not override a material's disabled mipmaps");
+
+    const auto weighted = mesh_surface(textures, &material[0].children, true, true).base;
+    const auto disabled = mesh_surface(textures, &material[2].children, true, true).base;
+    require(weighted.baseTexture != packed.baseTexture &&
+            renderer.mask(weighted.baseTexture).rounding == render::MipRounding::AlphaWeighted &&
+            renderer.mask(weighted.baseTexture).pixels == renderer.mask(packed.baseTexture).pixels,
+            "Weighted cutouts must keep the original quantized base pixels");
+    require(disabled.mipFilter == render::MipFilter::None && disabled.baseTexture == no_mips.baseTexture &&
+            disabled.baseTexture != weighted.baseTexture,
+            "A material mip opt-out must not request the weighted chain");
+    const auto tested = mesh_surface(textures, &material[3].children, true, true).base;
+    const auto additive = mesh_surface(textures, &material[4].children, true, true).base;
+    const auto reflective = mesh_surface(textures, &material[5].children, true, true);
+    require(tested.blend == render::BlendMode::AlphaTest && tested.baseTexture == full.baseTexture &&
+            additive.blend == render::BlendMode::Sum && additive.baseTexture == full.baseTexture &&
+            reflective.base.blend == render::BlendMode::Opaque && reflective.base.baseTexture == full.baseTexture &&
+            reflective.reflection.texture == full.baseTexture,
+            "Alpha testing alone, additive draws, opaque draws and reflections must keep ordinary mips");
 
     const auto check_sampler = [&](bool enable_mips, bool smooth_mips, render::Filter filter,
                                    render::MipFilter draw_filter, const char* failure) {
@@ -599,7 +626,8 @@ void mesh_material_cutouts() {
         occlusion.submit(draw, {0,0,2}, 2);
         return std::array{occlusion.visible({-1,-1,4}), occlusion.visible({1,-1,4})};
     };
-    require(visibility(packed) == std::array{true, false} && visibility(full) == std::array{false, false},
+    require(visibility(packed) == std::array{true, false} && visibility(weighted) == std::array{true, false} &&
+            visibility(full) == std::array{false, false},
             "A cutout must occlude rays using its own texture's quantized alpha");
 }
 
@@ -674,6 +702,76 @@ void write_plane(const fs::path& path, std::span<const surrender::Position> posi
     constexpr float transform[]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     std::memcpy(bytes.data() + name + sizes[2] + sizes[3], transform, sizeof(transform));
     std::ofstream(path, std::ios::binary).write(bytes.data(), bytes.size());
+}
+
+void scenery_mips() {
+    Directory fixture;
+    const auto data = fixture.root / "data";
+    fs::create_directories(data / "general/day");
+    std::ofstream(data / "general/system_classes.txt") << "resource_handler { object_default_x_angle=0; }";
+    std::ofstream(data / "general/day/object_classes.txt");
+    write_mask(data);
+    write_plane(data / "plane.hx");
+    std::ofstream(data / "model.txt") << "hx_file=\"data/plane.hx\"; hx_mesh_name_lod0=\"v\"; scale={1,1,1};";
+    for (const auto tested : {false, true})
+        std::ofstream(data / (tested ? "tested.txt" : "blend.txt"))
+            << "material { material_name=\"frame.tga\"; material_type=\"transparent\";"
+               "texture=\"data/mask.tga\"; alpha_test=" << tested << "; }";
+    {
+        std::ofstream classes(data / "general/object_classes.txt");
+        std::ofstream placements(data / "object_data.txt");
+        const auto place = [&](std::string_view name, bool tested, bool animated = false) {
+            classes << name << (animated ? "_mesh" : "_Class")
+                    << " { trimesh_file=\"data/model.txt\"; material_file=\"data/"
+                    << (tested ? "tested.txt" : "blend.txt") << "\";"
+                    << (animated ? "texture_animation_file_list=\"data/mask.tga\";" : "") << " }\n";
+            placements << name << " { loc={2,0,3}; uniform_scale=1; }\n";
+        };
+        place("Tree_Fir_Cross", true);
+        place("Spectator", true);
+        place("Tree_Custom", false);
+        place("Street_Sign", false);
+        place("Stream", false, true);
+    }
+
+    const Installation game(fixture.root);
+    const HeightField grid{4, 4, 1, std::vector<float>(16)};
+    const auto check = [&](bool foliage, bool transparent, bool mipmaps = true) {
+        SceneryUploads renderer;
+        TextureLibrary textures(game, renderer, {TextureResolution::medium, TextureDepth::true_color}, mipmaps);
+        CourseSource source{game, grid, "data/", "", "day", {}, textures, renderer};
+        source.foliage_mips = foliage;
+        source.transparent_mips = transparent;
+        CourseScene scene;
+        build_scenery(source, scene);
+        if (!scene.warnings.empty()) throw std::runtime_error("Mip fixture: " + *scene.warnings.begin());
+        require(scene.instances.size() == 5, "Missing blended scenery placements");
+        const auto texture = [&](unsigned index, bool weighted, render::BlendMode blend) {
+            const auto& material = scene.objects.at(scene.instances[index].first).draw.material;
+            const auto& upload = renderer.mask(material.baseTexture);
+            const auto rounding = weighted ? render::MipRounding::AlphaWeighted : render::MipRounding::UpForExactHalves;
+            require(material.blend == blend && material.depthWrite == (blend == render::BlendMode::AlphaCoverage) &&
+                    material.mipFilter == (mipmaps ? render::MipFilter::Linear : render::MipFilter::None) &&
+                    upload.generate_mips == mipmaps && (!mipmaps || upload.rounding == rounding),
+                    "Static foliage and other blended scenery must opt into mips independently");
+            return material.baseTexture;
+        };
+        using enum render::BlendMode;
+        const auto tree = texture(0, foliage, AlphaCoverage);
+        const auto other = texture(1, transparent, AlphaCoverage);
+        require(texture(2, foliage, AlphaBlend) == tree && texture(3, transparent, AlphaBlend) == other,
+                "Repeated requests must reuse the chain for their placement, regardless of alpha testing");
+        require((tree == other) == (!mipmaps || foliage == transparent) &&
+                renderer.mask(tree).pixels == renderer.mask(other).pixels,
+                "One shared image must retain identical base pixels but distinct ordinary and weighted mip chains");
+        require(texture(4, false, AlphaBlend) == textures.texture("data/mask.tga"),
+                "Animated replacements must retain the ordinary texture");
+    };
+    check(false, false);
+    check(true, false); // Weighted first.
+    check(false, true); // Ordinary first.
+    check(true, true);
+    check(true, true, false);
 }
 
 void baked_level_lighting() {
@@ -844,7 +942,7 @@ void fence_batch_order() {
             const auto file = "panel_" + std::to_string(i) + ".txt";
             std::ofstream(data / file) << "material { material_name=\"frame.tga\"; " << materials[i] << " }";
             classes << "fence_mesh { idx=" << i << "; trimesh_file=\"data/panel.txt\"; material_file=\"data/"
-                    << file << "\"; }\n";
+                    << file << "\"; gradient_blend_height=" << (i == 1 ? 50 : 0) << "; }\n";
         }
     }
     // The spline starts at X=6, not the first knot. Four 3.2-unit panels
@@ -857,7 +955,7 @@ void fence_batch_order() {
     const HeightField grid{32, 32, 1, std::vector<float>(32 * 32)};
     SceneryUploads renderer;
     TextureLibrary textures(game, renderer);
-    const CourseSource source{game, grid, "data/", "", "day", {}, textures, renderer};
+    CourseSource source{game, grid, "data/", "", "day", {}, textures, renderer};
     CourseScene scene;
     scene.lighting.ambient = {.25f, .5f, .75f};
     scene.lighting.sun.color = {};
@@ -878,6 +976,21 @@ void fence_batch_order() {
         require(std::ranges::all_of(colors, [](std::uint32_t color) { return color == 0xffbf7f3fu; }),
                 "Combined fence batches must use default level lighting instead of the panel's authored coefficients");
     }
+
+    // Only panel 1 requests a gradient. The vertical opaque panel (3)
+    // shares its group, so its base must pick up sunlight from the snow.
+    CourseScene sunlit;
+    sunlit.lighting.ambient = {};
+    sunlit.lighting.sun.direction = {0, 1, 0};
+    sunlit.lighting.sun.color = {1, 1, 1};
+    std::set<std::string> warnings;
+    source.ground_shadows = read_ground_shadows(game, grid, "data/clear.qua", warnings);
+    build_scenery(source, sunlit);
+    const auto& opaque = sunlit.objects.at(sunlit.instances.at(0).first + 1).draw;
+    const auto colors = std::span(renderer.mesh_colors.at(opaque.mesh - 1)).subspan(opaque.firstIndex, opaque.indexCount);
+    require(std::ranges::any_of(colors, [](auto c) { return c == 0xffffffffu; }) &&
+            std::ranges::any_of(colors, [](auto c) { return (c & 255u) > 200 && (c & 255u) < 255; }),
+            "A neighboring fence panel lost the group's ground lighting or its height falloff");
 }
 
 void fence_lamps() {
@@ -1086,6 +1199,6 @@ void placed_alignment() {
 }
 
 int main() {
-    try { scenery_paint_clock(); shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); baked_patches(); levels(); attachment_frames(); facing(); placed_alignment(); mesh_material_cutouts(); baked_level_lighting(); live_caster_faces(); hidden_marker_casters(); fence_batch_order(); fence_lamps(); }
+    try { scenery_paint_clock(); shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); baked_patches(); levels(); attachment_frames(); facing(); placed_alignment(); mesh_material_cutouts(); scenery_mips(); baked_level_lighting(); live_caster_faces(); hidden_marker_casters(); fence_batch_order(); fence_lamps(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

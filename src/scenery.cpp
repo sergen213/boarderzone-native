@@ -93,6 +93,7 @@ struct Prototype {
 struct Panel {
     std::vector<Batch> batches;
     FencePanel dimensions;
+    float gradient_blend_height;
     std::vector<vec3> visual, space;
     std::span<const surrender::Triangle> space_faces;
     std::size_t faces;
@@ -254,8 +255,8 @@ class Scenery {
 
     std::vector<Batch> geometry(const surrender::Database& db, const surrender::Mesh& mesh,
                                 const Settings& materials, bool two_sided, std::span<const vec3> positions,
-                                bool baked, MeshCoefficients coefficients, Model* live_caster = nullptr,
-                                std::vector<BakedPatch>* patches = nullptr) {
+                                bool baked, MeshCoefficients coefficients, bool alpha_weighted_mips,
+                                Model* live_caster = nullptr, std::vector<BakedPatch>* patches = nullptr) {
         const auto& name = mesh.name;
         if (mesh.triangles.empty() || mesh.texture_coordinates.size() != mesh.triangles.size() ||
             mesh.material_ids.size() != mesh.triangles.size())
@@ -304,7 +305,7 @@ class Scenery {
             auto& batch = batches[i];
             if (batch.vertices.empty()) continue;
             try {
-                batch.surface = mesh_surface(source_.textures, bindings.entries[i], two_sided);
+                batch.surface = mesh_surface(source_.textures, bindings.entries[i], two_sided, alpha_weighted_mips);
                 batch.coefficients = coefficients;
                 if (baked) batch.recalculate_normals();
             } catch (const std::runtime_error& error) {
@@ -340,7 +341,7 @@ class Scenery {
         for (const auto& p : mesh.positions) positions.push_back(source_.model_axes.position(mesh, p, scale));
     }
 
-    Model load_mesh(const Settings& spec, bool second, ModelSource source) {
+    Model load_mesh(const Settings& spec, bool second, ModelSource source, bool alpha_weighted_mips) {
         const bool billboard = source == ModelSource::billboard;
         const auto config = read(text(spec, second ? "trimesh_file_2" : "trimesh_file"));
         const auto materials = read(text(spec, second ? "material_file_2" : "material_file"));
@@ -376,7 +377,8 @@ class Scenery {
                 auto* live_caster = source_.shadow_bake && level == first && !policy.bake ? &model : nullptr;
                 std::vector<BakedPatch> patches;
                 auto batches = geometry(db, mesh, materials, two_sided, vertices, policy.bake,
-                                        mesh_coefficients(config, level), live_caster, policy.bake ? &patches : nullptr);
+                                        mesh_coefficients(config, level), alpha_weighted_mips, live_caster,
+                                        policy.bake ? &patches : nullptr);
                 if (batches.empty()) throw std::runtime_error("No drawable materials for " + name);
                 SceneryBounds bounds;
                 for (const auto vertex : vertices) bounds.include(vertex);
@@ -583,6 +585,7 @@ class Scenery {
 
     Prototype load_object(const std::string& name) {
         Prototype object;
+        const bool alpha_weighted_mips = name.starts_with("tree_") ? source_.foliage_mips : source_.transparent_mips;
         for (const auto suffix : {"_class", "_mesh", "_2d_mesh", "_animated_mesh", "_light"}) {
             const auto key = name + suffix;
             const auto group = classes_.find(key);
@@ -603,12 +606,14 @@ class Scenery {
                     } else {
                         // Even a missing image must not move a later fence
                         // relative to the independently built collision mesh.
-                        if (has_texture_animation(*spec)) ++object.missing_animations;
+                        const bool animated = has_texture_animation(*spec);
+                        if (animated) ++object.missing_animations;
                         const auto source = key.ends_with("_class") ? ModelSource::class_part :
                                             key.ends_with("_2d_mesh") ? ModelSource::billboard : ModelSource::mesh;
                         for (bool second : {false, true}) {
                             if (!find_setting(*spec, second ? "trimesh_file_2" : "trimesh_file")) continue;
-                            object.models.push_back(load_mesh(*spec, second, source));
+                            // Only the primary mesh can have its texture replaced during playback.
+                            object.models.push_back(load_mesh(*spec, second, source, alpha_weighted_mips && (second || !animated)));
                             if (object.models.back().animation) --object.missing_animations;
                         }
                     }
@@ -773,6 +778,7 @@ class Scenery {
         const auto scale = vector3(config, "scale", vec3(.01f));
         append_positions(result.visual, mesh, scale);
         result.dimensions = fence_panel(spec, result.visual);
+        result.gradient_blend_height = number(spec, "gradient_blend_height", 0);
         result.faces = mesh.triangles.size();
         if (const auto light = fence_lights_.find(id); light != fence_lights_.end() && light->second)
             result.light = &*light->second;
@@ -786,7 +792,7 @@ class Scenery {
         // Transparent spacers still count towards the group and its bounds.
         if (id != 99)
             result.batches = geometry(db, mesh, read(text(spec, "material_file")), number(spec, "two_sided", 0) != 0,
-                                      result.visual, true, {});
+                                      result.visual, true, {}, source_.transparent_mips);
         return panels_.emplace(id, std::move(result)).first->second;
     }
 
@@ -852,6 +858,7 @@ class Scenery {
         std::map<std::pair<int, std::size_t>, Batch> chunks;
         std::vector<Batch*> order;
         FenceGroupBounds group;
+        float melt = 0;
         const auto flush = [&] {
             if (bake) {
                 bake->cast(*source_.shadow_bake, group.bounds.center());
@@ -865,13 +872,14 @@ class Scenery {
                 for (auto* chunk : order) {
                     if (chunk->surface.base.depthWrite != depth_write) continue;
                     chunk->recalculate_normals();
-                    upload(*chunk, glm::mat4(1), glm::mat3(1), 1, false, 0);
+                    upload(*chunk, glm::mat4(1), glm::mat3(1), 1, false, melt);
                     if (scene_.shadow_triangles) cast_shadows(*chunk);
                     chunk->vertices.clear();
                     chunk->indices.clear();
                 }
             }
             order.clear();
+            melt = 0;
             if (scene_.objects.size() != first)
                 scene_.instances.push_back({first, scene_.objects.size() - first, SceneryCells(group.bounds)});
             group = {};
@@ -894,6 +902,9 @@ class Scenery {
             }
             for (auto p : piece.space) space.include(transform(p));
             group.append(visual, space, piece.faces);
+            // G 1001aa3d: the whole group shares the largest positive
+            // terrain blend height, including panels with no draw batch.
+            melt = std::max(melt, piece.gradient_blend_height);
             for (std::size_t i = 0; i < piece.batches.size(); ++i) {
                 const auto& batch = piece.batches[i];
                 auto& chunk = chunks[{placed.id, i}];

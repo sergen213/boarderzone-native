@@ -57,8 +57,9 @@ public:
     void present();
     std::span<const PersistentTrackChunk> prepare_tracks();
     PowderPlume* powder_plume();
-    BoardEffectStats draw_effects();
+    unsigned draw_board_trail();
     RiderTrailStats draw_rider_trails();
+    BoardEffectStats draw_effects(unsigned trail_segments);
 private:
     struct Data;
     std::unique_ptr<Data> data_;
