@@ -57,8 +57,9 @@ void ordering() {
 
 void destination_lighting() {
     boarder::Trajectory path;
-    path.points = {{9, 0, 0}, {11, 0, 0}, {20, 0, 0}};
-    path.orientations = {glm::mat3(1), glm::mat3{{0, 1, 0}, {-1, 0, 0}, {0, 0, 1}}, glm::mat3(1)};
+    // Only 11 -> 23 exceeds 1 m and five times both neighboring steps.
+    path.points = {{9, 0, 0}, {11, 0, 0}, {23, 0, 0}, {24, 0, 0}};
+    path.orientations = {glm::mat3(1), glm::mat3{{0, 1, 0}, {-1, 0, 0}, {0, 0, 1}}, glm::mat3(1), glm::mat3(1)};
     const auto red = [&](boarder::ReplayPair pair, bool smooth_rider = false) {
         const auto destination = boarder::RiderLightPose::destination(path, pair, smooth_rider);
         boarder::MeshLighting light;
@@ -74,6 +75,19 @@ void destination_lighting() {
     require(red(lighting_pair(1)) > .95f, "unit-fraction lighting looked past the visible destination");
     require(red(boarder::named_pair(path.points.size(), 0), true) > .95f,
             "Smooth Rider lost its existing lighting look-ahead");
+
+    RiderDetail detail;
+    detail.add(skin(), 1, 1.00001f); // 5 m cutoff
+    const auto before_cut = boarder::named_pair(path.points.size(), 1);
+    const auto smooth = boarder::RiderLightPose::destination(path, before_cut, true);
+    require(red(before_cut, true) > .95f, "Smooth Rider lit the last pre-recovery tick with the recovered pose");
+    require(detail.select(6, smooth.origin, {11, 0, 0}) == 0, "Smooth Rider selected detail across a recovery cut");
+
+    const auto classic = boarder::RiderLightPose::destination(path, lighting_pair(1.5));
+    require(classic.origin.x == 23 && classic.basis == path.orientations[2],
+            "Classic lost the adjacent destination pose across a recovery cut");
+    require(!detail.select(6, classic.origin, {11, 0, 0}), "Classic held pre-recovery detail across the cut");
+
     path.points.resize(2);
     path.orientations.resize(2);
     require(red(lighting_pair(2)) > .95f, "rider lighting did not hold the final recorded pose");

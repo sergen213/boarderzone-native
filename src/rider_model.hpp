@@ -33,10 +33,11 @@ struct RiderLightPose {
     glm::mat3 basis{1};
 
     static RiderLightPose destination(const Trajectory& path, ReplayPair pair, bool smooth_rider = false) {
-        // Classic uses the visible destination. Smooth Rider keeps its previous
-        // lighting and LOD look-ahead even at an exact named tick.
-        const auto next = smooth_rider && pair.current == pair.next && pair.next < path.points.size() - 1
-            ? pair.next + 1 : pair.next;
+        // Smooth Rider looks ahead at named ticks, but a held recovery pose
+        // must not borrow lighting or skin detail from across the cut.
+        auto next = pair.next;
+        if (smooth_rider && pair.current == next && next + 1 < path.points.size() &&
+            !recording_cut(path.points, next)) ++next;
         const auto& p = path.points[next];
         return {{p.x, p.y, p.z}, path.orientations[next]};
     }
