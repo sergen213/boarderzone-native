@@ -77,6 +77,58 @@ void mono_music(const Fixture& fixture) {
           "A mono loop did not restart at the first block");
 }
 
+void menu_music_wrap(const Fixture& fixture) {
+    auto first = "\x17\x42\x00\x04\x63\x06\x00\x00\x00\x00\x00\x00\x19"s;
+    first.resize(1024, '\0');
+    const auto second = "\x17\x42\x0e\x00\x6c\x06\x9c\xff\x00\x64\x00\x00\x79\x4b"s;
+    const auto header = "\x17\x42\x00\x04\x62\x06\x9c\xff\x00\x64\x00\x00"s;
+    constexpr std::size_t payload = 1024 - 12;
+
+    // The tail's final 0x79 leaves (-89, 99) at step indices (8, 0).
+    // Decode the first header and its first payload byte (0x19) from that state.
+    constexpr std::array carried{-83, 110, -68, 120, -66, 121, -64, 135, -42, 149, -39, 171, -37, 174,
+                                 -35, 176, -33, 178, -31, 180, -29, 182, -28, 184, -24, 180};
+    for (std::size_t missing : {0u, 1u, 13u, 1011u}) {
+        auto tail = header;
+        tail.resize(1024 - missing, '\0');
+        tail.back() = '\x79';
+        boarder::MusicTrack track(fixture.write(first + second + tail, "menu.adp"));
+        const auto check_pass = [&](std::size_t before_second) {
+            std::size_t frame = 0;
+            for (auto pcm = track.next(); !pcm.empty(); pcm = track.next()) {
+                for (std::size_t i = 0; i < pcm.size(); i += 2, ++frame) {
+                    if (before_second == payload && frame == 0)
+                        check(pcm[i] == 1 && pcm[i + 1] == -1, "Menu did not restart at the first block");
+                    if (before_second != payload && frame < before_second && frame < carried.size() / 2)
+                        check(pcm[i] == carried[2 * frame] && pcm[i + 1] == carried[2 * frame + 1],
+                              "Menu wrap lost the tail predictors or skipped the first header bytes");
+                    if (frame == before_second)
+                        check(pcm[i] == -89 && pcm[i + 1] == 99, "Menu wrap missed the second header");
+                    if (frame == before_second + 1)
+                        check(pcm[i] == -71 && pcm[i + 1] == 95, "Menu wrap lost the second block state");
+                }
+            }
+            check(frame == before_second + 2 + payload - missing, "Wrong menu frame count across EOF");
+        };
+        check_pass(payload);
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            track.wrap_menu();
+            check_pass(missing ? missing : payload);
+        }
+        track.wrap_menu();
+        track.rewind();
+        check_pass(payload);
+    }
+
+    // No second header to resume at: a one-frame file must remain playable on repeat.
+    boarder::MusicTrack tiny(fixture.write(header + '\x79', "tiny.adp"));
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) tiny.wrap_menu();
+        check(std::ranges::equal(tiny.next(), std::array{-89, 99}) && tiny.next().empty(),
+              "Tiny menu track did not restart cleanly");
+    }
+}
+
 void music(const Fixture& fixture) {
     // Initial predictors -100, +100. Code 7 adds 11 and advances only
     // the left step to 16. Codes 4 and 11 then add 18 and subtract 4.
@@ -164,6 +216,7 @@ int main() {
     try {
         music(Fixture{});
         mono_music(Fixture{});
+        menu_music_wrap(Fixture{});
         music_gain();
         return 0;
     } catch (const std::exception& error) {

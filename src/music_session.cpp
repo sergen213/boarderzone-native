@@ -87,7 +87,7 @@ void MenuMusic::set_master(float master) {
     if (playback_ || !menu_sound_enabled(game_)) return;
     try {
         playback_.emplace(game_.require("data/music/menu.adp"), SoundGroup::music);
-        playback_->update(0, true);
+        playback_->update_menu(0);
     } catch (const std::runtime_error&) {
         stop();
         throw;
@@ -97,7 +97,7 @@ void MenuMusic::set_master(float master) {
 
 void MenuMusic::update() {
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
-    playback_->update(menu_music_gain(seconds, master_), true);
+    playback_->update_menu(menu_music_gain(seconds, master_));
 }
 
 RideMusicCounters& music_counters(std::string level) {

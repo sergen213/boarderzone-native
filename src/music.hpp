@@ -28,6 +28,10 @@ public:
     // A refill can cross block boundaries. Valid until the next call; empty at EOF.
     std::span<const std::int16_t> next();
     void rewind();
+    // Continuous stereo menu playback only. At EOF, finish a short final
+    // block from the file prefix if the next block boundary is known.
+    // Otherwise restart as for rewind().
+    void wrap_menu();
     std::size_t blocks_read() const { return blocks_read_; }
 private:
     struct Channel {
@@ -49,6 +53,8 @@ private:
     std::ifstream input_;
     std::size_t blocks_read_ = 0;
     std::size_t payload_remaining_ = 0;
+    std::size_t first_block_length_ = 0;
+    bool resume_at_second_block_ = false;
     Channel left_, right_;
     std::array<std::int16_t, 2 * refill_bytes> pcm_;
 };

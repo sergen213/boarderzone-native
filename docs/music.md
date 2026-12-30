@@ -44,7 +44,7 @@ The supplied Supreme Snowboarding disc uses loose ADP files, so you do not need 
 
 ## Measured files
 
-Durations are calculated from the supplied files, not timed comparisons with the Windows game.
+Durations below describe the first pass through each file. The menu repeats differently from a fresh start. On the US game the decoder still expected 244 bytes when `menu.adp` ended. It took them from the start of the file, then resumed at the next block header. The native menu follows that boundary: 1,435,784 frames on entry, 1,435,016 on the following loop. Returning from a ride starts the song and its fade from scratch. This does not change one-shot previews or how custom music repeats.
 
 | File | Stereo frames | Seconds |
 | --- | ---: | ---: |

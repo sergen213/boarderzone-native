@@ -506,22 +506,25 @@ struct SoundPlayback::State {
         return std::visit([](auto& track) { return track.next(); }, source);
     }
 
-    void rewind() {
-        std::visit([](auto& track) { track.rewind(); }, source);
+    enum class Loop { none, file, menu };
+
+    void rewind(Loop loop) {
+        if (loop == Loop::menu) std::get<MusicTrack>(source).wrap_menu();
+        else std::visit([](auto& track) { track.rewind(); }, source);
         flushed = false;
         finish = 0;
     }
 
     static constexpr int refill_blocks = 16;
 
-    std::span<const std::int16_t> refill(bool repeat, int target) {
-        if (repeat && !short_loop.empty()) return short_loop;
+    std::span<const std::int16_t> refill(Loop loop, int target) {
+        if (loop != Loop::none && !short_loop.empty()) return short_loop;
         const auto block = next();
         if (!block.empty()) {
             first = {};
             return block;
         }
-        if (!repeat) return {};
+        if (loop == Loop::none) return {};
 
         // A whole song can be as short as one stereo frame. Tile complete
         // cycles once if even 16 reads wouldn't fill the playback queue.
@@ -532,17 +535,17 @@ struct SoundPlayback::State {
                 short_loop.insert(short_loop.end(), first.begin(), first.end());
             return short_loop;
         }
-        rewind();
+        rewind(loop);
         return next();
     }
 
-    bool update(float volume, bool repeat) {
+    bool update(float volume, Loop loop) {
         auto* output = stream.get();
         if (volume != gain) {
             if (!SDL_SetAudioStreamGain(output, volume)) audio_error("Cannot adjust audio volume");
             gain = volume;
         }
-        if (repeat && flushed) rewind();
+        if (loop != Loop::none && flushed) rewind(loop);
         const auto now = SDL_GetTicks();
         if (finish) return now < finish;
         // Source bytes measure the queue while feeding; converted bytes
@@ -565,7 +568,7 @@ struct SoundPlayback::State {
 
         const int target = spec.freq * spec.channels * int(sizeof(std::int16_t)) / 4;
         for (int block = 0; block < refill_blocks && pending <= target; ++block) {
-            const auto samples = refill(repeat, target);
+            const auto samples = refill(loop, target);
             if (samples.empty()) {
                 if (!SDL_FlushAudioStream(output)) audio_error("Cannot flush audio stream");
                 flushed = true;
@@ -597,7 +600,10 @@ SoundPlayback::SoundPlayback(const fs::path& file, const SoundEntry& entry)
     : state_(std::make_unique<State>(file, entry.group, entry.music_rate,
                                     entry.music_stereo ? AdpLayout::stereo : AdpLayout::mono, entry.cd_audio)) {}
 SoundPlayback::~SoundPlayback() = default;
-bool SoundPlayback::update(float gain, bool repeat) { return state_->update(gain, repeat); }
+bool SoundPlayback::update(float gain, bool repeat) {
+    return state_->update(gain, repeat ? State::Loop::file : State::Loop::none);
+}
+void SoundPlayback::update_menu(float gain) { state_->update(gain, State::Loop::menu); }
 
 float MenuSoundSample::playback_gain(float master_gain) const {
     // The sample handle multiplies the two floats before truncating to a

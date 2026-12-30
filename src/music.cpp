@@ -83,6 +83,21 @@ void MusicTrack::rewind() {
     remaining_ = size_;
     blocks_read_ = 0;
     payload_remaining_ = 0;
+    resume_at_second_block_ = false;
+}
+
+void MusicTrack::wrap_menu() {
+    // HMG_Sound rewinds the compressed input, not the pending IMA payload.
+    // Only carry across a known boundary: don't search arbitrary bytes for
+    // a plausible header if the first block is short or the carry exceeds it.
+    const auto pending = payload_remaining_;
+    const bool carry = channels == 2 && !remaining_ && pending &&
+                       pending <= first_block_length_ && first_block_length_ < size_;
+    rewind();
+    if (carry) {
+        payload_remaining_ = pending;
+        resume_at_second_block_ = true;
+    }
 }
 
 void MusicTrack::Channel::reset(const std::uint8_t* state) {
@@ -101,12 +116,19 @@ std::int16_t MusicTrack::Channel::decode(int code, int underflow) {
 }
 
 void MusicTrack::start_block() {
+    if (resume_at_second_block_) {
+        // The prefix, including its header, was consumed as encoded samples.
+        // Resume strict header parsing at the boundary validated on pass one.
+        input_.seekg(static_cast<std::streamoff>(first_block_length_));
+        if (!input_) throw std::runtime_error("cannot seek to next ADP block");
+        remaining_ = size_ - first_block_length_;
+        resume_at_second_block_ = false;
+    }
     const auto header = header_size();
     if (remaining_ <= header) throw std::runtime_error("incomplete ADP block");
     std::uint8_t data[stereo_header_size];
     if (!input_.read(reinterpret_cast<char*>(data), static_cast<std::streamsize>(header)))
         throw std::runtime_error("cannot read ADP header");
-    remaining_ -= header;
     const std::size_t length = data[2] | (data[3] << 8);
     if (data[0] != 0x17 || data[1] != 0x42 || length <= header || (channels == 2 && data[5] != 6))
         throw std::runtime_error(channels == 2 ? "invalid ADP stereo block header" : "invalid ADP mono block header");
@@ -116,9 +138,11 @@ void MusicTrack::start_block() {
 
     left_.reset(data + 6);
     if (channels == 2) right_.reset(data + 9);
-    // HMG_Sound 10012dc4: the length includes the header. The last block
-    // can declare more payload than the file contains; don't synthesize frames.
-    payload_remaining_ = std::min<std::uintmax_t>(length - header, remaining_);
+    if (remaining_ == size_) first_block_length_ = length;
+    remaining_ -= header;
+    // HMG_Sound 10012dc4: the declared length includes the header. Keep
+    // any unfulfilled payload at EOF, but never decode past physical input.
+    payload_remaining_ = length - header;
     ++blocks_read_;
 }
 
@@ -129,7 +153,7 @@ std::span<const std::int16_t> MusicTrack::next() {
     auto& low_nibble = channels == 1 ? left_ : right_;
     while (remaining_ && space) {
         if (!payload_remaining_) start_block();
-        const auto bytes = std::min(payload_remaining_, space);
+        const auto bytes = std::min({payload_remaining_, space, static_cast<std::size_t>(remaining_)});
         if (!input_.read(reinterpret_cast<char*>(data), static_cast<std::streamsize>(bytes)))
             throw std::runtime_error("cannot read ADP block");
         remaining_ -= bytes;
