@@ -107,6 +107,8 @@ To create artifacts, manually dispatch **Native Linux** from the default branch 
 
 In either package, `usr/share/licenses/boarderzone-native/BUNDLED.tsv` records the bundled libraries and plugins, their build IDs and available package and notice evidence. Keep it with the adjacent notice files. An offline build without the distribution package database may leave ownership or notices unresolved. The AppImage runtime needs separate review. The report does not supply corresponding source or establish permission to redistribute.
 
+For an unpacked build root without a package database, `BOARDERZONE_NOTICE_INDEX` can point to an **absolute** path to a trusted inventory from the exact verified package archives. This replaces the installed file lists. Use one tab-separated row per file, no header: package name, version, lowercase SHA-256 of the unmodified file, absolute path. Include the real `/usr/lib/` files behind symlinks and each `/usr/share/doc/PACKAGE/copyright`. For a shared documentation directory, include a package's own copyright path with the resolved text's hash only after verifying ownership and versions of both the link and its target. Packaging checks the files against those hashes and the deployed ELF build IDs. It cannot authenticate the inventory.
+
 Before distribution, review the archive contents, dependency licenses and corresponding source obligations. Check the packaged launcher on both Wayland and X11 with a fresh user profile. Verify a real import from your own media, close the launcher and reopen it without the source attached. For a command-line check set `IMAGE` to the exact AppImage path and `SOURCE` to the original source path:
 
 ```sh

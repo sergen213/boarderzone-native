@@ -16,7 +16,7 @@ build_id() {
 
 # linuxdeploy changes RPATHs. Match the GNU build ID, not the deployed
 # file hash or SONAME alone. Never infer a donor from another userland.
-declare -A ids=() donors=() owners=()
+declare -A ids=() donors=() owners=() packages=() versions=() notices=() states=()
 files=()
 for file in usr/lib/*.so* usr/plugins/*/*.so; do
     [[ -f $file && ! -L $file ]] || continue
@@ -26,7 +26,8 @@ for file in usr/lib/*.so* usr/plugins/*/*.so; do
     if [[ $file == usr/plugins/* ]]; then
         candidates=("$plugins/${file#usr/plugins/}")
     else
-        candidates=("/usr/lib/${file##*/}" /usr/lib/*-linux-gnu*/"${file##*/}")
+        candidates=("/usr/lib/${file##*/}" /usr/lib/*-linux-gnu*/"${file##*/}"
+                    /usr/lib/*-linux-gnu*/pulseaudio/"${file##*/}")
     fi
     for candidate in "${candidates[@]}"; do
         [[ -f $candidate ]] || continue
@@ -37,11 +38,60 @@ for file in usr/lib/*.so* usr/plugins/*/*.so; do
     done
 done
 
+# An unpacked SDK has no installed-package database. Accept an optional
+# inventory from its verified archives, never a SONAME-to-package guess.
+# Recheck each donor and copyright text against the files in this root.
+archive_lists() {
+    local package version digest path actual list target
+    local -A wanted=()
+    [[ $BOARDERZONE_NOTICE_INDEX == /* && -f $BOARDERZONE_NOTICE_INDEX ]] || {
+        echo 'Use an absolute path to the package notice inventory' >&2
+        return 1
+    }
+    for path in "${donors[@]}"; do wanted[$path]=1; done
+    mkdir "$work/archives"
+    while IFS=$'\t' read -r package version digest path; do
+        [[ $package =~ ^[[:alnum:]][[:alnum:]_.+-]*$ && $version =~ ^[[:alnum:]_.+:~-]+$ &&
+           $digest =~ ^[0-9a-f]{64}$ && $path == /usr/* ]] || {
+            echo 'Invalid package notice inventory entry' >&2
+            return 1
+        }
+        [[ ${wanted[$path]:-} || $path == "/usr/share/doc/$package/copyright" ]] || continue
+        [[ -f $path ]] || continue
+        target=$(realpath -e -- "$path")
+        if [[ $target != "$path" ]]; then
+            # Only an explicitly indexed copyright may use a shared
+            # documentation directory. Verify the resolved text below.
+            [[ $path == "/usr/share/doc/$package/copyright" &&
+               $target =~ ^/usr/share/doc/[[:alnum:]_.+-]+/copyright$ ]] || continue
+        fi
+        actual=$(sha256sum -- "$target")
+        [[ ${actual%% *} == "$digest" ]] || {
+            printf 'Package inventory mismatch: %s\n' "$path" >&2
+            return 1
+        }
+        list=$work/archives/$package.list
+        [[ ${versions[$list]:-$version} == "$version" ]] || {
+            printf 'Conflicting inventory versions: %s\n' "$package" >&2
+            return 1
+        }
+        packages[$list]=$package
+        versions[$list]=$version
+        printf '%s\n' "$path" >> "$list"
+        if [[ $target != "$path" ]]; then printf '%s\n' "$target" >> "$list"; fi
+    done < "$BOARDERZONE_NOTICE_INDEX"
+}
+
 # Read the build root's local file lists once; neither package manager is
 # required. Extracted build roots often have no installed-package database.
 if (( ${#donors[@]} )); then
     printf '%s\n' "${donors[@]}" > "$work/donors"
-    for db in /var/lib/pacman/local /var/lib/dpkg/info; do
+    databases=(/var/lib/pacman/local /var/lib/dpkg/info)
+    if [[ -n ${BOARDERZONE_NOTICE_INDEX:-} ]]; then
+        archive_lists
+        databases=("$work/archives")
+    fi
+    for db in "${databases[@]}"; do
         [[ -r $db && -d $db ]] || continue
         find "$db" -maxdepth 2 -type f -readable \( -name files -o -name '*.list' \) -exec awk '
             FILENAME == ARGV[1] { wanted[$0] = 1; next }
@@ -80,12 +130,14 @@ collect_text() {
     printf '%s.txt\n' "$digest"
 }
 
-declare -A packages=() versions=() notices=() states=()
 collect_package() {
     local list=$1 package version key path text missing=0
     local -a names=()
     states[$list]='missing-owner'
-    if [[ $list == /var/lib/pacman/local/*/files ]]; then
+    if [[ $list == "$work"/archives/*.list ]]; then
+        package=${packages[$list]}
+        version=${versions[$list]}
+    elif [[ $list == /var/lib/pacman/local/*/files ]]; then
         [[ -r ${list%/*}/desc ]] || return 0
         package=$(awk '/^%NAME%$/ { getline; print; exit }' "${list%/*}/desc")
         version=$(awk '/^%VERSION%$/ { getline; print; exit }' "${list%/*}/desc")
@@ -110,7 +162,11 @@ collect_package() {
         path=${path#/}
         if [[ ${path,,} == "usr/share/licenses/${package,,}/"* ]]; then
             [[ $path =~ ^usr/share/licenses/[^/]+/[[:alnum:]_.+-]+$ ]] || continue
-        elif [[ $path != "usr/share/doc/$package/copyright" ]]; then
+        elif [[ ${path%/*} == "usr/share/doc/$package" ]]; then
+            # Some packages install their notices only as documentation,
+            # including separate texts such as COPYING and COPYING.LGPL.
+            [[ ${path##*/} =~ ^(copyright|(COPYING|LICEN[CS]E)(\.[[:alnum:]_+-]+)*)$ ]] || continue
+        else
             continue
         fi
         if text=$(collect_text "$list" "$path"); then

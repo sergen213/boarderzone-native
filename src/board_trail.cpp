@@ -125,7 +125,7 @@ glm::vec3 unit(glm::vec3 v) {
 // not the sideways offset used by the hand and body trails.
 std::array<glm::vec3, 3> contact_points(glm::vec3 center, const glm::mat3& orientation,
                                        glm::vec2 half_extent, BoardSlip slip, float width) {
-    constexpr unsigned corners[4][4] = {{0,2,3,1}, {1,3,2,0}, {2,0,1,3}, {3,1,0,2}};
+    static constexpr unsigned corners[4][4] = {{0,2,3,1}, {1,3,2,0}, {2,0,1,3}, {3,1,0,2}};
     const auto& order = corners[slip.quadrant()];
     const auto board = board_world_corners(center, orientation[0], orientation[2], half_extent);
     // HTL 10005760 stores the sum of the first three corners before
@@ -135,12 +135,14 @@ std::array<glm::vec3, 3> contact_points(glm::vec3 center, const glm::mat3& orien
     // G 10051242 calls the longitudinal cosine, not the sideways one.
     const double blend = std::max(0., std::abs(slip.forward) - .9f) * 5;
     const float keep = float(1 - blend), shift = float(blend);
-    const auto edge = [&](unsigned side) {
-        const glm::vec3 point(glm::dvec3(board[order[side]]) * double(keep) +
-                              glm::dvec3(board[order[side + 2]]) * double(shift));
-        return center + glm::vec3((glm::dvec3(point) - glm::dvec3(center)) * double(width));
-    };
-    return {edge(0), center, edge(1)};
+    std::array<glm::vec3, 3> points;
+    points[1] = center;
+    for (unsigned side = 0; side < 2; ++side) {
+        const glm::vec3 point{glm::dvec3(board[order[side]]) * double(keep) +
+                              glm::dvec3(board[order[side + 2]]) * double(shift)};
+        points[side * 2] = center + glm::vec3((glm::dvec3(point) - glm::dvec3(center)) * double(width));
+    }
+    return points;
 }
 } // namespace
 
