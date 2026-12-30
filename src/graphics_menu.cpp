@@ -27,6 +27,7 @@ namespace {
 const QStringList renderers{"Automatic", "Vulkan", "OpenGL"};
 const QStringList filters{"Off", "2×", "4×", "8×", "16×"};
 const QStringList sampling{"Off", "2×", "4×"};
+constexpr std::array ray_sample_counts{1, 4, 8};
 constexpr std::array visibility_widths{200, 225, 250, 300, 450, 600, 900, 1200};
 const QStringList cameras{"Original", "Behind 1", "Behind 2", "Behind 3", "First person"};
 const QStringList track_choices{"Game settings", "Off", "Original", "Persistent"};
@@ -123,6 +124,7 @@ constexpr std::pair<const char*, bool GraphicsQuality::*> quality_switches[] = {
     {"terrainOcclusion", &GraphicsQuality::terrain_occlusion},
     {"lampHalos", &GraphicsQuality::lamp_halos},
     {"rayShadows", &GraphicsQuality::ray_shadows},
+    {"rayOcclusion", &GraphicsQuality::ray_occlusion},
     {"snowBounce", &GraphicsQuality::snow_bounce},
     {"snowGlints", &GraphicsQuality::snow_glints},
     {"driftingSnow", &GraphicsQuality::drifting_snow},
@@ -156,6 +158,8 @@ GraphicsQuality read_quality(const QSettings& settings) {
     };
     quality.anisotropy = factor("anisotropy", quality.anisotropy, 16);
     quality.samples = factor("msaa", quality.samples, 4);
+    const int rays = preference("raySamples").toInt();
+    if (std::ranges::contains(ray_sample_counts, rays)) quality.ray_samples = rays;
     const auto light_snow = preference("lightSnow");
     if (!light_snow.toString().isEmpty()) quality.light_snow = light_snow.toBool();
     const int visibility = preference("visibilityWidth").toInt();
@@ -200,6 +204,7 @@ void write_graphics(QSettings& settings, const Graphics& graphics, bool edit_rep
     const auto& quality = graphics.quality;
     settings.setValue("anisotropy", quality.anisotropy);
     settings.setValue("msaa", quality.samples);
+    settings.setValue("raySamples", quality.ray_samples);
     if (quality.light_snow) settings.setValue("lightSnow", *quality.light_snow);
     else settings.remove("lightSnow");
     for (const auto& [key, field] : quality_switches) settings.setValue(key, quality.*field);
@@ -266,6 +271,7 @@ Graphics merge_graphics(const Graphics& previous, Graphics draft, const Graphics
     };
     accept_quality(&GraphicsQuality::anisotropy);
     accept_quality(&GraphicsQuality::samples);
+    accept_quality(&GraphicsQuality::ray_samples);
     accept_quality(&GraphicsQuality::light_snow);
     accept_quality(&GraphicsQuality::visibility_width);
     for (const auto& setting : quality_switches) accept_quality(setting.second);
@@ -314,6 +320,8 @@ void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::
     if (graphics.quality.terrain_occlusion) args << "--terrain-occlusion";
     args << (graphics.quality.lamp_halos ? "--lamp-halos" : "--no-lamp-halos");
     if (graphics.quality.ray_shadows) args << "--ray-shadows";
+    if (graphics.quality.ray_occlusion) args << "--ray-occlusion";
+    if (graphics.quality.ray_samples != 1) args << "--ray-samples" << QString::number(graphics.quality.ray_samples);
     if (graphics.quality.snow_bounce) args << "--snow-bounce";
     args << (graphics.quality.snow_glints ? "--snow-glints" : "--no-snow-glints");
     args << (graphics.quality.wobble_snow ? "--wobble-snow" : "--no-wobble-snow");
@@ -372,6 +380,8 @@ struct GraphicsEditor::Form final : QWidget {
     QCheckBox* powder_shadows = new QCheckBox("Powder cloud shadows");
     QCheckBox* fine_powder = new QCheckBox("Fine powder");
     QCheckBox* ray_shadows = new QCheckBox("Ray-traced shadows");
+    QCheckBox* ray_occlusion = new QCheckBox("Ray-traced occlusion");
+    QComboBox* ray_samples = new QComboBox;
     QCheckBox* snow_bounce = new QCheckBox("Snow bounce lighting");
     QCheckBox* snow_glints = new QCheckBox("Sun glints on snow");
     QCheckBox* wobble_snow = new QCheckBox("Wobble FX snow surface");
@@ -472,8 +482,18 @@ struct GraphicsEditor::Form final : QWidget {
         light = number("Directional light", sunlight, "%");
         layout->addRow(shadows);
         layout->addRow(ray_shadows);
-        auto* shadow_help = new QLabel("Ray tracing covers static geometry only and requires Vulkan KHR ray queries. "
-                                       "Otherwise the game uses shadow maps. Dynamic shadows work without ray tracing.");
+        ray_occlusion->setToolTip("Trace how much sky reaches the ground instead of using baked terrain occlusion.");
+        layout->addRow(ray_occlusion);
+        for (int count : ray_sample_counts) ray_samples->addItem(QString::number(count), count);
+        ray_samples->setAccessibleName("Ray samples");
+        ray_samples->setToolTip("Rays per pixel for each enabled effect. More rays soften shadows and cost more GPU time.");
+        auto* ray_budget = new QHBoxLayout;
+        ray_budget->addWidget(new QLabel("Ray samples"));
+        ray_budget->addWidget(ray_samples);
+        ray_budget->addStretch();
+        layout->addRow(ray_budget);
+        auto* shadow_help = new QLabel("Ray tracing covers static geometry only. Without Vulkan KHR ray queries, "
+                                       "the game uses shadow maps or terrain ambient occlusion for the selected effects.");
         shadow_help->setWordWrap(true);
         layout->addRow(shadow_help);
         contact_shadows->setToolTip("Soft ambient shading beneath the board, independent of dynamic shadows and snow effects.");
@@ -533,11 +553,12 @@ struct GraphicsEditor::Form final : QWidget {
         connect(preset, &QComboBox::activated, this, [this](int index) {
             if (index >= 0 && index < int(graphics_presets.size())) display_quality(graphics_presets[index].quality);
         });
-        for (auto* box : {filtering, antialiasing, visibility, light_snow})
+        for (auto* box : {filtering, antialiasing, visibility, light_snow, ray_samples})
             connect(box, &QComboBox::currentIndexChanged, this, &Form::match_preset);
         for (auto* box : {foliage_mips, transparent_mips, clear_replay_camera, smooth_rider, shadows,
                           contact_shadows, powder_shadows,
-                          smooth, occlusion, halos, ray_shadows, snow_bounce, snow_glints, drifting_snow, clouds, mountain_fog,
+                          smooth, occlusion, halos, ray_shadows, ray_occlusion, snow_bounce, snow_glints,
+                          drifting_snow, clouds, mountain_fog,
                           wobble_snow, fine_powder, deck_clearance, fade_ghosts})
             connect(box, &QCheckBox::toggled, this, &Form::match_preset);
         const auto enable_fine_powder = [this] {
@@ -616,7 +637,9 @@ struct GraphicsEditor::Form final : QWidget {
                 .fine_powder = fine_powder->isChecked(),
                 .deck_clearance = deck_clearance->isChecked(),
                 .fade_ghosts = fade_ghosts->isChecked(),
-                .visibility_width = visibility->currentData().toInt()};
+                .visibility_width = visibility->currentData().toInt(),
+                .ray_occlusion = ray_occlusion->isChecked(),
+                .ray_samples = ray_samples->currentData().toInt()};
     }
 
     void match_preset() {
@@ -639,6 +662,8 @@ struct GraphicsEditor::Form final : QWidget {
         occlusion->setChecked(value.terrain_occlusion);
         halos->setChecked(value.lamp_halos);
         ray_shadows->setChecked(value.ray_shadows);
+        ray_occlusion->setChecked(value.ray_occlusion);
+        ray_samples->setCurrentIndex(ray_samples->findData(value.ray_samples));
         snow_bounce->setChecked(value.snow_bounce);
         snow_glints->setChecked(value.snow_glints);
         wobble_snow->setChecked(value.wobble_snow);

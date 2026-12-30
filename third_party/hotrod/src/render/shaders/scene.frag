@@ -106,19 +106,93 @@ float sunShadow(vec3 N, vec3 L)
     return mix(s / 16.0, 1.0, smoothstep(0.9, 1.0, max(e.x, e.y)));
 }
 
-#ifdef RAY_SHADOWS
-// One hard visibility ray. Stop at the first opaque triangle; there are
-// no procedural primitives or alpha cutouts in this acceleration structure.
-float staticVisibility(vec3 L)
+// Vertical LOD stitching triangles share the smoothed ground normals.
+bool groundSeam()
 {
-    float fade = smoothstep(160.0, 200.0, vViewDepth);
-    if (fade >= 1.0)
-        return 1.0;
+    vec3 face = cross(dFdx(vWorld), dFdy(vWorld));
+    return face.y * face.y <= .01 * dot(face, face);
+}
+
+#ifdef RAY_SHADOWS
+mat2x3 diskBasis(vec3 axis)
+{
+    vec3 ref = abs(axis.x) < .9 ? vec3(1, 0, 0) : vec3(0, 0, 1);
+    vec3 tangent = normalize(cross(axis, ref));
+    return mat2x3(tangent, cross(axis, tangent));
+}
+
+// Fixed world-space quadrature. Midpoints in squared radius give equal
+// area: one ring at 4 samples, two staggered rings at 8.
+vec2 diskOffset(int i, int count)
+{
+    const float d = .61237244; // sqrt(.75 / 2)
+    const vec2 disk[8] = vec2[8](
+        vec2(.5, 0), vec2(-.5, 0), vec2(0, .5), vec2(0, -.5),
+        vec2(d, d), vec2(-d, -d), vec2(d, -d), vec2(-d, d));
+    return count == 4 ? disk[i] * 1.41421356 : disk[i];
+}
+
+// Binary visibility needs only the first opaque hit.
+float sunRay(vec3 L, float fade)
+{
     rayQueryEXT ray;
     rayQueryInitializeEXT(ray, staticWorld, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
                           0xff, vWorld, 0.025, L, 160.0);
     rayQueryProceedEXT(ray);
     return rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : fade;
+}
+
+float staticVisibility(vec3 L)
+{
+    int count = frame.counts.w;
+    if (count == 0)
+        return 1.0;
+    float fade = smoothstep(160.0, 200.0, vViewDepth);
+    if (fade >= 1.0)
+        return 1.0;
+    if (count == 1)
+        return sunRay(L, fade);
+
+    mat2x3 disk = diskBasis(L) * .00471242; // tan(0.27 degrees)
+    float visible = 0.0;
+    for (int i = 0; i < count; ++i)
+        visible += sunRay(normalize(L + disk * diskOffset(i, count)), fade);
+    return visible / float(count);
+}
+
+float staticSkyLoss(vec3 up)
+{
+    int count = int(frame.shadowParams.w);
+    if (count == 0 || groundSeam())
+        return 0.0;
+    float fade = smoothstep(48.0, 80.0, vViewDepth);
+    if (fade >= 1.0 || vUv1.y <= 0.0)
+        return 0.0;
+
+    // Lift clear of the static terrain even in a .20 m powder trench.
+    // Use the broad ground normal, never the crust or a camera-facing flip.
+    const float reach = 8.0;
+    vec3 origin = vWorld + .22 * up;
+    mat2x3 disk;
+    if (count > 1)
+        disk = diskBasis(up);
+    float loss = 0.0;
+    for (int i = 0; i < count; ++i) {
+        vec3 direction = up;
+        if (count > 1) {
+            // Project the uniform disk onto a cosine-weighted hemisphere.
+            vec2 p = diskOffset(i, count);
+            direction = disk * p + up * sqrt(1.0 - dot(p, p));
+        }
+        // Distance needs the closest hit. All geometry is opaque triangles,
+        // so traversal completes without yielding any candidate to the shader.
+        rayQueryEXT ray;
+        rayQueryInitializeEXT(ray, staticWorld, gl_RayFlagsOpaqueEXT, 0xff, origin, .025, direction, reach);
+        rayQueryProceedEXT(ray);
+        if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            loss += 1.0 - smoothstep(0.0, reach, rayQueryGetIntersectionTEXT(ray, true));
+    }
+    return .5 * (1.0 - fade) * loss / float(count);
 }
 #endif
 
@@ -370,9 +444,7 @@ float deckSkyLoss(vec3 up)
     if (draw.snowEffects.z <= 0.0 || frame.counts.z == 0)
         return 0.0;
 
-    // LOD stitching triangles are vertical but share the smoothed ground normals.
-    vec3 face = cross(dFdx(vWorld), dFdy(vWorld));
-    if (face.y * face.y <= .01 * dot(face, face))
+    if (groundSeam())
         return 0.0;
 
     const float reach = .30;
@@ -447,7 +519,7 @@ vec3 snowSun(float direct, float broad, float transmission)
     return mix(vec3(direct), soaked, vec3(.50, .56, .64)) * transmission;
 }
 
-vec3 powderSurface(vec3 up, vec3 view, out vec3 powderSunLoss)
+vec3 powderSurface(vec3 up, vec3 view, out vec3 powderLightLoss)
 {
     // The broad relief is a normal field, not a second collision mesh.
     const mat2 wind = mat2(.93, -.37, .37, .93);
@@ -521,13 +593,18 @@ vec3 powderSurface(vec3 up, vec3 view, out vec3 powderSunLoss)
     vec3 color = sqrt(clamp(response, vec3(.28), vec3(1.45)) * grainLight) * contactLight;
 
     float transmission = pastCloud(vWorld);
-    powderSunLoss = vec3(0.0);
-    if (transmission < 1.0) {
-        vec3 shaded = (sky + snowSun(direct, broad, transmission) * forward * sunshine + .055) / (reference + .055);
+    float skyLoss = 0.0;
+#ifdef RAY_SHADOWS
+    skyLoss = staticSkyLoss(up);
+#endif
+    powderLightLoss = vec3(0.0);
+    if (transmission < 1.0 || skyLoss > 0.0) {
+        vec3 shaded = (sky * (1.0 - skyLoss) + snowSun(direct, broad, transmission) * forward * sunshine + .055)
+                    / (reference + .055);
         vec3 shadedColor = sqrt(clamp(shaded, vec3(.28), vec3(1.45)) * grainLight) * contactLight;
-        // Take out just the lost sun response. Bound the prelit multiplier
-        // by sky + sun at this paint weight, so baked lamps aren't dimmed.
-        powderSunLoss = max(color - shadedColor, vec3(0.0)) * min(vColor.rgb, reference * vUv1.y);
+        // Only the sky loses static visibility; the cloud attenuates sun.
+        // Bound the prelit multiplier so baked lamps aren't dimmed.
+        powderLightLoss = max(color - shadedColor, vec3(0.0)) * min(vColor.rgb, reference * vUv1.y);
     }
     if (any(greaterThan(draw.specular.rgb, vec3(0.0))) && distanceToEye < 24.0) {
         float exposure = smoothstep(.0, .2, dot(vColor.rgb - frame.ambient.rgb, vec3(.3, .5, .2)));
@@ -755,8 +832,8 @@ void main()
     }
 
     bool powder = draw.snowPowder > 0.0;
-    vec3 powderSunLoss = vec3(0.0);
-    vec4 tex = powder ? vec4(powderSurface(normalize(vNormal), normalize(frame.cameraPos.xyz - vWorld), powderSunLoss), 1.0)
+    vec3 powderLightLoss = vec3(0.0);
+    vec4 tex = powder ? vec4(powderSurface(normalize(vNormal), normalize(frame.cameraPos.xyz - vWorld), powderLightLoss), 1.0)
                       : sampleMip(baseTex, vUv0);
     if (draw.snowEffects.x > .5) {
         // Retain the distant strip, but don't draw a second cut over the
@@ -788,8 +865,13 @@ void main()
     }
     // Evaluate the geometric seam test before any fragment discards.
     float plainSkyLoss = 0.0;
-    if (!powder && draw.snowEffects.z > 0.0 && frame.counts.z > 0)
-        plainSkyLoss = deckSkyLoss(normalize(vNormal));
+    if (!powder && draw.snowEffects.z > 0.0) {
+        vec3 up = normalize(vNormal);
+        plainSkyLoss = deckSkyLoss(up);
+#ifdef RAY_SHADOWS
+        plainSkyLoss += (1.0 - plainSkyLoss) * staticSkyLoss(up);
+#endif
+    }
     if ((draw.flags0.x == 1 && base.a < draw.params.y) || (draw.flags0.x == 2 && base.a == 0.0))
         discard;
 
@@ -798,8 +880,8 @@ void main()
         N = -N;
     vec3 V = normalize(frame.cameraPos.xyz - vWorld);
     vec3 rgb = base.rgb;
-    if (powder && frame.powderOrigin.w > 0.0)
-        rgb -= powderSunLoss * draw.color.rgb;
+    if (powder)
+        rgb -= powderLightLoss * draw.color.rgb;
     if (plainSkyLoss > 0.0) {
         // Textured ground has its lights baked together. Subtract the sky's
         // paint-weighted share, leaving the baked sun and lamps in place.

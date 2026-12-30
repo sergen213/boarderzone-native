@@ -248,6 +248,19 @@ print_isa() {
              for (i = 1; i <= NF; ++i) print $i
          }' | sort -Vu | awk '{ level = $0 } END { print (level == "" ? "none declared" : level) }'
 }
+
+# Add only the report and the package notices selected for this payload.
+# Require the exact same files in the archive and the unpacked AppImage.
+notice_summary=$(bash "$root/packaging/collect-notices.sh" "$appdir" "$runtime" "$plugins" "$work")
+license_dir=share/licenses/boarderzone-native
+[[ $(realpath -e -- "$usr/$license_dir") == "$usr/$license_dir" ]] || fail 'unexpected project license directory'
+for notice in "$work/notices/"*; do
+    entry=$license_dir/${notice##*/}
+    [[ ! -e $usr/$entry && ! -L $usr/$entry ]] || fail "duplicate license entry: $entry"
+    mv -- "$notice" "$usr/$entry"
+    installed+=("$entry")
+done
+
 # Create the archive first: appimagetool may annotate the desktop entry.
 payload_manifest "$appdir" archive | sort > "$work/archive.manifest"
 find "$usr/bin" "$usr/lib" "$usr/plugins" -type f \
@@ -328,9 +341,11 @@ a Wayland or X11 desktop session for interactive play. Rebuild in an
 appropriate older userland for an older system ABI.
 
 Project license and attribution are under usr/share/licenses/boarderzone-native.
-Bundled dependency notices may be incomplete; license and corresponding-source
-review is still required before redistribution. This is a local preview,
-not publication approval.
+$notice_summary
+See BUNDLED.tsv there for build IDs, package versions, notice files and gaps.
+Package notices may be incomplete. The AppImage runtime is unreviewed.
+Corresponding source is not bundled. License, source and relinking review
+is still required before redistribution. This preview is not publication approval.
 NOTES
     sha256sum "$name.AppImage" "$name.tar.zst" RELEASE-NOTES.txt > SHA256SUMS
     mv -- "$name.AppImage" "$name.tar.zst" RELEASE-NOTES.txt SHA256SUMS "$dist/"

@@ -105,7 +105,9 @@ For repeat builds use identical source, toolchain, library packages, runtime and
 
 To create artifacts, manually dispatch **Native Linux** from the default branch with **package** enabled. This requires a dedicated, disposable Arch Linux runner labelled `self-hosted`, `linux`, `boarderzone-packaging`, with the dependencies above, Git and both packaging tools. Restrict runner access to trusted workflows; do not give it private game files, credentials or a persistent developer workspace. The job rebuilds and tests, packages and checks the hashes, then stores workflow artifacts for seven days. It does not execute the packages, sign, tag, push or publish releases. After downloading a workflow artifact, restore the AppImage's executable bit if needed.
 
-Before distribution, review the archive contents, dependency licenses and corresponding source obligations. Check the packaged launcher on both Wayland and X11 with a fresh user profile. Verify a real import from your own media, close the launcher and reopen it without the source attached. For a command-line check set `IMAGE` to the exact AppImage path and `SOURCE` to your original source path:
+In either package, `usr/share/licenses/boarderzone-native/BUNDLED.tsv` records the bundled libraries and plugins, their build IDs and available package and notice evidence. Keep it with the adjacent notice files. An offline build without the distribution package database may leave ownership or notices unresolved. The AppImage runtime needs separate review. The report does not supply corresponding source or establish permission to redistribute.
+
+Before distribution, review the archive contents, dependency licenses and corresponding source obligations. Check the packaged launcher on both Wayland and X11 with a fresh user profile. Verify a real import from your own media, close the launcher and reopen it without the source attached. For a command-line check set `IMAGE` to the exact AppImage path and `SOURCE` to the original source path:
 
 ```sh
 work=$(mktemp -d)

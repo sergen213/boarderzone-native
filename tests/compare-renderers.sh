@@ -12,18 +12,29 @@ common=(--game-dir "$game" --view-course "$course/resource_config.txt" --weather
         --powder --smooth-camera --snow-density 150 --haze 30 --hud
         --compare "$course/replays/replay_1.dat")
 with_rider=("${common[@]}" --rider data/characters/akiko/plrcnf.txt data/boards/board_1/boardcnf.txt)
+# Two is a valid MSAA count but not a ray budget.
+status=0
+"$program" "${with_rider[@]}" --renderer=opengl --sample 1800.5 --ray-samples 2 \
+    >/dev/null 2>"$work/invalid-budget" || status=$?
+(( status == 1 ))
+grep -q -- '--ray-samples' "$work/invalid-budget"
 for backend in opengl vulkan; do
     prefix=$work/$backend
     "$program" "${with_rider[@]}" --renderer="$backend" --sample 1800.5 --dump-frame "$prefix.png" >"$prefix.json"
-    "$program" "${with_rider[@]}" --renderer="$backend" --sample 1798.5 --benchmark 3 --dump-frame "$prefix-sequential.png" >"$prefix-sequential.json"
+    "$program" "${with_rider[@]}" --renderer="$backend" --sample 1798.5 --benchmark 3 --profile-frames \
+        --dump-frame "$prefix-sequential.png" >"$prefix-sequential.json"
     cmp "$prefix.png" "$prefix-sequential.png"
     jq -e '.frames == 3 and (.frame_ms | length) == .frames and (.gpu_ms | length) == .frames and
         (.gpu_ms | map(select(. != null)) | length) == .gpu_timing_samples and
+        (.gpu_source_frame | type == "array") and (.gpu_source_frame | length) == .frames and
+        (.gpu_source_frame | map(select(. != null)) | unique | length) == .gpu_timing_samples and
         (.gpu_pass_ms | type == "array") and (.gpu_pass_ms | length) == .frames and
         (. as $report | all(range(.frames); . as $i |
             $report.gpu_ms[$i] as $total | $report.gpu_pass_ms[$i] as $passes |
-            if $total == null then $passes == null
-            else ($passes | type == "object") and
+            $report.gpu_source_frame[$i] as $source |
+            if $total == null then $passes == null and $source == null
+            else ($source | type == "number" and . == floor and . >= 1 and . <= $i) and
+                ($passes | type == "object") and
                 all($total, $passes.shadow, $passes.scene, $passes.sprites; type == "number" and . >= 0)
             end)) and
         (.frame_ms | sort | .[1]) == .submit_and_present_ms.p50 and
@@ -34,6 +45,27 @@ for backend in opengl vulkan; do
         .builds.pipelines > 0 and .builds.shader_stages > 0 and
         (if .renderer == "vulkan" then .builds.pipeline_cache_hits > 0 else
          (.builds | has("pipeline_cache_hits") | not) end)' "$prefix-sequential.json" >/dev/null
+    jq -e '
+        def nonnegative: type == "number" and . >= 0;
+        def count: nonnegative and . == floor;
+        def draws: {draw_calls, triangles, visible_objects, visible_terrain};
+        def cumulative($final):
+            .[-1] == $final and all(.[]; keys == ($final | keys)) and
+            (. as $rows | all($final | keys[]; . as $key |
+                [$rows[][$key]] | all(.[]; nonnegative) and . == sort));
+        . as $report | .frame_profile as $frames |
+        ($frames | type == "array") and ($frames | map(.sample)) == [1798.5, 1799.5, 1800.5] and
+        all(range(.frames); . as $i | $frames[$i] |
+            (.cpu_ms | keys) == ($report.mean_cpu_ms | keys) and all(.cpu_ms[]; nonnegative) and
+            (((.cpu_ms | del(.prepare) | add) - $report.frame_ms[$i]) | fabs) < 0.00001 and
+            all(draws[]; count) and
+            (. as $frame | all("process_rss_kib", "device_heap_usage_bytes"; . as $key |
+                if $report | has($key) then $frame[$key] | count else $frame | has($key) | not end))) and
+        all(.mean_cpu_ms | keys[]; . as $stage |
+            (([$frames[].cpu_ms[$stage]] | add) / $report.frames - $report.mean_cpu_ms[$stage] | fabs) < 0.00001) and
+        ($frames[-1] | draws) == draws and
+        ($frames | map(.uploads) | cumulative($report.uploads)) and
+        ($frames | map(.builds) | cumulative($report.builds))' "$prefix-sequential.json" >/dev/null
     jq -e --arg backend "$backend" '.renderer == $backend and .sample == 1800.5 and .visible_objects > 0 and
         .visible_terrain > 0 and .sky_draws > 0 and .active_lamps > 0 and .snowflakes > 0 and
         .powder_particles > 0 and (.powder_shadows | not) and .smooth_camera and .visible_trace_segments > 300 and
@@ -54,6 +86,7 @@ for backend in opengl vulkan; do
         --dump-frame "$prefix-rail-step.png" >"$prefix-rail-step.json"
     cmp "$prefix-rail.png" "$prefix-rail-step.png"
     jq -se '.[0].camera_eye != .[1].camera_eye and .[0].hud == .[1].hud and
+        all(.[]; has("frame_profile") | not) and (.[2].gpu_source_frame | length) == 3 and
         (.[1:] | all(.[]; .course_cameras and (.chase_camera or .smooth_camera or .first_person | not)
             and .riders_submitted == 2) and
             (map({sample, camera_eye, camera_forward, roll_radians, hud}) | .[0] == .[1]))' \
@@ -137,6 +170,16 @@ for backend in opengl vulkan; do
     magick "$prefix-ride.png" "$prefix-firm.png" -compose difference -composite \
         -colorspace gray -threshold 1% -format '%[fx:mean]\n' info: | awk '$1 > .0001 {cut=1} END {exit !cut}'
     printf '%s: live board presses mixed snow without changing ride physics\n' "$backend"
+    if [[ $backend = vulkan ]]; then
+        # A budget alone must not enable either effect, even on a ray device.
+        "$program" "${ride[@]}" --ray-samples 8 --dump-frame "$prefix-budget.png" >"$prefix-budget.json"
+        cmp "$prefix-ride.png" "$prefix-budget.png"
+        jq -se '.[0].requested_ray_samples == 1 and .[1].requested_ray_samples == 8 and
+            all(.[]; .requested_ray_shadows == false and .requested_ray_occlusion == false and
+                .ray_shadows == false and .ray_occlusion == false and .ray_samples == 0 and .ray_triangles == 0) and
+            (map({position, velocity, board_origin, field}) | .[0] == .[1])' \
+            "$prefix-ride.json" "$prefix-budget.json" >/dev/null
+    fi
     # Facets stay fixed on the snow instead of drawing new random points
     # every frame. The same patch in daylight must actually reflect light.
     sun=(--game-dir "$game" --view-course "$course/resource_config.txt" --renderer="$backend"
@@ -182,14 +225,51 @@ for backend in opengl vulkan; do
         jq -e '.renderer == "opengl" and .requested_ray_shadows and (.ray_shadows | not) and
                .dynamic_shadows and .ray_triangles == 0' "$prefix-fallback.json" >/dev/null
         cmp "$prefix-shadow.png" "$prefix-fallback.png"
+        # Force the baked horizon off before requesting rays. Falling back
+        # must restore exactly the Enhanced terrain lighting, not a shadow map.
+        "$program" "${with_rider[@]}" --renderer=opengl --sample 1800.5 \
+            --no-terrain-occlusion --ray-occlusion --ray-samples 4 \
+            --dump-frame "$prefix-sky.png" >"$prefix-sky.json"
+        jq -e '.renderer == "opengl" and .requested_ray_occlusion and .requested_ray_samples == 4 and
+            .terrain_occlusion and .ray_occlusion == false and .ray_samples == 0 and .ray_triangles == 0 and
+            .dynamic_shadows == false and .ray_shadows == false' "$prefix-sky.json" >/dev/null
+        cmp "$prefix.png" "$prefix-sky.png"
     elif [[ ${BOARDERZONE_TEST_RAY_QUERIES:-0} = 1 ]]; then
-        "$program" "${with_rider[@]}" --renderer=vulkan --sample 1800.5 --ray-shadows \
-            --dump-frame "$prefix-ray.png" >"$prefix-ray.json"
-        jq -e '.ray_shadows and .ray_triangles > 0 and (.dynamic_shadows | not)' "$prefix-ray.json" >/dev/null
+        rays=("${with_rider[@]}" --renderer=vulkan --sample 1800.5)
+        "$program" "${rays[@]}" --ray-shadows --dump-frame "$prefix-ray.png" >"$prefix-ray.json"
+        "$program" "${rays[@]}" --ray-shadows --ray-samples 4 \
+            --dump-frame "$prefix-soft.png" >"$prefix-soft.json"
+        jq -se '.[0].ray_samples == 1 and .[1].ray_samples == 4 and
+            all(.[]; .ray_shadows and .ray_triangles > 0 and .dynamic_shadows == false and
+                .terrain_occlusion and .ray_occlusion == false and .ray_samples == .requested_ray_samples)' \
+            "$prefix-ray.json" "$prefix-soft.json" >/dev/null
         # Static occluders can remove light but must not brighten the frame.
         magick "$prefix.png" "$prefix-ray.png" -compose MinusSrc -composite \
             -colorspace gray -threshold 3% -format '%[fx:mean]\n' info: | awk '$1 > .0001 {darker=1} END {exit !darker}'
-        printf '%s: static ray shadows visible\n' "$backend"
+        # Vary one effect at a time so the other cannot hide an ignored budget.
+        for count in 4 8; do
+            "$program" "${rays[@]}" --ray-occlusion --ray-samples "$count" \
+                --dump-frame "$prefix-sky-$count.png" >"$prefix-sky-$count.json"
+        done
+        jq -se '.[0].ray_samples == 4 and .[1].ray_samples == 8 and
+            all(.[]; .requested_ray_occlusion and .ray_occlusion and .ray_triangles > 0 and
+                .terrain_occlusion == false and .ray_shadows == false and .dynamic_shadows == false and
+                .ray_samples == .requested_ray_samples)' "$prefix-sky-4.json" "$prefix-sky-8.json" >/dev/null
+        magick "$prefix-ray.png" "$prefix-soft.png" -compose difference -composite \
+            -colorspace gray -threshold 0.3% -format '%[fx:mean]\n' info: | awk '$1 > .00001 {visible=1} END {exit !visible}'
+        magick "$prefix-sky-4.png" "$prefix-sky-8.png" -compose difference -composite \
+            -colorspace gray -threshold 0.3% -format '%[fx:mean]\n' info: | awk '$1 > .00001 {visible=1} END {exit !visible}'
+        # Cross the same recovery cut with both effects. No pre-cut image
+        # may survive into the frame that a direct seek would have produced.
+        cut=("${recovery[@]}" --ray-shadows --ray-occlusion --ray-samples 4)
+        "$program" "${cut[@]}" --sample 8309.5 --dump-frame "$prefix-cut-ray.png" >"$prefix-cut-ray.json"
+        "$program" "${cut[@]}" --sample 8308.5 --benchmark 2 \
+            --dump-frame "$prefix-cut-step.png" >"$prefix-cut-step.json"
+        jq -se '.[2].frames == 2 and (.[1:] | all(.[]; .ray_shadows and .ray_occlusion and .ray_samples == 4)) and
+            (map({sample, camera_eye, camera_forward, hud}) | .[0] == .[1] and .[1] == .[2])' \
+            "$prefix-cut-8309.5.json" "$prefix-cut-ray.json" "$prefix-cut-step.json" >/dev/null
+        cmp "$prefix-cut-ray.png" "$prefix-cut-step.png"
+        printf '%s: ray shadow and sky budgets differ; recovery matches direct seek\n' "$backend"
     fi
     if command -v ffmpeg >/dev/null; then
         # 30 fps at 3/4 speed advances 2.5 samples per frame, independent of encode time.

@@ -499,7 +499,7 @@ struct DownhillSound::State {
     std::optional<Listener> listener;
     std::optional<glm::vec3> last_dispatch_eye;
     SamplePool channels;
-    std::vector<RiderChannels> riders; // Fixed size; callbacks retain slot addresses.
+    std::vector<RiderChannels> riders; // Fixed during a round; callbacks retain slot addresses.
     std::optional<Wind> wind;
     std::optional<Sample> beep;
     std::map<std::size_t, StationaryVoice> collisions, gates;
@@ -790,8 +790,10 @@ void DownhillSound::pause_network(bool paused) {
     state.network_paused = paused;
 }
 
-void DownhillSound::restart_round() {
+void DownhillSound::restart_round(std::size_t riders) {
     stop_rider();
+    // Only after releasing the streams and pool links can slot addresses change.
+    if (riders && riders != state_->riders.size()) state_->riders = std::vector<RiderChannels>(riders);
     state_->gates.clear();
     state_->collisions.clear();
     state_->race_start = state_->milliseconds();

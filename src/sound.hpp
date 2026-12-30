@@ -20,6 +20,7 @@ struct AuSamples {
     // Consume whole frames into a caller-owned PCM buffer.
     std::span<const std::int16_t> decode(std::span<std::int16_t> output);
 };
+// Mixer extent: whole frames inside the declared payload, unlike --inspect.
 AuSamples read_au(std::string_view bytes);
 
 enum class SoundGroup { effects, voices, music };

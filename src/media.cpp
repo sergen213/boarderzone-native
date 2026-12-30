@@ -541,7 +541,15 @@ std::string media_bytes(const std::filesystem::path& path) {
 } // namespace media
 
 AuSamples read_au(std::string_view bytes) {
-    return parse_au(Reader(bytes));
+    auto sample = parse_au(Reader(bytes));
+    // HMG_Sound 100027d7 passes the declared length to MIDAS. 10010f6a
+    // registers whole frames only, even if the exporter wrote a spare byte
+    // completing another stereo pair. Inspection still sees that last pair.
+    const auto playable = sample.declared_bytes - sample.declared_bytes % sample.channels;
+    require(playable != 0, "no complete AU playback frame");
+    sample.trailing_bytes += sample.encoded.size() - playable;
+    sample.encoded.remove_suffix(sample.encoded.size() - playable);
+    return sample;
 }
 
 std::span<const std::int16_t> AuSamples::decode(std::span<std::int16_t> output) {

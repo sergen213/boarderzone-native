@@ -20,4 +20,34 @@ struct RecordedRig {
         return {phase_zero == tick ? placement : replay_pair(count, double(phase_zero)).next, placement};
     }
 };
+
+// Stateful playback: the information skin can be reset independently of
+// the board that was published on the preceding dispatch.
+struct RecordedPublication {
+    RecordedRig rig;
+
+    std::optional<std::size_t> held_helpers() const { return held_helpers_; }
+
+    void publish(ReplayPair pair, bool visible) {
+        // G 1008024c/65: a rejected cone freezes the helper clock, not
+        // the board's destination placement or stance.
+        if (visible) {
+            if (helper_phase_ == 0) held_helpers_ = pair.next;
+            helper_phase_ = (helper_phase_ + 1) % helper_period;
+        }
+        rig = {held_helpers_, pair.next};
+    }
+
+    void reset(bool same_actor) {
+        // G 1008dc40 resets the information skin, not the published board.
+        held_helpers_.reset();
+        helper_phase_ = 0;
+        if (!same_actor) rig = {};
+    }
+
+private:
+    static constexpr unsigned helper_period = 4;
+    std::optional<std::size_t> held_helpers_;
+    unsigned helper_phase_ = 0;
+};
 } // namespace boarder

@@ -216,7 +216,7 @@ void GroundDraw::submit(render::IRenderer& renderer, CourseScene& scene, double 
             draw.indexCount = count;
             draw.material.lit = false;
             // Base and additive paint must lose the same light at a seam.
-            draw.material.contactReceiver = scene.lighting.deckCount != 0;
+            draw.material.contactReceiver = scene.lighting.deckCount || scene.lighting.skyRays;
             const auto& layer = scene.ground_surface.palette[id];
             if (layer.powder > 0 && !layer.void_surface) {
                 draw.material.snowPowder = layer.powder;

@@ -371,7 +371,13 @@ void sound(const Fixture& fixture) {
     const auto audio = fixture.inspect("tone.Au", stereo);
     check(audio.at("sample_rate") == 22050 && audio.at("frames") == 2 && audio.at("channels") == 2,
           "AU stereo framing");
-    check(audio.at("pcm16_range") == json{-32124, 32124}, "AU mu-law sign or magnitude");
+    check(audio.at("declared_bytes") == 3 && audio.at("decoded_bytes") == 4 && audio.at("trailing_bytes") == 0 &&
+          audio.at("pcm16_range") == json{-32124, 32124}, "AU inspection lost the physical final stereo pair");
+    auto partial = stereo.substr(0, stereo.size() - 2);
+    partial[11] = 1;
+    const auto pair = fixture.inspect("tone.au", partial);
+    check(pair.at("frames") == 1 && pair.at("pcm16_range") == json{0, 32124},
+          "AU inspection dropped a physical pair with no complete declared playback frame");
     fixture.reject("tone.au", stereo.substr(0, stereo.size() - 1), "incomplete AU frame");
     fixture.reject("tone.au", stereo.substr(0, stereo.size() - 2), "sample size");
     const auto mono = fixture.inspect("tone.au", header + "\x01none\0\xff\x7e\xfe\x00"s);

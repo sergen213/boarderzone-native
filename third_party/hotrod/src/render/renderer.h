@@ -136,7 +136,7 @@ struct Material {
     bool snowRibbon = false;
     bool powderCloud = false;
     float snowClock = 0;
-    bool contactReceiver = false; // Terrain receives ambient board contact occlusion.
+    bool contactReceiver = false; // Terrain receives sky occlusion from boards and nearby geometry.
     TextureHandle powderLight = 0; // Snow receives sun transmission from the airborne powder atlas.
 };
 
@@ -207,6 +207,7 @@ struct SceneParams {
     // Sun shadow map covers a sphere of shadowRadius world units around shadowCenter (docs/RENDERING.md).
     glm::vec3 shadowCenter{0.0f};
     float shadowRadius = 25.0f;
+    int shadowRays = 0, skyRays = 0; // Zero disables that effect independently of the shadow map.
     glm::vec4 snowWindow{0.f}; // map XZ minimum, inverse extent, refill per second
     std::array<DeckOccluder, kMaxDeckOccluders> decks{};
     unsigned deckCount = 0;
@@ -239,6 +240,9 @@ struct FrameStats {
     std::uint32_t spriteDrawCalls = 0;
     // Shadow, scene and sprite batches from the same delayed sample as gpuMs.
     std::array<double, 3> gpuPassMs{-1, -1, -1};
+    // Age in submitted frames, relative to these draw counts. Only valid
+    // with gpuMs >= 0; a readback may complete the current frame itself.
+    std::uint64_t gpuFrameAge = 0;
 };
 
 // Cumulative for one renderer, including startup. Payload sizes exclude

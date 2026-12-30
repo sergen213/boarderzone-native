@@ -114,15 +114,27 @@ void pcm() {
 
     const auto header = ".snd\0\0\0\x1d\0\0\0\x03\0\0\0\x01\0\0\x56\x22\0\0\0"s;
     const auto stereo = header + "\x02none\0\x80\x00\x7e\xfe"s;
-    auto pairs = read_au(stereo);
+    auto odd = read_au(stereo);
+    check(std::ranges::equal(odd.decode(data), std::array{32124, -32124}) && odd.decode(data).empty(),
+          "Stereo playback included a pair completed by the exporter trailer");
+    auto partial = stereo.substr(0, stereo.size() - 2);
+    partial[11] = 1;
+    reject([&] { read_au(partial); }, "no complete AU playback frame");
+
+    auto even = stereo;
+    even[11] = 4;
+    auto pairs = read_au(even);
     check(pairs.channels == 2 && pairs.rate == 22050, "stereo header");
     check(pairs.decode(std::span(data).first(1)).empty(), "consumed half a frame");
     check(std::ranges::equal(pairs.decode(std::span(data).first(3)), std::array{32124, -32124}),
           "wrong interleave or odd output length");
-    check(std::ranges::equal(pairs.decode(data), std::array{-8, 8}), "missing final exported stereo pair");
+    check(std::ranges::equal(pairs.decode(data), std::array{-8, 8}) && pairs.decode(data).empty(),
+          "Stereo playback did not end after the last declared pair");
+
     const auto padded = header + "\x01none\0\xff\x80\x00\x7e"s;
-    check(std::ranges::equal(read_au(padded).decode(data), std::array{0, 32124, -32124}),
-          "played a mono trailer as PCM");
+    auto single = read_au(padded);
+    check(std::ranges::equal(single.decode(data), std::array{0, 32124, -32124}) && single.decode(data).empty(),
+          "Mono playback did not end after the last declared sample");
     reject([&] { read_au(stereo + "x"); }, "trailing data");
     mono[23] = 3;
     reject([&] { read_au(mono); }, "invalid AU header");

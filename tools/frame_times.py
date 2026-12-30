@@ -12,6 +12,18 @@ def plot(run, top):
     count = run['frames']
     if not cpu or count != len(cpu) or count != len(gpu):
         raise ValueError('Expected one CPU time and one GPU reading or null per frame')
+    gpu_label = 'GPU (asynchronous)'
+    if 'gpu_source_frame' in run:
+        aligned = [None] * count
+        for readout, (source, ms) in enumerate(zip(run['gpu_source_frame'], gpu, strict=True), 1):
+            if ms is None and source is None:
+                continue
+            if (ms is None or type(source) is not int or not 1 <= source <= readout
+                    or aligned[source - 1] is not None):
+                raise ValueError('Invalid or repeated GPU source frame')
+            aligned[source - 1] = ms
+        gpu = aligned
+        gpu_label = 'GPU (by submission)'
     peak = max(max(cpu), max((ms for ms in gpu if ms is not None), default=0), 0.01)
     print(f'<g transform="translate(0,{top})">')
     title = f"{run['course']} · {run['weather']} · {run['renderer']} · {run['width']}×{run['height']}"
@@ -22,7 +34,7 @@ def plot(run, top):
         print(f'<path stroke="#ccd4db" d="M90 {y}H940"/>')
         print(f'<text x="80" y="{y + 5}" text-anchor="end">{peak * index / 4:.3g}</text>')
     for readings, stroke, x, name in ((cpu, '#126391', 380, 'CPU submit + present'),
-                                      (gpu, '#b04a12', 625, 'GPU (asynchronous)')):
+                                      (gpu, '#b04a12', 625, gpu_label)):
         available = sum(ms is not None for ms in readings)
         print(f'<text x="{x}" y="47" fill="{stroke}">{name} · {available}/{count}</text>')
         # A null reading breaks the line. A tiny segment with round caps keeps

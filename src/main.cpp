@@ -176,9 +176,11 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--[no-]drifting-snow] [--[no-]clouds] [--[no-]mountain-fog]
     [--[no-]course-fog]           Override installed enable_fog, independent of additional haze
     Drifting snow needs nonzero --wind. --no-snow disables falling flakes only.
-    [--[no-]ray-shadows]           Static geometry only. Requires Vulkan KHR ray queries;
-                                   falls back to shadow maps. Dynamic shadows work without ray tracing.
-    [--dump-frame NEW.png] [--benchmark FRAMES]
+    [--[no-]ray-shadows]           Static sun shadows; falls back to shadow maps.
+    [--[no-]ray-occlusion]         Local sky occlusion on the ground; falls back to terrain ambient occlusion.
+    [--ray-samples 1|4|8]          Rays per enabled effect (default 1); higher counts soften shadows.
+                                   Neither effect is enabled by the sample count. Both require Vulkan KHR ray queries.
+    [--dump-frame NEW.png] [--benchmark FRAMES [--profile-frames]]
     [--export-video NEW.mkv [--video-fps FPS] [--video-frames COUNT]]
   --benchmark-all-tracks FRAMES    Measure the same weather on all installed courses
   --preview FILE.hx                Orbit a raw mesh in the diagnostic viewer
@@ -481,6 +483,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                    option == "--hud" || option == "--hud-scale" || option == "--sunlight" ||
                    option == "--camera" || option == "--distance" || option == "--compare" ||
                    option == "--wind" || option == "--tracks" || option == "--original-tracks" || option == "--benchmark" ||
+                   option == "--profile-frames" ||
                    option == "--snow-density" || option == "--powder" || option == "--smooth-camera" || option == "--haze" ||
                    option == "--no-tracks" || option == "--no-powder" ||
                    option == "--fine-powder" || option == "--no-fine-powder" ||
@@ -495,6 +498,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                    option == "--terrain-occlusion" || option == "--no-terrain-occlusion" ||
                    option == "--lamp-halos" || option == "--no-lamp-halos" ||
                    option == "--ray-shadows" || option == "--no-ray-shadows" ||
+                   option == "--ray-occlusion" || option == "--no-ray-occlusion" || option == "--ray-samples" ||
                    option == "--snow-bounce" || option == "--no-snow-bounce" ||
                    option == "--snow-glints" || option == "--no-snow-glints" ||
                    option == "--wobble-snow" || option == "--no-wobble-snow" ||
@@ -560,7 +564,14 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                 view.quality.lamp_halos = option == "--lamp-halos";
             else if (option == "--ray-shadows" || option == "--no-ray-shadows")
                 view.quality.ray_shadows = option == "--ray-shadows";
-            else if (option == "--snow-bounce" || option == "--no-snow-bounce")
+            else if (option == "--ray-occlusion" || option == "--no-ray-occlusion")
+                view.quality.ray_occlusion = option == "--ray-occlusion";
+            else if (option == "--ray-samples") {
+                const int samples = numeric(argument(), 1, 8);
+                if (samples != 1 && samples != 4 && samples != 8)
+                    throw std::runtime_error("--ray-samples requires 1, 4 or 8");
+                view.quality.ray_samples = samples;
+            } else if (option == "--snow-bounce" || option == "--no-snow-bounce")
                 view.quality.snow_bounce = option == "--snow-bounce";
             else if (option == "--snow-glints" || option == "--no-snow-glints")
                 view.quality.snow_glints = option == "--snow-glints";
@@ -592,6 +603,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                     throw std::runtime_error("Select distinct comparison recordings");
                 view.comparisons.push_back(std::move(key));
             } else if (option == "--benchmark") view.benchmark_frames = numeric(argument(), 1, 6000);
+            else if (option == "--profile-frames") view.profile_frames = true;
             else if (option == "--no-snow") view.snow = false;
             else if (option == "--no-lamps") view.lamps = false;
             else if (option == "--sunlight") view.sunlight = numeric(argument(), 0, 200);
@@ -690,6 +702,8 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
         throw std::runtime_error("Menu ghost choices require a solo ride without explicit recordings and numbered slots require Time Attack");
     if (command == "--play-course" && (!view.comparisons.empty() || !view.local_comparisons.empty()))
         view.time_attack = true;
+    if (view.profile_frames && (command != "--view-course" || !view.benchmark_frames))
+        throw std::runtime_error("--profile-frames requires --view-course with --benchmark");
     if (!view.video.empty()) {
         if (command != "--view-course" || view.benchmark_frames || !capture.empty() || view.paused)
             throw std::runtime_error("--export-video requires --view-course without --benchmark, --dump-frame or --paused");

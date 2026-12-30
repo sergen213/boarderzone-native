@@ -74,7 +74,8 @@ public:
     WindGains update_wind(glm::vec3 eye, double surface_height, bool camera_mode = false);
     void pause(bool paused);         // Solo pause stops the sample clock too.
     void pause_network(bool paused); // Freeze wind gains, but leave its loops running.
-    void restart_round();            // Reset race voices without restarting course wind.
+    // Reset race voices without restarting course wind. Zero keeps the current roster.
+    void restart_round(std::size_t riders = 0);
     void reset();                    // Reset the voices and restart wind silently without changing pause state.
     std::uint32_t device() const; // Borrowed SDL logical device for postmix monitoring.
     std::string_view output_warning() const;

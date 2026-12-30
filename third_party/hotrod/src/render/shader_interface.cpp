@@ -57,11 +57,11 @@ FrameUBO makeFrameUBO(const SceneParams& p, bool shadowMapValid)
     // Shadow bias is computed in the shader in world units from the texel size and the light angle (scene.frag
     // sunShadow); y converts world units to the map's depth (range 4r).
     const float r = std::max(p.shadowRadius, 1e-3f);
-    f.shadowParams = glm::vec4(1.0f / kShadowMapSize, 1.0f / (4.0f * r), 2.0f * r / kShadowMapSize, 0.0f);
+    f.shadowParams = glm::vec4(1.0f / kShadowMapSize, 1.0f / (4.0f * r), 2.0f * r / kShadowMapSize, p.skyRays);
     const int n = std::min<int>(int(p.points.size()), kMaxPointLights);
     const int ns = std::min<int>(int(p.spots.size()), kMaxSpotLights);
     const unsigned nd = std::min(p.deckCount, kMaxDeckOccluders);
-    f.counts = glm::ivec4(n, ns, int(nd), 0);
+    f.counts = glm::ivec4(n, ns, int(nd), p.shadowRays);
     for (int i = 0; i < n; ++i) {
         f.pointPos[i] = glm::vec4(p.points[i].position, p.points[i].range);
         f.pointColor[i] = glm::vec4(p.points[i].color, 0.0f);

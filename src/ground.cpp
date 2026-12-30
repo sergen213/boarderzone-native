@@ -283,11 +283,9 @@ void cache_ground(const CourseSource& source, CourseScene& scene, unsigned colum
     }
 }
 
-void cache_ground_casters(CourseScene& scene) {
+void cache_ground_casters(const CourseScene& scene, std::vector<glm::vec3>& casters) {
     const auto& surface = scene.ground_surface;
     const auto& near = surface.levels[0];
-    auto* casters = scene.shadow_batch(std::size_t(near.columns) * near.rows * 6);
-    if (!casters) return;
     for (unsigned z = 0; z < near.rows; ++z) {
         for (unsigned x = 0; x < near.columns; ++x) {
             const auto& a = near.at(x, z);
@@ -298,8 +296,8 @@ void cache_ground_casters(CourseScene& scene) {
             if (pair.base == pair.overlay && surface.palette[pair.base].void_surface) continue;
             const float left = x * surface.step, right = (x + 1) * surface.step;
             const float top = z * surface.step, bottom = (z + 1) * surface.step;
-            append_shadow_triangle(*casters, {left, a.height, top}, {right, b.height, top}, {right, c.height, bottom});
-            append_shadow_triangle(*casters, {left, a.height, top}, {right, c.height, bottom}, {left, d.height, bottom});
+            append_shadow_triangle(casters, {left, a.height, top}, {right, b.height, top}, {right, c.height, bottom});
+            append_shadow_triangle(casters, {left, a.height, top}, {right, c.height, bottom}, {left, d.height, bottom});
         }
     }
 }
@@ -374,7 +372,11 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         scene.ground_surface.palette[i] = {materials[i].scale, materials[i].offset, materials[i].texture,
                                            materials[i].void_surface, materials[i].powder};
     }
-    if (occlusion) {
+    // Resolve the combined scenery + terrain budget before lighting the
+    // first row. A rejected ray scene still needs its baked sky fallback.
+    auto* casters = scene.shadow_batch(std::size_t(columns) * rows * 6);
+    if (!casters) scene.lighting.skyRays = 0;
+    if (occlusion && !scene.lighting.skyRays) {
         const TerrainOcclusion horizon(grid);
         cache_ground(source, scene, columns, rows, materials, paint,
                      [&](float x, float z) { return scene.lighting.ambient * horizon.visibility(x, z); });
@@ -382,6 +384,6 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         cache_ground(source, scene, columns, rows, materials, paint,
                      [&](float, float) { return scene.lighting.ambient; });
     }
-    cache_ground_casters(scene);
+    if (casters) cache_ground_casters(scene, *casters);
 }
 } // namespace boarder

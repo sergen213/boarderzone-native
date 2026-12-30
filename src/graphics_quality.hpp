@@ -19,6 +19,8 @@ struct GraphicsQuality {
     bool drifting_snow = false, clouds = false, mountain_fog = false;
     bool wobble_snow = false, fine_powder = false, deck_clearance = false, fade_ghosts = false;
     int visibility_width = 0; // Zero reads the installed game's selected quality.
+    bool ray_occlusion = false;
+    int ray_samples = 1; // Per enabled ray effect; changing the budget does not enable either.
     bool operator==(const GraphicsQuality&) const = default;
 };
 

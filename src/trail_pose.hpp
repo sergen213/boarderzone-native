@@ -32,7 +32,8 @@ public:
     TrailPose recorded(const Trajectory& recording, ReplayPair pair, glm::vec3 origin);
     TrailPose review(const ReviewFrame& frame);
     BoardFrame published_board(const Trajectory& recording) const;
-    void publish(ReplayPair pair, bool visible);
+    const RecordedRig& published_rig() const { return publication_.rig; }
+    void publish(ReplayPair pair, bool visible) { publication_.publish(pair, visible); }
     void reset(bool same_actor);
 
 private:
@@ -45,8 +46,6 @@ private:
     std::array<unsigned, 4> handles_;
     Points cached_points_;
     const ReplayAnimation* cached_animation_ = nullptr;
-    std::optional<std::size_t> held_helpers_;
-    RecordedRig published_;
-    unsigned helper_phase_ = 0;
+    RecordedPublication publication_;
 };
 } // namespace boarder

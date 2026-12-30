@@ -8,8 +8,6 @@
 
 namespace boarder {
 namespace {
-constexpr unsigned helper_period = 4;
-
 TrailPose place(const std::array<glm::vec3, 4>& points, glm::vec3 origin, const glm::mat3& basis) {
     // G 10087d00 calls HTL 100021d0 with the geometry origin and basis.
     // Accumulate products and translation before narrowing the world point.
@@ -69,28 +67,15 @@ TrailPose TrailPoseSampler::recorded(const Trajectory& recording, std::size_t in
 }
 
 TrailPose TrailPoseSampler::recorded(const Trajectory& recording, ReplayPair pair, glm::vec3 origin) {
-    return recorded_pose(recording, pair, origin, held_helpers_);
+    return recorded_pose(recording, pair, origin, publication_.held_helpers());
 }
 
 BoardFrame TrailPoseSampler::published_board(const Trajectory& recording) const {
-    return rig_.published_board(recording, published_);
-}
-
-void TrailPoseSampler::publish(ReplayPair pair, bool visible) {
-    // G 1008024c/65: a rejected cone freezes the helper clock, not
-    // the board's destination placement or stance.
-    if (visible) {
-        if (helper_phase_ == 0) held_helpers_ = pair.next;
-        helper_phase_ = (helper_phase_ + 1) % helper_period;
-    }
-    published_ = {held_helpers_, pair.next};
+    return rig_.published_board(recording, published_rig());
 }
 
 void TrailPoseSampler::reset(bool same_actor) {
-    // G 1008dc40 resets the information skin, not the published board.
     cached_animation_ = nullptr;
-    held_helpers_.reset();
-    helper_phase_ = 0;
-    if (!same_actor) published_ = {};
+    publication_.reset(same_actor);
 }
 } // namespace boarder

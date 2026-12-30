@@ -25,6 +25,7 @@ struct ViewOptions {
     bool size_in_pixels = false;
     double sample = 0;
     int benchmark_frames = 0;
+    bool profile_frames = false;
     fs::path video;
     int video_fps = 0, video_frames = 0;
     float vertical_fov = original_vertical_fov;

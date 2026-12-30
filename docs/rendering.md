@@ -150,9 +150,15 @@ Classic reads `player_shadow` from the installation's graphics settings. Low tur
 
 ### Optional ray shadows
 
-Use `--renderer=vulkan --ray-shadows` for directional shadows from static opaque scenery and terrain. This requires Vulkan 1.3 with KHR ray queries, acceleration structures, deferred host operations and buffer device addresses. With OpenGL or an unsupported device, the game reports a warning and uses the shadow map instead. `--no-ray-shadows` disables ray tracing. Classic runs without the extra device features or geometry.
+Use `--renderer=vulkan --ray-shadows` for directional shadows from static opaque scenery and terrain. `--ray-occlusion` independently shades ground where nearby geometry blocks the sky. It replaces the terrain horizon shading rather than applying it twice. Board contact shading is separate. Neither ray option is part of a preset.
 
-Use `--shadows` as well to include nearby moving riders and alpha-tested foliage in the shadow map. Overlapping shadows do not combine to darken a surface twice. Ray queries check the first 160 world units toward the light, fading out between 160 and 200 units of view depth. This is a hard shadow, not ray-traced reflections or global illumination. Setting sunlight to zero skips the extra geometry. Captures report `requested_ray_shadows`, `ray_shadows`, `ray_triangles` and `dynamic_shadows` separately.
+Both use Vulkan 1.3 with KHR ray queries, acceleration structures, deferred host operations and buffer device addresses. On OpenGL or unsupported hardware the game warns and substitutes shadow maps for directional rays and terrain occlusion for sky rays. `--no-ray-shadows --no-ray-occlusion` disables both. Classic alone skips the extra device features and geometry.
+
+Use `--shadows` as well to include nearby moving riders and alpha-tested foliage in the shadow map. Overlapping shadows do not combine to darken a surface twice. Directional rays check the first 160 world units toward the light, fading out between 160 and 200 units of view depth. Sunlight at zero skips directional rays, not sky occlusion.
+
+Choose `--ray-samples 1`, `4` or `8` **per enabled effect**. One ray gives a hard shadow or checks straight up from the local slope. Higher settings sample across the sun or the sky hemisphere. Sky rays reach eight units and fade out between 48 and 80 units of view depth. Samples stay fixed across frames, without temporal accumulation, denoising, reflections or global illumination. Increasing the budget alone does not turn on ray tracing.
+
+Capture reports distinguish `requested_ray_shadows`, `requested_ray_occlusion` and `requested_ray_samples` from `ray_shadows`, `ray_occlusion`, `ray_samples`, `terrain_occlusion` and `dynamic_shadows` actually used. `ray_samples` is zero with neither ray path active; the two effects share `ray_triangles`.
 
 ### Weather
 
@@ -178,7 +184,9 @@ Use `--benchmark-all-tracks N` instead of `--view-course` to measure every insta
 
 [Ground](ground.md) · [Sky and textures](textures.md) · [Scenery](scenery.md) · [HX binding](hx-materials.md)
 
-For a chronological plot, redirect a benchmark to JSON, then run `python3 tools/frame_times.py < run.json > times.svg`. The graph accepts either one course or the all-track array. Frame numbers start at 1. GPU samples appear when the result becomes available, not necessarily on the submission they measured. A gap means no reading, not zero time.
+For a chronological plot, redirect a benchmark to JSON, then run `python3 tools/frame_times.py < run.json > times.svg`. The graph accepts either one course or the all-track array. Frame numbers start at 1. `gpu_ms` and `gpu_pass_ms` are reported when the result arrives. The chart uses `gpu_source_frame` to put each delayed measurement on the submission it timed. Older reports without that field are plotted in arrival order. A gap means no reading, not zero time.
+
+For a single `--view-course` run add `--profile-frames` to `--benchmark N` to get `frame_profile`, in submission order. Each entry gives the recording sample, CPU stage times, visibility, draw and triangle counts, cumulative uploads and builds, and available memory readings. Difference consecutive counters to isolate a spike; the first includes loading. Reading memory after submission is outside the CPU timer but may change how far the GPU gets before the next frame. Compare timings with the option off.
 
 - `frame_ms` runs from frame acquisition through submission and presentation. `mean_cpu_ms` splits that interval into passes and lists earlier `prepare` work separately. Deferred rendering, waits and queue flushes can fall in a later pass. These are CPU wall times, not per-pass GPU durations.
 - `gpu_pass_ms` lines up with the delayed readings in `gpu_ms`. Each available entry adds up draw batches for `shadow`, `scene` and `sprites` separately, in milliseconds. Zero means the measured frame spent no measurable time in that category. A missing measurement is `null`, including when a frame exceeds the pass query capacity. These intervals need not add up to the whole frame: clears, transfers, resolves and presentation are not separate draw batches.
@@ -211,7 +219,7 @@ python3 tools/compare_frames.py gl-scenes vk-scenes scene-diff
 
 Inspect each `report.json`, then open `scene-diff/index.html` for the pairs and white changed-pixel masks. `metrics.json` records counts. The comparison is exact by default; different renderers can legitimately differ. Use `--max-changed-pixels N` for an explicit allowance per image. Missing, extra or differently sized frames still fail. You can also supply matching trees of privately captured menu, rider, HUD or original-game PNGs. Match camera, frame, settings, dimensions and edition yourself. Keep all images and reports private.
 
-The comparison also requests ray shadows on OpenGL and checks that the fallback image matches the shadow map. On a lavapipe build with ray-query support, set `BOARDERZONE_TEST_RAY_QUERIES=1` to require visible static shadows on Vulkan.
+The comparison requests both ray effects on OpenGL and checks their raster fallbacks. On a lavapipe build with ray-query support, set `BOARDERZONE_TEST_RAY_QUERIES=1` to require active Vulkan ray effects and compare sampling budgets and camera cuts.
  
 ## Original game menus
 

@@ -3,6 +3,7 @@
 #include "path_report.hpp"
 #include "pose.hpp"
 #include "race_field.hpp"
+#include "replay_transform.hpp"
 #include "review_actor.hpp"
 #include "ride_objects.hpp"
 #include "ride_surface.hpp"
@@ -60,15 +61,17 @@ void CapturedMaterialMix::clear() {
     order_.clear();
 }
 
-std::vector<LiveAudio::Actor> LiveAudio::grid(LiveRide& local, const RaceField* field, const NetworkField* network) {
-    const unsigned count = field ? field->size() : network ? network->size() : 1;
+std::vector<LiveAudio::Actor> LiveAudio::grid(LiveRide& local, const RaceField* field, const NetworkField* network,
+                                              std::size_t timed) {
+    const unsigned count = field ? field->size() : network ? network->size() : 1 + static_cast<unsigned>(timed);
     const unsigned home = field ? field->human_lane() : network ? network->lobby().local_lane : 0;
     std::vector<Actor> actors;
     actors.reserve(count);
-    actors.push_back({local, home, std::nullopt});
+    actors.push_back({&local, home, std::nullopt});
     for (unsigned lane = 0; lane < count; ++lane) {
         if (lane == home || (field && !field->active(lane))) continue;
-        actors.push_back({field ? field->rider(lane) : network->rider(lane), lane, std::nullopt});
+        auto* ride = field ? &field->rider(lane) : network ? &network->rider(lane) : nullptr;
+        actors.push_back({ride, lane, std::nullopt});
     }
     return actors;
 }
@@ -76,9 +79,10 @@ std::vector<LiveAudio::Actor> LiveAudio::grid(LiveRide& local, const RaceField* 
 LiveAudio::LiveAudio(const Installation& game, std::string_view config, LiveRide& local,
                      std::string_view character, const RaceField* field, const NetworkField* network,
                      float effects_gain, float voices_gain, bool spatial_audio,
-                     DownhillSound::Milliseconds milliseconds)
+                     DownhillSound::Milliseconds milliseconds, std::span<const TimedSoundSource> ghosts)
     : field_(field), network_(network), bank_(game, config),
-      actors_(grid(local, spatial_audio ? field : nullptr, spatial_audio ? network : nullptr)),
+      ghosts_(spatial_audio && !field && !network ? ghosts : std::span<const TimedSoundSource>{}),
+      actors_(grid(local, spatial_audio ? field : nullptr, spatial_audio ? network : nullptr, ghosts_.size())),
       residents_(spatial_audio ? actors_.size() : 0),
       voices_level_(voices_gain),
       inverse_terrain_extent_(1.f / (local.terrain().columns * local.terrain().spacing),
@@ -94,7 +98,7 @@ LiveAudio::LiveAudio(const Installation& game, std::string_view config, LiveRide
     if (!field_ && voices_level_ > 0) {
         const auto enable_voice = [&](Actor& actor, std::string_view player, bool remote) {
             try {
-                actor.ride.enable_rider_voice(game, player, remote);
+                actor.ride->enable_rider_voice(game, player, remote);
             } catch (const std::runtime_error& error) {
                 std::cerr << "Rider voice unavailable in lane " << actor.lane << ": " << error.what() << '\n';
             }
@@ -113,7 +117,7 @@ LiveAudio::LiveAudio(const Installation& game, std::string_view config, LiveRide
     if (captured_material && voices_level_ > 0) material_mix_.emplace(actors_.size());
     reset_actors();
     const std::size_t entrants = field ? field->size() : network ? network->size() : 1;
-    const std::size_t audible = network ? 1 : actors_.size();
+    const std::size_t audible = network ? 1 : actors_.size() - ghosts_.size();
     // Each audible rider can request every authored gate, control/impact/
     // finish cues, one contact line per other racer, and a captured
     // material line. In a flat offline mix, AI still share the start cue.
@@ -125,7 +129,7 @@ LiveAudio::LiveAudio(const Installation& game, std::string_view config, LiveRide
 LiveAudio::~LiveAudio() { bind_capture(nullptr); }
 
 void LiveAudio::bind_capture(RideSoundCapture* capture) {
-    actors_.front().ride.capture_sound(capture, 0);
+    actors_.front().ride->capture_sound(capture, 0);
     // G 100849e0 sweeps gates for live riders. Network opponents only
     // present their received pose (10082ce0), not lockstep movement cues.
     if (!field_) return;
@@ -173,8 +177,17 @@ void LiveAudio::set_sound_phase(unsigned phase) {
     clock_ = RideAudioClock(phase);
 }
 
-void LiveAudio::reset() {
-    sound.restart_round();
+void LiveAudio::reset(std::span<const TimedSoundSource> ghosts) {
+    if (spatial && !field_ && !network_) {
+        ghosts_ = ghosts;
+        if (actors_.size() != 1 + ghosts.size()) {
+            actors_ = grid(*actors_.front().ride, nullptr, nullptr, ghosts.size());
+            residents_ = SoundResidents(actors_.size());
+            previous_selection_.reserve(actors_.size());
+            if (material_mix_) material_mix_.emplace(actors_.size());
+        }
+    }
+    sound.restart_round(actors_.size());
     shared_start_ = false;
     reset_actors();
 }
@@ -194,15 +207,35 @@ void LiveAudio::begin_review(const LiveCamera& camera, std::span<const ReviewFra
     review_listener(camera, *frames.front());
 }
 
-RideAudioInput LiveAudio::review_input(const Actor& actor, const ReviewFrame& frame) const {
-    const auto& map = actor.ride.material_map();
-    const auto tile = map.sample(material_index(frame.origin.x, inverse_terrain_extent_.x, map.columns()),
-                                 material_index(frame.origin.z, inverse_terrain_extent_.y, map.rows()));
-    RideAudioInput input{tile, frame.origin, frame.velocity, frame.cant, frame.airborne, {}};
-    if (actor.material->entering_contact(frame.airborne)) {
+namespace {
+glm::vec3 timed_origin(const TimedSoundSource& ghost) {
+    const auto& pair = ghost.pair;
+    return ghost_geometry_position(ghost.path.points, pair, float(double(pair.current) + pair.fraction));
+}
+} // namespace
+
+RideAudioInput LiveAudio::recorded_input(const Actor& actor, const ReviewFrame* frame) const {
+    // Review frames cover real racers only. Timed playback publishes its own
+    // segment both during the race and when the local rider becomes a clone.
+    const auto source = frame ? TimedSoundSource{frame->path, actor.ride->sampler(), frame->pair, frame->rig}
+                              : ghosts_[actor.lane - 1];
+    const auto& [path, sampler, pair, rig] = source;
+    const auto origin = frame ? frame->origin : timed_origin(source);
+    const auto& map = (actor.ride ? actor.ride : actors_.front().ride)->material_map();
+    const auto tile = map.sample(material_index(origin.x, inverse_terrain_extent_.x, map.columns()),
+                                 material_index(origin.z, inverse_terrain_extent_.y, map.rows()));
+    // G 1009f140/1009f1b0: signed segment weight for cant, current byte
+    // for contact. A held segment still has its forward 100 Hz velocity.
+    const double weight = pair.fraction;
+    const auto& angles = path.cant_angles;
+    const float cant = frame ? frame->cant : float(angles[pair.current] * (1. - weight) + angles[pair.next] * weight);
+    const bool airborne = frame ? frame->airborne : path.no_contact[pair.current] != 0;
+    const auto velocity = frame ? frame->velocity : replay_velocity(path.points, pair.current);
+    RideAudioInput input{tile, origin, velocity, cant, airborne, {}};
+    if (actor.material->entering_contact(airborne)) {
         // G 100a1a78 calls the ghost's cached board axis, not its
         // interpolated Geometry basis or the render-only model.
-        const auto board = actor.ride.sampler().published_board(frame.path, frame.rig);
+        const auto board = sampler.published_board(path, rig);
         input.board_axis.emplace(board.rotation[2], board.rotation[5], board.rotation[8]);
     }
     return input;
@@ -240,7 +273,7 @@ void LiveAudio::observe_review(const LiveCamera& camera, std::span<const ReviewF
 
 void LiveAudio::observe_actors(const LiveCamera& camera, bool runout, unsigned disconnected,
                                std::span<const ReviewFrame* const> review) {
-    auto& local = actors_.front().ride;
+    auto& local = *actors_.front().ride;
     const auto eye = camera.pose.eye;
     if (sound.has_wind()) {
         wind = sound.update_wind(eye, ride_surface_height(local.terrain(), eye.x, eye.z),
@@ -264,28 +297,29 @@ void LiveAudio::observe_actors(const LiveCamera& camera, bool runout, unsigned d
         auto& actor = actors_[slot];
         // G 10004be0 / 1007a090: the observer and the live field still
         // dispatch every racer during the finish wait, until review.
-        if ((slot && runout && !field_) || (disconnected & (1u << actor.lane))) return;
+        if (actor.ride && ((slot && runout && !field_) || (disconnected & (1u << actor.lane)))) return;
         const bool remote_slot = network_ && slot;
         const auto* remote = remote_slot ? ready_remote(actor) : nullptr;
         if (remote_slot && !remote) return;
 
         actor.selection = Selection::selected;
-        auto& ride = actor.ride;
-        const auto input = !review.empty() ? review_input(actor, *review[slot])
-                         : remote ? ride.remote_audio_input(*remote, actors_.front().lane) : ride.audio_input();
+        auto* ride = actor.ride;
+        const auto input = !ride ? recorded_input(actor, nullptr)
+                         : !review.empty() ? recorded_input(actor, review[slot])
+                         : remote ? ride->remote_audio_input(*remote, actors_.front().lane) : ride->audio_input();
         if (spatial && (slot || !review.empty())) sound.position_rider(slot, input.position, input.velocity);
         if (slot) ++rival_dispatches;
-        const auto voices = actor.material->update(input, &ride.terrain());
+        const auto voices = actor.material->update(input, &(ride ? *ride : local).terrain());
         if (material_mix_ && review.empty()) {
             material_mix_->queue(slot, voices);
             return;
         }
-        if (field_ || ride.uses_simulated_voice() || !review.empty()) {
+        if (!ride || field_ || ride->uses_simulated_voice() || !review.empty()) {
             // Review clones have no speaker (G 100a3b60).
             effects += sound.update(voices, slot);
             return;
         }
-        const auto line = ride.material_voice(voices);
+        const auto line = ride->material_voice(voices);
         const auto playback = sound.update_material(voices, line, voices_level_, slot);
         effects += playback.effects;
         if (playback.line) {
@@ -324,9 +358,15 @@ void LiveAudio::refresh_index(std::size_t slot, glm::vec3 position) {
     if (refresh_due(actors_[slot].index_phase)) residents_.refresh(slot, position);
 }
 
+void LiveAudio::refresh_ghosts() {
+    for (std::size_t slot = ghosts_.size(); slot > 0; --slot)
+        if (refresh_due(actors_[slot].index_phase)) residents_.refresh(slot, timed_origin(ghosts_[slot - 1]));
+}
+
 void LiveAudio::step_review(const LiveCamera& camera, std::span<const ReviewFrame* const> frames) {
     if (!spatial) return;
-    for (std::size_t slot = actors_.size(); slot-- > 0;)
+    refresh_ghosts();
+    for (std::size_t slot = actors_.size() - ghosts_.size(); slot-- > 0;)
         refresh_index(slot, frames[slot]->origin);
     // The host publishes the new listener after the actor and camera update,
     // for sources visited on the next observer dispatch.
@@ -335,7 +375,7 @@ void LiveAudio::step_review(const LiveCamera& camera, std::span<const ReviewFram
 
 void LiveAudio::step(bool runout) {
     using Kind = RideSoundCapture::Kind;
-    auto& local = actors_.front().ride;
+    auto& local = *actors_.front().ride;
     if (capture_.enabled) {
         capture_.enabled = false;
         if (material_mix_) {
@@ -392,7 +432,8 @@ void LiveAudio::step(bool runout) {
     if (!spatial) return;
     // G 10093fe0 prepends the rival groups ahead of the local rider.
     // Refresh in that movement order, not in the observer's query order.
-    for (std::size_t slot = actors_.size(); slot-- > 0;) {
+    refresh_ghosts();
+    for (std::size_t slot = actors_.size() - ghosts_.size(); slot-- > 0;) {
         auto& actor = actors_[slot];
         const bool remote_slot = network_ && slot;
         if (slot && ((runout && !field_) || (remote_slot && network_->disconnected(actor.lane)))) {
@@ -406,7 +447,7 @@ void LiveAudio::step(bool runout) {
             continue;
         }
 
-        refresh_index(slot, remote ? remote->body().position : actor.ride.frame().position);
+        refresh_index(slot, remote ? remote->body().position : actor.ride->frame().position);
     }
 }
 } // namespace boarder

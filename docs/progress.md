@@ -400,6 +400,8 @@ Private X11 input checks on both editions cancelled a dragged Joystick selection
 
 ### Saved runs and sound
 
+In [spatial Time Attack audio](sound.md), the player and three timed ghosts started their board sounds together on Alpine Easy Day. Against the US game with 16 sample channels, all 84 final channel updates at seven observer calls matched on slot, rate, gain, pan and priority. The source and listener vectors matched at all 28 visits. Five calls visited the riders in a different order; the result does not establish identical replacement under heavy load or matching mixed audio.
+
 Both editions loaded 61 supplied recordings apiece with strict playback checks. A saved Village Easy run (13,454 samples) played against the same input with zero differences at the two splits and finish. The launcher opened two local opponents, exported three frames from a local file (FFV1, 1280×720, 60 Hz), and removed the library entry without deleting the recording. A separate 512×320 export decoded to an identical first frame to the direct capture.
 
 In the Village Easy night truck impact, four sweeps started two collision clips and one Akiko hard-hit clip. The voice-muted run preserved the impact but did not start the rider clip. SDL dummy output and software-rendered views do not verify physical devices or Windows audio timing.
@@ -521,6 +523,10 @@ On both software renderers a direct seek matched the last of 13 consecutive fram
 On Mesa lavapipe the Village Easy static ray scene contains 1,407,496 triangles. The night image at 4198.5 differed from Classic by 0.03775 normalized RMSE with ray shadows alone, and 0.00260 with snow bounce alone. With sunlight off the ray option used no extra triangles and produced the same image. OpenGL warned and matched the shadow-map image exactly. The disc edition also rendered daytime Village. No physical GPU was used.
 
 Three successive Vulkan frames ended on the same image as a direct seek in both Classic and Cinematic with ray shadows. Vulkan synchronization validation passed with and without MSAA. Switching on ray shadows, dynamic shadows and bounce together preserved the Village Easy Arcade classification and finish tick 13710. The software comparison also checked exact FFV1 playback and camera seeking on both renderers.
+
+The optional [sun and sky rays](rendering.md#optional-ray-shadows) also passed the private Vulkan camera-cut comparison. At 512×288 on Village Easy night, switching from one ray to four changed 152 pixels for sunlight and 1,359 for sky occlusion. These settings are independent; OpenGL uses the shadow map and terrain horizon instead.
+
+The [benchmark chart](rendering.md#benchmarks) now places delayed GPU measurements on the frame that submitted the work. In a 120-frame Village Easy night recording with HUD and shadow maps, the largest cold Vulkan CPU stall was frame 3, waiting for frame 1. OpenGL delivered 119 GPU readings and Vulkan 118 without waiting for the tail. Each backend's final image, camera and HUD agreed with its own unprofiled control. These were software renderers, not desktop graphics-card measurements.
 
 Village Easy at night, sample 4198.5, showed the rider shadow on both software backends. At the sampled streetlight pixel, RGB changed from (175, 191, 254) to (87, 96, 127) on both. The opening and finish cameras were checked on Village and Alpine, including a fallback when there was no authored finish camera. The wind mixer received 352 and 469 observer updates in two windowed runs versus 58 and 78 rider sound updates. Dummy output checks dispatch and gain, not audible Windows timing.
 

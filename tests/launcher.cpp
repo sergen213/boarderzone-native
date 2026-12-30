@@ -229,6 +229,8 @@ bool check_graphics(QWidget* window) {
     auto* foliage = checkbox(launcher, "Filter tree edges");
     auto* transparent = checkbox(launcher, "Filter other transparent scenery");
     auto* rays = checkbox(launcher, "Ray-traced shadows");
+    auto* ray_occlusion = checkbox(launcher, "Ray-traced occlusion");
+    QComboBox* ray_samples = nullptr;
     auto* contact = checkbox(launcher, "Board contact shadows");
     auto* powder_shadows = checkbox(launcher, "Powder cloud shadows");
     auto* bounce = checkbox(launcher, "Snow bounce lighting");
@@ -254,11 +256,14 @@ bool check_graphics(QWidget* window) {
         if (box->accessibleName() == "Board spray and landing powder") powder = box;
         if (box->accessibleName() == "Anisotropic filtering") filter = box;
         if (box->accessibleName() == "Anti-aliasing") aa = box;
+        if (box->accessibleName() == "Ray samples") ray_samples = box;
         if (box->accessibleName() == "Scenery visibility width") visibility = box;
         if (box->accessibleName() == "Course fog") course_fog = box;
         if (box->accessibleName() == "Light falling snow") light_snow = box;
     }
     if (!fov || !resolution || !preset || !filter || !aa || !rays || !bounce || !glints) return false;
+    if (!ray_occlusion || ray_occlusion->isChecked() || !ray_samples || ray_samples->currentData().toInt() != 1)
+        return false;
     // An older Enhanced setting does not opt in to newer effects.
     const auto legacy = boarder::live_graphics_arguments();
     if (!foliage || foliage->isChecked() || !transparent || transparent->isChecked() ||
@@ -281,12 +286,16 @@ bool check_graphics(QWidget* window) {
     course_fog->setCurrentText("On");
     for (const auto& choice : boarder::graphics_presets) {
         rays->setChecked(true);
+        ray_occlusion->setChecked(true);
+        ray_samples->setCurrentText("8");
         foliage->setChecked(true);
         transparent->setChecked(true);
         preset->activated(preset->findText(choice.label));
         if (foliage->isChecked() || transparent->isChecked()) return false;
         if (visibility->currentData().toInt() != choice.quality.visibility_width) return false;
         if (rays->isChecked() || bounce->isChecked() != choice.quality.snow_bounce) return false;
+        if (ray_occlusion->isChecked() || ray_samples->currentData().toInt() != 1 ||
+            preset->currentText() != choice.label) return false;
         if (glints->isChecked() != (choice.key == "enhanced" || choice.key == "cinematic")) return false;
         if (powder_shadows->isChecked() != (choice.key == "enhanced" || choice.key == "cinematic")) return false;
         if (fine_powder->isChecked() != (choice.key == "cinematic") ||
@@ -308,12 +317,28 @@ bool check_graphics(QWidget* window) {
         !enhanced.contains("--powder-shadows") || enhanced.contains("--no-powder-shadows") ||
         !enhanced.contains("--wobble-snow") || !enhanced.contains("--fade-ghosts") ||
         !enhanced.contains("--deck-clearance")) return false;
-    for (auto* option : {foliage, transparent}) {
+    for (auto* option : {foliage, transparent, rays, ray_occlusion}) {
         option->click();
         if (preset->currentText() != "Custom") return false;
         option->click();
         if (preset->currentText() != "Enhanced") return false;
     }
+    ray_samples->setCurrentText("4");
+    if (preset->currentText() != "Custom" || rays->isChecked() || ray_occlusion->isChecked()) return false;
+    QStringList budget_only;
+    launcher->append_course_arguments(budget_only, CourseLaunch::Ride);
+    if (budget_only.contains("--ray-shadows") || budget_only.contains("--ray-occlusion") ||
+        budget_only.value(budget_only.indexOf("--ray-samples") + 1) != "4") return false;
+    ray_occlusion->click();
+    launcher->save();
+    boarder::apply_live_graphics(network);
+    const auto sky_only = boarder::live_graphics_arguments();
+    if (!network.quality.ray_occlusion || network.quality.ray_shadows || network.quality.ray_samples != 4 ||
+        !sky_only.contains("--ray-occlusion") || sky_only.contains("--ray-shadows") ||
+        sky_only.value(sky_only.indexOf("--ray-samples") + 1) != "4") return false;
+    ray_occlusion->click();
+    ray_samples->setCurrentText("1");
+    if (preset->currentText() != "Enhanced") return false;
     contact->click();
     if (preset->currentText() != "Custom") return false;
     contact->click();
@@ -403,6 +428,8 @@ bool check_graphics(QWidget* window) {
             auto* tree_option = checkbox(dialog, "Filter tree edges");
             auto* other_option = checkbox(dialog, "Filter other transparent scenery");
             auto* ray_option = checkbox(dialog, "Ray-traced shadows");
+            auto* sky_option = checkbox(dialog, "Ray-traced occlusion");
+            QComboBox* budget = nullptr;
             auto* contact_option = checkbox(dialog, "Board contact shadows");
             auto* powder_shadow_option = checkbox(dialog, "Powder cloud shadows");
             auto* fine_powder_option = checkbox(dialog, "Fine powder");
@@ -415,9 +442,11 @@ bool check_graphics(QWidget* window) {
                 if (option->accessibleName() == "Opening movie") intro = option;
                 if (option->accessibleName() == "Original graphics preset") original_preset = option;
                 if (option->accessibleName() == "Scenery visibility width") scenery = option;
+                if (option->accessibleName() == "Ray samples") budget = option;
             }
             auto* buttons = dialog->findChild<QDialogButtonBox*>();
             if (!angle || angle->value() != 76 || !scale || !scale->isEnabled() || !ray_option ||
+                !sky_option || sky_option->isChecked() || !budget || budget->currentData().toInt() != 1 ||
                 !tree_option || !tree_option->isChecked() || !other_option || other_option->isChecked() ||
                 !menu_tracks || menu_tracks->currentText() != "Persistent" ||
                 !original_preset || original_preset->currentText() != "Custom" ||
@@ -441,6 +470,8 @@ bool check_graphics(QWidget* window) {
             tree_option->click();
             other_option->click();
             ray_option->click();
+            sky_option->click();
+            budget->setCurrentText("8");
             contact_option->click();
             glint_option->click();
             powder_shadow_option->click();
@@ -460,6 +491,8 @@ bool check_graphics(QWidget* window) {
         if (menu.highlight_focus != (action == QDialogButtonBox::Ok) || menu.highlight_focus != menu.reduce_motion ||
             menu.size_percent != (menu.highlight_focus ? 75 : 100)) return false;
         if (rays->isChecked() != (action == QDialogButtonBox::Ok) || !bounce->isChecked()) return false;
+        if (ray_occlusion->isChecked() != (action == QDialogButtonBox::Ok) ||
+            ray_samples->currentData().toInt() != (action == QDialogButtonBox::Ok ? 8 : 1)) return false;
         if (foliage->isChecked() != (action == QDialogButtonBox::Cancel) ||
             transparent->isChecked() != (action == QDialogButtonBox::Ok) ||
             glints->isChecked() != (action == QDialogButtonBox::Cancel) ||
@@ -477,6 +510,7 @@ bool check_graphics(QWidget* window) {
     if (!replay.contains("--original-tracks") || replay.contains("--tracks") ||
         !replay.contains("--powder") || replay.contains("--hud-scale")) return false;
     if (!replay.contains("--ray-shadows") || !replay.contains("--snow-bounce") ||
+        !replay.contains("--ray-occlusion") || replay.value(replay.indexOf("--ray-samples") + 1) != "8" ||
         !replay.contains("--no-snow-glints") || replay.contains("--snow-glints") ||
         !replay.contains("--no-contact-shadows") || replay.contains("--contact-shadows") ||
         !replay.contains("--no-powder-shadows") || replay.contains("--powder-shadows") ||
@@ -495,6 +529,7 @@ bool check_graphics(QWidget* window) {
         !live.contains("--powder") ||
         !live.contains("--terrain-occlusion") || !live.contains("--lamp-halos") ||
         !live.contains("--ray-shadows") || !live.contains("--snow-bounce") ||
+        !live.contains("--ray-occlusion") || live.value(live.indexOf("--ray-samples") + 1) != "8" ||
         !live.contains("--no-snow-glints") || live.contains("--snow-glints") ||
         !live.contains("--no-contact-shadows") || live.contains("--contact-shadows") ||
         !live.contains("--hud-scale") || live.value(live.indexOf("--hud-scale") + 1) != "1.25" ||
@@ -511,6 +546,7 @@ bool check_graphics(QWidget* window) {
         quality.foliage_mips || !quality.transparent_mips ||
         !quality.smooth_camera || !quality.terrain_occlusion || !quality.lamp_halos ||
         !quality.ray_shadows || !quality.snow_bounce || quality.snow_glints || quality.contact_shadows ||
+        !quality.ray_occlusion || quality.ray_samples != 8 ||
         quality.powder_shadows || quality.fine_powder ||
         !quality.drifting_snow || !quality.mountain_fog || !quality.clouds || network.wind != -7 ||
         !live.contains("--light-snow") || !replay.contains("--smooth-rider")) return false;
@@ -564,6 +600,8 @@ bool check_graphics(QWidget* window) {
     launcher->save();
     const auto classic = boarder::live_graphics_arguments();
     if (!scenery_filters(classic, false, false)) return false;
+    if (classic.contains("--ray-shadows") || classic.contains("--ray-occlusion") || classic.contains("--ray-samples"))
+        return false;
     if (classic.value(classic.indexOf("--visibility-width") + 1) != "original" ||
         !classic.contains("--lamp-halos") || classic.contains("--no-lamp-halos")) return false;
     boarder::apply_live_graphics(network);

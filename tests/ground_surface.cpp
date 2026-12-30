@@ -287,6 +287,30 @@ void unit_control_lattice(const Installation& game, TextureLibrary& textures, Gr
             "Shared interior samples disagreed or the coarse chord flattened a finer wall sample");
 }
 
+void occlusion_fallback(const Installation& game, TextureLibrary& textures, GroundPictures& renderer) {
+    HeightField grid{16, 16, 4.f, std::vector<float>(16 * 16)};
+    // A bank beyond the center casts ambient shade into the valley.
+    std::fill_n(grid.heights.begin() + 10 * grid.columns, 3 * grid.columns, -15.f);
+    CourseSource source{game, grid, {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
+    const auto valley = [&](bool rays, bool over_budget, bool horizon) {
+        CourseScene scene;
+        scene.lighting.sun.color = glm::vec3(0);
+        scene.lighting.ambient = glm::vec3(.5f);
+        if (rays) {
+            scene.lighting.skyRays = 4;
+            scene.shadow_triangles.emplace();
+            if (over_budget) scene.shadow_inputs = 3 * 3'145'728;
+        }
+        build_ground(source, scene, horizon);
+        return scene.ground_surface.levels[0].at(14, 14).color;
+    };
+    const auto unshaded = valley(false, false, false);
+    const auto shaded = valley(false, false, true);
+    require(shaded != unshaded, "Test bank did not occlude the sky");
+    require(valley(true, false, true) == unshaded, "Ray receiver was also darkened by the horizon");
+    require(valley(true, true, true) == shaded, "Rejected ray scene lost the terrain occlusion fallback");
+}
+
 void custom_lattice(const Installation& game, TextureLibrary& textures, GroundPictures& renderer) {
     const HeightField grid{16, 16, .75f, std::vector<float>(16 * 16, 2.f)};
     CourseSource source{game, grid, {}, "ground.txt", "day", {}, textures, renderer, ModelAxes(Settings{})};
@@ -316,6 +340,7 @@ int main() try {
     stride_lighting(game, textures, renderer);
     unit_control_lattice(game, textures, renderer);
     custom_lattice(game, textures, renderer);
+    occlusion_fallback(game, textures, renderer);
     powder_layers(root, renderer);
     make_course(root);
     authored_course(root, renderer);

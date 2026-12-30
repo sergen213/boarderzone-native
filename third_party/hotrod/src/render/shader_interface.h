@@ -25,8 +25,8 @@ struct FrameUBO {
     glm::vec4 sunColor;     // w = shadow map valid
     glm::vec4 fogColor;     // w = mist layer elevation
     glm::vec4 fogParams;    // start, end, linear fog enabled, mountain fog enabled
-    glm::vec4 shadowParams; // 1/size, constant bias, slope bias (light-space depth), normal offset (world units)
-    glm::ivec4 counts;      // x = point lights, y = spot lights, z = deck occluders
+    glm::vec4 shadowParams; // 1/size, depth scale, texel width (world units), sky rays
+    glm::ivec4 counts;      // x = point lights, y = spot lights, z = deck occluders, w = shadow rays
     glm::vec4 pointPos[kMaxPointLights];   // xyz, range
     glm::vec4 pointColor[kMaxPointLights];
     glm::vec4 tint;                        // rgb time-of-day tint of pre-lit colours, w = shadowStrength

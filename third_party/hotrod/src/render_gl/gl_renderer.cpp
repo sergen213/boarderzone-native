@@ -730,6 +730,7 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
     // A skipped frame must not publish the previous sample again.
     lastStats_.gpuMs = -1.0;
     lastStats_.gpuPassMs.fill(-1.0);
+    lastStats_.gpuFrameAge = 0;
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     if (lost_ || w <= 0 || h <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED))
@@ -763,6 +764,9 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
         }
         if (stamps[0] && stamps[1] >= stamps[0]) {
             stats_.gpuMs = double(stamps[1] - stamps[0]) / 1e6;
+            // The ring advances once per submission. The slot about to be reused
+            // is a full lap old; the last slot scanned is the previous frame.
+            stats_.gpuFrameAge = std::uint64_t(kTimerQueries - k);
             if (opts_.profilePasses)
                 stats_.gpuPassMs = timer.passes.durations(std::span(stamps).first(count), 1e-6);
         }

@@ -51,7 +51,9 @@ All 337 AU files examined are `.snd` with big-endian header fields, encoding 1 (
 The inspector decodes the sample bytes to signed linear PCM and reports their extrema as `pcm16_range`. `frames` counts complete sample frames, not individual channel samples. `duration_seconds` is the frame count divided by the header rate, not a measurement of in-game playback.
 
 - Five files have a 24-byte header and exactly the declared data size.
-- The other 332 have a 29-byte header (`none` plus NUL) and one more byte than declared. For mono, the declared payload is decoded and the extra byte reported as `trailing_bytes`. All four stereo files declare an odd byte count. The extra byte completes the last stereo frame and is included in `decoded_bytes`, the number of **encoded input bytes consumed**. The inspector never pads an incomplete frame. This is a framing policy, not a claim about the original mixer's handling of that byte.
+- The other 332 have a 29-byte header (`none` plus NUL) and one more byte than declared. For mono, the declared payload is decoded and the extra byte reported as `trailing_bytes`. All four stereo files declare an odd byte count. The extra byte completes the last stereo frame and is included in `decoded_bytes`, the number of **encoded input bytes consumed**. The inspector never pads an incomplete frame.
+
+[Playback and loops](sound.md) use only whole frames within the declared size. For example, `snow_crunch.au` declares 24,029 bytes but contains 24,030 bytes of audio. The inspector reports 12,015 stereo frames; playback stops or loops after 12,014.
 
 See [ADP music](music.md) for separate decoding and playback. WAV, movies, looping, gain, event timing and AU device playback are outside this inspector.
 

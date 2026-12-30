@@ -121,7 +121,7 @@ public:
         settings.profilePasses = options.benchmark_frames > 0;
         settings.anisotropy = float(options.quality.anisotropy);
         settings.msaaSamples = options.quality.samples;
-        settings.rayShadows = options.quality.ray_shadows && options.sunlight > 0;
+        settings.rayShadows = options.quality.ray_occlusion || (options.quality.ray_shadows && options.sunlight > 0);
         std::string failures;
         for (const auto backend : {Backend::Vulkan, Backend::OpenGL}) {
             if (!options.renderer.empty() && options.renderer != render::backendName(backend)) continue;
@@ -386,25 +386,62 @@ std::string course_config(const ViewOptions& options) {
 // includes queue flushes and presentation, not just the swap itself.
 struct CourseBenchmark {
     enum Stage { prepare, acquire_sky, terrain, objects, riders, tracks, weather, hud, present, count };
-    std::array<double, count> total{};
+    using StageTimes = std::array<double, count>;
+    StageTimes total{}, current{};
     Clock::time_point previous;
     std::vector<double> frame_ms;
     struct GpuSample {
         double total_ms;
         std::array<double, 3> pass_ms;
+        std::uint64_t age;
+    };
+    struct Frame {
+        StageTimes cpu;
+        double sample;
+        unsigned draws, triangles;
+        std::size_t objects;
+        unsigned terrain;
+        render::RendererProfile profile;
+        std::uint64_t rss_kib;
     };
     std::vector<GpuSample> gpu_samples;
+    std::vector<Frame> details;
+    std::ifstream status;
+    std::string line;
 
-    explicit CourseBenchmark(int frames) {
-        if (frames > 0) {
+    explicit CourseBenchmark(const ViewOptions& options) {
+        if (const int frames = options.benchmark_frames; frames > 0) {
             frame_ms.reserve(frames);
             gpu_samples.reserve(frames);
+            if (options.profile_frames) {
+                details.reserve(frames);
+                status.open("/proc/self/status");
+            }
         }
     }
 
+    std::uint64_t resident_memory() {
+        if (!status.is_open()) return 0;
+        status.clear();
+        status.seekg(0);
+        while (std::getline(status, line))
+            if (line.starts_with("VmRSS:")) return std::stoull(line.substr(6));
+        return 0;
+    }
+
     void mark(Stage stage, Clock::time_point now = Clock::now()) {
-        total[stage] += std::chrono::duration<double, std::milli>(now - previous).count();
+        current[stage] = std::chrono::duration<double, std::milli>(now - previous).count();
+        total[stage] += current[stage];
         previous = now;
+    }
+
+    static void counters(nlohmann::json& result, const render::RendererProfile& profile) {
+        result["uploads"] = {{"textures", profile.textureCreates}, {"texture_bytes", profile.textureUploadBytes},
+                             {"meshes", profile.meshCreates}, {"mesh_bytes", profile.meshUploadBytes}};
+        result["builds"] = {{"shader_stages", profile.shaderBuilds}, {"shader_ms", profile.shaderBuildMs},
+                            {"pipelines", profile.pipelineBuilds}, {"pipeline_ms", profile.pipelineBuildMs}};
+        if (profile.pipelineCacheHits >= 0) result["builds"]["pipeline_cache_hits"] = profile.pipelineCacheHits;
+        if (profile.deviceHeapUsageBytes >= 0) result["device_heap_usage_bytes"] = profile.deviceHeapUsageBytes;
     }
 
     void report(nlohmann::json& result, const render::IRenderer& renderer) {
@@ -418,9 +455,15 @@ struct CourseBenchmark {
         result["frame_ms"] = frame_ms;
         auto& gpu = result["gpu_ms"] = nlohmann::json::array();
         auto& passes = result["gpu_pass_ms"] = nlohmann::json::array();
-        for (const auto& [ms, pass_ms] : gpu_samples) {
-            if (ms >= 0) gpu.push_back(ms);
-            else gpu.push_back(nullptr);
+        auto& origins = result["gpu_source_frame"] = nlohmann::json::array();
+        for (const auto& [ms, pass_ms, age] : gpu_samples) {
+            if (ms >= 0) {
+                gpu.push_back(ms);
+                origins.push_back(gpu.size() - age); // 1-based, like the chart.
+            } else {
+                gpu.push_back(nullptr);
+                origins.push_back(nullptr);
+            }
             const auto& [shadow, scene, sprites] = pass_ms;
             if (ms >= 0 && shadow >= 0 && scene >= 0 && sprites >= 0)
                 passes.push_back({{"shadow", shadow}, {"scene", scene}, {"sprites", sprites}});
@@ -435,17 +478,30 @@ struct CourseBenchmark {
         const auto stats = renderer.stats();
         result["last_frame_draws"] = {{"shadow", stats.shadowDrawCalls}, {"sprites", stats.spriteDrawCalls},
             {"scene", stats.drawCalls - stats.shadowDrawCalls - stats.spriteDrawCalls}};
-        const auto profile = renderer.profile();
-        result["uploads"] = {{"textures", profile.textureCreates}, {"texture_bytes", profile.textureUploadBytes},
-                             {"meshes", profile.meshCreates}, {"mesh_bytes", profile.meshUploadBytes}};
-        result["builds"] = {{"shader_stages", profile.shaderBuilds}, {"shader_ms", profile.shaderBuildMs},
-                            {"pipelines", profile.pipelineBuilds}, {"pipeline_ms", profile.pipelineBuildMs}};
-        if (profile.pipelineCacheHits >= 0) result["builds"]["pipeline_cache_hits"] = profile.pipelineCacheHits;
-        if (profile.deviceHeapUsageBytes >= 0) result["device_heap_usage_bytes"] = profile.deviceHeapUsageBytes;
-        std::ifstream status("/proc/self/status");
-        for (std::string line; std::getline(status, line);) {
+        counters(result, renderer.profile());
+        if (!status.is_open()) status.open("/proc/self/status");
+        status.clear();
+        status.seekg(0);
+        while (std::getline(status, line)) {
             if (line.starts_with("VmHWM:")) result["process_peak_rss_kib"] = std::stoull(line.substr(6));
             if (line.starts_with("VmRSS:")) result["process_rss_kib"] = std::stoull(line.substr(6));
+        }
+        // Format only after the last sample. Allocations for the JSON must
+        // not enter the trace as rendering time or growing memory usage.
+        if (!details.empty()) {
+            auto& rows = result["frame_profile"] = nlohmann::json::array();
+            for (const auto& frame : details) {
+                auto& row = rows.emplace_back();
+                row["sample"] = frame.sample;
+                auto& times = row["cpu_ms"];
+                for (unsigned i = 0; i < count; ++i) times[names[i]] = frame.cpu[i];
+                row["draw_calls"] = frame.draws;
+                row["triangles"] = frame.triangles;
+                row["visible_objects"] = frame.objects;
+                row["visible_terrain"] = frame.terrain;
+                if (frame.rss_kib) row["process_rss_kib"] = frame.rss_kib;
+                counters(row, frame.profile);
+            }
         }
     }
 };
@@ -537,9 +593,16 @@ struct CoursePresentation {
             lighting.haze = glm::vec4(scene.background, options.haze * .01f);
             auto* rays = display.renderer->rayShadows();
             const bool directional = glm::dot(lighting.sun.color, lighting.sun.color) > 0;
-            if (options.quality.ray_shadows && directional) {
-                if (rays) scene.shadow_triangles.emplace();
-                else scene.warnings.insert("Vulkan ray queries unavailable; using shadow maps instead");
+            const bool ray_sun = options.quality.ray_shadows && directional;
+            if (ray_sun || options.quality.ray_occlusion) {
+                if (rays) {
+                    scene.shadow_triangles.emplace();
+                    if (options.quality.ray_occlusion) lighting.skyRays = options.quality.ray_samples;
+                } else {
+                    if (ray_sun) scene.warnings.insert("Vulkan ray queries unavailable; using shadow maps instead");
+                    if (options.quality.ray_occlusion)
+                        scene.warnings.insert("Vulkan ray queries unavailable; using terrain occlusion instead");
+                }
             }
             scene.snow_bounce = options.quality.snow_bounce;
             scene.wobble_snow = options.quality.wobble_snow;
@@ -575,7 +638,7 @@ struct CoursePresentation {
             if (!halos.active() && !flare.active()) scene.occlusion = {};
             source.shadow_bake = nullptr;
             generated_ground_shadows = source.ground_shadows.generated();
-            build_ground(source, scene, options.quality.terrain_occlusion);
+            build_ground(source, scene, options.quality.terrain_occlusion || options.quality.ray_occlusion);
             if (scene.crystals && appearance.tracks == BoardTracks::persistent) {
                 interaction = std::make_unique<SnowInteraction>();
                 scene.snow_contacts = interaction.get();
@@ -586,11 +649,15 @@ struct CoursePresentation {
                 if (!vertices.empty()) {
                     rays->buildShadowScene(vertices);
                     ray_triangles = vertices.size() / 3;
-                } else scene.warnings.insert("No opaque triangles for ray shadows; using shadow maps instead");
+                    if (ray_sun) lighting.shadowRays = options.quality.ray_samples;
+                } else {
+                    lighting.skyRays = 0;
+                    scene.warnings.insert("No opaque triangles for ray queries");
+                }
                 scene.shadow_triangles.reset();
             }
-            lighting.shadows = directional && (options.quality.shadows || (options.quality.ray_shadows && !ray_triangles));
-            lighting.shadowStrength = (lighting.shadows || ray_triangles) ? 0.5f : 0.f;
+            lighting.shadows = directional && (options.quality.shadows || (ray_sun && !lighting.shadowRays));
+            lighting.shadowStrength = (lighting.shadows || lighting.shadowRays) ? 0.5f : 0.f;
             build_sky(source, scene);
             separate_sky = std::ranges::any_of(scene.sky, [](const auto& panel) {
                 return panel.material.blend != render::BlendMode::Opaque || panel.material.depthWrite;
@@ -935,14 +1002,18 @@ struct CoursePresentation {
         report["light_snow"] = snowfall.illuminated();
         report["replay_clearance"] = options.quality.clear_replay_camera;
         report["smooth_rider"] = options.quality.smooth_rider;
-        report["dynamic_shadows"] = scene.lighting.shadows;
+        const auto& light = scene.lighting;
+        report["dynamic_shadows"] = light.shadows;
         report["requested_ray_shadows"] = options.quality.ray_shadows;
-        report["ray_shadows"] = ray_triangles != 0;
+        report["ray_shadows"] = light.shadowRays != 0;
+        report["requested_ray_occlusion"] = options.quality.ray_occlusion;
+        report["ray_occlusion"] = light.skyRays != 0;
+        report["requested_ray_samples"] = options.quality.ray_samples;
+        report["ray_samples"] = std::max(light.shadowRays, light.skyRays);
         report["ray_triangles"] = ray_triangles;
         report["snow_bounce"] = scene.snow_bounce;
         report["wobble_snow"] = scene.crystals != 0;
-        report["mountain_fog"] = scene.lighting.mountainFog;
-        const auto& light = scene.lighting;
+        report["mountain_fog"] = light.mountainFog;
         report["course_fog"] = light.fogEnd > light.fogStart;
         if (light.fogEnd > light.fogStart) {
             report["fog_start"] = light.fogStart;
@@ -956,7 +1027,7 @@ struct CoursePresentation {
         report["submitted_glints"] = submitted_glints;
         report["foliage_mips"] = options.quality.foliage_mips;
         report["transparent_mips"] = options.quality.transparent_mips;
-        report["terrain_occlusion"] = options.quality.terrain_occlusion;
+        report["terrain_occlusion"] = !light.skyRays && (options.quality.terrain_occlusion || options.quality.ray_occlusion);
         report["contact_shadows"] = options.quality.contact_shadows;
         report["contact_boards"] = light.deckCount;
         report["lamp_halos"] = visible_halos;
@@ -1043,6 +1114,7 @@ public:
 
     void draw(render::IRenderer& renderer) { stats_ = trails_.draw(renderer); }
     RiderTrailStats stats() const { return stats_; }
+    const RecordedRig& published_rig() const { return poses_->published_rig(); }
 
 private:
     RiderTrails trails_;
@@ -1114,7 +1186,7 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     std::optional<Gamepad> gamepad;
     if (!frame_limit) gamepad.emplace();
     double submit_ms = 0, gpu_ms = 0;
-    CourseBenchmark benchmark(options.benchmark_frames);
+    CourseBenchmark benchmark(options);
     const bool measuring = options.benchmark_frames > 0;
     int timed_frames = 0;
     auto previous = Clock::now();
@@ -1233,7 +1305,11 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         if (measuring) {
             benchmark.mark(CourseBenchmark::present, end);
             benchmark.frame_ms.push_back(elapsed_ms);
-            benchmark.gpu_samples.emplace_back(stats.gpuMs, stats.gpuPassMs);
+            benchmark.gpu_samples.emplace_back(stats.gpuMs, stats.gpuPassMs, stats.gpuFrameAge);
+            if (options.profile_frames)
+                benchmark.details.emplace_back(benchmark.current, viewer.sample, stats.drawCalls, stats.triangles,
+                                               view.visible_objects, view.terrain.draws, renderer.profile(),
+                                               benchmark.resident_memory());
         }
         if (stats.gpuMs >= 0) { gpu_ms += stats.gpuMs; ++timed_frames; }
         if (!options.video.empty()) {
@@ -1465,6 +1541,7 @@ struct PaceRider {
         // The ghost geometry bound is 2 m, with no AI distance cut.
         const bool visible = observer.in_cone(origin, 2.f);
         if (trails) trails->step(grid, cover, path, pair, body, visible);
+        else if (audio_board) audio_board->publish(pair, visible);
         in_view = visible;
     }
 
@@ -1474,12 +1551,20 @@ struct PaceRider {
         body = {frame.origin.x, frame.origin.y, frame.origin.z};
         in_view = frame.visible;
         if (trails) trails->step(grid, cover, path, pair, body, in_view);
+        else if (audio_board) audio_board->publish(pair, in_view);
     }
 
     void restart(bool same_actor) {
         pair = clock.pair_at(0);
         body = path.points.front();
+        if (audio_board) audio_board->reset(same_actor);
         if (!same_actor) in_view = true;
+    }
+
+    TimedSoundSource sound_source(const PoseSampler& sampler, const std::optional<RecordedRiderTrails>& trails) {
+        // Reuse the exact board sampled by trails. With marks off, only
+        // the publication clock is needed, not snow geometry or textures.
+        return {path, sampler, pair, trails ? trails->published_rig() : audio_board.emplace().rig};
     }
 
     bool visible() const { return in_view; }
@@ -1495,6 +1580,7 @@ private:
     LiveGhostClock clock;
     ReplayPair pair;
     TrackPoint body;
+    std::optional<RecordedPublication> audio_board;
     bool in_view = true;
 };
 
@@ -2314,7 +2400,6 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     auto& view = presentation.emplace(options, appearance, title);
     view.cone_depth = camera.cone_depth;
     // Display shuts down SDL, so all streams must die before the view.
-    std::optional<LiveAudio> audio;
     std::optional<RideAnnouncer> local_announcer;
     RideAnnouncer* announcer = competition ? competition->announcer() : nullptr;
     std::optional<RideMusic> music;
@@ -2337,6 +2422,18 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     std::array<std::optional<RivalModel>, max_race_players - 1> rivals;
     int rival_count = 0;
     std::array<std::optional<RiderModel>, ghost_colors.size()> ghosts;
+    // Timed opponents use their recorded boards, not the player rig. The
+    // Guide isn't a timed opponent. Bind before preseek to track cone history.
+    const bool spatial_audio = !view.frame_limit &&
+        QSettings("boarderzone-native", "viewer").value(spatial_audio_key, true).toBool();
+    std::vector<TimedSoundSource> timed_sources;
+    std::optional<LiveAudio> audio;
+    const auto bind_timed_sources = [&] {
+        if (!spatial_audio || !options.time_attack) return;
+        timed_sources.reserve(trials.size());
+        for (std::size_t i = 0; i < trials.size(); ++i)
+            timed_sources.push_back(trials[i].sound_source(ghosts[i]->recorded_sampler(), ghost_trails[i]));
+    };
     std::array<std::optional<RiderEffects>, max_race_players> review_effects;
     std::optional<ResultReview> playback;
     // The scene count includes live runout, not the replay's variable-rate
@@ -2476,6 +2573,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             menu.emplace(source, prefix, restartable, music->can_change(), ask_for_ghost);
         }
     }, &ride.material_map(), nullptr, ride.placement_seed());
+    bind_timed_sources();
     advance_to_sample();
     if (competition && announcer && !view.frame_limit) announcer->enable_playback(voices_gain());
     if (local_announcer && !ride.frame().tick) {
@@ -2499,9 +2597,8 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     };
     if (!view.frame_limit) {
         try {
-            const bool spatial_audio = QSettings("boarderzone-native", "viewer").value(spatial_audio_key, true).toBool();
             audio.emplace(game, config, ride, options.player, field ? &*field : nullptr, players ? &*players : nullptr,
-                          effects_gain(), voices_gain(), spatial_audio);
+                          effects_gain(), voices_gain(), spatial_audio, nullptr, timed_sources);
             if (!network) audio->set_sound_phase(current_sound_phase());
             if (paused) audio->sound.pause(true);
         } catch (const std::runtime_error& error) {
@@ -2685,10 +2782,6 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         } else if (practice) competition->restart_practice(game, options.player, sound_phase);
         else ride.restart();
         if (recorder) recorder->reset(record_race_draw ? std::optional{field->draw()} : std::nullopt);
-        if (audio) {
-            audio->reset();
-            audio->set_sound_phase(current_sound_phase());
-        }
         if (board_snow) board_snow->reset();
         if (trees) trees->reset();
         if (view.cloud) view.cloud->reset();
@@ -2697,12 +2790,19 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         review_coat.reset();
         if (view.interaction) view.interaction->invalidate();
         view.ground_visibility.reset();
+        if (audio) audio->detach_ghosts();
+        timed_sources.clear();
         refresh_pace_riders(promoted_slot);
         if (guide) guide->restart(false);
         if (guide_trails) guide_trails->restart(false);
         for (std::size_t i = 0; i < trials.size(); ++i) {
             trials[i].restart(false);
             if (ghost_trails[i]) ghost_trails[i]->restart(false);
+        }
+        if (audio) {
+            bind_timed_sources();
+            audio->reset(timed_sources);
+            audio->set_sound_phase(current_sound_phase());
         }
         for (auto& effects : rival_effects) {
             effects.visible = true;

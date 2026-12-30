@@ -239,6 +239,7 @@ struct FrameSlot {
     std::map<MaterialKey, VkDescriptorSet> set1Cache;
     VkQueryPool queries = VK_NULL_HANDLE;
     PassQueries passQueries;
+    std::uint64_t submittedFrame = 0;
     bool submitted = false;
     bool timestamped = false;
     std::vector<std::function<void()>> garbage;
@@ -316,7 +317,7 @@ public:
 private:
     void shutdown();
     void markLost();
-    void collectGpuTime(FrameSlot& f, FrameStats& stats);
+    void collectGpuTime(FrameSlot& f, FrameStats& stats, std::uint64_t publicationFrame);
     unsigned beginPassTiming(GpuPass pass);
     void endPassTiming(unsigned first);
     bool createInstance(std::string& error);
@@ -1836,10 +1837,11 @@ void VkRendererImpl::markLost()
     pendingTextureUploads_.clear();
 }
 
-void VkRendererImpl::collectGpuTime(FrameSlot& f, FrameStats& stats)
+void VkRendererImpl::collectGpuTime(FrameSlot& f, FrameStats& stats, std::uint64_t publicationFrame)
 {
     stats.gpuMs = -1.0;
     stats.gpuPassMs.fill(-1.0);
+    stats.gpuFrameAge = 0;
     if (!f.submitted || !f.timestamped)
         return;
     f.timestamped = false; // results consumed; the slot's next frame records new ones
@@ -1856,6 +1858,7 @@ void VkRendererImpl::collectGpuTime(FrameSlot& f, FrameStats& stats)
     ts[0] = 0;
     const double msPerTick = physProps_.limits.timestampPeriod * 1e-6;
     stats.gpuMs = double(ts[1]) * msPerTick;
+    stats.gpuFrameAge = publicationFrame - f.submittedFrame;
     if (opts_.profilePasses)
         stats.gpuPassMs = f.passQueries.durations({ts, count}, msPerTick);
 }
@@ -1884,6 +1887,7 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
 {
     lastStats_.gpuMs = -1.0; // A skipped frame must not publish the previous sample again.
     lastStats_.gpuPassMs.fill(-1.0);
+    lastStats_.gpuFrameAge = 0;
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     if (lost_ || w <= 0 || h <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED))
@@ -1897,7 +1901,8 @@ bool VkRendererImpl::beginFrame(const glm::vec4& clearColor)
     }
     // Publish the retired slot's timings only when this frame reaches endFrame.
     curStats_ = FrameStats{};
-    collectGpuTime(f, curStats_);
+    collectGpuTime(f, curStats_, frameNumber_);
+    f.submitted = false;
     for (auto& g : f.garbage)
         g();
     f.garbage.clear();
@@ -2355,7 +2360,6 @@ void VkRendererImpl::endFrame(FrameSync sync)
     if (f.timestamped)
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.queries, 1);
     inFrame_ = false;
-    f.submitted = false;
     if (!check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer"))
         return;
 
@@ -2378,6 +2382,7 @@ void VkRendererImpl::endFrame(FrameSync sync)
     }
     if (!check(vkQueueSubmit2(queue_, 1, &si, f.fence), "vkQueueSubmit2"))
         return;
+    f.submittedFrame = frameNumber_;
     f.submitted = true;
     if (presentThisFrame_) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -2411,7 +2416,8 @@ bool VkRendererImpl::readback(std::vector<std::uint8_t>& rgba, int& width, int& 
     if (!createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, buf, VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
         return false;
     vkQueueWaitIdle(queue_);
-    collectGpuTime(frames_[(frameNumber_ + kFramesInFlight - 1) % kFramesInFlight], lastStats_); // frame just finished
+    const auto lastFrame = frameNumber_ - 1;
+    collectGpuTime(frames_[lastFrame % kFramesInFlight], lastStats_, lastFrame);
     immediate([&](VkCommandBuffer cmd) {
         VkBufferImageCopy c{};
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

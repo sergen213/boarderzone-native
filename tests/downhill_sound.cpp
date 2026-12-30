@@ -25,6 +25,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace boarder;
@@ -39,6 +40,17 @@ struct Fixture {
     ~Fixture() {
         std::error_code error;
         fs::remove_all(root, error);
+    }
+
+    void sliding_snow() const {
+        au("ride.au", 441, 0x90);
+        fs::create_directories(root / "Data/Characters");
+        std::ofstream(root / "Data/Characters/PlrSndCnf.txt") << "a=100; c=1; player_attenuation_floor=1;";
+        std::ofstream(root / "Course.txt") << R"(materials_file="Layers.txt";)";
+        std::ofstream layers(root / "Layers.txt");
+        for (unsigned i = 0; i < 16; ++i)
+            layers << R"(Material_Entry { Config_Entry { material_file="Snow.txt"; }; };)";
+        std::ofstream(root / "Snow.txt") << R"(material_name="snow"; sound_riding="ride.au";)";
     }
 
     void wind(bool patterned_whistle = false, unsigned whistle_frames = 121) const {
@@ -762,19 +774,10 @@ void installed_initial_rider_order(const Installation& game) {
     check(sliding(1) && sliding(2), "Observer fixture rivals did not reach a grounded slide");
 
     Fixture files;
-    files.au("ride.au", 441, 0x90);
+    files.sliding_snow();
     files.au("finish.au", 1764, 0xff, 0x90);
     files.au("Data/snd/beep.au", 1764, 0x90);
-    fs::create_directories(files.root / "Data/Characters");
     std::ofstream(files.root / "Data/Sound_Config.txt") << "sample_channel_num=1;";
-    std::ofstream(files.root / "Data/Characters/PlrSndCnf.txt") << "a=100; c=1; player_attenuation_floor=1;";
-    std::ofstream(files.root / "Course.txt") << R"(materials_file="Layers.txt";)";
-    {
-        std::ofstream layers(files.root / "Layers.txt");
-        for (unsigned i = 0; i < 16; ++i)
-            layers << R"(Material_Entry { Config_Entry { material_file="Snow.txt"; }; };)";
-    }
-    std::ofstream(files.root / "Snow.txt") << R"(material_name="snow"; sound_riding="ride.au";)";
     const Installation sounds(files.root);
     LiveCamera camera(game, local, directory);
     camera.pose.eye = {};
@@ -959,6 +962,69 @@ void installed_finish_gate_feedback(const char* route) {
     check(audio.gate_beeps == 1, "Retry replayed the shared start beep on an overlapping sweep");
 
     installed_network_start_feedback(route, sounds);
+}
+
+void installed_timed_ghost_audio(const Installation& game) {
+    constexpr auto course = "data/levels/village/tracks/easy/resource_config.txt";
+    constexpr auto directory = "data/levels/village/tracks/easy/";
+    constexpr auto player = "data/characters/akiko/plrcnf.txt";
+    constexpr auto board = "data/boards/board_1/boardcnf.txt";
+    LiveRide local(game, course, player, board, "night");
+    LiveCamera camera(game, local, directory);
+    std::vector<ReplayAnimation> animations;
+    const auto path = read_replay_motion(game.require("data/levels/village/tracks/easy/replays/replay_0.dat"),
+                                         true, &animations);
+    const PoseSampler sampler(game, player, std::move(animations));
+    const auto count = path.points.size();
+    std::size_t tick = 0;
+    for (; tick + 1 < count; tick += 2) {
+        const auto v = replay_velocity(path.points, tick);
+        if (!path.no_contact[tick] && glm::dot(v, v) > .01f) break;
+    }
+    check(tick + 1 < count, "Timed recording has no moving grounded segment");
+    const auto& point = path.points[tick];
+    camera.pose.eye = {point.x - 2, point.y, point.z};
+    camera.pose.forward = {0, 0, 1};
+
+    Fixture files;
+    files.sliding_snow();
+    const Installation sounds(files.root);
+    for (const bool spatial : {false, true}) {
+        // Two opponents at the same recorded pose must own independent loops.
+        // Advance their borrowed pose after binding, leaving the player idle.
+        ReplayPair pair = replay_pair(count, 0);
+        RecordedRig rig;
+        const std::array ghosts{TimedSoundSource{path, sampler, pair, rig}, TimedSoundSource{path, sampler, pair, rig}};
+        Monitor monitor;
+        LiveAudio audio(sounds, "course.txt", local, player, nullptr, nullptr, 1, 0, spatial, nullptr, ghosts);
+        monitor.attach(audio.sound);
+        pair = replay_pair(count, double(tick));
+        rig = RecordedRig::after(count, tick);
+        const ReviewFrame home{.path = path, .origin = local.frame().position, .airborne = true};
+        const std::array review{&home};
+        const auto expect = [&](unsigned rivals, const char* message, bool reviewing = false) {
+            for (unsigned i = 0; i < RideAudioClock::calls_per_dispatch; ++i) {
+                if (reviewing) {
+                    audio.observe_review(camera, review);
+                    audio.step_review(camera, review);
+                } else {
+                    audio.observe(camera);
+                    audio.step();
+                }
+            }
+            check(audio.rival_dispatches == rivals, message);
+            monitor.capture(audio.sound, 30);
+            monitor.expect(15, 0, float(rivals), message);
+        };
+        expect(spatial ? 2 : 0, "Timed boards must play to the right only in a spatial mix");
+        if (!spatial) continue;
+        audio.begin_review(camera, review);
+        expect(2, "Cold local-only review lost the timed boards", true);
+        audio.reset(std::span{ghosts}.first(1));
+        expect(1, "Restart did not reduce the timed field to one audible board");
+        audio.reset();
+        expect(0, "Restart without opponents retained a timed board");
+    }
 }
 
 void installed_replay_audio(const Installation& game) {
@@ -1790,6 +1856,7 @@ int main(int argc, char** argv) {
             installed_field(game);
             installed_simulated_solo_voice(game);
             installed_initial_rider_order(game);
+            installed_timed_ghost_audio(game);
             installed_replay_audio(game);
             installed_finish_gate_feedback(argv[i]);
         }
