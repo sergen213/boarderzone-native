@@ -857,8 +857,7 @@ void PowderFlowGrid<Desktop>::light(glm::vec3 toward_sun, bool new_density, Powd
         float stride = cell * 1.1f;
         for (float t = stride * .7f; t < range_in_cells * cell; t += stride, stride *= 1.11f)
             steps[count++] = {t, stride, way * (t * cells_per_metre)};
-        const auto ray = [&](int x, int y, int z) {
-            const glm::vec3 at{x, y, z};
+        const auto march = [&](glm::vec3 at, auto visit) {
             float entry = 0.f, exit = range_in_cells;
             for (int axis = 0; axis < 3; ++axis) {
                 if (way[axis] == 0.f) continue; // Projected bounds already culled this axis.
@@ -869,27 +868,67 @@ void PowderFlowGrid<Desktop>::light(glm::vec3 toward_sun, bool new_density, Powd
                 if (entry >= exit) return;
             }
             const float from = entry * cell, far = exit * cell;
-            float sum = 0.f;
             for (const auto& step : std::span(steps).first(count)) {
                 if (step.distance >= far) break;
                 if (step.distance < from) continue;
                 const glm::vec3 q = at + step.offset;
                 if (glm::any(glm::lessThanEqual(q, glm::vec3(-.5f))) ||
                     glm::any(glm::greaterThanEqual(q, dimensions<Desktop> - .5f))) break;
-                sum += SamplePoint(q).read(density) * step.stride;
+                visit(SamplePoint(q), step.stride);
             }
-            if (sum != 0.f) texel(x, y, z)[channel] = byte(std::exp(-extinction * sum));
         };
-        const auto size = projected.to - projected.from;
-        if (workers && size.x * size.y * size.z >= int(parallel_cells)) {
-            workers->for_ranges(size.z, [&](unsigned first, unsigned end, unsigned) {
-                auto slab = projected;
-                slab.from.z += first;
-                slab.to.z = projected.from.z + end;
-                slab.each(ray);
+        const auto shade = [&](auto integrate_ray) {
+            const auto ray = [&](int x, int y, int z) {
+                const float sum = integrate_ray(x, y, z);
+                if (sum != 0.f) texel(x, y, z)[channel] = byte(std::exp(-extinction * sum));
+            };
+            const auto size = projected.to - projected.from;
+            if (workers && size.x * size.y * size.z >= int(parallel_cells)) {
+                workers->for_ranges(size.z, [&](unsigned first, unsigned end, unsigned) {
+                    auto slab = projected;
+                    slab.from.z += first;
+                    slab.to.z = projected.from.z + end;
+                    slab.each(ray);
+                });
+            } else {
+                projected.each(ray);
+            }
+        };
+        if (channel == 2) {
+            // Vertical sky rays share clipping and sample heights across a whole
+            // XZ plane. Keep the full stencil even for zero X/Z weights.
+            struct SkyStep { int offset, dy; float fraction, stride; };
+            struct SkyRay { std::array<SkyStep, max_steps> steps; unsigned count; };
+            std::array<SkyRay, height> sky;
+            for (int y = projected.from.y; y < projected.to.y; ++y) {
+                auto& ray = sky[y];
+                ray.count = 0;
+                march(glm::vec3(0, y, 0), [&](const SamplePoint& p, float weight) {
+                    ray.steps[ray.count++] = {p.i - index(0, 0, 0), p.y, p.f.y, weight};
+                });
+            }
+            shade([&](int x, int y, int z) {
+                const auto& ray = sky[y];
+                if (!ray.count) return 0.f;
+                SamplePoint p(glm::vec3(x, 0, z));
+                const int base = p.i;
+                float sum = 0.f;
+                for (const auto& step : std::span(ray.steps).first(ray.count)) {
+                    p.i = base + step.offset;
+                    p.y = step.dy;
+                    p.f.y = step.fraction;
+                    sum += p.read(density) * step.stride;
+                }
+                return sum;
             });
         } else {
-            projected.each(ray);
+            shade([&](int x, int y, int z) {
+                float sum = 0.f;
+                march(glm::vec3(x, y, z), [&](const SamplePoint& p, float weight) {
+                    sum += p.read(density) * weight;
+                });
+                return sum;
+            });
         }
     };
     transmit(sun, sun_range, 9.f * 1.05f, 1);
