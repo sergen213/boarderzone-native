@@ -17,15 +17,20 @@ struct BoardFrame;
 struct TrickSpeech;
 struct RivalCommand;
 struct RideSpawn;
+struct RideTrack;
 struct ReviewRecording;
 class SnowField;
-class TimedQualification;
+class JudgedRide;
+class RideAnnouncer;
+enum class PipePlayback;
 
 // A cold entry fills the weather box before placing scenery. A retained
-// course starts directly at its saved placement word without another fill.
+// track already owns the placed scenery and needs neither seed nor fill.
 struct RideLoad {
     std::uint32_t seed = 1;
     std::optional<SnowField>* origin = nullptr;
+    bool championship_practice = false;
+    std::shared_ptr<const RideTrack> retained{};
 };
 
 class RaceField;
@@ -95,6 +100,7 @@ public:
     ~LiveRide();
     LiveRide(const LiveRide&) = delete;
     LiveRide& operator=(const LiveRide&) = delete;
+    std::shared_ptr<const RideTrack> retain_track() const;
     const LiveFrame& frame() const;
     // Live HUD slots can change after a missed finish; frame().results cannot.
     std::span<const float> timer_results() const;
@@ -110,6 +116,8 @@ public:
     std::uint32_t placement_seed() const;
     std::uint32_t seed_after_placement() const;
     bool uses_halfpipe() const;
+    // Apply a recording's forecast rules once, before the first movement.
+    void configure_pipe_playback(PipePlayback playback);
     const MaterialMap& material_map() const;
     GhostTiming measure_ghost(const Trajectory& replay) const;
     std::optional<GhostTiming> measure_numbered_ghost(const Trajectory& replay) const;
@@ -171,7 +179,7 @@ public:
     nlohmann::json report() const;
 private:
     friend class RaceField;
-    friend class TimedQualification;
+    friend class JudgedRide;
     friend class NetworkField;
     friend class LiveAudio;
     void save_recording(const fs::path& file, std::string_view rider, bool include_runout) const;
@@ -185,6 +193,9 @@ private:
     nlohmann::json race_status() const;
     void set_reference_speed(float speed);
     std::uint32_t& simulation_seed();
+    bool judged_tricks() const;
+    RideAnnouncer* begin_announcer(const Installation& game, std::string_view course,
+                                   std::string_view character, bool exhibition);
     ReviewRecording* review_sink();
     void drive(const RivalCommand& command, std::uint32_t& seed,
                std::span<ReviewRecording* const> review_grid, bool projecting, std::array<float, 3>& standings);

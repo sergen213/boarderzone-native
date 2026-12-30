@@ -164,14 +164,68 @@ std::size_t trick_score_place(std::span<const TrickRow> sorted_scores, float tot
     return position - sorted_scores.begin() + 1;
 }
 
-RecordTopWindow record_top_window(std::size_t count, std::size_t place, std::size_t visible) {
+RecordTop record_top(std::size_t count, std::size_t place) {
     // Timed US 45c809 / EU 45c6d9 and judged US 45b4a9 / EU 45b379
     // limit presentation, not the saved book.
     count = std::min(count, record_display_limit);
-    const bool selected = place != 0 && place <= count && visible != 0;
-    const auto first = selected && place > visible ? place - visible : 0;
-    const auto end = first + std::min(count - first, visible);
-    return {first, end, selected ? place - 1 - first : end - first};
+    return {count, place != 0 && place <= count ? place - 1 : count};
+}
+
+ReplayResultsScroll::ReplayResultsScroll(std::size_t rows, std::size_t visible, float pitch)
+    : rows_(rows), visible_(visible), target_(rows > 15 ? rows - 15 : 0), pitch_(pitch) {
+    // B/E 427061 and Main_Menu 10012810 force target zero and snap on
+    // every refresh of a short table, regardless of the held keys.
+    if (rows < 14) {
+        whole_ = visible;
+        position_ = double(visible) * pitch;
+    }
+}
+
+void ReplayResultsScroll::poll(bool up, bool down) {
+    if (rows_ < 14) return;
+
+    // B/E 426828 → 423c90 polls Up before Down, even on entry. Unlike
+    // the initial target, manual Down leaves one extra line at the bottom.
+    // Releasing both keys retains the last target and signed speed.
+    if (up) {
+        speed_ = speed_ > 0 ? -10.f : speed_ * 1.1f;
+        target_ = 0;
+    }
+    if (down) {
+        speed_ = speed_ > 0 ? speed_ * 1.1f : 10.f;
+        target_ = rows_ - 14;
+    }
+}
+
+void ReplayResultsScroll::advance(std::int64_t cycles) {
+    if (cycles <= 0 || rows_ < 14) return;
+
+    // Main_Menu 10012920 / 100118c0: Paint uses the final speed for the
+    // entire batch. Reversing direction leaves a dead band around zero.
+    static const double threshold = 10 * std::pow(double(1.1f), 10);
+    const double destination = double(visible_ + target_) * pitch_;
+    if (position_ == destination || std::abs(speed_) < threshold) return;
+
+    // Round elapsed time and then distance to float, not the accumulator.
+    const float seconds = static_cast<float>(double(cycles) * .01f);
+    const float distance = std::abs(speed_) * seconds;
+    position_ = position_ < destination ? std::min(destination, position_ + distance)
+                                        : std::max(destination, position_ - distance);
+    const double progress = position_ / pitch_;
+    whole_ = static_cast<std::size_t>(progress);
+    fraction_ = static_cast<float>(progress - double(whole_));
+}
+
+float ReplayResultsScroll::y(std::size_t absolute_row) const {
+    return static_cast<float>(double(visible_ + absolute_row) * pitch_ - position_);
+}
+
+float ReplayResultsScroll::alpha(std::size_t absolute_row) const {
+    if (absolute_row < first() || absolute_row >= end()) return 0;
+    // The entering row's alpha wins when only one row is in the slice.
+    if (absolute_row == whole_) return fraction_;
+    if (absolute_row == first() && whole_ >= visible_) return 1.f - fraction_;
+    return 1;
 }
 
 std::string standings_clock(float seconds) {

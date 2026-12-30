@@ -34,6 +34,8 @@ RideStart reset_body(const HeightField& terrain, const RideReset& reset, RideSta
 
 // First listed Player_Start_Location, ordinary forward start. No grid assignment.
 RideSpawn read_solo_spawn(const Installation& game, std::string_view course);
+// Championship downhill practice uses a one-rider race grid.
+RideSpawn read_practice_spawn(const Installation& game, std::string_view course);
 enum class RaceGrid { SoloWithOpponents, Network };
 std::vector<RideSpawn> read_race_spawns(const Installation& game, std::string_view course,
                                         std::size_t count, RaceGrid grid = RaceGrid::SoloWithOpponents);

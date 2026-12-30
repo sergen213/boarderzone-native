@@ -1,8 +1,10 @@
 #include "championship.hpp"
 #include "race_field.hpp"
 #include "ride_audio.hpp"
+#include "ride_music.hpp"
 #include "save_data.hpp"
 #include "snapshot.hpp"
+#include "snow_field.hpp"
 #include "sound.hpp"
 #include "workspace.hpp"
 #include <fstream>
@@ -863,6 +865,85 @@ void speaker_clock_retry(RaceField& race) {
     race.restart(launch);
 }
 
+void review_awards(const Installation& game, Championship session, bool snowy) {
+    session.lighting = snowy ? "cloudy" : "day";
+    session.fixed_clock = 37;
+    session.skip_qualification(game);
+    const auto clock = championship_load_seed(session).value();
+    const auto& player = session.career.human;
+    std::optional<SnowField> origin;
+    LiveRide human(game, session.course(), career_character(player), career_board(player), session.lighting,
+                   false, RaceDistance::Full, false, RideLoad{clock, &origin});
+    const ChampionshipMusic music{music_playlist(game, PlaylistUse::race), human.seed_after_placement()};
+    const RaceDraw draw{.seed = music.route_seed(), .last_unranked = 0, .load_seed = clock};
+    RaceField race(game, session, human, draw, &origin);
+
+    // Retire between Paints. The next Paint still owns the box filled at
+    // load, but its replacements draw after placement, routes and judging.
+    auto weather = SnowField::race_weather(game, session.course(), human.weather(), human.terrain());
+    require(weather.has_value() == snowy, "Unexpected Canyon Run weather for the review");
+    auto load_seed = clock;
+    if (weather) weather->fill_origin(load_seed);
+    race.step_live({}, false, {}, std::nullopt);
+    race.end_round(RaceField::End::scored);
+    const auto judged = race.random_state();
+    const auto rows = race.results();
+    require(rows.size() == 6 && !rows.back().eligible && rows.back().lane == race.human_lane(),
+            "Retirement did not classify the installed grid");
+    const std::vector<RaceResult> classified(rows.begin(), rows.end());
+    std::array<std::size_t, 6> order;
+    for (std::size_t i = 0; i < order.size(); ++i)
+        order[i] = session.grid.order[classified[i].lane];
+
+    auto exit_seed = judged;
+    const auto& pose = race.review_camera().pose;
+    const auto paint = [&](glm::vec3 offset, unsigned cycles, float rate) {
+        const auto eye = pose.eye + offset;
+        if (weather) weather->paint_race(eye, pose.forward, cycles, exit_seed, rate);
+        race.paint_review_snow(eye, pose.forward, cycles, rate);
+        require(race.random_state() == exit_seed, "Review snow diverged from the retained field stream");
+    };
+    paint({0, 0, 0}, 1, 1.f);
+    const auto before_pause = exit_seed;
+    paint({0, 6, 0}, 0, 0.f);
+    require((exit_seed != before_pause) == snowy, "Paused camera move did not recycle the snow box");
+    const auto before_reverse = exit_seed;
+    paint({5, 6, 0}, 16, -2.f);
+    require((exit_seed != before_reverse) == snowy, "Reverse playback did not recycle raised flakes");
+    paint({5, 6, 0}, 8, 0.f);
+    paint({10, 12, 0}, 3, .5f);
+
+    require(race.results().size() == classified.size(), "Review lost the classified heat");
+    for (std::size_t i = 0; i < classified.size(); ++i) {
+        const auto& old = classified[i];
+        const auto& row = race.results()[i];
+        require(row.lane == old.lane && row.times == old.times && row.eligible == old.eligible &&
+                row.crossed == old.crossed && row.synthesized == old.synthesized,
+                "Review changed an already judged result");
+    }
+
+    auto expected = session;
+    expected.seed = exit_seed;
+    expected.finish_race(order);
+    if (snowy) {
+        auto immediate = session;
+        immediate.seed = judged;
+        immediate.finish_race(order);
+        require(expected.career != immediate.career, "Review did not distinguish the simulated heat prizes");
+    }
+    const auto round = race.commit(session);
+    require(round.place == 6 && round.points == 0 && !session.qualifier && !session.cold_race,
+            "Review exit failed to settle the retired race");
+    reject([&] { race.commit(session); });
+    Workspace parent(fs::temp_directory_path() / "championship-review-awards");
+    const auto path = parent.root / "profile";
+    save_championship(path, session);
+    const auto saved = load_championship(path);
+    require(saved.career == expected.career && saved.standings == expected.standings &&
+            saved.seed == expected.seed && saved.lighting == expected.lighting,
+            "Saved heat prizes or next course lighting did not use the review exit stream");
+}
+
 void installed(const char* root) {
     const Installation game(root);
     canyon_speaker_phase(game);
@@ -871,6 +952,8 @@ void installed(const char* root) {
                                    "data/boards/board_1/boardcnf.txt", session.seed);
     championship_playlist_draw(game, session);
     championship_runout_skip(game, session);
+    review_awards(game, session, true);
+    review_awards(game, session, false);
     session.qualify_for_race(game, Qualifier::Skip, {});
     LiveRide human(game, session.course(), career_character(session.career.human), career_board(session.career.human), "night");
     RaceField race(game, session, human);
@@ -909,7 +992,7 @@ void installed(const char* root) {
     require(review_history.next < review_history.samples.size(), "Live retry lost the full observer velocity ring");
     review_history.samples[review_history.next] = replay_velocity;
     review_history.next = (review_history.next + 1) % review_history.samples.size();
-    race.observe_review_velocity(replay_velocity);
+    race.review_camera().observe_velocity(replay_velocity);
     race.restart_after_review(1);
     require(race.draw().observer == review_history, "Retry did not retain the rider-view replay velocity");
     race.restart_after_review(7); // Spectator dispatches advance sound but supply no velocity.

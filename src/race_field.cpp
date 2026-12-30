@@ -268,24 +268,39 @@ unsigned RaceField::sound_phase() const {
     return effects_->voices.phase();
 }
 
-void RaceField::observe_review_velocity(glm::vec3 velocity) {
-    observer_->observe_velocity(velocity);
+void RaceField::paint_launch_snow(glm::vec3 forward) {
+    // G 100115e0 resets the eye before the first observer step. The snow
+    // box sees the retained camera matrix, even when no time has passed.
+    if (effects_->snow) effects_->snow->paint_race(glm::vec3(0), forward, 0, human_.simulation_seed());
 }
 
-void RaceField::restart() {
-    restart_after_review(0);
+void RaceField::paint_review_snow(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate) {
+    if (effects_->snow) effects_->snow->paint_race(eye, forward, cycles, human_.simulation_seed(), rate);
 }
 
-void RaceField::restart_after_review(std::uint64_t dispatches) {
+RaceDraw RaceField::retry_draw(std::uint64_t dispatches) const {
     // F5 re-enters G 1007a118 with the live stream. The shared speaker
     // clock also counts review updates, which run outside the race field.
     constexpr auto cadence = RideAudioClock::calls_per_dispatch;
     const auto phase = static_cast<unsigned>((sound_phase() + dispatches % cadence) % cadence);
-    restart({human_.simulation_seed(), history_.last_unranked, observer_->observer_history(), phase,
-             draw_.load_seed, draw_.sound_indices, draw_.speech_clock});
+    return {human_.simulation_seed(), history_.last_unranked, observer_->observer_history(), phase,
+            draw_.load_seed, draw_.sound_indices, draw_.speech_clock};
+}
+
+void RaceField::restart() {
+    restart_field(retry_draw(0), nullptr);
+}
+
+void RaceField::restart_after_review(std::uint64_t dispatches) {
+    // G 100942f0 re-enters the rider lineup, not the course snow factory.
+    restart_field(retry_draw(dispatches), &effects_->snow);
 }
 
 void RaceField::restart(RaceDraw draw) {
+    restart_field(std::move(draw), nullptr);
+}
+
+void RaceField::restart_field(RaceDraw&& draw, std::optional<SnowField>* origin) {
     const bool speech_clock_changed = draw.speech_clock != draw_.speech_clock;
     draw_ = std::move(draw);
     human_.restart();
@@ -302,7 +317,7 @@ void RaceField::restart(RaceDraw draw) {
         cpu.route = routes[i];
         cpu.pilot.restart(shared_path(cpu.route));
     }
-    effects_ = std::make_unique<Effects>(game_, *this);
+    effects_ = std::make_unique<Effects>(game_, *this, origin);
     if (speech_clock_changed) begin_field_voices();
 }
 
@@ -357,10 +372,8 @@ void RaceField::end_round(End how) {
     // Finish and confirmed retirement reach the scorer at 421fc8. Its
     // rand calls at 424b60..424bf7 advance the same stream as the next
     // grid draw. Quit goes straight to awards at 41f243.
-    auto& seed = human_.simulation_seed();
-    if (how == End::scored) classify_race(grid, human_lane_, seed);
+    if (how == End::scored) classify_race(grid, human_lane_, human_.simulation_seed());
     else rank_results(grid);
-    result_seed_ = seed;
     result_count_ = size();
 }
 
@@ -518,7 +531,8 @@ RoundResult RaceField::commit(Championship& session) const {
         throw std::runtime_error("No completed race for this championship");
     std::array<std::size_t, 6> ids;
     for (std::size_t i = 0; i < result_count_; ++i) ids[i] = session.grid.order[results_[i].lane];
-    session.seed = result_seed_;
+    // The standings are fixed before replay, but awards use the stream after its last Paint.
+    session.seed = random_state();
     return session.finish_race(std::span(ids).first(result_count_));
 }
 } // namespace boarder

@@ -42,6 +42,9 @@ void wall_assist(HalfpipeRide& pipe) {
     require(std::abs(velocity.linear.z - 2) < .0001f && pipe.balance_target({}) == glm::vec3(0,0,-1),
             "The negative edge must apply a restoring impulse and set the opposite wall target");
 
+    pipe.landing();
+    require(pipe.balance_target({}) == glm::vec3(0,0,-1), "Landing must retain the active wall for balance");
+
     // Vertical flight alone has no landing heading. The previous wall
     // supplies one even on the first tick outside both wall bands.
     pipe.takeoff(body.position);
@@ -71,7 +74,7 @@ RideSurface flat_course(const fs::path& root) {
     return RideSurface(Installation(root), "course.txt");
 }
 
-void forecast_after_contact(HalfpipeRide& pipe, const RideSurface& surface) {
+void forecast_after_contact(HalfpipeRide& pipe, const RideSurface& surface, bool legacy) {
     constexpr RideBasis identity{1,0,0,0,1,0,0,0,1};
     const DownhillSettings settings{
         {60, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, {10, 20, .5f}}, {1, 1},
@@ -88,13 +91,13 @@ void forecast_after_contact(HalfpipeRide& pipe, const RideSurface& surface) {
     RideIntersections intersections{};
     intersections.event.pipe = &pipe;
 
+    if (legacy) pipe.use_legacy_forecast();
     pipe.reset();
     pipe.takeoff(rider.body.position);
     pipe.save_motion({});
     const auto landing = step_downhill(rider, settings, surface, {}, pose, intersections);
     require(!landing.contact.no_contact && !landing.response.started_fall, "Expected a normal landing in the pipe");
 
-    // Contact suppresses torque but keeps the forecast and its sample cursor.
     // Observe the next airborne tick after coasting off a lip without Jump.
     RideBody edge{{6,-.5f,6}, {}, {}, identity, identity, 1.f / 60};
     RideVelocity travel{{10,0,0}, {}};
@@ -104,7 +107,15 @@ void forecast_after_contact(HalfpipeRide& pipe, const RideSurface& surface) {
     require(edge.angular_momentum == glm::vec3(0), "Landing prediction must stop while in contact");
     inputs.airborne = true;
     pipe.before_turn(edge, travel, {}, inputs);
-    require(edge.angular_momentum != glm::vec3(0), "Leaving the lip after landing must resume the forecast");
+    if (legacy) {
+        require(edge.angular_momentum != glm::vec3(0), "Legacy recordings must resume prediction after contact");
+    } else {
+        require(edge.angular_momentum == glm::vec3(0), "Coasting off a lip must not resume a landed jump's forecast");
+        pipe.takeoff(edge.position);
+        pipe.save_motion(travel);
+        pipe.before_turn(edge, travel, {}, inputs);
+        require(edge.angular_momentum != glm::vec3(0), "A new jump must rearm landing prediction");
+    }
 
     pipe.reset();
     edge.angular_momentum = {};
@@ -159,7 +170,9 @@ void forecast() {
     const auto surface = flat_course(fixture.root);
     HalfpipeRide pipe(Installation(fixture.root), "", surface.terrain(), 60);
     wall_assist(pipe);
-    forecast_after_contact(pipe, surface);
+    forecast_after_contact(pipe, surface, false);
+    HalfpipeRide legacy(Installation(fixture.root), "", surface.terrain(), 60);
+    forecast_after_contact(legacy, surface, true);
     marker_pairs(fixture.root, surface.terrain());
     constexpr RideBasis identity{1,0,0,0,1,0,0,0,1};
     const auto impulse = [&](float y, glm::vec3 velocity) {

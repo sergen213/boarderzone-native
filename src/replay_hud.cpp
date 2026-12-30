@@ -9,7 +9,6 @@
 #include "menu_results.hpp"
 #include "replay_readout.hpp"
 #include "replay_marks.hpp"
-#include "score_table.hpp"
 #include "world_config.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -304,6 +303,7 @@ void ReplayHud::draw(render::IRenderer& renderer, int width, int height, float s
 void ReplayHud::clear_results() {
     last_clock_.reset();
     results_.clear();
+    results_scroll_ = {};
     replay_score_.clear();
     // B 425613–4256cc: the live comparison stays on the launch record
     // through runout. A restart reads the newly published book.
@@ -391,13 +391,22 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
 
     // The caller has either already inserted the finish, or is inspecting
     // a read-only book. Insert a display row only in the latter case.
-    const auto count = (tricks_ ? scores.size() : times.size()) + !published;
-    const auto [first, end, selected] = record_top_window(count, place, visible_rows_);
-    human_row_ = selected;
+    const auto top = record_top((tricks_ ? scores.size() : times.size()) + !published, place);
+    human_row_ = top.selected;
     first_place_ = place == 1;
-    results_.reserve(end - first);
-    for (std::size_t j = 0; j < columns_; ++j) column_widths_[j] = text_width(headings_[j]) + 32;
-    for (auto i = first; i < end; ++i) {
+    results_.reserve(top.count);
+    // Main_Menu 10011647 takes the height of the first row's outer
+    // bounds, not its bottom coordinate. FRNK starts below the cell top.
+    float top_y = std::numeric_limits<float>::max(), bottom_y = 0;
+    for (std::size_t j = 0; j < columns_; ++j) {
+        column_widths_[j] = text_width(headings_[j]);
+        for (unsigned char code : headings_[j]) {
+            const auto& bounds = glyphs_[code].bounds;
+            top_y = std::min(top_y, bounds.top);
+            bottom_y = std::max(bottom_y, bounds.bottom);
+        }
+    }
+    for (std::size_t i = 0; i < top.count; ++i) {
         auto& row = results_.emplace_back();
         row[0] = std::to_string(i + 1);
         const auto index = i - (!published && i + 1 > place);
@@ -428,6 +437,7 @@ void ReplayHud::capture_results(const LiveFrame& frame, unsigned place, bool pub
         }
         widen_results(row);
     }
+    results_scroll_ = ReplayResultsScroll(results_.size() + 1, visible_rows_, bottom_y - top_y);
 }
 
 void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_table, bool captions,
@@ -448,8 +458,9 @@ void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_
     if (captions) {
         // G 10045c76: the command menu covers the table, not the HUD captions.
         const float scale = std::min(1.f, canvas.y / layout_.cell.y);
-        const float last_top = std::max(0.f, canvas.y - layout_.cell.y * scale);
-        const float hint_y = std::clamp(last_top - (768.f - layout_.instructions.y), 0.f, last_top);
+        // G 10045c9c centers at replay_instr_ctr. The default outer top
+        // plus bottom is the baseline, not twice the raster cell height.
+        const float hint_y = std::max(0.f, canvas.y - (768.f - layout_.instructions.y) - .5f * layout_.baseline * scale);
         label(canvas, instructions_, left + layout_.instructions.x, hint_y, Align::center, 768, scale, {1, 1, 1, .5f});
         if (!caption_.empty() && human_row_ < results_.size()) {
             const auto& value = results_[human_row_][tricks_ ? columns_ - 1 : 2];
@@ -465,24 +476,36 @@ void ReplayHud::draw_replay(const Canvas& canvas, ReplayClock replay, bool show_
     }
     if (!show_table || menu_open || results_.empty()) return;
     // Main_Menu 10012217 / 10012424: one proportional advance per column.
-    float extent = 0;
-    for (std::size_t j = 0; j < columns_; ++j) extent += column_widths_[j] + 30;
-    const float size = std::min(1.f, (1024 - table_origin_.x) / (extent - 30));
-    float y = table_origin_.y;
-    const auto line = [&](const Row& row, glm::vec4 tint) {
+    const auto line = [&](const Row& row, float y, float size, glm::vec4 tint) {
         float x = left + table_origin_.x;
         for (std::size_t j = 0; j < columns_; ++j) {
             label(canvas, row[j], x, y, Align::left, column_widths_[j], size, tint);
             x += (column_widths_[j] + 30) * size;
         }
-        y += 38;
     };
-    if (!field_) line(headings_, {1, 1, 1, .85f});
     const glm::vec4 highlight(.937f, .6235f, .003f, 1); // B 45c85a / 45b3e5
+    if (results_scroll_.end()) {
+        // The record book scrolls as one table, including its heading at row zero.
+        for (auto i = results_scroll_.first(); i < results_scroll_.end(); ++i) {
+            auto tint = i == human_row_ + 1 ? highlight : glm::vec4(1);
+            tint.a = results_scroll_.alpha(i);
+            line(i ? results_[i - 1] : headings_, table_origin_.y + results_scroll_.y(i), 1, tint);
+        }
+        return;
+    }
+    float extent = 0;
+    for (std::size_t j = 0; j < columns_; ++j) extent += column_widths_[j] + 30;
+    const float size = std::min(1.f, (1024 - table_origin_.x) / (extent - 30));
+    float y = table_origin_.y;
+    if (!field_) {
+        line(headings_, y, size, {1, 1, 1, .85f});
+        y += 38;
+    }
     for (std::size_t i = 0; i < results_.size(); ++i) {
         // US 4598ef / EU 4597bf compare the rider name, including namesakes.
         const bool local = mode_ == HudTimeMode::first_checkpoint ? results_[i][1] == left_name_ : i == human_row_;
-        line(results_[i], local ? highlight : glm::vec4(1));
+        line(results_[i], y, size, local ? highlight : glm::vec4(1));
+        y += 38;
     }
 }
 
@@ -503,8 +526,10 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
     const bool failed = frame.phase == RacePhase::missed_checkpoint;
     if (menu_open && terminal) return;
     const bool standings = !tricks_ && !results_.empty() && terminal;
-    const float spacing = results_.size() > 9 ? 34.f : 44.f;
-    const float panel_height = 140 + spacing * results_.size();
+    // The terminal panel has no scroll controls. Keep the submitted time in view.
+    const auto rows = standings && results_scroll_.end() ? std::min(visible_rows_, results_.size()) : results_.size();
+    const float spacing = rows > 9 ? 34.f : 44.f;
+    const float panel_height = 140 + spacing * rows;
     const auto trick = hud_tricks(ride.trick_caption());
     const auto prompt = paused ? pause_text : terminal ? (failed ? missed : finished) : std::string_view{};
     const bool show_status = terminal || !status.empty();
@@ -525,8 +550,9 @@ void ReplayHud::draw_live(render::IRenderer& renderer, int width, int height, fl
         float y = (canvas.y - panel_height) * .5f + 8;
         label(canvas, failed ? missed : "Results", middle, y, Align::center, 464, 1.65f);
         y += 66;
-        const float size = results_.size() > 9 ? 1.f : 1.25f;
-        for (std::size_t i = 0; i < results_.size(); ++i) {
+        const float size = rows > 9 ? 1.f : 1.25f;
+        const auto first = human_row_ < results_.size() && human_row_ >= rows ? human_row_ + 1 - rows : 0;
+        for (auto i = first; i < first + rows; ++i) {
             const auto& row = results_[i];
             char buffer[32];
             const std::string_view rank(buffer, std::format_to(buffer, "{}{}.", i == human_row_ ? ">" : "", row[0]));

@@ -9,6 +9,7 @@
 #include "diagnostics.hpp"
 #include "graphics_menu.hpp"
 #include "gamepad_navigation.hpp"
+#include "ride_device.hpp"
 #include "record_book.hpp"
 #include "save_data.hpp"
 #include "menu_progress.hpp"
@@ -303,6 +304,7 @@ public:
         screens_->addWidget(workspace_);
         screens_->addWidget(home_);
         connect(home_->play, &QPushButton::clicked, this, [this] { run_tool({"--menu"}); });
+        connect(home_->controls, &QPushButton::clicked, this, [this] { run_tool({"--controls"}); });
         connect(home_->mods, &QPushButton::clicked, this, [this] { run_tool({"--mods"}); });
         connect(home_->courses, &QPushButton::clicked, this, [this] {
             screens_->setCurrentWidget(workspace_);
@@ -328,6 +330,7 @@ public:
         heading->addWidget(workspace_->masthead(), 1);
         auto* tools = new QMenu(tools_);
         tools->addAction("Original game menus…", this, [this] { run_tool({"--menu"}); });
+        tools->addAction("Controls…", home_->controls, &QPushButton::click);
         add_game_language_menu(*tools);
         tools->addAction("Championship (test)…", this, [this] { run_tool({"--championship"}); });
         tools->addAction("Network Race…", this, [this] { run_tool({"--network-menu"}); });
@@ -735,7 +738,16 @@ private:
         });
     }
 
+    void refresh_control_device() {
+        set_raw_gamepad_navigation(ready_ && installation_ && raw_navigation_selected(*installation_));
+    }
+
     void viewer_closed(const QString& messages, bool success = false) {
+        // Controls commits immediately, even if the child later exits with an error.
+        if (viewer_.arguments().contains("--menu") || viewer_.arguments().contains("--controls")) {
+            preferences_.sync();
+            refresh_control_device();
+        }
         set_busy(false);
         const int movie = viewer_.arguments().indexOf("--export-video");
         if (movie >= 0) {
@@ -958,7 +970,7 @@ private:
 
     void run_tool(QStringList arguments) {
         if (busy_ || !ready_ || pending_location_) return;
-        if (arguments.contains("--menu") || arguments.contains("--championship") ||
+        if (arguments.contains("--menu") || arguments.contains("--controls") || arguments.contains("--championship") ||
             arguments.contains("--network-menu")) {
             graphics_->save();
             preferences_.sync();
@@ -1544,6 +1556,7 @@ private:
         ++preview_request_;
         present_ = result.present;
         ready_ = result.complete();
+        refresh_control_device();
         menu_language_key_ = std::move(result.menu_language_key);
         game_language_catalogs_ = std::move(result.menu_language_catalogs);
         menu_language_override_ = ready_ ? preferences_.value(menu_language_key_).toString() : QString{};
@@ -1905,7 +1918,7 @@ private:
     QComboBox* weather_ = new QComboBox;
     GraphicsEditor* graphics_ = new GraphicsEditor(preferences_, GraphicsEditor::Context::Launcher);
     QThreadPool worker_;
-    std::unique_ptr<Installation> installation_; // Accessed only on the serialized worker.
+    std::unique_ptr<Installation> installation_; // Replaced by the serialized worker while the launcher is busy.
     std::atomic_bool cancelled_ = false;
     std::atomic_uint preview_request_ = 0;
     bool busy_ = false;

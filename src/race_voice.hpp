@@ -26,6 +26,8 @@ private:
 class SoloVoiceObserver {
 public:
     SoloVoiceObserver(const Installation& game, unsigned sound_phase);
+    unsigned phase() const { return clock_.phase(); }
+    void advance_review() { clock_.advance(tuning_.has_value()); }
     void observe(LiveRide& rider, glm::vec3 eye);
     void moved(const LiveRide& rider);
 private:

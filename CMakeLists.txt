@@ -14,7 +14,7 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 pkg_check_modules(Unshield REQUIRED IMPORTED_TARGET libunshield)
-pkg_check_modules(Xcb REQUIRED IMPORTED_TARGET xcb)
+pkg_check_modules(Xcb REQUIRED IMPORTED_TARGET xcb xcb-xinput)
 add_subdirectory(third_party/hotrod)
 add_compile_options(-Wall -Wextra -Wpedantic)
 
@@ -28,7 +28,7 @@ add_library(boarder_data STATIC
     src/score_table.cpp src/record_book.cpp src/snapshot.cpp src/unlocks.cpp
     src/career_roster.cpp src/career_round.cpp src/career_save.cpp src/qualification.cpp src/championship.cpp
     src/rival_routes.cpp src/route_recorder.cpp src/rival_pilot.cpp src/rival_evasion.cpp src/race_field.cpp src/race_voice.cpp src/arcade.cpp
-    src/timed_qualification.cpp
+    src/judged_ride.cpp src/club_stage.cpp
     src/rider_bounds.cpp src/rider_impulse.cpp
     src/race_link.cpp src/race_discovery.cpp src/race_messages.cpp src/network_session.cpp src/network_field.cpp
     src/network_trace.cpp src/verify_network_trace.cpp src/compare_network_traces.cpp
@@ -78,7 +78,7 @@ set_source_files_properties(src/movement.cpp src/jump_charge.cpp src/ride_forces
     src/pose.cpp src/bone_math.cpp src/bone_keys.cpp src/leg_correction.cpp src/replay_transform.cpp src/review_actor.cpp
     src/halfpipe.cpp src/trick_judge.cpp src/trick_tracker.cpp
     src/career_roster.cpp src/qualification.cpp src/rival_routes.cpp src/rival_pilot.cpp src/rival_evasion.cpp src/race_field.cpp src/race_voice.cpp src/arcade.cpp
-    src/timed_qualification.cpp
+    src/judged_ride.cpp
     src/network_field.cpp src/model_axes.cpp src/rider_bounds.cpp src/rider_impulse.cpp
     src/remote_motion.cpp src/remote_pose.cpp src/remote_rotation.cpp src/remote_rider.cpp
     PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -114,12 +114,14 @@ add_library(boarder_lighting STATIC src/textures.cpp src/light_occlusion.cpp src
     src/powder_flow.cpp src/powder_cloud.cpp
     src/snow.cpp src/rider_model.cpp src/rider_shadow.cpp)
 target_link_libraries(boarder_lighting PUBLIC boarder_data Qt6::Gui hr_render PRIVATE Threads::Threads)
-add_executable(boarderzone-native src/main.cpp src/preview.cpp src/course_view.cpp
+add_library(boarder_game OBJECT src/preview.cpp src/course_view.cpp
     src/career_run.cpp src/network_game.cpp src/network_menu.cpp src/ride_music.cpp src/ride_menu.cpp
     src/scenery.cpp src/scenery_motion.cpp src/snow_drift.cpp src/snow_glints.cpp src/cloud_layer.cpp
     src/replay_marks.cpp src/replay_video.cpp
     src/rider_view.cpp src/replay_hud.cpp src/ride_map.cpp src/ride_meters.cpp)
-target_link_libraries(boarderzone-native PRIVATE boarder_launcher boarder_lighting)
+target_link_libraries(boarder_game PUBLIC boarder_launcher boarder_lighting)
+add_executable(boarderzone-native src/main.cpp)
+target_link_libraries(boarderzone-native PRIVATE boarder_game)
 
 if(BUILD_TESTING)
     foreach(suite IN ITEMS resources banner_sequence texture_sequence scenery_detail detail_arguments terrain media import camera music pose sound path_report course_project mod_profiles
@@ -172,6 +174,15 @@ if(BUILD_TESTING)
     endforeach()
     set_tests_properties(gamepad_navigation PROPERTIES ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen;SDL_VIDEO_DRIVER=dummy;SDL_AUDIO_DRIVER=dummy" TIMEOUT 20)
+    find_program(XVFB_EXECUTABLE Xvfb)
+    pkg_check_modules(XTest QUIET IMPORTED_TARGET xcb-xtest)
+    if(XVFB_EXECUTABLE AND XTest_FOUND)
+        add_executable(test_menu_surface tests/menu_surface.cpp)
+        target_link_libraries(test_menu_surface PRIVATE boarder_launcher SDL3::SDL3 PkgConfig::Xcb PkgConfig::XTest)
+        add_test(NAME menu_surface COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/mesa-display.sh"
+            --input-only $<TARGET_FILE:test_menu_surface>)
+        set_tests_properties(menu_surface PROPERTIES TIMEOUT 20 ENVIRONMENT "XVFB_EXECUTABLE=${XVFB_EXECUTABLE}")
+    endif()
     set(installed_menu_tests club_menu network_flow detail_menu race_loading keyboard_menu menu_press)
     foreach(suite IN ITEMS ${installed_menu_tests} ride_menu)
         add_executable(test_${suite} tests/${suite}.cpp)
@@ -183,6 +194,8 @@ if(BUILD_TESTING)
     add_executable(test_ride_schedules tests/ride_schedules.cpp tests/ride_cadence.cpp
         tests/ride_course_schedule.cpp tests/ride_air.cpp tests/ride_braking.cpp tests/ride_recovery_schedule.cpp)
     target_link_libraries(test_ride_schedules PRIVATE boarder_data)
+    add_executable(test_judged_ride tests/judged_ride.cpp)
+    target_link_libraries(test_judged_ride PRIVATE boarder_game)
     add_executable(test_field_reference tests/field_reference.cpp)
     target_link_libraries(test_field_reference PRIVATE boarder_data)
     add_executable(test_time_reference tests/time_reference.cpp)
@@ -193,6 +206,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_verify_network_trace PRIVATE boarder_data)
     if(IS_DIRECTORY "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME ride_schedules COMMAND test_ride_schedules "${BOARDERZONE_TEST_SOURCE}")
+        add_test(NAME judged_ride COMMAND test_judged_ride "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME rig_catalog COMMAND test_rig_catalog "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME verify_network_trace COMMAND test_verify_network_trace "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME installed_trick_venues COMMAND test_track_validation "${BOARDERZONE_TEST_SOURCE}")

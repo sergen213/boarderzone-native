@@ -360,20 +360,21 @@ MenuBackdrop::MenuBackdrop(const Installation& game, const std::string& name, Me
       plane_(load_menu_planes(panels_, game, "templates/" + name, {}, {}, &tracks_, &opaque_panels_)),
       loop_animation_(number(animation, "loop_animation", 1.f) != 0) {
     if (plane_.mesh.empty()) return;
-    // Main_Menu 100222b0 strips the last character before the separator
-    // (snow2 -> snow, pokaali -> pokaal). 1001f450 probes snow once for
-    // disc availability; a missing individual award film is still an error.
+    // Main_Menu US/EU 100222b0/100222a0 strips the last character before
+    // the separator (snow2 -> snow, pokaali -> pokaal). 1001f450/1001f440
+    // probes snow; a missing individual award film is still an error.
     const auto end = plane_.mesh.find('_', 5);
     if (end == std::string::npos || end < 7) throw std::runtime_error("Invalid movie name: " + plane_.mesh);
+    const auto movie = resource_key(std::string_view(plane_.mesh).substr(5, end - 6));
     const bool has_movies = game.files().contains("data/anims/snow.hms");
-    const auto path = has_movies
-        ? "data/anims/" + resource_key(std::string_view(plane_.mesh).substr(5, end - 6)) + ".hms"
-        : "data/anims/error.hms";
-    film_ = &films.try_emplace(path, game.require(path), viewer).first->second;
-    // The disc fallback frame has a logo and diagnostic text baked in.
-    // Keep that original frame in the center, not on the extended canvas.
-    if (!has_movies)
+    if (!has_movies) {
         fallback_art_ = menu_texture(game, "data/main_menu/inksplash.tga", 1024).convertToFormat(QImage::Format_RGB32);
+        // Keep the diagnostic film at ceremonies, not behind transparent
+        // menu controls. A static snow replacement needs no player or timer.
+        if (movie == "snow") return;
+    }
+    const auto path = has_movies ? "data/anims/" + movie + ".hms" : "data/anims/error.hms";
+    film_ = &films.try_emplace(path, game.require(path), viewer).first->second;
 }
 
 void MenuBackdrop::draw(QPainter& painter, const MenuPose& pose, QRectF visible) const {
@@ -389,20 +390,19 @@ void MenuBackdrop::draw(QPainter& painter, const MenuPose& pose, QRectF visible)
         const auto& q = track[second];
         return QPointF(p.x + (q.x - p.x) * pose.blend, p.y + (q.y - p.y) * pose.blend);
     };
+    const auto draw_ink = [&] {
+        const auto cover = QSizeF(fallback_art_.size()).scaled(menu_canvas.size(), Qt::KeepAspectRatioByExpanding);
+        QRectF target(QPointF{}, cover);
+        target.moveCenter(menu_canvas.center());
+        painter.drawImage(target, fallback_art_);
+    };
     const auto draw_art = [&] {
         for (const auto& [mesh, panel] : opaque_panels_) panel.draw(painter, position(mesh));
         if (film_) film_->draw(painter, plane_, position(plane_.mesh));
+        else if (!fallback_art_.isNull()) draw_ink();
     };
-    if (fallback_art_.isNull()) {
-        draw_menu_wings(painter, visible, draw_art);
-    } else {
-        draw_menu_wings(painter, visible, [&] {
-            const auto cover = QSizeF(fallback_art_.size()).scaled(menu_canvas.size(), Qt::KeepAspectRatioByExpanding);
-            QRectF target(QPointF{}, cover);
-            target.moveCenter(menu_canvas.center());
-            painter.drawImage(target, fallback_art_);
-        });
-    }
+    if (fallback_art_.isNull()) draw_menu_wings(painter, visible, draw_art);
+    else draw_menu_wings(painter, visible, draw_ink);
     painter.save();
     painter.setClipRect(menu_canvas, Qt::IntersectClip);
     draw_art();

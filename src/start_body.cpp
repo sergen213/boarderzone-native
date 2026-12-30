@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <span>
 #include <stdexcept>
 
 namespace boarder {
@@ -103,18 +104,16 @@ RideSpawn read_solo_spawn(const Installation& game, std::string_view course) {
     return marker_spawn(block(start_objects(game, course), "Player_Start_Location"));
 }
 
-std::vector<RideSpawn> read_race_spawns(const Installation& game, std::string_view course,
-                                        std::size_t count, RaceGrid mode) {
+namespace {
+void read_grid(const Installation& game, std::string_view course, std::span<RideSpawn> grid, RaceGrid mode) {
     const bool network = mode == RaceGrid::Network;
-    if (count == 0 || count > (network ? 8u : 6u)) throw std::runtime_error("Invalid number of riders for this grid");
 
     // G 100db510 dispatches each record at 100d8e1f; 1004cdb0 appends
     // before the list sentinel. Mode 6 (1014192b → 1007a0c0) advances
     // from the first marker BEFORE each placement (1007a52b, 1007a704).
     const auto objects = start_objects(game, course);
     const Settings* first = nullptr;
-    std::vector<RideSpawn> grid;
-    grid.reserve(count);
+    std::size_t placed = 0;
     const auto matches = [](char c, char lower) {
         return c == lower || (c >= 'A' && c <= 'Z' && c + 'a' - 'A' == lower);
     };
@@ -125,12 +124,28 @@ std::vector<RideSpawn> read_race_spawns(const Installation& game, std::string_vi
             // Mode 8 (G 10121f07) starts with the first marker, not the second.
             if (!network) continue;
         }
-        grid.push_back(marker_spawn(object.children));
-        if (grid.size() == count) return grid;
+        grid[placed++] = marker_spawn(object.children);
+        if (placed == grid.size()) return;
     }
     if (!first) throw std::runtime_error("Missing Player_Start_Location for race grid");
-    if (!network) grid.push_back(marker_spawn(*first));
-    for (std::size_t i = 0; grid.size() < count; ++i) grid.push_back(grid[i]);
+    if (!network) grid[placed++] = marker_spawn(*first);
+    for (std::size_t i = 0; placed < grid.size(); ++i) grid[placed++] = grid[i];
+}
+} // namespace
+
+RideSpawn read_practice_spawn(const Installation& game, std::string_view course) {
+    // G 10077478 advances before placement; 10077485 wraps past the sentinel.
+    RideSpawn spawn;
+    read_grid(game, course, {&spawn, 1}, RaceGrid::SoloWithOpponents);
+    return spawn;
+}
+
+std::vector<RideSpawn> read_race_spawns(const Installation& game, std::string_view course,
+                                        std::size_t count, RaceGrid mode) {
+    if (count == 0 || count > (mode == RaceGrid::Network ? 8u : 6u))
+        throw std::runtime_error("Invalid number of riders for this grid");
+    std::vector<RideSpawn> grid(count);
+    read_grid(game, course, grid, mode);
     return grid;
 }
 

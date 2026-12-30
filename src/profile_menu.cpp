@@ -253,7 +253,9 @@ ProfileMenu::Action ProfileMenu::choose(QWidget* parent, int index) {
                                     "Use Resume folder to restore the player.")
                             .arg(QString::fromLatin1(labels_[current]), QFile::decodeName(path.c_str())))) {
             if (!profiles_.forget(path)) throw std::runtime_error("Could not update the player list");
-            reload();
+            // Both hosts' 403ef0 rebuild the chooser around the first survivor.
+            load_entries({});
+            return Action::refocus;
         }
     } else if (c.id == forward_id) {
         return Action::open;

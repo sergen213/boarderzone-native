@@ -20,6 +20,7 @@ public:
 
     // Replace a phrase until its next binding. Each token is a rule name or a quoted .au leaf.
     void bind(std::string_view rule, std::span<const std::string> names);
+    static constexpr std::size_t max_clips = 512;
     // Expand a rule or quoted leaf to game-relative sample keys in playback order.
     std::vector<std::string> expand(std::string_view rule, std::uint32_t& seed) const;
 private:

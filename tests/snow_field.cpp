@@ -361,6 +361,36 @@ void race_paint_cadence() {
             "A late empty Paint did not refill a cut from the current shared stream");
 }
 
+void race_paint_rate() {
+    const HeightField flat{4, 4, 1, std::vector<float>(16, 0)};
+    constexpr vec3 box(32, 16, 32), eye(0, 0, -16), forward(0, 0, 1);
+    SnowField field(flat, box, .25f, 1);
+    std::uint32_t seed = 1;
+    field.fill_origin(seed);
+    const auto filled = seed;
+    field.paint_race(eye, forward, 1, seed, .5f);
+    require(field.particles()[0].position.y == -8, "Half-cycle fall did not trigger initial maintenance");
+
+    // Reverse past the box, then resume forward. Maintenance counts absolute
+    // travel, not net displacement, and only recycles strictly past one.
+    field.paint_race(eye, forward, 7, seed, -.5f);
+    require(field.particles()[0].position.y == -8.875f && seed == filled,
+            "Slow reverse Paint rounded fractional cycles or recycled early");
+    field.paint_race(eye, forward, 9, seed, 0.f);
+    field.paint_race(eye, forward, 0, seed, -.5f);
+    field.paint_race(eye, forward, 1, seed, .5f);
+    require(field.particles()[0].position.y == -8.75f && seed == filled,
+            "Paused or empty Paint disturbed the fractional maintenance threshold");
+
+    auto expected = filled;
+    career_random(expected);
+    const float y = -8 + career_random(expected) / 4096.f;
+    career_random(expected);
+    field.paint_race(eye, forward, 1, seed, .5f);
+    require(field.particles()[0].position.y == y && seed == expected,
+            "Slow Paint did not recycle once from the shared stream after crossing one");
+}
+
 void seek() {
     HeightField terrain{16, 24, 2.75f, std::vector<float>(16 * 24)};
     for (unsigned z = 0; z < terrain.rows; ++z)
@@ -402,6 +432,6 @@ void seek() {
 int main() {
     try {
         detail(); corners(); lighting(); motion(); recenter();
-        race_weather(); race_origin(); cold_race_origin(); race_paint_cadence(); seek();
+        race_weather(); race_origin(); cold_race_origin(); race_paint_cadence(); race_paint_rate(); seek();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

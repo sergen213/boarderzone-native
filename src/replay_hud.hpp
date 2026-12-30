@@ -2,6 +2,7 @@
 #include "world.hpp"
 #include "trajectory.hpp"
 #include "race_timing.hpp"
+#include "score_table.hpp"
 #include "ride_map.hpp"
 #include "ride_meters.hpp"
 #include "font_data.hpp"
@@ -30,6 +31,8 @@ public:
     void capture_results(const LiveFrame& frame, unsigned place, bool published);
     void capture_judged(const JudgedEvent& event);
     void clear_results();
+    void poll_results(bool up, bool down) { results_scroll_.poll(up, down); }
+    void advance_results(std::int64_t cycles) { results_scroll_.advance(cycles); }
     void draw_live(render::IRenderer& renderer, int width, int height, float scale,
                    const LiveRide& ride, bool paused, std::span<const TrialClock> ghosts,
                    std::span<const RideMap::Rider> markers, unsigned place, std::string_view status,
@@ -61,6 +64,7 @@ private:
     MenuStrings judge_labels_;
     std::array<float, 7> column_widths_{};
     std::vector<Row> results_;
+    ReplayResultsScroll results_scroll_;
     std::size_t columns_ = 0, human_row_ = 0;
     glm::vec2 table_origin_{};
     std::size_t visible_rows_ = 0;

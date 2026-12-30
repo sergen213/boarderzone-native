@@ -145,20 +145,24 @@ void AnnouncerRules::bind(std::string_view rule, std::span<const std::string> na
 
 std::vector<std::string> AnnouncerRules::expand(std::string_view rule, std::uint32_t& seed) const {
     std::vector<std::string> result;
+    // A single request may fill the entire queue. Even when it overflows,
+    // finish the bounded traversal: later named words still consume draws.
+    bool overflow = false;
     auto append = [&](const std::string& key) {
-        if (result.size() == 256) return false;
-        result.push_back(directory_ + key);
-        return true;
+        if (result.size() == max_clips) overflow = true;
+        else result.push_back(directory_ + key);
     };
+    constexpr unsigned max_visits = 4096;
     unsigned visits = 0;
     auto visit = [&](auto& self, std::string_view name, unsigned depth) -> bool {
-        if (depth >= 64 || ++visits > 4096) return false;
+        if (depth >= 64 || ++visits > max_visits) return false;
         // G US 1010c71c / EU 1010c67c tests for a literal before looking
         // up any token, including the ones copied into a runtime binding.
         if (name.starts_with('"')) {
             if (name.size() > 255 || name.find_first_of("\"\r\n", 1) != name.size() - 1) return true;
             try {
-                return append(sample_key(name.substr(1, name.size() - 2)));
+                append(sample_key(name.substr(1, name.size() - 2)));
+                return true;
             } catch (const std::runtime_error&) {
                 return true; // Skip unsafe substitutions like other unknown runtime tokens.
             }
@@ -173,12 +177,13 @@ std::vector<std::string> AnnouncerRules::expand(std::string_view rule, std::uint
         const auto choice = std::ranges::upper_bound(options, roll, {}, &Alternative::cumulative_weight);
         for (const auto& token : choice->tokens) {
             if (token.sample) {
-                if (!append(token.value)) return false;
+                if (++visits > max_visits) return false;
+                append(token.value);
             } else if (!self(self, token.value, depth + 1)) return false;
         }
         return true;
     };
-    if (!visit(visit, rule, 0)) result.clear(); // Never queue part of a runaway expansion.
+    if (!visit(visit, rule, 0) || overflow) result.clear(); // Never queue part of a runaway expansion.
     return result;
 }
 } // namespace boarder

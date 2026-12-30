@@ -34,7 +34,9 @@ void ClubSession::refresh() {
 }
 
 void ClubSession::save() {
+    const auto previous = player_.revision;
     save_championship(championship_profile_path(root_, folder_), player_);
+    handoff_.saved(previous, player_);
 }
 
 void ClubSession::equip(const NewPlayer& selection) {
@@ -42,6 +44,7 @@ void ClubSession::equip(const NewPlayer& selection) {
         auto next = player_;
         next.equip(game_, roster_item_id(selection.board));
         save_championship(championship_profile_path(root_, folder_), next);
+        handoff_.saved(player_.revision, next);
         player_ = std::move(next);
     }
     goofy_ = selection.goofy;
@@ -53,6 +56,7 @@ void ClubSession::skip_qualification() {
     auto next = player_;
     next.skip_qualification(game_);
     save_championship(championship_profile_path(root_, folder_), next);
+    handoff_.skipped(player_, next);
     player_ = std::move(next);
 }
 

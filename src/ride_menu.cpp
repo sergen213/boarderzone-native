@@ -1,14 +1,18 @@
 #include "ride_menu.hpp"
 #include "menu_art.hpp"
+#include "menu_keys.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace boarder {
 namespace {
+bool ride_back_key(SDL_Keycode key) {
+    return key == SDLK_ESCAPE || key == SDLK_BACKSPACE;
+}
+
 bool music(std::string_view action) {
     return action == "ID_IN_GAME_PREV_MUSIC" || action == "ID_IN_GAME_NEXT_MUSIC";
 }
@@ -179,12 +183,11 @@ void RideMenu::open(RideMenuState state, bool can_restart) {
 }
 
 bool RideMenu::open_for_shortcut(SDL_Keycode shortcut, RideMenuState state, bool can_restart) {
-    // B/E 453770/453760: either Control key opens the finish page only in replay.
-    // Backspace remains a recovery key outside playback.
-    if (shortcut != SDLK_ESCAPE &&
-        (!state.replaying || (shortcut != SDLK_BACKSPACE && shortcut != SDLK_LCTRL && shortcut != SDLK_RCTRL)))
-        return false;
+    // B/E 4538e8/4538d8: Escape and Backspace share the pause path.
+    const bool back = ride_back_key(shortcut);
+    if (!back && !(state.replaying && (shortcut == SDLK_LCTRL || shortcut == SDLK_RCTRL))) return false;
     open(state, can_restart);
+    back_released_ = !back;
     return true;
 }
 
@@ -235,45 +238,16 @@ void RideMenu::focus(int index) {
     focus_ = index;
 }
 
-void RideMenu::navigate(glm::vec2 direction) {
+void RideMenu::navigate(int dx, int dy) {
     if (focus_ < 0) return;
-    // UIT Find::Component_In_Dir samples the facing edge and both sides of
-    // the inset candidate rectangle, penalizing points on the far side.
-    // Work in (forward, transverse) coordinates for all four directions.
     const auto& buttons = page();
-    const auto& origin = buttons[focus_].normal;
-    const auto center = origin.position + origin.size * .5f;
-    const bool vertical = direction.y != 0;
-    const glm::vec2 across(vertical, !vertical);
-    const float half = glm::dot(origin.size, glm::abs(direction)) * .5f;
-    const float reach = half + glm::dot(origin.size, across) * .5f / std::sin(glm::radians(35.f));
-    const float slope = std::tan(glm::radians(35.f));
-    float best = std::numeric_limits<float>::infinity();
-    const int from = focus_;
-    int next = from;
-    for (int i = 0; i < int(buttons.size()); ++i) {
-        if (i == from || !buttons[i].enabled) continue;
-        const auto& candidate = buttons[i].normal;
-        const auto offset = candidate.position + candidate.size * .5f - center;
-        const float along = glm::dot(offset, direction), side = glm::dot(offset, across);
-        const float depth = glm::dot(candidate.size, glm::abs(direction)) * .4f;
-        const float span = glm::dot(candidate.size, across) * .4f;
-        auto sample = [&](float x, float y, float weight) {
-            if (x < half - 8 || std::abs(y) > (x + reach) * slope) return;
-            const float score = (x * x + y * y) * weight * weight;
-            if (score < best) { best = score; next = i; }
-        };
-        const int rows = vertical ? 4 : 10, columns = vertical ? 10 : 4;
-        for (int j = 0; j <= columns; ++j)
-            sample(along - depth, side - span + 2 * span * j / columns, 1);
-        for (int j = 1; j <= rows; ++j) {
-            const float x = along - depth + 2 * depth * j / rows;
-            const float weight = 1 + 1.11f * j / rows;
-            sample(x, side - span, weight);
-            if (j < rows) sample(x, side + span, weight);
-        }
-    }
-    focus(next);
+    // UIT 1001b290 uses the same direction search as the front end.
+    // Use the control's mesh bounds, not the padded button texture.
+    focus(menu_neighbor(focus_, dx, dy, int(buttons.size()), [&](int i) {
+        const auto& button = buttons[i];
+        if (!button.enabled) return QRectF{};
+        return QRectF(QPointF(button.hit_min.x, button.hit_min.y), QPointF(button.hit_max.x, button.hit_max.y));
+    }));
 }
 
 std::string_view RideMenu::activate() {
@@ -301,11 +275,11 @@ std::string_view RideMenu::input(const SDL_Event& event, glm::ivec2 window_size,
         return glm::vec2(x, y) * (glm::vec2(drawable_size) / glm::vec2(window_size));
     };
     if (event.type == SDL_EVENT_KEY_UP) {
-        if (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_BACKSPACE) back_released_ = true;
+        if (ride_back_key(event.key.key)) back_released_ = true;
     } else if (event.type == SDL_EVENT_KEY_DOWN) {
         if (event.key.repeat) return {};
         const auto key = event.key.key;
-        if (key == SDLK_ESCAPE || key == SDLK_BACKSPACE) {
+        if (ride_back_key(key)) {
             // US 453770 / EU 453760: either physical key release rearms the
             // shared shortcut. Controller commands are already discrete edges.
             const bool physical = event.key.scancode != SDL_SCANCODE_UNKNOWN;
@@ -326,10 +300,10 @@ std::string_view RideMenu::input(const SDL_Event& event, glm::ivec2 window_size,
             return activate();
         }
         switch (key) {
-        case SDLK_UP: navigate({0, -1}); break;
-        case SDLK_DOWN: navigate({0, 1}); break;
-        case SDLK_LEFT: navigate({-1, 0}); break;
-        case SDLK_RIGHT: navigate({1, 0}); break;
+        case SDLK_UP: navigate(0, -1); break;
+        case SDLK_DOWN: navigate(0, 1); break;
+        case SDLK_LEFT: navigate(-1, 0); break;
+        case SDLK_RIGHT: navigate(1, 0); break;
         case SDLK_TAB: {
             const auto& buttons = page();
             const int count = int(buttons.size());

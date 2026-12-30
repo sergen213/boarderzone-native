@@ -59,11 +59,15 @@ public:
     // Live state after the last completed update, including any scheduled Paint.
     std::uint32_t random_state() const { return human_.simulation_seed(); }
     unsigned sound_phase() const;
-    // One admitted results replay update in rider view, without stepping the camera.
-    void observe_review_velocity(glm::vec3 velocity);
+    // A zero-cycle Paint between same-course lineup and the first rider pass.
+    void paint_launch_snow(glm::vec3 forward);
+    void paint_review_snow(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate);
+    LiveCamera& review_camera() { return *observer_; }
+    // Recorded and scripted starts reconstruct the snow box from the draw.
     void restart();
-    void restart_after_review(std::uint64_t dispatches);
     void restart(RaceDraw draw);
+    // Interactive Arcade retries keep the current course and its snow.
+    void restart_after_review(std::uint64_t dispatches);
     // The observer sees every rival update with its pre-move gameplay visibility.
     using RivalUpdate = std::function<void(std::size_t, const LiveRide&, bool visible)>;
     // Accelerated callers project the remaining field once the local ride ends.
@@ -108,7 +112,6 @@ private:
     float reference_speed_, max_slowdown_ai_;
     RaceDraw draw_;
     RivalRouteHistory history_;
-    std::uint32_t result_seed_ = 0;
     std::vector<Lane> riders_;
     std::vector<RivalPath> paths_;
     std::vector<Opponent> opponents_;
@@ -118,6 +121,8 @@ private:
     unsigned latched_rank_ = 0;
     float projected_wait_ = 0;
     void line_up(std::span<const float> ratings, std::optional<SnowField>* origin = nullptr);
+    RaceDraw retry_draw(std::uint64_t dispatches) const;
+    void restart_field(RaceDraw&& draw, std::optional<SnowField>* origin);
     void begin_field_voices();
     void reset_results();
     std::vector<RivalRoute> draw_routes(std::span<const float> ratings);

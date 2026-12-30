@@ -125,8 +125,8 @@ void SnowField::paint(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float r
     advance(eye, forward, cycles, rate, nullptr);
 }
 
-void SnowField::paint_race(glm::vec3 eye, glm::vec3 forward, unsigned cycles, std::uint32_t& seed) {
-    advance(eye, forward, cycles, 1, &seed);
+void SnowField::paint_race(glm::vec3 eye, glm::vec3 forward, unsigned cycles, std::uint32_t& seed, float rate) {
+    advance(eye, forward, cycles, rate, &seed);
 }
 
 void SnowField::advance(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate, std::uint32_t* race_seed) {

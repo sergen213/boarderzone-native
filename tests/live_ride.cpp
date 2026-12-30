@@ -16,7 +16,8 @@
 #include "review_recording.hpp"
 #include "trajectory.hpp"
 #include "simulation_clock.hpp"
-#include "timed_qualification.hpp"
+#include "judged_ride.hpp"
+#include "ride_announcer.hpp"
 #include "trick_speech.hpp"
 #include "workspace.hpp"
 #include <algorithm>
@@ -209,7 +210,7 @@ void finish_course(const Installation& game, std::string_view mode, const char* 
                         load_seed ? &origin : nullptr};
     LiveRide ride(game, selection.course, selection.player, selection.board, selection.weather, false,
                   qualify ? RaceDistance::FirstCheckpoint : RaceDistance::Full, false, load);
-    std::optional<TimedQualification> timed;
+    std::optional<JudgedRide> timed;
     if (qualify)
         timed.emplace(game, ride, selection.course, selection.player, std::move(origin),
                       selection.qualifier_draw->sound_phase);
@@ -250,6 +251,7 @@ void finish_course(const Installation& game, std::string_view mode, const char* 
     const auto path = read_trajectory(game.require(course_content_directory(selection.course) +
                                                    "replays/" + reference + ".dat"));
     DiagnosticPilot pilot(path), peer_pilot(path);
+    if (!network && !field && !timed) selection.pipe_assist = ride.uses_halfpipe();
     RideRecorder recorder(output, selection);
     require(!ride.frame().released && ride.frame().phase == RacePhase::awaiting_start, "Expected countdown");
     bool started = false;
@@ -276,7 +278,11 @@ void finish_course(const Installation& game, std::string_view mode, const char* 
         else if (timed) timed->step(keys, recover);
         else ride.step(keys, recover);
     }
-    if (timed && ride.frame().crossed_finish()) timed->project_runout();
+    if (timed && ride.frame().crossed_finish()) {
+        timed->project_runout([&](RideActions& keys, bool& recover) {
+            recorder.record(ride.scene_tick(), keys, recover);
+        });
+    }
     recorder.finish(timed ? timed->runout_ticks() : 0);
     const auto completed = ride.report();
     std::cout << completed.dump() << std::endl;
@@ -446,6 +452,59 @@ void air_runout(const char* directory, const Installation& original, AirFinishWi
     ride.save_replay(recording, "Akiko");
     require(read_replay_motion(recording).points.size() == witness.tick,
             "The recorded run included post-finish movement");
+
+    // A career finish just before landing must spend the landing phrase
+    // draws in either path without retroactively improving the score.
+    constexpr auto player = "data/characters/akiko/plrcnf.txt";
+    constexpr auto board = "data/boards/board_1/boardcnf.txt";
+    const auto weather = [](const LiveRide& rider) {
+        return SnowField(rider.terrain(), glm::vec3{12, 12, 12}, .03f, 32);
+    };
+    const auto project_air = [&](bool recover) {
+        LiveRide visible(game, village_ramp, player, board, "night");
+        LiveRide hidden(game, village_ramp, player, board, "night");
+        JudgedRide live(game, visible, village_ramp, player, weather(visible), 0, dispatches);
+        JudgedRide projected(game, hidden, village_ramp, player, weather(hidden), 0, dispatches);
+        require(live.announcer() && projected.announcer() && visible.uses_simulated_voice(),
+                "A career Air launch did not arm the simulated speakers");
+        for (unsigned tick = 0; tick < witness.tick; ++tick) {
+            live.step(village_air_input(tick));
+            projected.step(village_air_input(tick));
+        }
+        const auto crossing = hidden.report();
+        require(hidden.frame().crossed_finish() && hidden.frame().airborne && hidden.frame().score &&
+                crossing.at("hits").at(0).at("landing") == 0 && visible.report() == crossing,
+                "Judged Air runs disagreed at the airborne finish");
+        const auto crossed_seed = projected.random_state();
+        unsigned next_tick = witness.tick;
+        projected.project_runout([&](RideActions&, bool& return_to_track) {
+            require(hidden.scene_tick() == next_tick, "Runout did not poll controls in scene order");
+            return_to_track = recover && next_tick == witness.tick;
+            ++next_tick;
+        });
+        for (unsigned tick = 0; tick < dispatches; ++tick) live.step({}, recover && !tick);
+        require(projected.replay_due() && live.replay_due() && next_tick == witness.tick + dispatches &&
+                projected.random_state() == live.random_state() && live.random_state() != crossed_seed &&
+                projected.announcer()->report() == live.announcer()->report(),
+                "Projected Air did not advance the same speaker and course stream as live runout");
+        const auto moved = visible.report();
+        require(hidden.report() == crossing && hidden.scene_tick() == witness.tick &&
+                moved.at("score") == crossing.at("score") && moved.at("manual_recoveries") == unsigned(recover),
+                "Projected Air leaked a recovery or live runout revised the score");
+        if (!recover)
+            require(visible.trick_caption() == "Air " && moved.at("hits").at(0).at("landing") > 0 &&
+                    live.announcer()->report().at("request_tick") > witness.tick,
+                    "The pending landing did not reach the career speaker");
+        const auto live_snow = live.take_snow(), projected_snow = projected.take_snow();
+        require(live_snow && projected_snow && live_snow->center() == projected_snow->center() &&
+                std::ranges::equal(live_snow->particles(), projected_snow->particles(),
+                    [](const SnowParticle& a, const SnowParticle& b) {
+                        return a.position == b.position && a.ground == b.ground;
+                    }), "Projected Air lost the live runout snow box");
+        return live.random_state();
+    };
+    const auto neutral = project_air(false);
+    require(project_air(true) != neutral, "An immediate Air runout recovery reused the neutral draw stream");
 }
 
 void air_missed_checkpoint(const char* directory, const Installation& original) {
@@ -780,8 +839,8 @@ void finish_lines(const char* directory) {
         const auto board = career_board(race.human);
         LiveRide projected_ride(game, race.course, character, board, "night", false, RaceDistance::FirstCheckpoint);
         LiveRide live_ride(game, race.course, character, board, "night", false, RaceDistance::FirstCheckpoint);
-        TimedQualification projected(game, projected_ride, race.course, character, {}, 0);
-        TimedQualification live(game, live_ride, race.course, character, {}, 0);
+        JudgedRide projected(game, projected_ride, race.course, character, {}, 0);
+        JudgedRide live(game, live_ride, race.course, character, {}, 0);
         for (int tick = 0; tick < 500 && !projected_ride.frame().terminal(); ++tick) {
             projected.step({});
             live.step({});

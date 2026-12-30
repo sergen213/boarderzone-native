@@ -231,23 +231,27 @@ void check_installed_switch(const char* root) {
     automatic.start_review(recorded, sampler);
     check(automatic.toggle_review_view(recorded, sampler) && !automatic.shot,
           "Could not enter the rider view before rewind");
-    automatic.change_view(2);
-    automatic.refresh_review(recorded, sampler);
-    check(automatic.pose.eye != start, "Rewind fixture did not change the rider view");
-    automatic.rewind_review(recorded, sampler);
+    automatic.follow_review(recorded, sampler, {.farther = true});
+    check(automatic.active == 1 && automatic.pose.eye != start, "F2 did not step to the next chase camera");
+    automatic.follow_review(recorded, sampler, {.rewind = true, .nearer = true});
+    check(automatic.first_person(), "F1 on rewind did not step from the restored default to the authored head view");
+    automatic.follow_review(recorded, sampler, {.nearer = true, .farther = true});
+    check(automatic.active == 0, "F1 at the first view did not clamp before F2");
+    automatic.follow_review(recorded, sampler, {.farther = true});
+    automatic.follow_review(recorded, sampler, {.rewind = true});
     check(!automatic.shot && automatic.pose.eye == start,
           "Replay rewind changed the rider mode or kept the selected view");
 
     automatic.change_view(2);
     check(automatic.toggle_review_view(recorded, sampler) && automatic.shot == CourseShot::Spectator,
           "Could not select course shots before rewind");
-    automatic.rewind_review(recorded, sampler);
+    automatic.follow_review(recorded, sampler, {.rewind = true, .farther = true});
     check(automatic.shot == CourseShot::Spectator && automatic.pose.eye == spectator_eye &&
           automatic.toggle_review_view(recorded, sampler) && !automatic.shot && automatic.pose.eye == start,
           "Replay rewind changed the shot mode or kept the hidden rider choice");
 
     preferred.change_view(0);
-    preferred.rewind_review(recorded, sampler);
+    preferred.follow_review(recorded, sampler, {.rewind = true, .farther = true});
     check(!preferred.shot && preferred.pose.eye == far.pose.eye,
           "Replay rewind discarded the explicit camera preference");
 
@@ -269,7 +273,8 @@ void check_installed_switch(const char* root) {
           "Could not create the moving replay shot fixture");
     LiveCamera rail(shotless, ride, directory, 1);
     rail.start_review(recorded, sampler);
-    rail.follow_review(recorded, sampler);
+    rail.follow_review(recorded, sampler, {.nearer = true});
+    check(rail.selected == 0, "Course shot applied F1 to the hidden rider view");
     const auto first_rail_eye = rail.pose.eye;
     rail.follow_review(recorded, sampler);
     check(rail.toggle_review_view(recorded, sampler) && !rail.shot,
@@ -283,7 +288,7 @@ void check_installed_switch(const char* root) {
     rail.follow_review(recorded, sampler);
     check(rail.pose.eye == resumed_eye && std::abs(rail.director.speed() - .81f) < 1e-6f,
           "Resuming the course shot skipped or repeated a rail step");
-    rail.rewind_review(recorded, sampler);
+    rail.follow_review(recorded, sampler, {.rewind = true});
     check(rail.pose.eye == first_rail_eye && std::abs(rail.director.speed() - .77f) < 1e-6f,
           "A replay wrap did not reset the resumed rail to its first step");
 
@@ -403,7 +408,7 @@ void check_installed_switch(const char* root) {
     history.restore(previous_run.history());
     shared.start_review(recorded, sampler);
     shared.follow_review(recorded, sampler);
-    shared.rewind_review(recorded, sampler);
+    shared.follow_review(recorded, sampler, {.rewind = true});
     check(shared.shot == CourseShot::Spectator && shared.toggle_review_view(recorded, sampler) &&
           shared.first_person() && shared.observer_history() == history.history(),
           "Starting, following, or rewinding spectator review changed the live velocity window");
@@ -438,11 +443,18 @@ void check_installed_switch(const char* root) {
         history.update(recorded.velocity);
     }
     recorded.velocity = {};
-    warm.rewind_review(recorded, sampler);
+    warm.follow_review(recorded, sampler, {.rewind = true, .nearer = true, .farther = true});
     ChaseCamera chase_after_wrap(settings.entries.front().children);
     const auto after_wrap = chase_after_wrap.step(recorded.origin, history.update(recorded.velocity), ride.terrain());
-    check(!warm.shot && warm.pose.eye == after_wrap.eye && warm.pose.forward == after_wrap.forward,
-          "Rewind discarded the recorded ride's shared velocity history");
+    check(!warm.shot && warm.pose.eye == after_wrap.eye && warm.pose.forward == after_wrap.forward &&
+          warm.observer_history() == history.history(),
+          "Rewind with both keys did not advance the shared velocity history exactly once");
+    recorded.velocity = {0, 0, 25};
+    warm.follow_review(recorded, sampler, {.nearer = true, .farther = true});
+    const auto uninterrupted = chase_after_wrap.step(recorded.origin, history.update(recorded.velocity), ride.terrain());
+    check(warm.pose.eye == uninterrupted.eye && warm.pose.forward == uninterrupted.forward &&
+          warm.observer_history() == history.history(),
+          "Returning to the same camera in one step reset its filter or sampled velocity twice");
 }
 
 void check_rail() {

@@ -566,29 +566,31 @@ void LiveCamera::reset_observer() {
     pose = {glm::vec3(0), glm::vec3(0, 0, 1), 0};
 }
 
-void LiveCamera::start_review(const ReviewFrame& frame, PoseSampler& sampler) {
+void LiveCamera::enter_review() {
     review_marker_sampler_ = nullptr;
-    // G 100115e0 reselects the default before 10094f70 chooses course shots,
-    // but leaves the shared rider-view velocity window intact.
+    // G 100115e0 resets the eye and reselects the default before 10094f70
+    // chooses course shots. No new matrix or velocity has been published.
     reset_views(true);
     shot.reset();
     if (director.available()) shot = CourseShot::Spectator;
+    pose.eye = {};
+}
+
+void LiveCamera::start_review(const ReviewFrame& frame, PoseSampler& sampler) {
+    enter_review();
     aim_review(frame, sampler, false);
 }
 
-void LiveCamera::follow_review(const ReviewFrame& frame, PoseSampler& sampler) {
+void LiveCamera::follow_review(const ReviewFrame& frame, PoseSampler& sampler, ReviewViewStep step) {
+    // G 1009ec91 resets the views but retains the mode and shared velocity ring.
+    if (step.rewind) reset_views(true);
+    if (!shot) {
+        // G 10011efd..10011f2a walks both links before comparing the final
+        // destination to the active view. Only a real switch resets its filter.
+        if (step.nearer) selected = step_view(true);
+        if (step.farther) selected = step_view(false);
+    }
     aim_review(frame, sampler, true);
-}
-
-void LiveCamera::rewind_review(const ReviewFrame& frame, PoseSampler& sampler) {
-    // G 1009ec91 resets the views but restores the mode; the observer's
-    // shared velocity ring is not part of the view reset.
-    reset_views(true);
-    follow_review(frame, sampler);
-}
-
-void LiveCamera::refresh_review(const ReviewFrame& frame, PoseSampler& sampler) {
-    if (!shot && selected != active) aim_review(frame, sampler, false);
 }
 
 bool LiveCamera::toggle_review_view(const ReviewFrame& frame, PoseSampler& sampler) {

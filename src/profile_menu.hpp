@@ -20,7 +20,7 @@ public:
     bool select_row(int index);
     int navigate(int from, int dx, int dy);
     void draw(QPainter& painter, int focus) const;
-    enum class Action { update, create, open, back };
+    enum class Action { update, refocus, create, open, back };
     std::unique_ptr<ClubSession> open(QWidget* parent);
     fs::path selected_path() const;
     void reload();

@@ -81,9 +81,9 @@ public:
     void fill_origin(std::uint32_t& seed);
     // Cycles admitted since the previous Paint, scaled by the current signed playback rate.
     void paint(glm::vec3 eye, glm::vec3 forward, unsigned cycles, float rate);
-    // One live race Paint at normal playback rate, using its observer sample
-    // and the shared post-route RNG. A camera move can consume draws even for zero cycles.
-    void paint_race(glm::vec3 eye, glm::vec3 forward, unsigned cycles, std::uint32_t& seed);
+    // Live Paint uses the shared post-route RNG. The signed rate scales fall only;
+    // a camera move can consume draws even for zero cycles.
+    void paint_race(glm::vec3 eye, glm::vec3 forward, unsigned cycles, std::uint32_t& seed, float rate = 1.f);
     void seek(glm::vec3 eye, glm::vec3 forward, double tick, float wind);
     glm::vec3 center() const { return center_; }
     std::span<const SnowParticle> particles() const { return particles_; }

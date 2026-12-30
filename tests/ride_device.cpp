@@ -2,6 +2,7 @@
 #include "installation.hpp"
 #include <QSettings>
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_mouse.h>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -65,6 +66,109 @@ void focus_and_menu() {
     check(mouse.sample(1, 2, true) == press, "First new press after menu failed to recenter");
 }
 
+constexpr std::uint32_t ride_window = 5;
+
+SDL_Event motion(std::uint64_t time, float dx, float dy) {
+    SDL_Event event{};
+    event.motion.type = SDL_EVENT_MOUSE_MOTION;
+    event.motion.windowID = ride_window;
+    event.motion.timestamp = time;
+    event.motion.xrel = dx;
+    event.motion.yrel = dy;
+    return event;
+}
+
+SDL_Event primary(std::uint64_t time, bool down) {
+    SDL_Event event{};
+    event.button.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    event.button.windowID = ride_window;
+    event.button.timestamp = time;
+    event.button.button = SDL_BUTTON_LEFT;
+    event.button.down = down;
+    return event;
+}
+
+void mouse_deadlines() {
+    MouseHistory mouse;
+    mouse.capture(ride_window, 100, false);
+    // One pump after a stall. Sum each poll's deltas before clamping either axis.
+    mouse.enqueue(motion(100, 1100, -40));
+    mouse.enqueue(motion(109, -100, 50));
+    mouse.enqueue(motion(110, .75f, .5f));
+    mouse.enqueue(motion(111, .25f, .5f));
+    mouse.enqueue(motion(130, 80, -30));
+    mouse.enqueue(motion(131, -1, 1));
+    const auto first = mouse.actions_at(110);
+    check(first.mouse == MouseAxes{1000, 10}, "Motion clamped per event or crossed its deadline");
+    check(mouse.actions_at(110) == first, "Repeated poll consumed motion twice");
+    check(mouse.actions_at(120).mouse == MouseAxes{1001, 11}, "Lost fractional motion between polls");
+    check(mouse.actions_at(130).mouse == MouseAxes{1023, 0}, "Late motion missed its inclusive deadline");
+    check(mouse.actions_at(140).mouse == MouseAxes{1022, 1}, "Catch-up carried overshoot into the next poll");
+}
+
+void mouse_button_snapshots() {
+    MouseHistory mouse;
+    mouse.capture(ride_window, 100, false);
+    mouse.enqueue(motion(101, 30.75f, 50.5f));
+    mouse.enqueue(primary(110, true));
+    mouse.enqueue(primary(110, false));
+    const auto tap = mouse.actions_at(110);
+    check(!tap.jump && tap.mouse == MouseAxes{30, 50}, "Between-poll tap charged jump or recentered");
+
+    mouse.enqueue(motion(112, 20, 30));
+    mouse.enqueue(primary(115, true));
+    mouse.enqueue(motion(120, 40, 50));
+    mouse.enqueue(motion(121, 2.25f, 3.5f));
+    mouse.enqueue(primary(130, false));
+    mouse.enqueue(primary(130, true));
+    const auto press = mouse.actions_at(120);
+    check(press.jump && press.mouse == MouseAxes{512, 512}, "Press did not discard its whole poll's motion");
+    const auto held = mouse.actions_at(130);
+    check(held.jump && held.mouse == MouseAxes{514, 515}, "Held poll recentered or inherited pre-press fractions");
+}
+
+void mouse_recapture() {
+    MouseHistory mouse;
+    mouse.capture(ride_window, 100, false);
+    mouse.enqueue(motion(110, 40, 50));
+    mouse.enqueue(motion(120, 200, 300));
+    mouse.enqueue(primary(121, true));
+    check(mouse.actions_at(110).mouse == MouseAxes{40, 50}, "Future mouse input leaked into the ride");
+    mouse.release();
+    mouse.capture(ride_window, 150, true);
+    mouse.enqueue(motion(149, 100, 100));
+    auto other = primary(150, false);
+    other.button.windowID = ride_window + 1;
+    mouse.enqueue(other);
+    mouse.enqueue(primary(151, true));
+    mouse.enqueue(motion(152, 3, -4));
+    const auto resumed = mouse.actions_at(160);
+    check(!resumed.jump && resumed.mouse == MouseAxes{43, 46}, "Recapture replayed stale motion or armed a held jump");
+    mouse.enqueue(primary(161, false));
+    mouse.enqueue(primary(162, true));
+    const auto fresh = mouse.actions_at(170);
+    check(fresh.jump && fresh.mouse == MouseAxes{512, 512}, "Release and fresh press did not rearm after focus");
+}
+
+void mouse_restart() {
+    MouseHistory mouse;
+    mouse.capture(ride_window, 100, false);
+    mouse.enqueue(primary(101, true));
+    mouse.actions_at(110);
+    mouse.enqueue(motion(115, 40, -30));
+    check(mouse.actions_at(120).mouse == MouseAxes{552, 482}, "Held motion lost before restart");
+    mouse.restart();
+    mouse.release();
+    mouse.capture(ride_window, 130, true);
+    const auto restarted = mouse.actions_at(140);
+    check(restarted.jump && restarted.mouse == MouseAxes{512, 512}, "Restart did not sample held primary as fresh");
+    mouse.release();
+    mouse.capture(ride_window, 150, true);
+    mouse.enqueue(motion(155, 2, -3));
+    const auto resumed = mouse.actions_at(160);
+    check(!resumed.jump && resumed.mouse == MouseAxes{514, 509}, "Restart rearmed a later focus capture");
+}
+
 void queued_menu_buttons() {
     const MouseCaptureRelease release{5, 100};
     SDL_Event event{};
@@ -91,40 +195,43 @@ void automatic_ride_input() {
     const RideActions released{}, centered{.stick = StickAxes{0, 0}},
         jitter{.stick = StickAxes{-205, 380}}, steering{.stick = StickAxes{-25389, 703}},
         cant{.cant = true, .stick = StickAxes{0, 0}}, jump{.jump = true, .stick = StickAxes{0, 0}};
-    check(input.sample(released, centered) == released, "Idle pad took over at startup");
-    check(input.sample(released, jitter) == released, "Idle drift acquired the pad");
-    check(input.sample(released, RideActions{.stick = StickAxes{6553, -6553}}) == released,
+    constexpr std::uint32_t first = 11, replacement = 22;
+    check(input.sample(released, centered, first) == released, "Idle pad took over at startup");
+    check(input.sample(released, jitter, first) == released, "Idle drift acquired the pad");
+    check(input.sample(released, RideActions{.stick = StickAxes{6553, -6553}}, first) == released,
           "Below-threshold diagonal acquired the pad");
-    check(input.sample(released, RideActions{.stick = StickAxes{-6553, 6553}}) == released,
+    check(input.sample(released, RideActions{.stick = StickAxes{-6553, 6553}}, first) == released,
           "Opposite below-threshold diagonal acquired the pad");
 
     for (const auto axes : {StickAxes{6554, 0}, StickAxes{-6554, 0},
                             StickAxes{0, 6554}, StickAxes{0, -6554}}) {
         const RideActions deflected{.stick = axes};
-        input.sample(released, std::nullopt);
-        check(input.sample(released, deflected) == deflected, "Intentional axis value did not acquire the pad");
+        input.sample(released, std::nullopt, 0);
+        check(input.sample(released, deflected, first) == deflected, "Intentional axis value did not acquire the pad");
     }
-    check(input.sample(released, steering) == steering, "Held pad lost raw axes");
-    check(input.sample(released, centered) == centered, "Centered stick turned into released keys");
-    check(input.sample(released, jitter) == jitter, "Selected pad lost its raw sample within the dead zone");
+    check(input.sample(released, steering, first) == steering, "Held pad lost raw axes");
+    check(input.sample(released, centered, first) == centered, "Centered stick turned into released keys");
+    check(input.sample(released, jitter, first) == jitter, "Selected pad lost its raw sample within the dead zone");
+    check(input.sample(released, jitter, replacement) == released, "Replacement pad inherited steering without input");
+    check(input.sample(released, jump, replacement) == jump, "Replacement pad could not acquire control");
+    check(input.sample(released, jitter, replacement) == jitter, "Replacement lost control after Jump");
 
     for (const auto key : {RideActions{.left = true}, RideActions{.right = true},
                            RideActions{.forward = true}, RideActions{.backward = true},
                            RideActions{.cant = true}, RideActions{.trick = true}, RideActions{.jump = true}}) {
-        check(input.sample(released, steering) == steering, "Active stick did not take over from released keys");
-        check(input.sample(key, jump) == key, "Keyboard did not override a pressed pad button");
-        check(input.sample(key, steering) == key, "Held keyboard action did not override a deflected stick");
-        check(input.sample(released, centered) == released, "Key release returned to an idle pad");
+        check(input.sample(released, steering, first) == steering, "Active stick did not take over from released keys");
+        check(input.sample(key, jump, first) == key, "Keyboard did not override a pressed pad button");
+        check(input.sample(key, steering, first) == key, "Held keyboard action did not override a deflected stick");
+        check(input.sample(released, centered, first) == released, "Key release returned to an idle pad");
     }
-
-    check(input.sample(released, cant) == cant, "Cant alone did not acquire the pad");
-    check(input.sample(released, std::nullopt) == released, "Unplug left a held pad action");
-    check(input.sample(released, centered) == released, "Reconnected idle pad inherited selection");
-    check(input.sample(released, jump) == jump, "Jump alone did not acquire the pad");
+    check(input.sample(released, cant, first) == cant, "Cant alone did not acquire the pad");
+    check(input.sample(released, std::nullopt, 0) == released, "Unplug left a held pad action");
+    check(input.sample(released, centered, first) == released, "Reconnected idle pad inherited selection");
+    check(input.sample(released, jump, first) == jump, "Jump alone did not acquire the pad");
     const RideActions key{.forward = true};
-    check(input.sample(key, std::nullopt) == key, "Unplug lost a held keyboard action");
-    check(input.sample(key, steering) == key, "Reconnected pad overrode a held keyboard action");
-    check(input.sample(released, steering) == steering, "Held pad did not take over after the key was released");
+    check(input.sample(key, std::nullopt, 0) == key, "Unplug lost a held keyboard action");
+    check(input.sample(key, steering, first) == key, "Reconnected pad overrode a held keyboard action");
+    check(input.sample(released, steering, first) == steering, "Held pad did not take over after the key was released");
 }
 
 void preferences() {
@@ -145,6 +252,7 @@ void preferences() {
     std::ofstream(config) << " \tJoystick\r\nMouse\r\n";
     const Installation game(root);
     check(selected_control_device(game) == ControlDevice::joystick, "Did not use just the first installed token");
+    check(raw_navigation_selected(game) && !raw_navigation_selected(), "Installed joystick preference escaped its game");
     std::ofstream(config) << "Joystick2";
     check(selected_control_device(game) == ControlDevice::keyboard, "Accepted a device prefix instead of the full name");
     std::ofstream(config) << " \r\n";
@@ -167,10 +275,17 @@ void preferences() {
     select_control_device(ControlDevice::joystick);
     check(!std::getenv("BZ_CONTROL_DEVICE") && selected_control_device(game) == ControlDevice::joystick,
           "Saved joystick preference was only a session override");
+    check(raw_navigation_selected() && raw_navigation_selected(game), "Tools missed a saved joystick selection");
+    setenv("BZ_CONTROL_DEVICE", "Invalid", 1);
+    check(!raw_navigation_selected() && !raw_navigation_selected(game), "Invalid override activated an unmapped stick");
+    bool rejected = false;
+    try { (void)selected_control_device(game); } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "Gameplay accepted an invalid direct device selection");
     setenv("BZ_CONTROL_DEVICE", "Mouse", 1);
     check(selected_control_device(game) == ControlDevice::mouse, "Direct launch ignored the device override");
     select_control_device(ControlDevice::automatic);
     check(selected_control_device(game) == ControlDevice::automatic, "Menu Auto choice did not reach the overridden ride");
+    check(!raw_navigation_selected(game) && !raw_navigation_selected(), "Auto left unmapped navigation enabled");
     unsetenv("BZ_CONTROL_DEVICE");
     check(selected_control_device(game) == ControlDevice::joystick, "Direct launch replaced saved device");
     select_control_device(ControlDevice::automatic);
@@ -188,6 +303,10 @@ int main() try {
     counters();
     signed_counter_wrap();
     focus_and_menu();
+    mouse_deadlines();
+    mouse_button_snapshots();
+    mouse_recapture();
+    mouse_restart();
     queued_menu_buttons();
     automatic_ride_input();
     preferences();

@@ -2,12 +2,14 @@
 #include "career.hpp"
 #include "path_report.hpp"
 #include "ride_animation.hpp"
+#include "ride_announcer.hpp"
 #include "ride_balance.hpp"
 #include "ride_dispatch.hpp"
 #include "ride_legs.hpp"
 #include "ride_metrics.hpp"
 #include "ride_recovery.hpp"
 #include "ride_replay.hpp"
+#include "ride_script.hpp"
 #include "review_recording.hpp"
 #include "remote_rider.hpp"
 #include "rider_bounds.hpp"
@@ -47,16 +49,18 @@ unsigned checkpoint_count(const std::vector<CourseGate>& gates) {
 }
 
 std::uint32_t seed_scenery(const Installation& game, const HeightField& terrain,
-                           std::string_view course, std::string_view weather, RideLoad load) {
+                           std::string_view course, std::string_view weather, const RideLoad& load) {
+    auto seed = load.seed;
     if (load.origin) {
         auto snow = SnowField::race_weather(game, course, weather, terrain);
         if (snow) {
-            snow->fill_origin(load.seed);
+            snow->fill_origin(seed);
             load.origin->emplace(std::move(*snow));
         }
     }
-    return load.seed;
+    return seed;
 }
+} // namespace
 
 // A grid has one terrain, scenery mesh set, gate list and recovery network.
 // Per-rider queries and animation caches stay private.
@@ -68,14 +72,13 @@ struct RideTrack {
     std::vector<RecoveryPath> paths;
     RaceCountdown countdown;
 
-    RideTrack(const Installation& game, std::string_view course, std::string_view weather, RideLoad load)
+    RideTrack(const Installation& game, std::string_view course, std::string_view weather, const RideLoad& load)
         : surface(game, course), placement_seed(seed_scenery(game, surface.terrain(), course, weather, load)),
           objects(game, surface.terrain(), course, weather, placement_seed),
           gates(read_course_gates(game.require(course_content_directory(course) + "object_data.txt"),
                                   surface.terrain())),
           paths(read_recovery_paths(game, course)), countdown(read_race_countdown(game)) {}
 };
-} // namespace
 
 RideVibration ground_ride_vibration(float speed, float previous_steering, unsigned draw) {
     if (draw == 0 || speed == 0) return {};
@@ -117,7 +120,7 @@ struct RiderMotion {
     glm::vec3 older;
     LiveFrame frame;
     RideMetrics metrics;
-    unsigned recoveries = 0, contacts = 0, falls = 0;
+    unsigned recoveries = 0, manual = 0, contacts = 0, falls = 0;
 
     RiderMotion(const RiderConfig& config, RideSpawn spawn, std::span<const RideObject> objects)
         : recovery(spawn), animator(config), legs(config.general), scene{objects, {}, {}} {}
@@ -137,6 +140,9 @@ struct LiveRide::Data : RiderMotion {
     std::optional<HalfpipeRide> pipe;
     std::optional<TrickJudge> judge;
     TrickTracker tricks;
+    struct SpeakerConfig { std::string phrases, samples; };
+    std::optional<SpeakerConfig> speaker;
+    std::unique_ptr<RideAnnouncer> announcer;
     const std::vector<CourseGate>& gates;
     bool simplified = false;
     bool has_captured_pose = false;
@@ -171,7 +177,7 @@ struct LiveRide::Data : RiderMotion {
     std::array<int, 2> runout_markers;
     std::vector<int> gate_ticks;
     std::array<int, 3> centiseconds;
-    unsigned steps, air, pushes, jumps, impacts, manual;
+    unsigned steps, air, pushes, jumps, impacts;
 
     Data(const RiderConfig& config, std::shared_ptr<const RideTrack> world, CourseMode event, RaceDistance length,
          std::string_view board, RideSpawn start_point)
@@ -196,6 +202,11 @@ struct LiveRide::Data : RiderMotion {
         // G 1007940c: Practice tracks jumps too, independently of wall assistance.
         if (mode == CourseMode::BigAir || mode == CourseMode::Halfpipe || mode == CourseMode::Practice)
             judge = read_trick_judge(game, course);
+        if (mode == CourseMode::BigAir || mode == CourseMode::Halfpipe) {
+            if (const auto* config = find_setting(level, "Speaker"))
+                speaker.emplace(text(config->children, "phrase_file", ""),
+                                text(config->children, "speaker_sample_dir", ""));
+        }
         restart();
     }
 
@@ -306,14 +317,7 @@ struct LiveRide::Data : RiderMotion {
         frame.released = timer.player_released();
         frame.seconds_to_release = timer.seconds_to_release();
         frame.elapsed = timer.elapsed_seconds();
-        if (completes_trick_ride) {
-            // G 1007fa6d still calls 10085370 with a zero time for a missed split.
-            // The finish callback posts the judged score independently of that time.
-            if (mode != CourseMode::Practice && frame.crossed_finish()) {
-                frame.score = judge_tricks(*judge, tricks.hits());
-                tricks.finish(*judge, *frame.score);
-            } else tricks.clear_caption();
-        }
+        if (completes_trick_ride && !frame.score) tricks.clear_caption();
         std::ranges::copy(timer.results(), frame.results.begin());
     }
 
@@ -414,6 +418,12 @@ struct LiveRide::Data : RiderMotion {
             // G 1008540a: even a missed gate posts the raw finish clock.
             if (standings && stage == RaceGate::finish)
                 (*standings)[2] = posted_time(boarder::centiseconds(timer.elapsed_seconds()));
+            // G 1007fa6d still calls 10085370 on a missed split. The verdict
+            // precedes the finish turn and pose, even when the time is zero.
+            if (stage == RaceGate::finish && judge && mode != CourseMode::Practice) {
+                frame.score = judge_tricks(*judge, tricks.hits());
+                tricks.finish(*judge, *frame.score);
+            }
             if (stage == RaceGate::finish && voice_rules && !material_only) {
                 // G 100855f0..10085680: use the previous HUD rank, or the
                 // unrounded time argument (zero on a missed split) in mode 7.
@@ -509,7 +519,7 @@ struct LiveRide::Data : RiderMotion {
                                  rival ? 1.5f : 1.f, input.reversed, input.falling, rival, heights, balance.target, input.jump};
         // G 1009ac94 and 1009bb12 still visit the trick observer after
         // crossing. A pending landing can give feedback, not rescore the run.
-        auto* const observer = judge && !projecting ? &tricks : nullptr;
+        auto* const observer = judge ? &tricks : nullptr;
         if (observer) observer->begin_tick(*judge, input.state == 6 ? dispatch.trick : 0, goofy);
         RideIntersections intersections{};
         intersections.scene = &scene;
@@ -534,6 +544,10 @@ struct LiveRide::Data : RiderMotion {
         } else {
             score(false, review, {}, standings, true, checkpoint_feedback);
         }
+        // Trick requests and the verdict consume their phrase draws before
+        // the capture's leg tremor. They keep running during projected turns.
+        if (announcer && !tricks.speech().empty())
+            announcer->submit(tricks.speech(), frame.tick + runout_step + 1);
         processed_steering = result.input.steering;
         const RidePoseInput animation{dispatch.state, keys.steering, result.input.squatting, dispatch.reversed,
                                       input.first_offset, input.second_offset, dispatch.direction, dispatch.trick,
@@ -582,8 +596,11 @@ LiveRide::LiveRide(const Installation& game, std::string_view course, std::strin
         throw std::runtime_error("Select a downhill, Practice, Ramp or Halfpipe course from --list-tracks");
     if (record_replay && distance == RaceDistance::FirstCheckpoint)
         throw std::runtime_error("A qualifying split is not a full-course replay");
-    data_ = std::make_unique<Data>(RiderConfig(game, player), std::make_shared<RideTrack>(game, config, weather, load),
-                                   course_mode(config), distance, board, read_solo_spawn(game, config));
+    const auto spawn = load.championship_practice ? read_practice_spawn(game, config) : read_solo_spawn(game, config);
+    auto track = std::move(load.retained);
+    if (!track) track = std::make_shared<RideTrack>(game, config, weather, load);
+    data_ = std::make_unique<Data>(RiderConfig(game, player), std::move(track),
+                                   course_mode(config), distance, board, spawn);
     data_->goofy = goofy;
     data_->configure(game, config, weather);
     if (record_replay) data_->recording.emplace();
@@ -629,10 +646,18 @@ void LiveRide::record_route(RouteRecorder& recorder) { data_->route_recorder = &
 std::span<const int> LiveRide::gate_ticks() const { return data_->gate_ticks; }
 std::span<const CourseGate> LiveRide::gates() const { return data_->gates; }
 glm::vec3 LiveRide::published_velocity() const { return data_->rider.motion.published_velocity; }
+std::shared_ptr<const RideTrack> LiveRide::retain_track() const { return data_->track; }
 const HeightField& LiveRide::terrain() const { return data_->surface.terrain(); }
 std::uint32_t LiveRide::placement_seed() const { return data_->track->placement_seed; }
 std::uint32_t LiveRide::seed_after_placement() const { return data_->track->objects.seed_after_placement(); }
 bool LiveRide::uses_halfpipe() const { return data_->pipe.has_value(); }
+
+void LiveRide::configure_pipe_playback(PipePlayback playback) {
+    if (playback == PipePlayback::assisted && !data_->pipe)
+        throw std::runtime_error("This ride recording requires Halfpipe assistance in the selected weather");
+    if (playback == PipePlayback::legacy && data_->pipe)
+        data_->pipe->use_legacy_forecast();
+}
 const MaterialMap& LiveRide::material_map() const { return data_->surface.material_map(); }
 std::string_view LiveRide::weather() const { return data_->weather_key; }
 GhostTiming LiveRide::measure_ghost(const Trajectory& replay) const {
@@ -726,6 +751,23 @@ void LiveRide::begin_field_voice(const Installation& game, std::string_view play
         std::cerr << "Rider voice unavailable for " << player << ": " << error.what() << '\n';
     }
 }
+bool LiveRide::judged_tricks() const {
+    return data_->mode == CourseMode::BigAir || data_->mode == CourseMode::Halfpipe;
+}
+
+RideAnnouncer* LiveRide::begin_announcer(const Installation& game, std::string_view course,
+                                        std::string_view character, bool exhibition) {
+    const auto& speaker = data_->speaker;
+    if (!speaker) return nullptr;
+    auto& announcer = data_->announcer;
+    announcer = std::make_unique<RideAnnouncer>(game, speaker->phrases, speaker->samples, resource_key(character),
+        trick_discipline(data_->mode == CourseMode::BigAir, course_content_directory(course)),
+        0.f, data_->random_state, RideAnnouncer::Clock::simulation);
+    using enum RideAnnouncer::Introduction;
+    announcer->introduce(exhibition ? event_and_rider : rider_only);
+    return announcer.get();
+}
+
 bool LiveRide::uses_simulated_voice() const { return data_->field_voice_tick.has_value(); }
 void LiveRide::end_field_voice() {
     data_->voice_rules.reset();
@@ -785,6 +827,11 @@ void LiveRide::project_runout(const std::function<void()>& advance_field) {
     // Present the crossing first, then replay just the contacts at 100 Hz.
     auto& data = *data_;
     RiderMotion crossing = data;
+    // A pending landing can change hit details and speech after the score
+    // has posted. Keep its draws but expose only the crossing to the caller.
+    std::optional<TrickTracker> crossing_tricks;
+    if (data.judge) crossing_tricks.emplace(data.tricks);
+    const auto crossing_step = data.runout_step;
     // Projected ticks still consume the field's speech draws for scoring.
     // All riders share this capture; only visible turns submit output.
     const bool capture_enabled = data.sound_capture && data.sound_capture->enabled;
@@ -793,7 +840,8 @@ void LiveRide::project_runout(const std::function<void()>& advance_field) {
     advance_field();
     data.projecting = false;
     if (capture_enabled) data.sound_capture->enabled = true;
-    data.runout_step = 0;
+    data.runout_step = crossing_step;
+    if (crossing_tricks) data.tricks = std::move(*crossing_tricks);
     static_cast<RiderMotion&>(data) = std::move(crossing);
 }
 

@@ -63,9 +63,11 @@ The spatial observer checks shared scene cells, not a spherical distance cutoff.
 
 **Voices** controls the announcer independently of board sounds. Big Air and Pipe courses with an installed speaker use the level’s phrase file and samples. The announcer identifies the rider by the character folder, not the display name or your profile name. Arcade and Exhibition events introduce the event and rider. Championship qualifiers and Exhibition practice introduce just the rider. Alpine uses the Quarterpipe line and the other two Pipe venues use Halfpipe.
 
-Pause suspends commentary. Restart clears it without repeating the introduction. Starting partway through a run skips earlier calls. The announcer finishes a pending line at normal speed during the automatic replay, even when the picture is stopped or reversed. Rewinding does not repeat the calls.
+Pause suspends commentary. Restart clears it without repeating the introduction. Starting partway through a run skips earlier audio, but judged career events still simulate the calls. The announcer finishes a pending line at normal speed during the automatic replay, even when the picture is stopped or reversed. Rewinding does not repeat the calls.
 
-A line can contain several clips or be deliberately silent. A busy announcer can skip a jump remark. An interrupting call clears pending words and stops the current clip. Missing samples are reported without silencing other sounds. The rider and event announcer draw from one sequence, so a rider reaction can change the next phrase. Unlike Windows, speech never changes physics or opponent choices. The exact words, timing of interruptions and final mix need comparison with Windows.
+A line can contain several clips or be deliberately silent. A busy announcer can skip a jump remark. An interrupting call clears pending words and stops the current clip. Missing samples are reported without silencing other sounds.
+
+In Big Air and Halfpipe qualification and Exhibition, the rider, announcer and rival judges draw from one sequence. Muting **Voices** does not remove the draws. The simulation measures each word in 100 Hz updates from the installed sample length, rather than asking the audio device whether it has finished. This keeps rival marks repeatable during silent playback. The exact words, timing of interruptions and final mix need comparison with Windows.
 
 The announcer keeps the last assigned trick name even if the spoken line is interrupted. Before the first landing, the phrase file’s own `TRICK_NAME` rule applies.
 

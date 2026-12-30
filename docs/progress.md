@@ -4,7 +4,15 @@
 
 [Network Race diagnostics](multiplayer.md#checking-a-recorded-network-race) distinguish a confirmed round from a matching but interrupted recording. Unlike single-rider control logs, one trace can reproduce the shared starting grid, every rider's inputs and departures. Reproducing a native trace does not verify the Windows protocol or network latency.
 
-**Controller support** is shared by Classic and Enhanced. Use a mapped gamepad for [player names and menus](rendering.md), riding, finish replays and [free-camera playback](rendering.md). In the course viewer, Share or F12 saves the rendered frame. Virtual controller checks do not establish physical gamepad, Steam Deck or vibration quality.
+**Controls** on the launcher opens the same [device and keyboard settings](rendering.md) for Classic and Enhanced. Keyboard assignments survive relaunch. A custom Menu key opens the ride menu unless a riding action shares it. Esc always works. US Arcade checks on Wayland exercised jumping, steering, pause and return to the original menus with both OpenGL and Vulkan. Releasing Ctrl while another window had focus left the rider neutral on return.
+
+**Mouse** controls were checked on private X11 and Wayland displays. On X11, the US and European installations accepted clicks on Skip Qualification and its confirmation. Dragging off the button before release cancelled the click. On Wayland, both OpenGL and Vulkan accepted the first click without leaving and re-entering the window. With Mouse selected, opening the pause menu while charging freed the pointer. Releasing the held button did not select a command; a new click did.
+
+Mapped gamepads also support [player names and menus](rendering.md), finish replays and [free-camera playback](rendering.md). In the course viewer, Share or F12 saves the rendered frame. On the first Wayland Arcade launch, a virtual controller charged and released a jump and opened the menu with Start without a keyboard or window switch. This does not establish physical gamepad, Steam Deck or vibration quality.
+
+In standalone Championship races, Esc opened the pause menu on both display systems. Holding Ctrl to continue did not charge a jump. The same relative mouse moves on US X11 and European Wayland produced the same steering values before and after recapture. Four mouse and virtual-controller recordings replayed with identical input tapes, player position and velocity and six rider entries at the sampled tick. That comparison stops before retirement, not at the final standings.
+
+In a US Halfpipe replay, Down and Up scrolled a 19-row results table in opposite directions while an 11-row table stayed still. Space hid and restored both tables. With Native and Original keyboard timing, Return restarted playback once, C switched to the rider camera and holding keypad `+` changed the rate once to 1.5×.
 
 | Goal phase | Evidence and next acceptance gate |
 |---|---|
@@ -25,11 +33,11 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 
 | Original image | Candidate starts | Zword complete | Zword partial | Native rule rewritten | Native slice only |
 |---|---:|---:|---:|---:|---:|
-| US BoarderZ.exe | 1,486 | 457 | 1,029 | 35 | 336 |
-| EU Supreme.exe | 1,621 | 304 | 1,317 | 31 | 334 |
-| US Supreme_Game.dll | 10,502 | 2,894 | 7,608 | 419 | 1,152 |
-| EU Supreme_Game.dll | 10,500 | 2,892 | 7,608 | 419 | 1,152 |
-| All 60 distinct images, including the four above | 47,235 | 13,774 | 33,461 | 1,041 | 5,005 |
+| US BoarderZ.exe | 1,486 | 457 | 1,029 | 35 | 339 |
+| EU Supreme.exe | 1,621 | 304 | 1,317 | 31 | 337 |
+| US Supreme_Game.dll | 10,502 | 2,894 | 7,608 | 419 | 1,153 |
+| EU Supreme_Game.dll | 10,500 | 2,892 | 7,608 | 419 | 1,153 |
+| All 60 distinct images, including the four above | 47,235 | 13,774 | 33,461 | 1,041 | 5,013 |
 
 **How the counts were obtained.** The Zword sweep found 14,645 candidates. A radare2 scan added 19,159 starts, data tables added 5,503 (including 11 single-slot tables identified by class metadata), and aligned code after padded returns added 5,930. Another 153 starts came from manual review and 1,845 from independent Ghidra discovery. Among the manually reviewed entries are 83 bodies reached by jumps over eleven padding bytes and the two sound stream workers passed to a thread launcher. For example, the high-time sort passes the constructor for 16 temporary lists as an argument (US `0045fb50`, EU `0045fa20`). Both game DLLs pass `1000a990` and `10010950` to the array constructor loop rather than calling them directly. The same pattern exposes three more element constructors in the shared renderer, software driver and Glide driver. Four other images contain the complete array loop with no direct caller identified. Each Zword result is keyed by image hash, address and artifact ID. Reading it back checks retrieval, not correctness.
 
@@ -39,11 +47,11 @@ The [image manifest](../tools/native_modules.tsv) pins 45 runtime images per edi
 
 All 60 Zword discovery indexes remain partial. For example, 46 apparent starts in the two sound libraries are mixer relocation records, not executable routines. An indirect target can be missed; a pointer, thunk or aligned branch target can look like a distinct function. “Complete” is the tool's status, not proof of the original signature or semantics. Even within the initial sweep, 2,126 of its 4,813 complete results used assumptions. Neither the candidate count nor code size is a valid denominator for percentage of the game ported.
 
-**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 6,046 entries to specific behavior across 227 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. A test path is not a differential comparison.
+**What has been reviewed.** The [source ledger](../tools/native_functions.tsv) links 6,054 entries to specific behavior across 227 native source files. A rewrite covers the named rule; a partial link records only part of the original routine or a deliberate difference. A test path is not a differential comparison.
 
-Of the 41,189 entries without a native link, 21,953 have [original behavior notes](../tools/original_rules.tsv), 2,174 others jump through import slots, 3,784 handle stream lifetimes and 6,036 have a scene registration, factory or method identity. Class metadata and code identify another 3,002 teardown routines, 1,474 calls through base interfaces and 18 scene callbacks. Startup and exit registrations account for 1,424 more entries, and another 152 read the shared course context. Another 695 match reviewed container operations exactly, without identifying the object type. A further 174 identify SurRender class operations and heap helpers. The remaining 307 are unclassified. This is not a count of missing features.
+Of the 41,181 entries without a native link, 21,945 have [original behavior notes](../tools/original_rules.tsv), 2,174 others jump through import slots, 3,784 handle stream lifetimes and 6,036 have a scene registration, factory or method identity. Class metadata and code identify another 3,002 teardown routines, 1,474 calls through base interfaces and 18 scene callbacks. Startup and exit registrations account for 1,424 more entries, and another 152 read the shared course context. Another 695 match reviewed container operations exactly, without identifying the object type. A further 174 identify SurRender class operations and heap helpers. The remaining 307 are unclassified. This is not a count of missing features.
 
-**Names and behavior are separate.** The report has names for 46,948 entries, including 892 from Ghidra. Another 287 still lack names. All 21,002 indexed starts across the two game DLLs have names; 3,142 have native links. An import or class name does not establish the full behavior of a function. All 10,790 distinct indexed virtual method targets across the 60 images have names. Only 1,825 also have a native link. Eleven EU host targets are identified only by matching their 58 table positions against the US executable. Their bodies remain unresolved.
+**Names and behavior are separate.** The report has names for 46,948 entries, including 892 from Ghidra. Another 287 still lack names. All 21,002 indexed starts across the two game DLLs have names; 3,144 have native links. An import or class name does not establish the full behavior of a function. All 10,790 distinct indexed virtual method targets across the 60 images have names. Only 1,825 also have a native link. Eleven EU host targets are identified only by matching their 58 table positions against the US executable. Their bodies remain unresolved.
 
 The startup tables identify 430 additional initialization and cleanup pairs. In 266 cases both ends refer to the same static string buffer, and in 24 they share a circular list sentinel. For the others, the table proves the call and exit registration but not what the callbacks do. Sixteen entries have reviewed playlist, sound configuration or safety editor rules.
 
@@ -305,7 +313,71 @@ The 10 MHz rider speech clock matched the random state before and after all 128 
 
 A second US run put the player in lane six rather than four. The same comparison matched the camera position and direction, snow-box center and random state for all 995 replay Paints. Across the first 1,200 updates of the race, all 7,200 rider positions and published velocities matched, as did the random state after each update. Both original runs left the recent qualifying velocities unchanged during the spectator replay.
 
-The normal game saves those velocities with the qualifying grid. It does not replay Windows Paint intervals or carry the live snow particles across a profile reload.
+A third US run, in Day conditions without snow, used 76 recorded changes to the keyboard controls. The crossing posted at update 3,820, the judge ran at 3,843 and the replay advanced 3,163 times. The following 1,200 race updates matched all 7,200 rider positions and published velocities, as well as the random state and sound refresh phase at each update. All three comparisons ran continuously from qualification to the downhill grid, using measured update intervals, not a saved state from the end of the replay.
+
+In the Club menu, starting the race directly after Time Race or skipping during the ride keeps the live course, including the snow and observer history. The saved grid retains the velocities from qualification. Reloading a profile does not restore live snow particles, and normal play does not use Windows Paint intervals.
+
+### Judged trick events
+
+Big Air and Halfpipe qualifiers and Exhibition use the course's random sequence for rival scores. Both Windows hosts reach the judge through the same finish wait as Time Race, before starting replay. With five rivals, Big Air draws ten values and Halfpipe draws fifteen. The player's own mark is already posted. [Simulation 41](physics.md) follows the active course camera's speed when advancing snow. Earlier simulation 39 recordings retain unit speed.
+
+On both installations, Village Big Air qualification and Halfpipe Exhibition reproduced the marks and saved standings when replayed with a different profile clock. A fresh clock changed the rival marks. Returning to the track just after the Big Air finish also changed the rival marks without changing the player's crossing report. These checks passed in Release and under ASan/UBSan.
+
+In the other two combinations, Alpine Big Air Exhibition and Halfpipe qualification, neutral controls finished with zero points. Replaying each recording reproduced all six rows and the saved files on both installations. US OpenGL and European Vulkan finish captures also matched their respective silent results, not each other's pictures. Separately, the US Canyon Run Time Race retained all 4,490 observed random states, including 301 ride-out updates.
+
+An original US Alpine Big Air qualification at sunset matched 2,524 controller-poll random states, all 2,523 available rider positions, both sides of 388 snow updates and all six score rows by heat slot. The player held Jump on ticks 1056–1183, crossed after 2,501 updates and rode out for 23 more. The original roster was not retained, so this does not establish rival identity or final standings. The comparison used the measured Windows Paint schedule, not native display timing. Audio output was not compared.
+
+In two US Alpine Halfpipe Exhibitions, coasting off a lip after landing no longer carries over the last jump's rotation correction. With the original buttons and Paint intervals, both runs matched the available positions through the finish (5,762 and 3,740 samples), camera positions and directions (1,113 and 879 Paints) and all 41 air-to-ground transitions, including initial contact. The native crossings coincided with the original judge calls at updates 5,763 and 3,740. The second run also matched all 25 recorded ride-out polls and 24 available ride-out positions.
+
+All three recorded jumps matched in sample count, peak height, wall selection, landing grade and grab fraction. None qualified as a wall launch, and both final marks were zero. The last jump was still in flight when judged.
+
+The first comparison used inferred night lighting. The random sequence still differs after 922 updates at a rider speech draw. In the second, all 3,765 pre-movement random states matched. The cached heading during countdown differs in both; the measured forward axes agree from update 302 through the last pre-finish poll. These checks do not establish a successful scored Halfpipe trick, rival standings or European timing. Replaying the earlier simulation 41 inputs retained both previous native traces byte for byte.
+
+In a separate US Arcade run on Village Halfpipe at night, Akiko rode the Stylus in regular stance. Replaying the recorded button changes on both native imports matched all 3,095 pre-movement positions and posted velocities bit for bit. The first hit fell on wall 1 after 73 samples; the second landed cleanly on wall 2 after 96. Both heights, landing grades, signed half-turns and all four score components matched. The total was 3.22471666 (3.225 in the HUD, 3.22 in results). The original launch clock was not recorded; this is not a random-stream comparison or an EU Windows reference.
+
+### SDL controls and the original input queue
+
+Both Windows hosts poll device state on live rider updates, including the countdown. The stock DirectInput enumerator accepts a keyboard and joystick but skips the mouse. In US One Event Pipe the mouse lookup returned null. Native Mouse control exposes the otherwise dormant rider mapping. Local rides consume SDL3 stick, button and relative mouse events through each simulation deadline. Network submissions keep their own sampling clock.
+
+In US Practice, a Ctrl/Left/Right chord pressed and released between polls left the original steering stuck to the left for all 75 subsequent samples. The host advances one event too far after erasing an accepted transition. The optional Original keyboard timing reproduces that behavior; normal play preserves the order of each key's press and release.
+
+### Record table controls
+
+In a US Village Halfpipe replay with 25 scores and one heading, the starting scroll target was row 11. Holding Up changed it to 0 and holding Down changed it to 12. The first nonzero speed after each reversal came on poll 12. Releasing the key left the target unchanged. The heading moves with the records. Each row takes 38 layout units, the height of the font's outer bounds. This keeps all 15 visible rows above the Space prompt.
+
+The hosts poll held arrows on the transition into results, but that last live cycle does not move the table. Subsequent visible menu cycles accumulate until Paint. Paint moves the rows once at the final speed. Extra elapsed ticks beyond the 20-dispatch limit add movement time without extra button polls.
+
+### First spectator view
+
+US Canyon Run Practice reached review on live update 16,898, one update after the last live Paint. The first results Paint had zero replay updates: the camera eye was zero and the published matrix still matched the last live view. Restart after 123 review updates and 44 Paints retained the camera history, sound phase and random state. This Day observation did not exercise snowfall.
+
+A separate US Night Time Race entered results at update 3,888. Judgment consumed five random draws. With no intervening observer step, the first spectator Paint repositioned 128 flakes in 384 draws (`11E898FA` to `E6F7D27A`). These are observed transition states, not a reconstruction of the entire qualifying run. The retained Club course applies that first Paint after judging. Existing recorded starts retain their original cadence.
+
+### Championship downhill Practice
+
+The first race-grid slot (second authored start), rather than the solo start, reproduced all 53 observed US Canyon Run positions and the three snow updates. In a same-course comparison through Skip, the subsequent 21 updates matched all 126 rider positions and both velocity vectors, sound phase and random state. This comparison uses the original snow update times, not the native display cadence.
+
+The original Club menu retains the placed course, snow, camera history and sound phase from unqualified Practice for the first immediate Skip. In separate US runs, restarting Practice with F5, changing boards and explicitly saving all kept the course loaded. The F5 comparison matched all 242 movement updates across the restart, 28 snow updates and the random state and sound phase at the first race observer call. Both native editions took the retained path from the Club menu. Reopening a saved grid does not restore a live course.
+
+The Club also retains the course when leaving Practice from spectator replay. In two consecutive US finishes the spectators kept the last ten velocities from before the crossing. The sound clock continued through 498 replay updates before Restart and 306 before Return to Menu. The two runouts lasted 298 and 303 updates; the native fixed clock does not use either duration as a constant.
+
+In that US daytime Canyon Run comparison the native rider matched all 35,858 comparable positions, all 35,860 input-poll random states and sound phases, and the camera eye and direction at all 311 replay Paints. After Skip, all 21,319 measured player updates still matched. The first rival difference at the normal fixed rate came on landing at update 11,979. An earlier difference in the shared random sequence came at update 1,388: a landing speech request passed the original two-second cooldown but only 0.98 seconds had elapsed on the fixed clock.
+
+A separate comparison supplied the original ordinary speech check and relatch timestamps, not the decisions. All 458 checks and 127 relatches agreed. Sampling after each pilot update, before physics, matched all 127,914 rider positions and both velocity vectors, and all 21,319 random states and sound phases. This was a measured-clock comparison, not a change to native play. High-air cooldown timestamps were not captured. Five rivals finished; the player reached the second checkpoint before capture stopped.
+
+Restarting a recorded Practice run discards the abandoned attempt. In a 571-update run after F5, playback matched all 40 reported simulation fields and all six saved files.
+
+### Championship downhill results
+
+The race ranks riders before playback. Other heats and the next weather use the random state **after** playback. Three separate US Canyon Run comparisons check different boundaries:
+
+- On a Day run with measured speech clocks and Paint times, all 796 six-rider samples and 1,592 Paints still agreed through update 31,840. The next movement, before another Paint, reached `B99B8F72`. All six riders had crossed; scoring spent no more draws.
+- Starting from the six posted rows and the observed random state just before scoring, all 18 clock words, eligibility flags and twelve Club 1 places and points matched. The player finished fifth in 332.34 seconds. Minna’s missing finish used two draws and became 339.34. The original admitted 399 replay updates over 20 Paints, then offered Frozen Stream in cloudy weather. This comparison did not reconstruct the preceding ride.
+- In a separate early retirement, the scorer made 15 draws for the five opponents. The next event was Frozen Stream at night. Starting at that scorer boundary, native reload and Windows export reproduced the original explicit Save, including all 36 riders and all 2,094 bytes of `Savegame_0.sav`. Retire alone returned to the Club without writing a Windows save. The native profile still checkpoints each completed round.
+
+A US Night capture caught the first results Paint before any replay movement. With the measured incoming camera basis and previous box center, the zero eye reproduced the new center and all 384 random draws for the 128 flakes. The original stopped with an exception after that Paint; this is not a full snowy replay comparison.
+
+On both native installations, declining Retire kept the grid; resuming and confirming returned to Frozen Stream and advanced the saved revision once. Full Night races reached the six-rider replay, accepted rider-view and keypad controls and reopened at the next event. Separate version 32 recordings produced the same saved session bytes as before, both headlessly and after watching the results.
 
 ### Championship profiles
 

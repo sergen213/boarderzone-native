@@ -4,6 +4,7 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <Qt>
+#include <array>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -52,12 +53,56 @@ void preferences() {
     const Keys edited;
     check(edited[Keys::jump].code == SDLK_Q && edited[Keys::left].code == SDLK_Q &&
           edited[Keys::menu].code == SDLK_TAB, "Session edits did not reach the next reader");
+    session.restore_defaults();
+    expect_defaults(session);
+    expect_defaults(Keys{});
     check(!setenv("BZ_KEYBOARD", "A,B,C,D,E,F,G,INVALID", 1), "Cannot set malformed keyboard override");
     Keys malformed;
     expect_defaults(malformed);
     check(malformed.assign(Keys::jump, Qt::Key_J, false), "Cannot repair malformed session table");
     unsetenv("BZ_KEYBOARD");
     expect_saved();
+    keys.restore_defaults();
+    expect_defaults(keys);
+    expect_defaults(Keys{});
+    check(!std::getenv("BZ_KEYBOARD"), "Restoring persistent defaults created a session override");
+}
+
+void original_queue() {
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", 1) &&
+          !setenv("BZ_KEYBOARD_TIMING", "Original", 1), "Cannot select original keyboard timing");
+    boarder::RideKeyboard original;
+    check(!unsetenv("BZ_KEYBOARD_TIMING"), "Cannot restore native keyboard timing");
+    boarder::RideKeyboard native;
+    const auto send = [&](SDL_Scancode code, bool down, std::uint64_t time) {
+        SDL_KeyboardEvent key{};
+        key.scancode = code;
+        key.down = down;
+        key.timestamp = time;
+        original.enqueue(key);
+        native.enqueue(key);
+    };
+
+    // US Practice 40f8e2 -> 40e3ea: six due edges A..F, delivered
+    // A,C,E then B,F then D. The skipped Left press outlives its release.
+    for (bool down : {true, false})
+        for (auto code : {SDL_SCANCODE_LCTRL, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT}) send(code, down, 10);
+    using boarder::RideActions;
+    check(original.actions(10) == RideActions{.right = true, .jump = true} &&
+          original.actions(20) == RideActions{.left = true, .jump = true} &&
+          original.actions(30) == RideActions{.left = true} &&
+          original.actions(40) == RideActions{.left = true}, "Original chord no longer matches the rider polls");
+    check(native.actions(10) == RideActions{.left = true, .right = true, .jump = true} &&
+          native.actions(20) == RideActions{}, "A quick chord left a native riding key held");
+
+    original.reset();
+    send(SDL_SCANCODE_UP, true, 50);
+    send(SDL_SCANCODE_RIGHT, true, 80);
+    send(SDL_SCANCODE_DOWN, true, 50);
+    check(original.actions(50) == RideActions{.forward = true, .backward = true} &&
+          original.actions(79) == RideActions{.forward = true, .backward = true} &&
+          original.actions(80).right, "Skipped timestamp stopped the scan or lost its own deadline");
+    unsetenv("BZ_KEYBOARD");
 }
 
 void timed_edges() {
@@ -128,6 +173,73 @@ void timed_edges() {
         check(keyboard.actions(deadline) == boarder::RideActions{.jump = true},
               "A dropped future release leaked the physical snapshot into a catch-up tick");
     check(keyboard.actions(400) == boarder::RideActions{}, "Overflow recovery missed the final dropped edge's deadline");
+    unsetenv("BZ_KEYBOARD");
+}
+
+void continue_key_edges() {
+    using boarder::RideActions;
+    constexpr struct {
+        const char* bindings;
+        SDL_Scancode activation;
+        RideActions fresh;
+    } cases[]{
+        {"CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", SDL_SCANCODE_LCTRL, {.jump = true}},
+        {"CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", SDL_SCANCODE_RCTRL, {.jump = true}},
+        {"SPACE,SHIFT,ENTER,LEFT,RIGHT,UP,DOWN,CONTROL", SDL_SCANCODE_RETURN, {.trick = true}},
+        {"SPACE,SHIFT,ENTER,LEFT,RIGHT,UP,DOWN,CONTROL", SDL_SCANCODE_KP_ENTER, {.trick = true}},
+        {"SPACE,SHIFT,SPACE,LEFT,RIGHT,UP,DOWN,CONTROL", SDL_SCANCODE_SPACE, {.trick = true, .jump = true}},
+    };
+    for (const auto& [bindings, activation, fresh] : cases) {
+        check(!setenv("BZ_KEYBOARD", bindings, 1), "Cannot set Continue fixture");
+        boarder::RideKeyboard keyboard;
+        std::array<bool, SDL_SCANCODE_COUNT> keys{};
+        keys[activation] = true;
+        keyboard.synchronize(keys.data());
+        check(keyboard.actions(10) == fresh, "Continue fixture did not hold the riding action");
+
+        keyboard.consume(activation);
+        if (activation == SDL_SCANCODE_LCTRL) {
+            keys[SDL_SCANCODE_RCTRL] = true;
+            keyboard.synchronize(keys.data());
+            check(keyboard.actions(15) == fresh, "Consuming left Control also disabled right Control");
+            keys[SDL_SCANCODE_RCTRL] = false;
+        }
+        keys[SDL_SCANCODE_LEFT] = true;
+        keyboard.synchronize(keys.data());
+        const RideActions steering{.left = true};
+        check(keyboard.actions(20) == steering && keyboard.actions(30) == steering,
+              "Continue maintained a riding action or swallowed unrelated steering");
+
+        // Focus loss or Auto switching to a pad stops keyboard sampling.
+        keyboard.reset();
+        keyboard.synchronize(keys.data());
+        SDL_KeyboardEvent key{};
+        key.scancode = activation;
+        key.timestamp = 40;
+        key.down = true;
+        keyboard.enqueue(key);
+        check(keyboard.actions(40) == steering, "Returning to keyboard resurrected a held Continue key");
+
+        key.timestamp = 50;
+        key.down = false;
+        keyboard.enqueue(key);
+        check(keyboard.actions(50) == steering, "Releasing Continue triggered a riding action");
+        key.timestamp = 60;
+        key.down = true;
+        keyboard.enqueue(key);
+        auto resumed = fresh;
+        resumed.left = true;
+        check(keyboard.actions(60) == resumed, "Continue blocked a fresh press after release");
+
+        // A release while unfocused may only be observed in the next snapshot.
+        keyboard.consume(activation);
+        keyboard.reset();
+        keys[activation] = false;
+        keyboard.synchronize(keys.data());
+        key.timestamp = 70;
+        keyboard.enqueue(key);
+        check(keyboard.actions(70) == resumed, "Missed key-up left the riding action disabled after focus gain");
+    }
     unsetenv("BZ_KEYBOARD");
 }
 
@@ -237,6 +349,83 @@ void capture_modifier_sides() {
 }
 #endif
 
+void menu_shortcuts() {
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", 1),
+          "Cannot set Menu fixture");
+    const auto shortcut = [](const boarder::RideKeyboard& keyboard, SDL_Scancode scan, SDL_Keycode code) {
+        SDL_KeyboardEvent event{};
+        event.scancode = scan;
+        event.key = code;
+        event.down = true;
+        return keyboard.shortcut(event);
+    };
+    boarder::RideKeyboard stock;
+    check(shortcut(stock, SDL_SCANCODE_LCTRL, SDLK_LCTRL) == SDLK_UNKNOWN &&
+          shortcut(stock, SDL_SCANCODE_RCTRL, SDLK_RCTRL) == SDLK_UNKNOWN,
+          "Default Menu stole Jump");
+    Keys keys;
+    check(keys.assign(Keys::jump, Qt::Key_Space, false), "Cannot move Jump off Control");
+    boarder::RideKeyboard moved;
+    check(shortcut(moved, SDL_SCANCODE_RCTRL, SDLK_RCTRL) == SDLK_ESCAPE,
+          "Menu did not use the alternate Control after Jump moved");
+    check(keys.assign(Keys::menu, Qt::Key_R, false), "Cannot bind Menu to restart");
+    boarder::RideKeyboard mouse;
+    SDL_KeyboardEvent key{};
+    key.scancode = SDL_SCANCODE_R;
+    key.key = SDLK_R;
+    check(mouse.shortcut(key, false) == SDLK_ESCAPE, "Mouse riding ignored the configured Menu key");
+    key.scancode = SDL_SCANCODE_SPACE;
+    key.key = SDLK_SPACE;
+    check(mouse.shortcut(key, false) == SDLK_SPACE && mouse.shortcut(key) == SDLK_UNKNOWN,
+          "Unused keyboard Jump blocked mouse-mode pause");
+    unsetenv("BZ_KEYBOARD");
+}
+
+void pause_and_recovery() {
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", 1),
+          "Cannot set default pause and recovery fixture");
+    SDL_KeyboardEvent back{}, recover{};
+    back.scancode = SDL_SCANCODE_BACKSPACE;
+    back.key = SDLK_BACKSPACE;
+    recover.scancode = SDL_SCANCODE_F3;
+    recover.key = SDLK_F3;
+    const boarder::RideKeyboard stock;
+    for (bool riding_keys : {false, true})
+        check(stock.shortcut(back, riding_keys) == SDLK_BACKSPACE &&
+              stock.shortcut(recover, riding_keys) == SDLK_F3,
+              "Unbound pause and recovery did not reach the ride as distinct commands");
+
+    Keys keys;
+    check(keys.assign(Keys::menu, Qt::Key_Backspace, false), "Cannot bind Backspace to Menu");
+    const boarder::RideKeyboard menu_back;
+    for (bool riding_keys : {false, true})
+        check(menu_back.shortcut(back, riding_keys) == SDLK_ESCAPE &&
+              menu_back.shortcut(recover, riding_keys) == SDLK_F3,
+              "Binding Backspace to Menu displaced direct recovery");
+
+    check(keys.assign(Keys::jump, Qt::Key_Backspace, false) &&
+          keys.assign(Keys::menu, Qt::Key_F3, false), "Cannot bind Backspace and F3");
+    const boarder::RideKeyboard menu_f3;
+    check(menu_f3.shortcut(back) == SDLK_UNKNOWN && menu_f3.shortcut(back, false) == SDLK_BACKSPACE &&
+          menu_f3.shortcut(recover) == SDLK_ESCAPE && menu_f3.shortcut(recover, false) == SDLK_ESCAPE,
+          "Jump or Menu lost precedence over a ride shortcut");
+    check(keys.assign(Keys::cant, Qt::Key_F3, false), "Cannot share F3 with Menu");
+    boarder::RideKeyboard shared;
+    check(shared.shortcut(recover) == SDLK_UNKNOWN && shared.shortcut(recover, false) == SDLK_ESCAPE &&
+          press(shared, back.scancode).jump && press(shared, recover.scancode).cant,
+          "F3 shared with Menu did not give riding controls priority");
+
+    // A layout can change the symbol sent for a bound physical key.
+    back.key = SDLK_F3;
+    recover.key = SDLK_BACKSPACE;
+    check(shared.shortcut(back) == SDLK_UNKNOWN && shared.shortcut(recover) == SDLK_UNKNOWN &&
+          shared.shortcut(recover, false) == SDLK_ESCAPE && shared.shortcut(back, false) == SDLK_F3,
+          "A different layout bypassed the bound scancode");
+    back.key = SDLK_ESCAPE;
+    check(shared.shortcut(back) == SDLK_ESCAPE, "A binding intercepted fixed Escape");
+    unsetenv("BZ_KEYBOARD");
+}
+
 void function_keys() {
     check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,F5", 1),
           "Cannot set shortcut fixture");
@@ -244,7 +433,10 @@ void function_keys() {
     event.scancode = SDL_SCANCODE_F5;
     event.key = SDLK_F5;
     event.down = true;
-    check(boarder::RideKeyboard{}.shortcut(event) == SDLK_R, "Menu binding suppressed the live F5 restart");
+    check(boarder::RideKeyboard{}.shortcut(event) == SDLK_ESCAPE, "Restart stole the assigned Menu key");
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", 1),
+          "Cannot restore unbound F5");
+    check(boarder::RideKeyboard{}.shortcut(event) == SDLK_R, "Unbound F5 did not restart");
     check(!setenv("BZ_KEYBOARD", "F5,F5,F9,LEFT,RIGHT,UP,DOWN,CONTROL", 1),
           "Cannot set function key bindings");
     boarder::RideKeyboard keyboard;
@@ -256,6 +448,50 @@ void function_keys() {
     keyboard.enqueue(event);
     const auto sample = keyboard.actions(0);
     check(sample.jump && sample.cant && sample.trick, "Shared function key did not drive all bound controls");
+    unsetenv("BZ_KEYBOARD");
+}
+
+void physical_restart() {
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", 1) &&
+          !setenv("BZ_KEYBOARD_TIMING", "Original", 1), "Cannot select original restart timing");
+    const boarder::RideKeyboard stock;
+    SDL_KeyboardEvent event{};
+    event.scancode = SDL_SCANCODE_F5;
+    event.key = SDLK_F5;
+    event.down = true;
+    check(stock.shortcut(event) == SDLK_R, "Original timing changed unbound F5 shortcut routing");
+    std::array<bool, SDL_SCANCODE_COUNT> held{};
+    held[SDL_SCANCODE_R] = true;
+    check(!stock.physical_restart(held.data()), "R alone restarted an original-timing ride");
+    held[SDL_SCANCODE_F5] = true;
+    check(stock.physical_restart(held.data()), "R masked a held F5");
+    held[SDL_SCANCODE_R] = false;
+    held[SDL_SCANCODE_LCTRL] = true;
+    check(stock.physical_restart(held.data()), "Control masked a held F5");
+    held[SDL_SCANCODE_LCTRL] = false;
+    held[SDL_SCANCODE_F5] = false;
+    check(!stock.physical_restart(held.data()), "Restart persisted after releasing F5");
+    held[SDL_SCANCODE_F5] = true;
+    check(stock.physical_restart(held.data()) && stock.physical_restart(held.data()),
+          "F5 did not restart on every poll after pressing it again");
+
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,F5,RIGHT,UP,DOWN,CONTROL", 1),
+          "Cannot bind F5 to steering");
+    const boarder::RideKeyboard steering;
+    check(!steering.physical_restart(held.data()) && steering.physical_restart(held.data(), false),
+          "F5 steering must take priority only when riding keys are active");
+    check(!setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,F5", 1),
+          "Cannot bind F5 to Menu");
+    const boarder::RideKeyboard menu;
+    check(!menu.physical_restart(held.data()) && !menu.physical_restart(held.data(), false),
+          "Physical restart stole Menu in keyboard or mouse mode");
+
+    check(!unsetenv("BZ_KEYBOARD_TIMING") &&
+          !setenv("BZ_KEYBOARD", "CONTROL,SHIFT,ALT,LEFT,RIGHT,UP,DOWN,CONTROL", 1),
+          "Cannot restore native restart timing");
+    const boarder::RideKeyboard native;
+    check(!native.physical_restart(held.data()) && !native.physical_restart(held.data(), false),
+          "Native timing polled F5 in addition to routing its shortcut");
     unsetenv("BZ_KEYBOARD");
 }
 
@@ -285,16 +521,22 @@ int main(int argc, char** argv) try {
     check(config.isValid(), "Cannot create keyboard fixture");
     const auto root = config.path().toStdString();
     if (setenv("XDG_CONFIG_HOME", root.c_str(), 1) || setenv("XDG_CONFIG_DIRS", root.c_str(), 1) ||
-        unsetenv("BZ_KEYBOARD")) throw std::runtime_error("Cannot isolate keyboard preferences");
+        unsetenv("BZ_KEYBOARD") || unsetenv("BZ_KEYBOARD_TIMING"))
+        throw std::runtime_error("Cannot isolate keyboard preferences");
     preferences();
     malformed_preferences();
+    original_queue();
     timed_edges();
+    continue_key_edges();
     keypad_aliases();
     modifier_sides();
 #ifdef __linux__
     capture_modifier_sides();
 #endif
+    menu_shortcuts();
+    pause_and_recovery();
     function_keys();
+    physical_restart();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

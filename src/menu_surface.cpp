@@ -1,4 +1,5 @@
 #include "menu_surface.hpp"
+#include "gamepad_navigation.hpp"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -12,16 +13,57 @@
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_properties.h>
 #include <xcb/xcb.h>
+#include <xcb/xinput.h>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
 namespace boarder {
 namespace {
 MenuSurface* current_surface = nullptr;
+
+// Two clients selecting button presses on the same child compete for X11's
+// implicit pointer grab. SDL can see the press but never see the release.
+// Leave Qt's parent and all non-button subscriptions alone.
+void release_child_buttons(QWindow& child) {
+#if QT_CONFIG(xcb)
+    auto* x11 = qGuiApp->nativeInterface<QNativeInterface::QX11Application>();
+    auto* connection = x11->connection();
+    const auto window = xcb_window_t(child.winId());
+    const auto attributes = xcb_get_window_attributes(connection, window);
+    if (auto* reply = xcb_get_window_attributes_reply(connection, attributes, nullptr)) {
+        constexpr auto buttons = XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE;
+        const uint32_t mask = reply->your_event_mask & ~buttons;
+        if (mask != reply->your_event_mask)
+            xcb_change_window_attributes(connection, window, XCB_CW_EVENT_MASK, &mask);
+        std::free(reply);
+    }
+
+    const auto* extension = xcb_get_extension_data(connection, &xcb_input_id);
+    if (!extension || !extension->present) return;
+    const auto query = xcb_input_xi_get_selected_events(connection, window);
+    if (auto* reply = xcb_input_xi_get_selected_events_reply(connection, query, nullptr)) {
+        constexpr auto buttons = XCB_INPUT_XI_EVENT_MASK_BUTTON_PRESS | XCB_INPUT_XI_EVENT_MASK_BUTTON_RELEASE;
+        for (auto it = xcb_input_xi_get_selected_events_masks_iterator(reply); it.rem; xcb_input_event_mask_next(&it)) {
+            if (!it.data->mask_len) continue;
+            auto& mask = *xcb_input_event_mask_mask(it.data);
+            if (!(mask & buttons)) continue;
+            mask &= ~buttons;
+            xcb_input_xi_select_events(connection, window, 1, it.data);
+        }
+        std::free(reply);
+    }
+#else
+    Q_UNUSED(child);
+#endif
+}
 
 void* wayland_surface(QWindow& window) {
     return QGuiApplication::platformNativeInterface()->nativeResourceForWindow("surface", &window);
@@ -59,7 +101,22 @@ struct MenuSurface::Data final : QObject {
         QPointer<QWidget> focus;
     };
 
-    explicit Data(QWidget& host) : menu(host) { menu.installEventFilter(this); }
+    explicit Data(QWidget& host) : menu(host) {
+        menu.installEventFilter(this);
+        connect(qGuiApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* window) {
+            if (!wayland_input || !saved) return;
+            const bool focused = window && window == menu.windowHandle();
+            if (focused == root_focused) return;
+            set_root_focus(focused);
+            // SDL may have missed the initial enter as well as the matching
+            // leave. Clear its snapshot before any later resynchronization.
+            if (!focused) SDL_ResetKeyboard();
+            SDL_Event event{};
+            event.type = focused ? SDL_EVENT_WINDOW_FOCUS_GAINED : SDL_EVENT_WINDOW_FOCUS_LOST;
+            event.window.windowID = SDL_GetWindowID(wayland_input);
+            SDL_PushEvent(&event);
+        });
+    }
 
     QWidget& menu;
     std::string_view driver;
@@ -71,6 +128,8 @@ struct MenuSurface::Data final : QObject {
     QSize input_size, render_size;
     QPoint content_origin;
     bool focus_pending = false;
+    bool root_focused = false;
+    std::optional<QtGamepadFocus> pad_focus;
     bool close_pending = false;
     bool installed_driver = false;
     bool changed_display = false;
@@ -79,6 +138,12 @@ struct MenuSurface::Data final : QObject {
     bool is_wayland() const { return driver == "wayland"; }
 
     SDL_Window* input() const { return is_wayland() ? wayland_input : render; }
+
+    void set_root_focus(bool focused) {
+        root_focused = focused;
+        if (!focused) pad_focus.reset();
+        else if (!pad_focus) pad_focus.emplace();
+    }
 
     bool eventFilter(QObject*, QEvent* event) override {
         if (!saved) return false;
@@ -141,14 +206,49 @@ MenuSurface::MenuSurface(QWidget& menu) : data_(std::make_unique<Data>(menu)) {
 }
 
 MenuSurface::~MenuSurface() {
+    const bool owns_video = data_->wayland_input != nullptr;
+    if (owns_video) {
+        set_menu_input_window(nullptr);
+        data_->set_root_focus(false);
+        SDL_DestroyWindow(std::exchange(data_->wayland_input, nullptr));
+    }
     release_video();
+    if (owns_video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
     current_surface = nullptr;
 }
 
 MenuSurface* MenuSurface::active() { return current_surface; }
 
+bool MenuSurface::has_keyboard_focus(SDL_Window* window) {
+    // Wayland can deliver wl_keyboard.enter before SDL knows the already
+    // mapped Qt surface. Its key events then arrive with window ID zero.
+    if (current_surface && current_surface->data_->wayland_input == window)
+        return current_surface->data_->root_focused;
+    return SDL_GetKeyboardFocus() == window;
+}
+
+void MenuSurface::prepare_menu() {
+    if (!QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) return;
+    // SDL ignores wl_pointer.enter and wl_keyboard.enter for unregistered
+    // surfaces. Register the root before its first frame, then keep it and
+    // its video reference while the Club changes courses beneath it.
+    prepare_video();
+    auto& data = *data_;
+    data.menu.winId();
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
+    data.input_size = data.menu.size();
+    data.wayland_input = wrap_window(data.driver, *data.menu.windowHandle(), "Game menus", data.input_size, 0, true);
+    if (!data.wayland_input) {
+        const std::runtime_error error(SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        throw error;
+    }
+    set_menu_input_window(data.wayland_input);
+}
+
 void MenuSurface::prepare_video() {
     auto& data = *data_;
+    if (data.wayland_input) return;
     const auto platform = QGuiApplication::platformName();
     if (platform == QStringLiteral("xcb")) data.driver = "x11";
     else if (platform.startsWith(QStringLiteral("wayland"))) data.driver = "wayland";
@@ -195,16 +295,14 @@ SDL_Window* MenuSurface::create_window(const char* title, int width, int height,
         return nullptr;
     }
 
-    if (data.is_wayland() && !data.wayland_input) {
-        // Wayland assigns keyboard focus to the Qt toplevel, not its child.
-        // Register that surface before pulling events or creating an EGL
-        // drawable; leave the root as the sole receiver of native input.
-        data.input_size = data.menu.size();
-        data.wayland_input = wrap_window(data.driver, *parent, title, data.input_size, 0, true);
-        if (!data.wayland_input) return nullptr;
-    }
-
     if (!data.saved) {
+        if (data.is_wayland()) {
+            // Do not feed the Qt launch gesture to the new course.
+            SDL_PumpEvents();
+            SDL_FlushEvents(SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP);
+            SDL_FlushEvents(SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL);
+            data.set_root_focus(QGuiApplication::focusWindow() == parent);
+        }
         auto* focus = data.menu.focusWidget();
         data.saved.emplace(Data::Presentation{data.menu.geometry(), data.menu.windowTitle(), focus});
         if (!data.menu.isMaximized() && !data.menu.isFullScreen()) {
@@ -250,6 +348,7 @@ SDL_Window* MenuSurface::create_window(const char* title, int width, int height,
         // the first interactive pump maps the child.
         data.place_child();
         data.child->create();
+        release_child_buttons(*data.child);
         QGuiApplication::sync();
     }
     data.render_size = data.pixel_size();
@@ -270,9 +369,14 @@ void MenuSurface::release_window() {
 void MenuSurface::release_video() {
     auto& data = *data_;
     release_window();
-    if (data.wayland_input) SDL_DestroyWindow(data.wayland_input);
-    data.wayland_input = nullptr;
-    if (data.changed_display) {
+    if (data.wayland_input) {
+        // A close request or an exception can leave the ride without opening
+        // its pause menu. The Qt menu must not inherit the game's pointer lock.
+        if (SDL_GetWindowRelativeMouseMode(data.wayland_input))
+            SDL_SetWindowRelativeMouseMode(data.wayland_input, false);
+        data.set_root_focus(false);
+    }
+    if (!data.wayland_input && data.changed_display) {
         const auto properties = SDL_GetGlobalProperties();
         if (data.old_display)
             SDL_SetPointerProperty(properties, SDL_PROP_GLOBAL_VIDEO_WAYLAND_WL_DISPLAY_POINTER, data.old_display);
@@ -280,7 +384,7 @@ void MenuSurface::release_video() {
             SDL_ClearProperty(properties, SDL_PROP_GLOBAL_VIDEO_WAYLAND_WL_DISPLAY_POINTER);
         data.changed_display = false;
     }
-    if (data.installed_driver) {
+    if (!data.wayland_input && data.installed_driver) {
         SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
         data.installed_driver = false;
     }
@@ -329,15 +433,44 @@ void MenuSurface::pump() {
     }
 }
 
-void MenuSurface::translate_input(SDL_Event& event) const {
+bool MenuSurface::translate_input(SDL_Event& event) const {
     const auto& data = *data_;
-    if (data.content_origin.isNull()) return;
-    if (event.type == SDL_EVENT_MOUSE_MOTION) {
+    // The X11 child receives input directly. On Wayland its transparent
+    // subsurface leaves both keyboard and pointer with the Qt toplevel.
+    switch (event.type) {
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+    case SDL_EVENT_JOYSTICK_BALL_MOTION:
+    case SDL_EVENT_JOYSTICK_HAT_MOTION:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        // Keep device changes flowing even when queued controls are stale.
+        return !data.wayland_input || data.root_focused;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        if (data.wayland_input && !data.root_focused) return false;
+        return !event.key.windowID || event.key.windowID == SDL_GetWindowID(data.input());
+    case SDL_EVENT_MOUSE_MOTION:
+        if (event.motion.windowID != SDL_GetWindowID(data.input())) return false;
         event.motion.x -= float(data.content_origin.x());
         event.motion.y -= float(data.content_origin.y());
-    } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (event.button.windowID != SDL_GetWindowID(data.input())) return false;
         event.button.x -= float(data.content_origin.x());
         event.button.y -= float(data.content_origin.y());
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        return event.wheel.windowID == SDL_GetWindowID(data.input());
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        return event.window.windowID == SDL_GetWindowID(data.input());
+    default: break;
     }
+    return true;
 }
 } // namespace boarder

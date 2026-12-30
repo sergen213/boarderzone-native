@@ -5,6 +5,8 @@
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_joystick.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_video.h>
 #include <QApplication>
 #include <QDialog>
 #include <QEventLoop>
@@ -68,6 +70,10 @@ public:
     void button(SDL_GamepadButton code, bool down) const {
         check_sdl(SDL_SetJoystickVirtualButton(joystick_, code, down));
         SDL_UpdateJoysticks();
+    }
+
+    bool pressed(SDL_GamepadButton code) const {
+        return SDL_GetJoystickButton(joystick_, code);
     }
 
     void tap(SDL_GamepadButton code) const {
@@ -207,6 +213,65 @@ void controller_player_name(QDialog& menu, QLineEdit& name, const VirtualPad& pa
     require(parent_keys.count() == 0, "Canceling the edit leaked a key into the parent menu");
 }
 
+void raw_menu(QDialog& menu, QListWidget& riders, const VirtualPad& raw) {
+    const int row = riders.currentRow();
+    raw.stick(-24000);
+    raw.stick(0);
+    await([] { return !SDL_HasEvent(SDL_EVENT_JOYSTICK_AXIS_MOTION); },
+          "The menu stopped polling the unselected stick");
+
+    // A tap already in SDL must neither dismiss the menu nor swallow
+    // the first fresh direction when Joystick becomes the chosen device.
+    raw.tap(SDL_GAMEPAD_BUTTON_EAST);
+    boarder::set_raw_gamepad_navigation(true);
+    require(SDL_HasEvent(SDL_EVENT_JOYSTICK_BUTTON_DOWN), "Changing devices pumped SDL inside Controls");
+    raw.stick(24000);
+    raw.stick(0);
+    raw.stick(24000);
+    raw.stick(0);
+    await([&] { return riders.currentRow() != row; }, "Joystick selection did not enable the raw stick");
+    require(menu.isVisible() && riders.currentRow() == row + 1, "A stale or simultaneous raw command leaked");
+
+    KeyDeliveries parent_keys(menu);
+    QDialog dialog(&menu);
+    QVBoxLayout layout(&dialog);
+    QPushButton select("Keyboard");
+    layout.addWidget(&select);
+    int clicks = 0;
+    QObject::connect(&select, &QPushButton::clicked, &dialog, [&] {
+        ++clicks;
+        boarder::set_raw_gamepad_navigation(false);
+    });
+    dialog.setModal(true);
+    dialog.show();
+    dialog.activateWindow();
+    select.setFocus();
+    await([&] { return QApplication::activeModalWidget() == &dialog && select.hasFocus(); },
+          "No focused raw joystick dialog");
+    raw.tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    raw.tap(SDL_GAMEPAD_BUTTON_EAST);
+    await([&] { return clicks != 0; }, "Raw button 0 did not operate the focused modal button");
+    raw.tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    raw.tap(SDL_GAMEPAD_BUTTON_EAST);
+    await([] { return !SDL_HasEvent(SDL_EVENT_JOYSTICK_BUTTON_DOWN); },
+          "Opting out inside the modal stopped joystick polling");
+    require(dialog.isVisible() && clicks == 1, "Raw navigation survived a switch to Keyboard");
+
+    boarder::set_raw_gamepad_navigation(true);
+    dialog.setProperty("capturingKeyboard", true);
+    raw.tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    raw.tap(SDL_GAMEPAD_BUTTON_EAST);
+    await([&] { return !dialog.isVisible(); }, "Raw cancel was blocked by keyboard capture");
+    require(clicks == 1 && !parent_keys.count(), "Raw input activated a binding or reached the covered menu");
+
+    menu.activateWindow();
+    riders.setFocus();
+    await([&] { return menu.isActiveWindow() && riders.hasFocus(); }, "Raw cancel did not restore the menu");
+    raw.stick(-24000);
+    raw.stick(0);
+    await([&] { return riders.currentRow() == row; }, "Raw navigation did not resume after modal cancel");
+}
+
 void virtual_menu() {
     boarder::install_gamepad_navigation();
     QDialog menu;
@@ -233,6 +298,7 @@ void virtual_menu() {
     VirtualPad raw(SDL_JOYSTICK_TYPE_FLIGHT_STICK);
     require(!raw.mapped(), "The virtual raw joystick unexpectedly has a gamepad mapping");
     await(boarder::gamepad_connected, "The Qt menu did not see the raw joystick attach");
+    raw_menu(menu, riders, raw);
 
     VirtualPad pad;
     // Let the menu consume the attachment before injecting a fresh edge.
@@ -242,17 +308,24 @@ void virtual_menu() {
     // Qt cannot drain the game's controller edges, or replay them on return.
     boarder::set_race_input_active(true);
     pad.tap(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+    boarder::set_raw_gamepad_navigation(false);
+    boarder::set_raw_gamepad_navigation(true);
     change_name.setFocus();
     riders.setFocus();
     require(SDL_HasEvent(SDL_EVENT_GAMEPAD_BUTTON_DOWN), "A Qt focus change stole the ride's gamepad input");
+    SDL_Event lost{};
+    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    check_sdl(SDL_PushEvent(&lost));
     boarder::set_race_input_active(false);
     require(!SDL_HasEvent(SDL_EVENT_GAMEPAD_BUTTON_DOWN) && riders.currentRow() == 3,
             "The ride's last controller command was delivered to the returning menu");
+    raw.tap(SDL_GAMEPAD_BUTTON_EAST);
     pad.button(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
     await([&] { return riders.currentRow() == 2; },
           "A mapped pad hotplugged into the running menu did not take over from the raw joystick");
     pad.stick(24000);
-    await([&] { return riders.currentRow() == 3; }, "Stick did not move selection down");
+    boarder::set_raw_gamepad_navigation(false);
+    await([&] { return riders.currentRow() == 3; }, "Opting out interfered with a mapped stick command");
     pad.stick(26500);
     pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
     await([&] { return riders.currentRow() >= 4; }, "D-pad did not move selection down");
@@ -277,6 +350,34 @@ void virtual_menu() {
     pad.stick(-24000);
     await([&] { return riders.currentRow() == 4; }, "Centering did not rearm the stick after the handoff");
     pad.stick(0);
+
+    // A hidden render window makes SDL filter background presses before
+    // they even reach the joystick state. Qt still has the active menu.
+    check_sdl(SDL_InitSubSystem(SDL_INIT_VIDEO));
+    auto* render = SDL_CreateWindow("Unfocused render child", 64, 64, SDL_WINDOW_HIDDEN);
+    check_sdl(render != nullptr);
+    require(!SDL_GetKeyboardFocus(), "The dummy render window unexpectedly acquired keyboard focus");
+    const auto blocked_press = [](const VirtualPad& device, const char* message) {
+        device.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+        require(!device.pressed(SDL_GAMEPAD_BUTTON_DPAD_DOWN), message);
+        device.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+    };
+    blocked_press(pad, "SDL did not filter background input before render child registration");
+    boarder::set_menu_input_window(render);
+    pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+    require(pad.pressed(SDL_GAMEPAD_BUTTON_DPAD_DOWN), "SDL dropped the active Qt menu's press");
+    pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+    await([&] { return riders.currentRow() == 5; }, "The unfocused render child blocked Qt navigation");
+
+    menu.setEnabled(false);
+    blocked_press(pad, "Disabling the menu left background controller input enabled");
+    menu.setEnabled(true);
+    riders.setFocus();
+    boarder::set_race_input_active(true);
+    blocked_press(pad, "An unfocused ride inherited the menu's background controller input");
+    boarder::set_race_input_active(false);
+    pad.tap(SDL_GAMEPAD_BUTTON_DPAD_UP);
+    await([&] { return riders.currentRow() == 4; }, "The returning menu lost its first controller press");
 
     change_name.setFocus();
     pad.button(SDL_GAMEPAD_BUTTON_SOUTH, true);
@@ -343,11 +444,17 @@ void virtual_menu() {
     require(riders.currentRow() == row + 1, "Disconnect delivered an extra rider selection");
     replacement.button(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
     await([&] { return riders.currentRow() == row; }, "The replacement pad did not navigate exactly once");
+    replacement.button(SDL_GAMEPAD_BUTTON_DPAD_UP, false);
+    boarder::set_menu_input_window(nullptr);
+    blocked_press(replacement, "Unregistering the render child left background controller input enabled");
+    SDL_DestroyWindow(render);
 }
 } // namespace
 
 int main(int argc, char** argv) try {
-    // Match only our virtual devices and do not bring up an SDL video driver.
+    // Match only our virtual devices and keep the render child off the desktop.
+    check_sdl(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    check_sdl(SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0"));
     check_sdl(SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_OVERRIDE));
     check_sdl(SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
                                     "0xffff/0xb02e,0xffff/0xb02f", SDL_HINT_OVERRIDE));

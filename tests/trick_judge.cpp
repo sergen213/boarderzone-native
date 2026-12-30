@@ -118,6 +118,35 @@ void pipe() {
     expect(judge_tricks(judge, hits), {4.375f, 2, 2, 1.2f}, "Mixed pipe run");
 }
 
+void pipe_rounded_totals() {
+    constexpr float scale = 0x1.000004p+0f;
+    constexpr float below_half = 0x1.fffffep-2f;
+    constexpr TrickWeights weights{.flip = 0, .landing = scale};
+    for (const bool rotating : {false, true}) {
+        const TrickJudge judge{.halfpipe = true, .non_rotation = weights, .rotation = weights,
+                               .pipe_amplitude = {.max_height = 1, .height_max_points = scale},
+                               .min_rot_hits = 1, .min_non_rot_hits = 1};
+        const TrickHit hits[] = {
+            {.side = 1, .flips = rotating, .height = 1, .landing = 1},
+            {.side = -1, .flips = rotating, .height = below_half, .landing = below_half},
+        };
+        // At U = 2^-23 the two products are 1 + 2U and .5 + .75U - 2^-47.
+        // US/EU G 100ac75b adds amplitude before storing (1.5 + 3U).
+        // G 100ac68a/c6cb stores the grade first, so its sum rounds to
+        // 1.5 + 2U. Technical divides that sum by three, not two.
+        constexpr float category = 0x1.800004p-1f;
+        const auto score = judge_tricks(judge, hits);
+        const std::array expected{0x1.800006p-1f, rotating ? 0.f : category,
+                                  rotating ? category : 0.f, 0x1.000002p-1f};
+        if (score.components != expected)
+            throw std::runtime_error("Halfpipe must round each grade but accumulate unrounded amplitude");
+        // G 10085597..c3 stores only the final sum, 2 + 3U, halfway to
+        // the even 2 + 4U. Adding floats in display order gives 2 + 2U.
+        if (score.total != 0x1.000004p+1f)
+            throw std::runtime_error("Halfpipe must round the combined means only once");
+    }
+}
+
 void pipe_grade_edges() {
     TrickJudge judge;
     judge.halfpipe = true;
@@ -453,6 +482,7 @@ int main(int argc, char** argv) {
         ramp();
         ramp_rounded_total();
         pipe();
+        pipe_rounded_totals();
         pipe_grade_edges();
         landing_penalties();
         pipe_settings();

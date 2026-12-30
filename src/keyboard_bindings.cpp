@@ -115,6 +115,16 @@ constexpr KeyboardBindings::Key keys[]{
     // Keep legacy POINT preferences; newly captured keypad decimal is physical.
     {numpad(Qt::Key_Period), "NUMPAD_POINT", SDLK_KP_PERIOD},
 };
+
+// US 448570 / EU 448560 in menu order, including the duplicate Control.
+constexpr auto defaults = [] {
+    constexpr int names[]{Qt::Key_Control, Qt::Key_Shift, Qt::Key_Alt, Qt::Key_Left,
+                          Qt::Key_Right, Qt::Key_Up, Qt::Key_Down, Qt::Key_Control};
+    std::array<const KeyboardBindings::Key*, KeyboardBindings::count> table{};
+    for (int i = 0; i < KeyboardBindings::count; ++i)
+        table[i] = std::ranges::find(keys, names[i], &KeyboardBindings::Key::qt_key);
+    return table;
+}();
 } // namespace
 
 bool KeyboardBindings::decode(std::string_view remaining) {
@@ -150,10 +160,15 @@ KeyboardBindings::KeyboardBindings() {
         }
     }
 
-    // US 448570 / EU 448560: replace all rows in menu order, including Menu.
-    constexpr int defaults[]{Qt::Key_Control, Qt::Key_Shift, Qt::Key_Alt, Qt::Key_Left,
-                             Qt::Key_Right, Qt::Key_Up, Qt::Key_Down, Qt::Key_Control};
-    for (int i = 0; i < count; ++i) keys_[i] = std::ranges::find(keys, defaults[i], &Key::qt_key);
+    keys_ = defaults;
+}
+
+const KeyboardBindings::Key& KeyboardBindings::default_key(int row) {
+    return *defaults[row];
+}
+
+void KeyboardBindings::restore_defaults() {
+    save(defaults);
 }
 
 bool KeyboardBindings::assign(int row, int qt_key, bool keypad, unsigned xkb_scan_code) {
@@ -170,10 +185,17 @@ bool KeyboardBindings::assign(int row, int qt_key, bool keypad, unsigned xkb_sca
     if (key == keys_[row]) return true;
 
     // Duplicate keys are intentional: Main_Menu 10016A50 only compares the edited row.
+    auto edited = keys_;
+    edited[row] = key;
+    save(edited);
+    return true;
+}
+
+void KeyboardBindings::save(const Table& table) {
     std::string encoded;
     for (int i = 0; i < count; ++i) {
         if (i) encoded += ',';
-        encoded += (i == row ? key : keys_[i])->name;
+        encoded += table[i]->name;
     }
     if (session_only_) {
         if (setenv(variable, encoded.c_str(), 1)) throw std::runtime_error("Cannot set session keyboard controls");
@@ -184,14 +206,23 @@ bool KeyboardBindings::assign(int row, int qt_key, bool keypad, unsigned xkb_sca
         if (settings.status() != QSettings::NoError)
             throw std::runtime_error("Cannot save keyboard controls to " + settings.fileName().toStdString());
     }
-    keys_[row] = key;
-    return true;
+    keys_ = table;
+}
+
+RideKeyboard::RideKeyboard() {
+    if (const auto* timing = std::getenv("BZ_KEYBOARD_TIMING")) {
+        const std::string_view mode(timing);
+        if (mode != "Native" && mode != "Original")
+            throw std::runtime_error("Expected Native or Original for BZ_KEYBOARD_TIMING");
+        original_queue_ = mode == "Original";
+    }
+    resolve();
 }
 
 void RideKeyboard::resolve() {
     // Both hosts commit the menu at event start and poll the seven ride
     // actions independently, even when two rows share a key.
-    for (int i = 0; i < Bindings::menu; ++i) {
+    for (int i = 0; i < Bindings::count; ++i) {
         const auto& key = bindings_[i];
         codes_[i] = {SDL_GetScancodeFromKey(key.code, nullptr),
                      key.alternate ? SDL_GetScancodeFromKey(key.alternate, nullptr) : SDL_SCANCODE_UNKNOWN};
@@ -207,16 +238,36 @@ void RideKeyboard::reset() {
 }
 
 void RideKeyboard::synchronize() {
+    synchronize(SDL_GetKeyboardState(nullptr));
+}
+
+void RideKeyboard::synchronize(const bool* keys) {
     reset();
-    const auto* keys = SDL_GetKeyboardState(nullptr);
     for (const auto [primary, alternate] : codes_) {
         if (primary) held_[primary] = keys[primary];
         if (alternate) held_[alternate] = keys[alternate];
     }
+    // A release may already be in the snapshot, or never reach enqueue
+    // while the menu has focus. Only still-held controls stay suppressed.
+    consumed_ &= held_;
+    held_ &= ~consumed_;
+}
+
+void RideKeyboard::consume(SDL_Scancode code) {
+    if (!code) return;
+    consumed_.set(code);
+    held_.reset(code);
+    const auto end = std::remove_if(pending_.begin(), pending_.begin() + count_,
+                                    [code](const Edge& edge) { return edge.code == code; });
+    count_ = end - pending_.begin();
 }
 
 void RideKeyboard::enqueue(const SDL_KeyboardEvent& key) {
     if (key.repeat || !key.scancode) return;
+    if (consumed_[key.scancode]) {
+        if (!key.down) consumed_.reset(key.scancode);
+        return;
+    }
     // 40f65b / 410950: a full keyboard buffer rejects the new edge.
     if (count_ == pending_.size()) {
         resynchronize_at_ = std::max(resynchronize_at_.value_or(0), key.timestamp);
@@ -230,9 +281,8 @@ RideActions RideKeyboard::actions(std::uint64_t deadline) {
     // older catch-up tick, even if all accepted edges have been sampled.
     if (!count_ && resynchronize_at_ && *resynchronize_at_ <= deadline) synchronize();
     if (count_ && pending_[0].time <= deadline) {
-        // 40f7a0: defer a second edge of the same key, not the other keys
-        // behind it. A future event stops the scan even if timestamps tie
-        // or run backwards later in the queue.
+        // 40f7a0: defer a second edge of the same key. The first future
+        // timestamp the cursor visits stops the scan.
         std::bitset<SDL_SCANCODE_COUNT> delivered;
         std::size_t keep = 0;
         for (std::size_t i = 0; i < count_; ++i) {
@@ -247,6 +297,10 @@ RideActions RideKeyboard::actions(std::uint64_t deadline) {
             } else {
                 delivered.set(edge.code);
                 held_[edge.code] = edge.down;
+                // B/E 40f93b erases the edge, then 40f9fc increments
+                // the *returned* cursor. Even a different key is skipped.
+                // Opt in: a release can overtake its press and stick a turn.
+                if (original_queue_ && i + 1 < count_) pending_[keep++] = pending_[++i];
             }
         }
         count_ = keep;
@@ -260,21 +314,32 @@ RideActions RideKeyboard::actions(std::uint64_t deadline) {
             .cant = down(Bindings::cant), .trick = down(Bindings::trick), .jump = down(Bindings::jump)};
 }
 
-SDL_Keycode RideKeyboard::shortcut(const SDL_KeyboardEvent& key) const {
-    // A user binding always wins, including a bound F5 (host 426510,
-    // Cetsup 58h). Keep R and the displaced live-view shortcuts.
-    for (const auto& codes : codes_)
-        if (key.scancode && (key.scancode == codes.primary || key.scancode == codes.alternate))
-            return SDLK_UNKNOWN;
+bool RideKeyboard::physical_restart(const bool* held, bool riding_keys) const {
+    if (!original_queue_ || !held[SDL_SCANCODE_F5]) return false;
+    // Keep Menu and custom rider bindings ahead of the restart shortcut.
+    return shortcut({.scancode = SDL_SCANCODE_F5, .key = SDLK_F5}, riding_keys) == SDLK_R;
+}
+
+SDL_Keycode RideKeyboard::shortcut(const SDL_KeyboardEvent& key, bool riding_keys) const {
+    // Of the hosts' two back commands (453770/453760), only Escape is
+    // reserved here. Backspace and native recovery (F3) can both be bound.
+    if (key.key == SDLK_ESCAPE) return SDLK_ESCAPE;
+    // Check Menu last so stock Control still jumps on either side.
+    // Mouse handles all seven riding actions, but Menu is still a keyboard command.
+    const int first = riding_keys ? Bindings::jump : Bindings::menu;
+    for (int i = first; i < Bindings::count; ++i) {
+        const auto [primary, alternate] = codes_[i];
+        if (key.scancode && (key.scancode == primary || key.scancode == alternate))
+            return i == Bindings::menu ? SDLK_ESCAPE : SDLK_UNKNOWN;
+    }
     SDL_Keycode displaced;
     switch (key.key) {
     case SDLK_F1: displaced = SDLK_C; break;
     case SDLK_F2: displaced = SDLK_SPACE; break;
-    case SDLK_F3: displaced = SDLK_BACKSPACE; break;
     case SDLK_F5: return SDLK_R;
     default: return key.key;
     }
-    for (int i = 0; i < Bindings::menu; ++i)
+    for (int i = first; i < Bindings::count; ++i)
         if (bindings_[i].code == displaced) return displaced;
     return key.key;
 }

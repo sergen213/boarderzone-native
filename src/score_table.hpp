@@ -3,6 +3,7 @@
 #include "save_data.hpp"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -28,11 +29,30 @@ struct TrickRow {
 std::size_t trick_score_place(std::span<const TrickRow> sorted_scores, float total);
 
 inline constexpr std::size_t record_display_limit = 100;
-struct RecordTopWindow {
-    std::size_t first, end; // Absolute half-open bounds in the ranked list.
-    std::size_t selected;   // Window-relative, or end - first when off the list.
+struct RecordTop {
+    std::size_t count, selected; // Absolute zero-based rank, or count if off-list.
 };
-RecordTopWindow record_top_window(std::size_t count, std::size_t place, std::size_t visible);
+RecordTop record_top(std::size_t count, std::size_t place);
+
+class ReplayResultsScroll {
+public:
+    ReplayResultsScroll() = default;
+    // The heading is row zero and travels with the scores.
+    ReplayResultsScroll(std::size_t rows, std::size_t visible, float pitch);
+    void poll(bool up, bool down); // Each replay dispatch, including entry.
+    void advance(std::int64_t cycles); // Once per Paint, in visible 100 Hz cycles.
+    std::size_t first() const { return whole_ > visible_ ? whole_ - visible_ : 0; }
+    std::size_t end() const { return whole_ < rows_ ? whole_ + 1 : rows_; }
+    float y(std::size_t absolute_row) const;
+    float alpha(std::size_t absolute_row) const;
+
+private:
+    std::size_t rows_ = 0, visible_ = 0, target_ = 0;
+    float pitch_ = 0, speed_ = 30;
+    double position_ = 0;
+    std::size_t whole_ = 0;
+    float fraction_ = 0;
+};
 
 std::string standings_clock(float seconds);
 std::string standings_points(float value);

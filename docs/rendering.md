@@ -245,17 +245,21 @@ At the end of a Championship or Exhibition series, the ceremony shows the final 
 
 **Options → Graphics → Display and effects** shares display settings with the launcher's **3D settings**. The event still selects its own weather. **Sound** sets effects and voices together, and music separately, in five steps from Off to Max.
 
-**Controls** applies to Classic and Enhanced alike. Press a different device to preview it, then release on it to confirm. Moving off the button restores the old choice.
+Open **Controls** from launcher Home, **Options → Controls** in the original menus, or `--controls`. The same settings apply to Classic and Enhanced. Press a different device to preview it, then release on it to confirm. Moving off the button restores the old choice.
 
-- **Auto** lets you ride with the keyboard or an SDL-mapped gamepad, including one connected during the ride. Move the left stick past 20% on either axis, press the D-pad, Jump or Cant to take control. Held riding keys take priority. A centered stick does not cancel keyboard input.
-- **Joystick** selects the gamepad for riding. If there is no mapped controller, a stick with at least two axes and two buttons can use its first two axes and buttons for steering, tuck, braking, Jump and Cant. These unmapped devices do not navigate menus or vibrate. A mapped gamepad takes precedence when connected.
+- **Auto** lets you ride with the keyboard or a gamepad mapped for both axes, Jump and Cant. The D-pad can supply either axis. Move the left stick past 20% on either axis, press the D-pad, Jump or Cant to take control. Held riding keys take priority. A centered stick does not cancel keyboard input.
+- **Joystick** prefers a gamepad with those controls, even when connected during the ride. If none is available, sticks with missing or incomplete mappings can use the first two physical axes for steering, tuck and braking, and buttons 1 and 2 for Jump and Cant. Only **Joystick** enables unmapped menu input: the first two axes or first hat move the selection, button 1 accepts and button 2 goes back. Release the buttons and center the stick after a selection. In replay button 1 toggles results and button 2 opens the menu. While riding, use Esc or Backspace to pause. Unmapped sticks do not vibrate.
 - **Keyboard** and **Mouse** keep the selected riding controls even when a controller is connected.
 
-To rebind keys choose Configure Keyboard, press a row, then press a key. Duplicate assignments are allowed. While assigning a key, Esc cancels that assignment and Backspace binds Backspace. Both keep the row selected. Press Esc again to leave the page. The original Menu row is editable but does not change the menu navigation keys or native pause.
+To rebind keys choose **Configure Keyboard**, press a row, then press a key. While assigning a key, Esc cancels that assignment and Backspace binds Backspace. Both keep the row selected. Press Esc again to leave the page. **Restore defaults** asks before resetting all eight keys and leaves the selected device alone.
+ 
+**Menu button** opens the in-game menu while riding. Esc always works. If you assign the same key to a riding action and Menu, the riding action wins. Both default to Ctrl for Jump and Menu, so use Esc until you change one. Mouse riding uses the mouse for Jump and still accepts the Menu key. Replay and menu navigation keep their own shortcuts.
+ 
+Saving keyboard changes and honoring the Menu key during a ride are native extensions. In a US Windows Time Attack, assigning M to Menu left Esc as the working shortcut. After relaunch the original kept the device but restored the default keys. Native bindings can also distinguish left and right modifiers.
 
 Number pad keys keep their physical bindings with Num Lock off. For example, assigning Jump to keypad 1 does not also bind the separate End key.
 
-Release a held controller button or return the stick to center before using it on a newly opened menu. One press cannot open a confirmation and accept it. Losing focus during a ride stops controller vibration and neutralizes its input. Unplugging a controller returns control to the keyboard and discards pending button presses from that controller.
+Release a held controller button or return the stick to center before using it on a newly opened menu. One press cannot open a confirmation and accept it. Losing focus during a ride stops controller vibration and neutralizes its input. Unplugging a controller discards its pending button presses. If no suitable replacement is connected, control returns to the keyboard.
 
 With Auto or Joystick selected, a vibration-capable gamepad receives a short pulse at ride start, restart and entry into replay. Rewinding the replay does not repeat the pulse. This is motor vibration, not the original joystick’s directional centering force.
 
@@ -263,7 +267,7 @@ The native app remembers both the device and the eight keyboard rows across laun
  
 The original 1024×768 coordinate space is scaled uniformly and centered. Drawing and hit testing share the same transform. The viewer uses the supplied HX button planes and material bindings, `Frnk` glyph images and widths, localized labels, `MainMenu_Black.vue` translations, page durations and AU cues. Typography, draw order, focus and transition timing still need comparison with the original.
 
-Main, rider and board pages share `snow.hms`. Sound and keyboard settings keep that background. Club ceremonies use `pokaal.hms`, `silver.hms` and `gold.hms` for the completed club, not the player's position. Without `snow.hms` the supplied `error.hms` plays instead, including at ceremonies. A missing individual trophy on a full installation is an error. **Reduce menu motion** freezes playback; a still capture shows the first picture rather than the initial empty surface. See [movie evidence](media.md#menu-movies).
+Main, rider and board pages share `snow.hms`. Sound and keyboard settings keep that background. Without the snow movie, the native menus use the installed ink artwork instead of playing “Animation not found” behind the controls. Club ceremonies use `pokaal.hms`, `silver.hms` and `gold.hms` for the completed club, not the player's position. They still use `error.hms` if the snow movie is missing. A missing individual trophy on a full installation is an error. **Reduce menu motion** freezes playback; a still capture shows the first picture rather than the initial empty surface. See [movie evidence](media.md#menu-movies).
  
 The board selector shows just the selected board, even after unlocking more. The original hides the other meshes (`Main_Menu.dll` `10010f9d–10010fec`, `sr.dll` `1005769f–10057766`) and snaps the ring to its target (`10010820`). **Options → Graphics → Accessibility** changes the initial game menu size, focus outline and motion independently of the course graphics preset. Manual window resizing keeps the original aspect ratio and mouse mapping.
 

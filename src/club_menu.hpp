@@ -50,7 +50,7 @@ private:
 };
 
 struct ClubResume {
-    enum class Target { club, race, players, home };
+    enum class Target { club, race, home };
     std::unique_ptr<ClubMenu> menu;
     Target target;
 };

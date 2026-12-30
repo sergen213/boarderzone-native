@@ -2,6 +2,7 @@
 #include "desktop_entry.hpp"
 #include "detail_arguments.hpp"
 #include "gamepad_navigation.hpp"
+#include "ride_device.hpp"
 #include "course_view.hpp"
 #include "course_project.hpp"
 #include "launcher_payload.hpp"
@@ -13,6 +14,7 @@
 #include "music.hpp"
 #include "pose.hpp"
 #include "trajectory.hpp"
+#include "menu_surface.hpp"
 #include "menu_view.hpp"
 #include "mod_manager.hpp"
 #include "mod_profiles.hpp"
@@ -113,6 +115,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
   --play-input FILE.jsonl          Replay keyboard polls through the native steering filter
   --replay-pose FILE INDEX         Inspect recorded clip blends, cant angle and contact
   --menu [--dump-frame NEW.png]    Use the installed game menus
+  --controls                       Choose a riding device and configure keys
   --play-music FILE                Play an original ADP track
   --play-sound FILE                Play an original AU sample
   --sounds                         Open the sound and music browser
@@ -147,7 +150,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--[no-]powder-shadows]       Board spray casts shadows on Wobble FX snow in direct sunlight
     [--ride-script FILE.jsonl] [--record-ride NEW.jsonl] [--sample TICKS] [--headless] [--dump-frame NEW.png]
     Arrows: steer/tuck/brake. Shift: sharpen. Ctrl: charge/release. Space: pause.
-    F1/F2: nearer/farther. C: cycle cameras. Backspace: return to track. R: restart. Esc: exit.
+    F1/F2: nearer/farther. C: cycle cameras. F3: return to track. R: restart. Esc or Backspace: menu.
   --view-course RESOURCE_CONFIG    3D recorded course viewer (not interactive riding)
     [--weather night|day|sunset|cloudy] [--sample N]
     [--recording GAME_RELATIVE_DAT | --local-replay FILE]  Select an installed or local v5 recording
@@ -850,7 +853,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
     if (!overlays.empty() && !profile.empty()) throw std::runtime_error("Use a profile or overlay directories, not both");
     if (!profile.empty()) overlays = profile_overlays(profile);
     constexpr std::string_view installation_views[]{
-        "--view-rider", "--sounds", "--menu", "--pose", "--check-paths", "--measure-replay",
+        "--view-rider", "--sounds", "--menu", "--controls", "--pose", "--check-paths", "--measure-replay",
         "--race-timing", "--board-contact", "--ride-audio", "--ride-surface", "--ride-controls",
         "--ride-forces", "--start-body", "--jump-charge", "--verify-motion", "--verify-ride",
         "--terrain", "--list-tracks", "--list-characters", "--list-boards", "--inventory",
@@ -892,6 +895,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
             view.ai_route_project = &*route_project;
         }
         const Installation game = route_project ? route_project->current_installation() : Installation(destination, overlays);
+        if (gui_application) set_raw_gamepad_navigation(raw_navigation_selected(game));
         if (command == "--view-rider") print_json(view_rider(game, view));
         else if (network_race) {
             network.rider.player = resource_key(view.player);
@@ -901,8 +905,10 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
         }
         else if (career_run) {
             if (!weather_selected) view.weather.clear();
+            const auto* surface = MenuSurface::active();
             auto report = run_career(game, parameter, career_argument, view,
-                                           interactive_scoring ? &confirm_career_ceremony : nullptr);
+                                     interactive_scoring ? &confirm_career_ceremony : nullptr,
+                                     surface ? surface->club_handoff : nullptr);
             // Only publish after the new profile generation has committed.
             if (career_argument == "race" && report.contains("round")) {
                 const auto club = report.at("championship").at("club").get<int>();
@@ -929,14 +935,17 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
         return 0;
     }
     if (view_option) throw std::runtime_error("View options require --view-course or --view-rider");
-    if (command == "--menu") {
+    if (command == "--menu" || command == "--controls") {
         if (!renderer.empty()) throw std::runtime_error("The menu uses Qt's raster painter");
+        if (command == "--controls" && (headless || !capture.empty()))
+            throw std::runtime_error("Control settings require an interactive window");
         if (headless && capture.empty()) throw std::runtime_error("Headless menus require --dump-frame NEW.png");
         if (destination.empty()) destination = default_installation();
         if (headless) qputenv("QT_QPA_PLATFORM", "offscreen");
         QApplication application(argc, argv);
         if (capture.empty()) install_gamepad_navigation();
-        show_original_menu(destination, overlays, capture, play_network_session, menu_race);
+        if (command == "--controls") show_original_controls(destination, overlays);
+        else show_original_menu(destination, overlays, capture, play_network_session, menu_race);
         return 0;
     }
     if (command == "--preview") {
@@ -1008,10 +1017,17 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
         QApplication application(argc, argv);
         QApplication::setApplicationName("boarderzone-native");
         install_gamepad_navigation();
-        if (command == "--sounds") show_sound_browser(nullptr, Installation(destination, overlays));
-        else if (command == "--mods") show_mod_manager(nullptr, destination);
-        else if (command == "--championship") show_championship_menu(nullptr, destination);
-        else show_studio(nullptr, destination, parameter, project);
+        if (command == "--sounds") {
+            const Installation game(destination, overlays);
+            set_raw_gamepad_navigation(raw_navigation_selected(game));
+            show_sound_browser(nullptr, game);
+        } else if (command == "--championship") {
+            show_championship_menu(nullptr, destination);
+        } else {
+            set_raw_gamepad_navigation(raw_navigation_selected());
+            if (command == "--mods") show_mod_manager(nullptr, destination);
+            else show_studio(nullptr, destination, parameter, project);
+        }
         return 0;
     }
     if (command == "--check-clock") {

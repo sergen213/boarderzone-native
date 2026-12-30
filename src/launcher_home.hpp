@@ -26,6 +26,7 @@ public:
     LauncherButton* play;
     LauncherButton* courses;
     LauncherButton* settings;
+    LauncherButton* controls;
     LauncherButton* mods;
     LauncherButton* data;
 

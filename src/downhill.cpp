@@ -86,8 +86,11 @@ DownhillResult step_downhill(DownhillState& state, const DownhillSettings& setti
     // G 1009a0d2 and 1009aca9: signal a fall even in the air. Landing
     // observes the incoming basis and direction before momentum reduction.
     if (event.tricks && (controls.falling || contact.probes[3].corrected)) event.tricks->fall();
-    if (airborne && !contact.no_contact && event.tricks)
-        event.tricks->landing(forward_projection(body.rotation, travel_direction(velocity.linear)));
+    if (airborne && !contact.no_contact) {
+        // G 1009ab6f..1009ab9d disarms prediction, not the wall used for balance.
+        if (event.pipe) event.pipe->landing();
+        if (event.tricks) event.tricks->landing(forward_projection(body.rotation, travel_direction(velocity.linear)));
+    }
     const auto target = event.pipe ? event.pipe->balance_target(animation.balance_target) : animation.balance_target;
     const ContactResponseInputs response_input{state.inertia, mass, material.blended.friction_factor, animation.suppress_drag,
                                                target, heights, airborne, seconds};

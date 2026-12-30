@@ -651,6 +651,14 @@ const char* enter_catalog(QWidget& window, QLineEdit& source, QTabWidget& tabs) 
     // Play Game starts a separate game process; this test only drives the launcher.
     window.resize(960, 650);
     if (!capture(window, "launcher-home.png")) return "Home screenshot failed";
+    auto* controls = home->findChild<QPushButton*>("openControls");
+    auto* settings = home->findChild<QPushButton*>("openSettings");
+    if (!controls || !settings || !controls->isVisible() || !controls->isEnabled() ||
+        !home->rect().contains(controls->geometry()) || controls->geometry().intersects(settings->geometry()))
+        return "Home must expose a usable Controls button next to 3D settings";
+    settings->setFocus();
+    press_key(*settings, Qt::Key_Down);
+    if (window.focusWidget() != controls) return "Controls must be reachable from 3D settings with Down";
 
     auto* courses = course_list(&window);
     if (!click_visible(home->findChild<QPushButton*>("browseCourses")) || home->isVisible() ||

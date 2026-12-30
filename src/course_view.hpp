@@ -64,6 +64,7 @@ struct ViewOptions {
     bool time_qualifier = false;
     enum class CareerEvent { none, practice, qualification, downhill, exhibition };
     CareerEvent career_event = CareerEvent::none;
+    std::optional<std::uint32_t> championship_practice_clock;
     // A new visit to the club rebuilds ties before the first ride saves the profile.
     std::optional<unsigned> reopened_club_revision;
     bool guide = false;
@@ -92,14 +93,16 @@ glm::mat4 projection(int width, int height, float vertical_fov, float far_clip =
 nlohmann::json view_course(const Installation& game, const ViewOptions& options);
 struct Championship;
 struct JudgedEvent;
+struct ClubStage;
+class ClubHandoff;
 class NetworkSession;
 nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                            Championship* race = nullptr, NetworkSession* network = nullptr,
-                           JudgedEvent* judged = nullptr);
+                           JudgedEvent* judged = nullptr, ClubStage* club_stage = nullptr);
 using ConfirmClubCeremony = bool (*)(const Installation& game, const nlohmann::json& round,
                                      bool exhibition, int next_club);
 nlohmann::json run_career(const Installation& game, const fs::path& directory,
                           std::string_view action, ViewOptions& options,
-                          ConfirmClubCeremony confirm_ceremony = nullptr);
+                          ConfirmClubCeremony confirm_ceremony = nullptr, ClubHandoff* handoff = nullptr);
 nlohmann::json view_rider(const Installation& game, const ViewOptions& options);
 } // namespace boarder

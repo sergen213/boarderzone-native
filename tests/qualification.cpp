@@ -1,6 +1,8 @@
 #include "qualification.hpp"
 #include "installation.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -316,6 +318,60 @@ void halfpipe_excess() {
     }
 }
 
+void full_judged_heat() {
+    Directory temp;
+    const auto mountain = temp.root / "Data/Levels/Alpine";
+    fs::create_directories(mountain / "Ramp/Easy");
+    fs::create_directories(mountain / "Halfpipe/Easy");
+    for (const auto* file : {"AI_Qualification_Club_1_Config.txt", "AI_OEE_Club_1_Config.txt"}) {
+        std::ofstream(mountain / "Ramp/Easy" / file)
+            << "score_0=12; score_1=24; score_2=12; score_3=24; score_4=20; max=24; variance=0;";
+        std::ofstream(mountain / "Halfpipe/Easy" / file)
+            << "score_0=16; score_1=48; score_2=16; score_3=48; score_4=40; max=48; variance=0;";
+    }
+    Career career;
+    career.human.name = "Nora";
+    career.opponents.resize(5);
+    constexpr auto course = "data/levels/alpine/tracks/easy/resource_config.txt";
+    // B/E 424e82 takes the first strictly higher total and shifts the rest
+    // down. The human ties two winners; the two lowest rows must stay in order.
+    constexpr std::array<std::size_t, 6> places{1, 3, 5, 4, 0, 2};
+    for (std::string_view edition : {"Boarder Zone", "Supreme Snowboarding"}) {
+        std::ofstream(temp.root / "boarderzone-edition.txt") << edition << '\n';
+        const Installation game(temp.root);
+        for (const auto discipline : {Discipline::BigAir, Discipline::Halfpipe}) {
+            const bool air = discipline == Discipline::BigAir;
+            const QualifyingResult human{.score = air ? 24.f : 48.f, .finished = true};
+            std::array<std::size_t, 6> replay{};
+            std::uint32_t grid_seed = 1, event_seed = 1;
+            const auto grid = qualify(game, course, career, air ? Qualifier::BigAir : Qualifier::Halfpipe,
+                                      human, grid_seed, replay);
+            const auto event = judge_event(game, career, discipline, human, event_seed);
+            if (grid_seed != (air ? 3750785579u : 2800339366u) || event_seed != grid_seed ||
+                replay != places || grid.order != event.order ||
+                !std::equal(places.begin(), places.end(), grid.order.begin(), grid.order.end()))
+                throw std::runtime_error("Judging consumed extra draws or displaced a tied rider");
+            for (const auto* heat : {&grid, &event}) {
+                const auto& rows = heat->results;
+                if (air) {
+                    // Fractions 500 and 358: Big Air exits after one transfer,
+                    // even when this leaves the other mark above ten.
+                    if (rows[1].components != std::array{10.f, 0.f, 0.f, 14.f} ||
+                        rows[3].components != std::array{14.f, 0.f, 0.f, 10.f})
+                        throw std::runtime_error("Big Air transferred excess twice or changed the draw order");
+                } else {
+                    // Fractions 358/962: only 358 spills before the next draw.
+                    // At 705/145 the second pair checks a different mark in EU.
+                    const auto fourth = edition == "Boarder Zone" ? std::array{14.f, 14.f, 10.f, 10.f}
+                        : std::array{14.f, 3.48000026f, 10.f, 20.5200005f};
+                    if (rows[2].components != std::array{2.86400008f, 7.69600058f, 5.13599968f, 0.303999633f} ||
+                        rows[3].components != fourth)
+                        throw std::runtime_error("Halfpipe draw precision or second excess transfer changed");
+                }
+            }
+        }
+    }
+}
 void installed(const fs::path& root) {
     const Installation game(root);
     constexpr auto course = "data/levels/alpine/tracks/hard/resource_config.txt";
@@ -346,6 +402,29 @@ void installed(const fs::path& root) {
     near(pipe.results[4].components[0], 10);
     near(pipe.results[4].components[1], 10);
     if (seed != 2800339366u) throw std::runtime_error("Wrong Halfpipe random stream");
+
+    // Original US Club One Alpine Exhibition, before the first 439c7f draw.
+    // Ranked amplitude, non-rotation, rotation, technical and total words.
+    // The EU club file has the same inputs; none of these marks need a transfer.
+    constexpr std::array<std::uint32_t, 5> marks[]{
+        {0x4087b48f, 0x3fe6f4db, 0x40e80f4b, 0x411b0352, 0x41b7e1ed},
+        {0x4108f10e, 0x402f61a1, 0x3f536b22, 0x40d49eaf, 0x419627c0},
+        {0x40a2ef49, 0x40373841, 0x3ca78356, 0x400ff557, 0x412396cc},
+        {0x405903b2, 0x4030afc2, 0x3f0c23ab, 0x3f96b9b7, 0x40fc0c9d},
+        {0x3e3ba5cb, 0x3efa17e1, 0x3ed8d9de, 0x3df2538c, 0x3f9b5662},
+        {}
+    };
+    seed = 0xc71e49d4;
+    const auto event = judge_event(game, career, Discipline::Halfpipe, {.finished = true}, seed);
+    if (seed != 0x086d8c75 || event.order != std::vector<std::size_t>{4, 3, 2, 1, 0, 5})
+        throw std::runtime_error("Alpine Exhibition draw count or placings differ from the original");
+    for (std::size_t place = 0; place < event.order.size(); ++place) {
+        const auto& row = event.results[event.order[place]];
+        const auto& [amp, nonrot, rot, tech] = row.components;
+        const auto values = std::array{amp, nonrot, rot, tech, row.score};
+        if (!row.finished || std::bit_cast<std::array<std::uint32_t, 5>>(values) != marks[place])
+            throw std::runtime_error("Alpine Exhibition score mismatch at place " + std::to_string(place + 1));
+    }
 }
 } // namespace
 
@@ -356,6 +435,7 @@ int main(int argc, char** argv) try {
     exhibition();
     judge_settings();
     halfpipe_excess();
+    full_judged_heat();
     for (int i = 1; i < argc; ++i) installed(argv[i]);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

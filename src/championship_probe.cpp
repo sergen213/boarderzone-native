@@ -1,7 +1,7 @@
 #include "championship_probe.hpp"
 #include "diagnostic_pilot.hpp"
 #include "race_field.hpp"
-#include "timed_qualification.hpp"
+#include "judged_ride.hpp"
 #include "trajectory.hpp"
 
 #include <algorithm>
@@ -43,7 +43,7 @@ json qualify_round(const Installation& game, Championship& session, const std::v
     std::optional<SnowField> origin;
     LiveRide ride(game, course, character, career_board(rider), lighting, false,
                   RaceDistance::FirstCheckpoint, false, RideLoad{seed, &origin});
-    TimedQualification timed(game, ride, course, character, std::move(origin), 0);
+    JudgedRide timed(game, ride, course, character, std::move(origin), 0);
     drive(ride, line, timed, false);
     const auto& frame = ride.frame();
     if (frame.phase != RacePhase::finished || frame.results[0] <= 0 || frame.results[0] != frame.elapsed ||

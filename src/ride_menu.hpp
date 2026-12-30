@@ -17,6 +17,7 @@ public:
     RideMenu(const CourseSource&, std::string_view prefix, bool allow_restart, bool has_music, bool can_save_ghost);
     void offer_ghost();
     void open(RideMenuState state = {}, bool can_restart = true);
+    // Physical press only: Escape and Backspace need a release before Back can act again.
     bool open_for_shortcut(SDL_Keycode shortcut, RideMenuState state, bool can_restart);
     bool visible() const { return visible_; }
     bool command_visible() const { return visible_ && !saving_ghost_; }
@@ -56,7 +57,7 @@ private:
     bool contains(int index, glm::vec2 point, const Canvas&) const;
     int hit(glm::vec2 point, const Canvas&) const;
     void focus(int index);
-    void navigate(glm::vec2 direction);
+    void navigate(int dx, int dy);
     std::string_view activate();
 };
 } // namespace boarder

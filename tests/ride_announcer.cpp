@@ -34,6 +34,7 @@ struct SpeechData {
 welcome_to { "intro.au" EVENT_NAME };
 next_up { "next.au" CHARACTER_NAME };
 big_air { "air.au" };
+half_pipe { "next.au" };
 akiko { "rider.au" };
 ulrika { "ulrika.au" };
 landing { "absent.au" TRICK_NAME };
@@ -47,20 +48,119 @@ fall_variant { 2 "grab.au"
                6 "air.au"
                1 "air.au" CHARACTER_NAME };
 echo { "air.au" };
+extended { "stereo.au" };
 silent { 1 };
 verdict { 1 "next.au"
           1 "air.au"
           1 "rider.au" };
 big_air_success { "next.au" "air.au" "air.au" CHARACTER_NAME };
 pipe_success { "grab.au" CHARACTER_NAME };
+row { "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" "air.au" };
+rally { row row row row row row row row row row row row row row row row "grab.au" verdict };
+encore { rally rally verdict };
 )";
         const auto sample = ".snd\0\0\0\x18\0\0\0\x08\0\0\0\x01\0\0\x56\x22\0\0\0\x01"
                             "\xff\x7f\xfe\x7e\xd5\x55\x90\x10"s;
         for (const char* name : {"intro", "next", "air", "rider", "ulrika", "grab"})
             std::ofstream(folder / (name + ".au"s), std::ios::binary) << sample;
+        // 161 stereo frames at 8 kHz: just over two simulation ticks.
+        std::ofstream(folder / "stereo.au", std::ios::binary)
+            << ".snd\0\0\0\x18\0\0\x01\x42\0\0\0\x01\0\0\x1f\x40\0\0\0\x02"s
+            << std::string(322, '\xff');
     }
     ~SpeechData() { std::error_code error; fs::remove_all(root, error); }
 };
+
+void judged_requests(const Installation& game) {
+    std::uint32_t seed = 1;
+    RideAnnouncer speaker(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config,
+                          "half_pipe", 0, seed, RideAnnouncer::Clock::simulation);
+    const TrickSpeech venue{"EVENT_NAME", {}, true};
+    speaker.introduce(RideAnnouncer::Introduction::rider_only);
+    speaker.submit({&venue, 1}, 1);
+    speaker.update();
+    check(seed == 0xcae1df84 && speaker.report().at("last_clip") == "data/snd/arena/air.au",
+          "Rider-only start replaced the authored venue or drew a welcome");
+
+    seed = 1;
+    speaker.introduce(RideAnnouncer::Introduction::event_and_rider);
+    const TrickSpeech jump{"jumping", {}, false, true};
+    for (unsigned tick = 1; tick <= 4; ++tick) {
+        speaker.update();
+        speaker.submit({&jump, 1}, tick);
+        check(seed == 0x3d6c1037, "Launch interruption consumed a jump draw before the last word ended");
+        if (tick == 2) check(speaker.report().at("last_clip") == "data/snd/arena/next.au",
+                             "Event start did not bind the selected venue before the welcome");
+    }
+    TrickJudge pipe{};
+    pipe.halfpipe = true;
+    const TrickSpeech keep[]{score_speech(pipe, {{6, 6, 6, 6}, 24}), jump};
+    speaker.submit(keep, 4);
+    check(seed == 0x3d6c1037, "Neutral Pipe verdict released the active word early");
+    const TrickSpeech clear[]{score_speech(TrickJudge{}, {{8, 0, 0, 7}, 15}), jump};
+    speaker.submit(clear, 4);
+    check(seed == 0x72ae7869 && speaker.report().at("queued") == 1,
+          "Neutral Air verdict did not immediately release the simulated speaker");
+
+    // Sixteen rows of sixteen literal leaves, one more leaf, then a weighted
+    // verdict. Only the named nodes draw, even if the finish interrupts them.
+    seed = 1;
+    const TrickSpeech rally{"rally", {}, true};
+    speaker.submit({&rally, 1}, 5);
+    speaker.submit({&jump, 1}, 5);
+    check(seed == 0xaea69ed3 && speaker.report().at("queued") == 258,
+          "A long phrase lost its weighted tail or failed to suppress a jump");
+    const TrickSpeech finish{"verdict", {}, true};
+    speaker.submit({&finish, 1}, 5);
+    speaker.update();
+    check(seed == 0x12dbce4a && speaker.report().at("last_clip") == "data/snd/arena/next.au" &&
+          speaker.report().at("queued") == 0, "Finish rerolled or replayed interrupted words");
+
+    seed = 1;
+    const TrickSpeech encore{"encore", {}, true};
+    speaker.submit({&encore, 1}, 6);
+    check(seed == 0xe6bb16d7 && speaker.report().at("queued") == 0,
+          "Overflow left a partial phrase or skipped the final weighted draw");
+}
+
+void simulation_commentary(const Installation& game) {
+    std::uint32_t seed = 1;
+    RideAnnouncer speaker(game, "data/snd/arena/rules.txt", "data/snd/arena", akiko_config,
+                          "big_air", 0, seed, RideAnnouncer::Clock::simulation);
+    const TrickSpeech long_word{"extended", {}, true};
+    const TrickSpeech jump{"jumping", {}, false, true};
+    speaker.submit({&long_word, 1}, 0);
+    const auto after_word = seed;
+    speaker.submit({&jump, 1}, 0);
+    speaker.update();
+    speaker.pause(true);
+    for (int i = 0; i < 4; ++i) speaker.update();
+    speaker.pause(false);
+    for (unsigned tick = 1; tick <= 3; ++tick) {
+        if (tick > 1) speaker.update();
+        speaker.submit({&jump, 1}, tick);
+        speaker.submit({&jump, 1}, tick);
+        check(seed == after_word, "Idle offer consumed time or interrupted a muted stereo sample");
+    }
+    speaker.update();
+    speaker.submit({&jump, 1}, 4);
+    check(seed != after_word && speaker.report().at("queued") == 1,
+          "Idle offer missed the first boundary after the stereo sample");
+    const auto accepted = seed;
+    speaker.enable_playback(.5f);
+    speaker.update();
+    speaker.submit({&jump, 1}, 5);
+    check(seed == accepted && speaker.report().at("last_clip") == "data/snd/arena/intro.au",
+          "Enabling playback dropped the queued word or changed the idle gate");
+    speaker.update();
+    speaker.submit({&jump, 1}, 6);
+    check(seed != accepted, "Device completion delayed the simulated one-tick word");
+    speaker.submit({&long_word, 1}, 7);
+    speaker.update();
+    speaker.stop();
+    speaker.submit({&jump, 1}, 8);
+    check(speaker.report().at("request_tick") == 8, "Interrupted speech retained its busy clock");
+}
 
 void review_commentary(const Installation& game) {
     using namespace std::chrono_literals;
@@ -188,6 +288,8 @@ int main(int argc, char** argv) try {
     check(setenv("SDL_AUDIO_DRIVER", "dummy", 1) == 0, "Cannot select silent device");
     SpeechData data;
     const Installation game(data.root);
+    simulation_commentary(game);
+    judged_requests(game);
 
     // A medium jump rolls before its speech cooldown. Even when it cannot
     // play a rider line, the retail fall weights can now also say the rider's name.

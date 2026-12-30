@@ -284,11 +284,27 @@ void compatibility(const fs::path& folder) {
         auto pipe = selection;
         pipe.course = course;
         const auto tape = folder / (fs::path(course).parent_path().filename().string() + ".jsonl");
-        RideRecorder assisted(tape, pipe);
+        RideRecorder original(tape, pipe);
+        original.record(0, {.jump = true}, false);
+        original.finish();
+        pipe.pipe_assist = true;
+        auto playback = PipePlayback::current;
+        require(read_ride_script(tape, pipe, nullptr, nullptr, nullptr, &playback).front().keys.jump &&
+                playback == PipePlayback::legacy, "Solo tape inherited assistance from the current course");
+        reject_old(tape, pipe, 12, 15);
+        const auto assisted_tape = fs::path(tape).replace_extension("assisted.jsonl");
+        RideRecorder assisted(assisted_tape, pipe);
         assisted.record(0, {.jump = true}, false);
         assisted.finish();
-        require(read_ride_script(tape, pipe).front().keys.jump, "Wall-assisted ride lost takeoff");
-        reject_old(tape, pipe, 12, 15);
+        pipe.pipe_assist = false;
+        require(read_ride_script(assisted_tape, pipe, nullptr, nullptr, nullptr, &playback).front().keys.jump &&
+                playback == PipePlayback::assisted, "Wall-assisted ride lost takeoff or assist mode");
+        nlohmann::json header, command;
+        std::ifstream(assisted_tape) >> header >> command;
+        require(header.at("simulation_version") == 43, "Wrong assisted solo version");
+        header["simulation_version"] = 44u;
+        std::ofstream(assisted_tape) << header.dump() << '\n' << command.dump() << '\n';
+        rejects([&] { read_ride_script(assisted_tape, pipe); }, "Solo accepted assisted trick controls");
     }
 
     std::string first, event;
@@ -734,15 +750,31 @@ void legacy_field_draws(const fs::path& folder) {
     }
 }
 
-void qualifier_draws(const fs::path& folder) {
+struct JudgedMode {
+    const char* key;
+    bool RideIdentity::*flag;
+    unsigned simulation;
+};
+
+constexpr JudgedMode judged_modes[] {
+    {"time_qualifier", &RideIdentity::time_qualifier, 40},
+    {"trick_qualifier", &RideIdentity::trick_qualifier, 41},
+    {"exhibition", &RideIdentity::exhibition, 41},
+    {"championship_practice", &RideIdentity::championship_practice, 42},
+};
+
+void qualifier_draws(const fs::path& root, JudgedMode selected) {
     using nlohmann::json;
-    constexpr char mode[] = "time_qualifier", seed[] = "qualifier_load_seed";
+    constexpr char seed[] = "qualifier_load_seed";
+    const auto* mode = selected.key;
+    const auto folder = root / mode;
+    fs::create_directory(folder);
     constexpr char phase[] = "qualifier_sound_phase", runout[] = "qualifier_runout_ticks";
     constexpr QualifierDraw aborted{0, 0, 0};
     constexpr QualifierDraw completed{std::numeric_limits<std::uint32_t>::max(),
                                       RideAudioClock::calls_per_dispatch - 1, 321};
     auto qualifier = selection;
-    qualifier.time_qualifier = true;
+    qualifier.*selected.flag = true;
     const auto bad = folder / "bad-qualifier.jsonl";
     rejects([&] { RideRecorder missing(bad, qualifier); }, "Qualifier recorded without a launch draw");
     auto invalid = qualifier;
@@ -750,21 +782,38 @@ void qualifier_draws(const fs::path& folder) {
     rejects([&] { RideRecorder nonzero(bad, invalid); }, "Qualifier started with a nonzero runout");
     invalid.qualifier_draw = QualifierDraw{0, RideAudioClock::calls_per_dispatch, 0};
     rejects([&] { RideRecorder invalid_phase(bad, invalid); }, "Qualifier accepted an out-of-range phase");
+    if (!qualifier.time_qualifier) {
+        invalid.qualifier_draw = QualifierDraw{0, 0, 0, true};
+        rejects([&] { RideRecorder legacy(bad, invalid); }, "Non-Time recorder accepted legacy Time controls");
+    }
+    const bool trick = qualifier.trick_qualifier || qualifier.exhibition;
+    if (!trick) {
+        invalid.qualifier_draw = QualifierDraw{0, 0, 0, false, true};
+        rejects([&] { RideRecorder legacy(bad, invalid); }, "Non-trick recorder accepted legacy trick controls");
+    }
+    invalid.qualifier_draw = QualifierDraw{0, 0, 0, true, true};
+    rejects([&] { RideRecorder legacy(bad, invalid); }, "Recorder mixed legacy simulations");
 
-    auto arcade = selection, network = selection, championship = selection;
+    auto arcade = selection, network = selection, championship = selection, stray_race_draw = selection;
     arcade.arcade_seed = 0u;
     network.network = {0, 2};
     championship.championship_race = true;
-    championship.race_draw = RaceDraw{17, 2};
-    for (const auto& other : {selection, arcade, network, championship}) {
-        const bool race = other.arcade_seed || other.network || other.championship_race;
+    stray_race_draw.race_draw = RaceDraw{17, 2};
+    for (const auto& other : {selection, arcade, network, championship, stray_race_draw}) {
         auto mixed = other;
         mixed.qualifier_draw = aborted;
-        rejects([&] { RideRecorder stray_draw(bad, mixed); }, "Non-Time recorder accepted a qualifier launch draw");
-        if (race) {
-            mixed.time_qualifier = true;
+        rejects([&] { RideRecorder stray_draw(bad, mixed); }, "Unjudged recorder accepted a qualifier launch draw");
+        if (other.arcade_seed || other.network || other.championship_race || other.race_draw) {
+            mixed.*selected.flag = true;
             rejects([&] { RideRecorder mixed_modes(bad, mixed); }, "Qualifier recorder mixed race modes");
         }
+    }
+    for (const auto& other : judged_modes) {
+        if (other.flag == selected.flag) continue;
+        auto mixed = qualifier;
+        mixed.*other.flag = true;
+        mixed.qualifier_draw = aborted;
+        rejects([&] { RideRecorder mixed_modes(bad, mixed); }, "Recorder mixed judged ride modes");
     }
 
     json metadata;
@@ -774,8 +823,8 @@ void qualifier_draws(const fs::path& folder) {
         auto launch = qualifier;
         launch.qualifier_draw = QualifierDraw{expected.load_seed, expected.sound_phase, 0};
         RideRecorder recorder(file, launch);
-        recorder.record(0, {.left = true}, false);
-        recorder.record(400 + expected.runout_ticks, {.left = true}, false);
+        for (unsigned tick = 0; tick <= 400 + expected.runout_ticks; ++tick)
+            recorder.record(tick, {.left = true}, false);
         rejects([&] { recorder.finish(322); }, "Qualifier wrote an out-of-range runout");
         if (expected.runout_ticks) recorder.finish(expected.runout_ticks);
         else recorder.finish();
@@ -785,7 +834,8 @@ void qualifier_draws(const fs::path& folder) {
         std::getline(input, first);
         std::getline(input, event);
         metadata = json::parse(first);
-        require(first.starts_with(R"({"time_qualifier":true,)") && metadata.at("simulation_version") == 31 &&
+        require(first.starts_with(std::string(R"({")") + mode + R"(":true,)") &&
+                metadata.at("simulation_version") == selected.simulation &&
                 metadata.at(seed).is_number_unsigned() && metadata.at(seed) == expected.load_seed &&
                 metadata.at(phase).is_number_unsigned() && metadata.at(phase) == expected.sound_phase &&
                 metadata.at(runout).is_number_unsigned() && metadata.at(runout) == expected.runout_ticks,
@@ -794,7 +844,10 @@ void qualifier_draws(const fs::path& folder) {
         std::optional<RaceDraw> race_draw = RaceDraw{17, 2};
         std::optional<QualifierDraw> draw;
         bool recorded = false;
-        const auto commands = read_ride_script(file, qualifier, &race_draw, &recorded, &draw);
+        auto playback = PipePlayback::assisted;
+        const auto commands = read_ride_script(file, qualifier, &race_draw, &recorded, &draw, &playback);
+        require(playback == (trick ? PipePlayback::legacy : PipePlayback::current),
+                "Judged recording selected the wrong wall behavior");
         require(commands.size() == 1 && commands.front().keys.left && draw == expected && recorded && !race_draw,
                 "Qualifier playback lost its inputs, launch draw, or mode");
         rejects([&] { read_ride_script(file, qualifier, &race_draw); },
@@ -813,6 +866,16 @@ void qualifier_draws(const fs::path& folder) {
         for (const auto& other : {selection, arcade, network, championship})
             rejects([&] { read_ride_script(file, other, &race_draw, &recorded, &draw); },
                     "Qualifier recording played in another mode");
+        for (const auto& other : judged_modes) {
+            if (other.flag == selected.flag) continue;
+            auto wrong = selection;
+            wrong.*other.flag = true;
+            rejects([&] { read_ride_script(file, wrong, nullptr, &recorded, &draw); },
+                    "Recording played in the wrong judged mode");
+            wrong.*selected.flag = true;
+            rejects([&] { read_ride_script(file, wrong, nullptr, &recorded, &draw); },
+                    "Playback accepted conflicting judged modes");
+        }
     }
 
     std::optional<QualifierDraw> draw = aborted;
@@ -833,6 +896,14 @@ void qualifier_draws(const fs::path& folder) {
         wrong[key] = key != mode;
         reject_header(wrong);
     }
+    for (const auto& other : judged_modes) {
+        if (other.flag == selected.flag) continue;
+        auto wrong = metadata;
+        wrong[other.key] = true;
+        reject_header(wrong);
+        wrong[other.key] = false;
+        reject_header(wrong);
+    }
     for (const auto* key : {"arcade_seed", "network_lane", "championship_race", "race_draw_seed", "race_load_seed"}) {
         auto wrong = metadata;
         wrong[key] = 0u;
@@ -850,11 +921,42 @@ void qualifier_draws(const fs::path& folder) {
     wrong = metadata;
     wrong["simulation_version"] = 15u;
     reject_header(wrong);
+    for (const auto version : {31u, 39u, 40u, 41u, 42u, 43u, 44u}) {
+        if (version == selected.simulation || (version == 31 && qualifier.time_qualifier) ||
+            ((version == 39 || version == 44) && trick)) continue;
+        wrong["simulation_version"] = version;
+        reject_header(wrong);
+    }
 
+    auto playback = PipePlayback::assisted;
     std::ofstream(bad) << metadata.dump() << '\n';
-    rejects([&] { read_ride_script(bad, qualifier, nullptr, &recorded, &draw); },
+    rejects([&] { read_ride_script(bad, qualifier, nullptr, &recorded, &draw, &playback); },
             "Truncated qualifier recording accepted");
-    require(draw == aborted && !recorded, "Failed playback published qualifier metadata");
+    require(draw == aborted && !recorded && playback == PipePlayback::assisted,
+            "Failed playback published qualifier metadata");
+
+    auto assisted = qualifier;
+    assisted.pipe_assist = true;
+    assisted.qualifier_draw = aborted;
+    const auto wall = folder / "assisted.jsonl";
+    if (trick) {
+        assisted.qualifier_draw->legacy_trick = true;
+        rejects([&] { RideRecorder legacy(wall, assisted); }, "Unit-rate trick tape accepted assistance");
+        assisted.qualifier_draw->legacy_trick = false;
+        RideRecorder recorder(wall, assisted);
+        recorder.record(0, {.jump = true}, false);
+        recorder.record(1, {}, false);
+        recorder.finish(1);
+        json header;
+        std::ifstream(wall) >> header;
+        require(header.at("simulation_version") == 44, "Wrong assisted trick version");
+        playback = PipePlayback::current;
+        require(read_ride_script(wall, qualifier, nullptr, &recorded, &draw, &playback).front().keys.jump &&
+                recorded && draw == QualifierDraw{0, 0, 1} && playback == PipePlayback::assisted,
+                "Assisted trick playback lost its launch, runout or wall behavior");
+    } else {
+        rejects([&] { RideRecorder recorder(wall, assisted); }, "Time or Practice recorded assisted controls");
+    }
 
     const auto solo = folder / "qualifier-old-solo.jsonl";
     RideRecorder solo_recorder(solo, selection);
@@ -865,21 +967,160 @@ void qualifier_draws(const fs::path& folder) {
     std::ifstream(solo) >> metadata >> solo_event;
     require(metadata.at("simulation_version") == 15 && !metadata.contains(mode) && !metadata.contains(seed) &&
             !metadata.contains(phase) && !metadata.contains(runout), "Qualifier fields leaked into a regular solo header");
-    rejects([&] { read_ride_script(solo, qualifier, nullptr, &recorded, &draw); },
-            "Old solo recording played as Time qualification");
+    if (qualifier.championship_practice) {
+        require(read_ride_script(solo, qualifier, nullptr, &recorded, &draw).front().keys.left && recorded && !draw,
+                "Legacy Practice did not retain solo input and clear the launch draw");
+        auto pinned = qualifier;
+        pinned.qualifier_draw = aborted;
+        rejects([&] { read_ride_script(solo, pinned, nullptr, &recorded, &draw); },
+                "Legacy Practice matched an explicit launch draw");
+        auto unmarked = metadata;
+        unmarked["simulation_version"] = selected.simulation;
+        reject_header(unmarked);
+    } else {
+        rejects([&] { read_ride_script(solo, qualifier, nullptr, &recorded, &draw); },
+                "Old solo recording played as a judged event");
+    }
     for (const auto* key : {mode, seed, phase, runout}) {
         auto extra = metadata;
-        extra[key] = 0u;
+        if (key == mode) extra[key] = true;
+        else extra[key] = 0u;
+        if (qualifier.championship_practice) reject_header(extra);
         std::ofstream(bad) << extra.dump() << '\n' << solo_event.dump() << '\n';
         rejects([&] { read_ride_script(bad, selection, nullptr, &recorded, &draw); },
                 "Regular solo accepted stray qualifier metadata");
     }
-    require(read_ride_script(solo, selection, nullptr, &recorded, &draw).front().keys.left && recorded && !draw,
-            "Regular solo playback returned a stale qualifier draw");
+    require(read_ride_script(solo, selection, nullptr, &recorded, &draw, &playback).front().keys.left &&
+            recorded && !draw && playback == PipePlayback::legacy, "Solo playback lost its legacy behavior");
     draw = completed;
     std::ofstream(bad) << R"({"tick":0,"keys":["forward"]})";
-    require(read_ride_script(bad, qualifier, nullptr, &recorded, &draw).front().keys.forward && !recorded && !draw,
-            "Plain Time qualifier controls retained stale recording metadata");
+    require(read_ride_script(bad, qualifier, nullptr, &recorded, &draw, &playback).front().keys.forward &&
+            !recorded && !draw && playback == PipePlayback::current,
+            "Plain judged-event controls retained stale recording metadata");
+}
+
+void legacy_time_runout(const fs::path& folder) {
+    using nlohmann::json;
+    auto identity = selection;
+    identity.time_qualifier = true;
+    identity.qualifier_draw = QualifierDraw{17, 3, 0, true};
+    const auto file = folder / "time-runout.jsonl";
+    RideRecorder recorder(file, identity);
+    rejects([&] { recorder.finish(301); }, "Empty legacy Time ride accepted a projected runout");
+    recorder.record(0, {.forward = true}, false);
+    recorder.record(2, {}, false);
+    recorder.finish(301);
+    json header, first, last;
+    std::ifstream(file) >> header >> first >> last;
+    require(header.at("simulation_version") == 31 && header.at("ticks") == 3,
+            "Legacy Time recording changed its version or counted projected dispatches");
+    identity.qualifier_draw.reset();
+    std::optional<QualifierDraw> draw;
+    const auto commands = read_ride_script(file, identity, nullptr, nullptr, &draw);
+    require(draw == QualifierDraw{17, 3, 301, true} && commands.size() == 2 &&
+            commands.back().tick == 2 && commands.back().keys == RideActions{},
+            "Legacy Time tape lost its crossing or projected runout");
+    identity.qualifier_draw = QualifierDraw{17, 3, 301};
+    rejects([&] { read_ride_script(file, identity); }, "Legacy Time tape matched a full-input launch");
+    identity.qualifier_draw.reset();
+    const auto bad = folder / "bad-time.jsonl";
+    header["simulation_version"] = 40u;
+    std::ofstream(bad) << header << '\n' << first << '\n' << last << '\n';
+    rejects([&] { read_ride_script(bad, identity, nullptr, nullptr, &draw); },
+            "Full-input Time accepted a projected runout longer than the ride");
+    header["simulation_version"] = 31u;
+    header["events"] = header["ticks"] = 0u;
+    std::ofstream(bad) << header << '\n';
+    rejects([&] { read_ride_script(bad, identity, nullptr, nullptr, &draw); },
+            "Legacy Time accepted projected runout without a crossing tick");
+}
+
+void judged_runout(const fs::path& folder, JudgedMode selected) {
+    using nlohmann::json;
+    auto identity = selection;
+    identity.*selected.flag = true;
+    identity.qualifier_draw = QualifierDraw{17, 3, 0};
+    const auto file = folder / selected.key / "runout.jsonl";
+    RideRecorder recorder(file, identity);
+    rejects([&] { recorder.record(1, {}, false); }, "Judged ride omitted its first control tick");
+    recorder.record(0, {.forward = true}, false); // crossing
+    rejects([&] { recorder.record(2, {}, false); }, "Judged ride skipped a runout control tick");
+    recorder.record(1, {}, false);
+    recorder.record(2, {.stick = StickAxes{-512, 4096}}, true);
+    rejects([&] { recorder.finish(3); }, "Judged runout included the crossing");
+    rejects([&] { recorder.finish(4); }, "Judged runout exceeded the ride");
+    recorder.finish(2);
+
+    identity.qualifier_draw.reset();
+    std::optional<QualifierDraw> draw;
+    const auto commands = read_ride_script(file, identity, nullptr, nullptr, &draw);
+    require(draw == QualifierDraw{17, 3, 2}, "Judged tape lost its runout timing");
+    if (identity.time_qualifier) {
+        identity.qualifier_draw = QualifierDraw{17, 3, 2, true};
+        rejects([&] { read_ride_script(file, identity); }, "Full-input Time matched a legacy launch");
+        identity.qualifier_draw.reset();
+    }
+    if (identity.trick_qualifier || identity.exhibition) {
+        identity.qualifier_draw = QualifierDraw{17, 3, 2, false, true};
+        rejects([&] { read_ride_script(file, identity); }, "Shot-rate tape matched a unit-rate launch");
+        identity.qualifier_draw.reset();
+
+        std::string tape, line;
+        std::ifstream source(file);
+        while (std::getline(source, line)) tape += line + '\n';
+        const auto version = tape.find(R"("simulation_version":41)");
+        require(version != std::string::npos, "Missing trick simulation version");
+        tape.replace(version, sizeof(R"("simulation_version":41)") - 1, R"("simulation_version":39)");
+        const auto legacy = file.parent_path() / "unit-rate.jsonl";
+        std::ofstream(legacy) << tape;
+        auto playback = PipePlayback::current;
+        const auto previous = read_ride_script(legacy, identity, nullptr, nullptr, &draw, &playback);
+        require(playback == PipePlayback::legacy, "Unit-rate trick tape enabled wall assistance");
+        require(draw == QualifierDraw{17, 3, 2, false, true}, "Lost unit-rate snow or legacy trick runout");
+        identity.qualifier_draw = QualifierDraw{17, 3, 2};
+        rejects([&] { read_ride_script(legacy, identity); }, "Unit-rate tape matched a shot-rate launch");
+        identity.qualifier_draw = draw;
+        identity.qualifier_draw->runout_ticks = 0;
+        const auto copy = file.parent_path() / "unit-rate-copy.jsonl";
+        RideRecorder rerecord(copy, identity);
+        for (const auto& command : previous) rerecord.record(command.tick, command.keys, command.recover);
+        rerecord.finish(draw->runout_ticks);
+        std::ifstream replay(copy);
+        std::string output;
+        while (std::getline(replay, line)) output += line + '\n';
+        require(output == tape, "Rerecording a v39 trick tape changed its simulation or inputs");
+        identity.qualifier_draw.reset();
+    }
+    RideScriptCursor cursor(commands);
+    RideActions keys;
+    bool recover = false;
+    cursor.apply(0, keys, recover);
+    require(keys.forward && !recover, "Missing crossing command");
+    cursor.apply(1, keys, recover);
+    require(keys == RideActions{} && !recover, "Runout retained the crossing input after release");
+    cursor.apply(2, keys, recover);
+    require(keys.stick == StickAxes{-512, 4096} && recover, "Last runout tick lost its recovery or raw axes");
+    recover = false;
+    cursor.apply(3, keys, recover);
+    require(!recover, "Final recovery repeated after the runout");
+
+    json header, crossing, release, last;
+    std::ifstream(file) >> header >> crossing >> release >> last;
+    require(header.at("ticks") == 3 && last.at("tick") == 2, "Judged tape ended before the last dispatch");
+    const auto bad = folder / selected.key / "bad-runout.jsonl";
+    const auto reject = [&] {
+        std::ofstream(bad) << header << '\n' << crossing << '\n' << release << '\n' << last << '\n';
+        rejects([&] { read_ride_script(bad, identity, nullptr, nullptr, &draw); }, "Invalid judged runout accepted");
+    };
+    for (const auto count : {3u, 4u}) {
+        header["qualifier_runout_ticks"] = count;
+        reject();
+    }
+    header["qualifier_runout_ticks"] = 2u;
+    for (const auto tick : {1u, 3u, 4u}) {
+        last["tick"] = tick;
+        reject();
+    }
 }
 
 void invalid_inputs(const fs::path& folder) {
@@ -955,6 +1196,10 @@ int main() {
     field_draws(fixture.folder);
     cold_field_draws(fixture.folder);
     legacy_field_draws(fixture.folder);
-    qualifier_draws(fixture.folder);
+    legacy_time_runout(fixture.folder);
+    for (const auto& mode : judged_modes) {
+        qualifier_draws(fixture.folder, mode);
+        judged_runout(fixture.folder, mode);
+    }
     invalid_inputs(fixture.folder);
 }

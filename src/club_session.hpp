@@ -1,6 +1,7 @@
 #pragma once
 #include "menu_data.hpp"
 #include "player_profiles.hpp"
+#include "club_stage.hpp"
 
 class QScreen;
 
@@ -15,6 +16,7 @@ public:
                 fs::path folder, Discipline discipline);
     const Championship& player() const { return player_; }
     Discipline discipline() const { return discipline_; }
+    ClubHandoff& handoff() { return handoff_; }
     void refresh();
     void equip(const NewPlayer& selection);
     void skip_qualification();
@@ -29,6 +31,7 @@ private:
     Discipline discipline_;
     bool goofy_;
     Championship player_;
+    ClubHandoff handoff_;
     std::optional<unsigned> standings_reset_revision_;
 };
 } // namespace boarder

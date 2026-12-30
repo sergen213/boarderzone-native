@@ -4,6 +4,7 @@
 #include "trajectory.hpp"
 #include "workspace.hpp"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -27,16 +28,18 @@ void trick_top_placements() {
     // The same name and score may occur on many distinct historical nodes.
     // The last available display place belongs to the new entry, not to
     // the first namesake, and one additional old tie puts it off the list.
-    std::vector<TrickRow> scores(99, {"Rider", "Night", "", {4, 3, 2, 1}});
-    auto place = trick_score_place(scores, 10.f);
-    const auto last = record_top_window(scores.size() + 1, place, 12);
-    if (place != 100 || last.first != 88 || last.end != 100 || last.selected != 11)
-        throw std::logic_error("Last Top score lost its insertion identity on a tie");
+    std::vector<TrickRow> scores(98, {"Rider", "Night", "", {4, 3, 2, 1}});
+    const auto check = [&](std::size_t rank, std::size_t count, std::size_t selected) {
+        const auto place = trick_score_place(scores, 10.f);
+        const auto top = record_top(scores.size() + 1, place);
+        if (place != rank || top.count != count || top.selected != selected)
+            throw std::logic_error("Incorrect tied trick result at rank " + std::to_string(rank));
+    };
+    check(99, 99, 98);
     scores.push_back(scores.front());
-    place = trick_score_place(scores, 10.f);
-    const auto off = record_top_window(scores.size() + 1, place, 12);
-    if (place != 101 || off.first != 0 || off.end != 12 || off.selected != off.end - off.first)
-        throw std::logic_error("Off-list score shifted or highlighted the Top window");
+    check(100, 100, 99);
+    scores.push_back(scores.front());
+    check(101, 100, 100);
 }
 
 void timed_top_placements() {
@@ -46,31 +49,167 @@ void timed_top_placements() {
     times.resize(98, tie);
     times[1].has_replay = times[4].has_replay = true;
 
-    const auto check = [&](unsigned rank, std::size_t first, std::size_t end, std::size_t selected) {
-        constexpr std::size_t visible = 12;
+    const auto check = [&](unsigned rank, std::size_t count, std::size_t selected) {
         const auto place = time_attack_placement(times, 10.f);
         if (place.position != rank || place.replay_slot != 2)
             throw std::logic_error("Timed finish rank did not count all earlier rows independently of ghost slots");
-        const auto preview = record_top_window(times.size() + 1, place.position, visible);
-        if (preview.first != first || preview.end != end || preview.selected != selected)
-            throw std::logic_error("Incorrect timed replay result window at rank " + std::to_string(rank));
+        const auto preview = record_top(times.size() + 1, place.position);
+        if (preview.count != count || preview.selected != selected)
+            throw std::logic_error("Incorrect timed replay result at rank " + std::to_string(rank));
         // A posted finish is already counted, unlike the preview.
         times.push_back(tie);
-        const auto posted = record_top_window(times.size(), place.position, visible);
+        const auto posted = record_top(times.size(), place.position);
         times.pop_back();
-        if (posted.first != first || posted.end != end || posted.selected != selected)
-            throw std::logic_error("Incorrect posted timed replay result window at rank " + std::to_string(rank));
+        if (posted.count != count || posted.selected != selected)
+            throw std::logic_error("Incorrect posted timed replay result at rank " + std::to_string(rank));
     };
 
-    check(99, 87, 99, 11);
+    check(99, 99, 98);
     times.push_back(tie);
-    check(100, 88, 100, 11);
+    check(100, 100, 99);
     times.push_back(tie);
-    // The 101st result may still qualify for a ghost. It must not move the
-    // standings viewport, tint another row or supply the result caption.
-    check(101, 0, 12, 12);
+    // The 101st result may still qualify for a ghost, but must not tint another row.
+    check(101, 100, 100);
     times.pop_back();
-    check(100, 88, 100, 11);
+    check(100, 100, 99);
+}
+
+void hold_scroll_keys(ReplayResultsScroll& scroll, int ticks, bool up, bool down) {
+    for (int i = 0; i < ticks; ++i) {
+        scroll.poll(up, down);
+        scroll.advance(1);
+    }
+}
+
+bool near_value(float actual, float expected, float tolerance = .001f) {
+    return std::abs(actual - expected) < tolerance;
+}
+
+void replay_result_rows() {
+    // The heading counts toward the animation threshold and travels with the ranks.
+    ReplayResultsScroll short_table(13, 15, 20.f);
+    if (short_table.first() != 0 || short_table.end() != 13)
+        throw std::logic_error("Short results failed to snap into view");
+    for (std::size_t i = 0; i < short_table.end(); ++i)
+        if (short_table.y(i) != 20.f * static_cast<float>(i) || short_table.alpha(i) != 1.f)
+            throw std::logic_error("Short results displaced or faded a row");
+
+    hold_scroll_keys(short_table, 15, false, true);
+    if (short_table.y(0) != 0.f || short_table.end() != 13)
+        throw std::logic_error("Held Down scrolled a snapped table");
+
+    ReplayResultsScroll entering(14, 15, 20.f);
+    entering.advance(1);
+    if (entering.first() != 0 || entering.end() != 1 || !near_value(entering.y(0), 299.7f) ||
+        !near_value(entering.alpha(0), .015f))
+        throw std::logic_error("Animated heading did not enter from below");
+    entering.advance(1000);
+    if (entering.first() != 0 || entering.end() != 14 || entering.y(0) != 0.f || entering.alpha(13) != 1.f)
+        throw std::logic_error("Animated short results did not settle at the heading");
+
+    ReplayResultsScroll full(16, 15, 20.f);
+    full.advance(1067);
+    if (full.first() != 1 || full.end() != 16 || full.y(1) != 0.f || full.y(15) != 280.f)
+        throw std::logic_error("First overflowing rank failed to displace the heading");
+
+    ReplayResultsScroll scroll(20, 15, 20.f);
+    scroll.advance(101);
+    if (scroll.first() != 0 || scroll.end() != 2 || !near_value(scroll.y(0), 269.7f) ||
+        scroll.alpha(0) != 1.f || !near_value(scroll.alpha(1), .515f))
+        throw std::logic_error("First rank did not fade in behind the moving heading");
+    scroll.advance(1000);
+    if (scroll.first() != 1 || scroll.end() != 17 || !near_value(scroll.y(1), -10.3f, .002f) ||
+        !near_value(scroll.y(16), 289.7f, .002f) || !near_value(scroll.alpha(1), .485f) ||
+        scroll.alpha(2) != 1.f || !near_value(scroll.alpha(16), .515f))
+        throw std::logic_error("Opposite edges of the scrolling standings did not fade together");
+    scroll.advance(233);
+    for (int i = 0; i < 10; ++i) {
+        if (scroll.first() != 5 || scroll.end() != 20 || scroll.y(5) != 0.f || scroll.y(19) != 280.f ||
+            scroll.alpha(5) != 1.f || scroll.alpha(19) != 1.f)
+            throw std::logic_error("Standings overshot or drifted past the final rank");
+        scroll.advance(1);
+    }
+    // The manual Down target is one row beyond the automatic resting position.
+    scroll.poll(false, true);
+    scroll.advance(62);
+    if (scroll.first() != 6 || scroll.end() != 20 || scroll.y(6) != 0.f || scroll.y(19) != 260.f)
+        throw std::logic_error("Released Down failed to reach its distinct manual target");
+}
+
+void replay_result_batches() {
+    ReplayResultsScroll entry(20, 15, 20.f);
+    entry.poll(false, true);
+    entry.advance(0);
+    if (entry.y(0) != 300.f || entry.alpha(0) != 0.f)
+        throw std::logic_error("The transition dispatch counted as a visible menu cycle");
+    entry.poll(false, false);
+    entry.advance(1);
+    if (!near_value(entry.y(0), 299.67f))
+        throw std::logic_error("Release erased the transition Down poll");
+
+    ReplayResultsScroll held(20, 15, 20.f);
+    for (int i = 0; i < 3; ++i)
+        held.poll(false, true);
+    held.advance(2);
+    if (!near_value(held.y(0), 299.2014f))
+        throw std::logic_error("Paint did not use the final speed for both visible cycles");
+
+    ReplayResultsScroll reversed(20, 15, 20.f);
+    reversed.poll(true, false);
+    reversed.poll(false, false);
+    reversed.advance(40);
+    if (reversed.y(0) != 300.f)
+        throw std::logic_error("Released entry Up moved inside the reversal dead band");
+
+    ReplayResultsScroll excess(20, 15, 20.f);
+    excess.poll(false, true);
+    excess.advance(100);
+    if (excess.y(0) != 267.f)
+        throw std::logic_error("Excess menu cycles polled Down again");
+    excess.advance(std::numeric_limits<std::int64_t>::max());
+    if (excess.first() != 6 || excess.y(6) != 0.f)
+        throw std::logic_error("Long Paint failed to stop at the manual target");
+
+    ReplayResultsScroll rounded(20, 15, 20.f);
+    rounded.advance(999);
+    if (rounded.y(0) != .300018310546875f)
+        throw std::logic_error("Paint failed to round batch time before computing displacement");
+}
+
+void replay_result_controls() {
+    ReplayResultsScroll scroll(20, 15, 20.f);
+    scroll.advance(1101);
+    const float before = scroll.y(1);
+    scroll.poll(false, true);
+    scroll.advance(1);
+    if (!near_value(scroll.y(1), before - .33f))
+        throw std::logic_error("Results did not accelerate before Paint");
+    scroll.poll(false, false);
+    scroll.advance(1);
+    if (!near_value(scroll.y(1), before - .66f))
+        throw std::logic_error("Results lost the accelerated Down speed on release");
+
+    // Up then Down on every poll leaves a positive restart speed below the motion threshold.
+    hold_scroll_keys(scroll, 15, true, true);
+    const float stopped = scroll.y(1);
+    if (!near_value(stopped, before - .66f))
+        throw std::logic_error("Simultaneous scroll keys failed to stop the standings");
+    hold_scroll_keys(scroll, 10, false, true);
+    if (scroll.y(1) != stopped)
+        throw std::logic_error("Simultaneous keys resumed downward scrolling too soon");
+    hold_scroll_keys(scroll, 1, false, true);
+    if (!near_value(scroll.y(1), stopped - .285312f))
+        throw std::logic_error("Simultaneous keys did not leave Down as the last direction");
+
+    const float reversing = scroll.y(1);
+    hold_scroll_keys(scroll, 11, true, false);
+    if (scroll.y(1) != reversing)
+        throw std::logic_error("Reversed results moved before the speed threshold");
+    hold_scroll_keys(scroll, 1, true, false);
+    scroll.poll(false, false);
+    scroll.advance(1);
+    if (!near_value(scroll.y(1), reversing + .570623f))
+        throw std::logic_error("Reversed standings did not keep moving toward the heading on release");
 }
 
 void synthetic(const fs::path& root) {
@@ -176,6 +315,9 @@ int main(int argc, char** argv) try {
     synthetic(fixture.root);
     trick_top_placements();
     timed_top_placements();
+    replay_result_rows();
+    replay_result_batches();
+    replay_result_controls();
     for (int i = 1; i < argc; ++i) {
         const Installation game(argv[i]);
         for (const auto& [key, file] : game.files()) {

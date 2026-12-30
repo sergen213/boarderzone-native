@@ -36,6 +36,7 @@ LauncherHome::LauncherHome() {
     play = button("playGame", "Play", true);
     courses = button("browseCourses", "Tracks && replays");
     settings = button("openSettings", "3D settings");
+    controls = button("openControls", "Controls");
     mods = button("openMods", "Mod profiles");
     data = button("manageData", "Game data");
     setMinimumSize(560, 440);
@@ -49,11 +50,11 @@ void LauncherHome::set_art(const LauncherArt& art, bool european) {
 }
 
 void LauncherHome::resizeEvent(QResizeEvent*) {
-    const int step = std::min(height() / 10, width() / 12);
+    const int step = std::min(height() / 12, width() / 12);
     const int left = width() * 6 / 100;
     const int span = width() * 34 / 100;
     int top = height() / 2 - step;
-    for (auto* button : {play, courses, settings, mods, data}) {
+    for (auto* button : {play, courses, settings, controls, mods, data}) {
         button->setGeometry(left, top, span, step * (button == play ? 96 : 81) / 100);
         top += button == play ? step * 6 / 5 : step;
     }
@@ -160,7 +161,7 @@ void LauncherHome::paintEvent(QPaintEvent*) {
 void LauncherHome::keyPressEvent(QKeyEvent* event) {
     switch (event->key()) {
     case Qt::Key_Up: case Qt::Key_Down: {
-        const std::array actions{play, courses, settings, mods, data};
+        const std::array actions{play, courses, settings, controls, mods, data};
         auto current = std::ranges::find(actions, focusWidget());
         const int index = current == actions.end() ? 0 : int(current - actions.begin());
         const int count = int(actions.size());

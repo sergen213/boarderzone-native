@@ -2,6 +2,7 @@
 #include "network_endpoint.hpp"
 #include "controller_name.hpp"
 #include "gamepad_navigation.hpp"
+#include "ride_device.hpp"
 #include "graphics_menu.hpp"
 #include "launcher_workspace.hpp"
 #include "menu_progress.hpp"
@@ -367,6 +368,7 @@ int show_network_menu(const fs::path& destination, int argc, char** argv, bool j
     install_gamepad_navigation();
     const auto root = destination.empty() ? default_installation() : destination;
     const Installation game(root);
+    set_raw_gamepad_navigation(raw_navigation_selected(game));
     NetworkMenu menu(game, root, join_tab);
     menu.show();
     const int status = application.exec();

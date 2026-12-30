@@ -19,6 +19,8 @@ struct PipeLaunch {
 struct HalfpipeRide {
     HalfpipeRide(const Installation& game, std::string_view directory, const HeightField& surface, float mass);
     void reset();
+    void use_legacy_forecast() { legacy_forecast_ = true; }
+    void landing() { if (!legacy_forecast_) forecast_.reset(); }
     void before_turn(RideBody& body, RideVelocity& velocity, const GroundControls& controls, const RideImpulseInputs& inputs);
     glm::vec3 balance_target(glm::vec3 fallback) const;
     PipeLaunch takeoff(glm::vec3 position);
@@ -30,8 +32,8 @@ private:
     std::optional<glm::vec3> active_;
     RideVelocity previous_{};
     float mass_, position_gain_, velocity_gain_, positive_width_, negative_width_;
-    // G 10080bb0 suspends the forecast while grounded. Only rider start or
-    // recovery disarms it (10097ba8); a jump pulse arms it and rewinds the samples.
+    // Older recordings suspend the forecast on contact and resume it in flight.
+    bool legacy_forecast_ = false;
     std::optional<unsigned> forecast_;
     glm::vec3 torque_{};
     void predict_landing(const RideBody& body, const RideVelocity& velocity);

@@ -1,10 +1,14 @@
 #include "club_event.hpp"
 #include "club_menu.hpp"
 #include "club_session.hpp"
+#include "judged_ride.hpp"
+#include "live_ride.hpp"
 #include "menu_model.hpp"
 #include "menu_results.hpp"
 #include "menu_view.hpp"
+#include "club_stage.hpp"
 #include "profile_menu.hpp"
+#include "race_field.hpp"
 #include "race_menu.hpp"
 #include <QAbstractButton>
 #include <QApplication>
@@ -24,6 +28,7 @@
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace boarder;
@@ -550,6 +555,48 @@ void check_next_race_return(const Installation& game, const fs::path& root, cons
             "Club Next Race did not open the chooser with the remembered method");
 }
 
+void check_downhill_ride_quit(const Installation& game, const fs::path& root, const PlayerProfiles& profiles,
+                              const fs::path& folder, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings) {
+    const auto pause = menu_selection_page(game, strings, "ID_CHAMPIONSHIP_IN_GAME_MENU");
+    const auto quit = std::ranges::find(pause.controls, std::string_view("ID_QUIT_CHAMPIONSHIP"), &MenuSelectionControl::id);
+    require(quit != pause.controls.end(), "The live downhill menu has no Quit Championship action");
+
+    fs::create_directory(folder);
+    for (const unsigned completed : {0u, 2u}) {
+        const auto directory = folder / (completed ? "Third" : "First");
+        auto player = new_championship(game, root, 26, "Downhill Quit", "data/characters/akiko/plrcnf.txt",
+                                       "data/boards/board_1/boardcnf.txt");
+        for (unsigned i = 0; i < completed; ++i) {
+            player.skip_qualification(game);
+            player.finish_race(player.grid.order);
+        }
+        save_championship(directory, player);
+        ClubSession session(game, root, profiles, directory, Discipline::Downhill);
+        session.skip_qualification();
+        auto race = profiles.read(directory);
+        const auto& rider = race.career.human;
+        LiveRide human(game, race.course(), career_character(rider), career_board(rider), race.lighting);
+        RaceField field(game, race, human);
+        field.step_live({}, false);
+        require(human.frame().tick == 1 && field.results().empty(), "Quit requires a live unsettled race");
+
+        // Confirmed Quit bypasses retirement scoring but still consumes this race.
+        field.end_round(RaceField::End::quit);
+        const auto round = field.commit(race);
+        require(round.points == 0 && round.ceremony == (completed == 2) &&
+                (!round.ceremony || (!round.ranking.empty() && round.ranking.back().name == rider.name &&
+                                     rider.standings[0].club == 1)),
+                "Quit lost the third-race ceremony or changed the last-place rider's club");
+        save_championship(directory, race);
+        const auto result = finish_club_event(nullptr, Discipline::Downhill,
+                                              {{"ride", {{"menu_action", quit->id}}}, {"round", round_summary(round)}});
+        auto [menu, destination] = resume_club(game, font, sprites, strings, session, result.next_action);
+        require(destination == ClubResume::Target::home && !menu && !session.player().qualifier &&
+                session.player().career.completed[0] == (completed == 2 ? 0u : 1u),
+                "Quit Championship failed to return home with the settled race or ceremony");
+    }
+}
+
 void check_downhill_standings_reentry(const Installation& game, const fs::path& root, const PlayerProfiles& profiles,
                                       const fs::path& folder, MenuFont& font, MenuSprites& sprites,
                                       const MenuStrings& strings) {
@@ -774,9 +821,18 @@ void check_player_draft(const Installation& game, const fs::path& root, const Pl
             session->player().career.human.name == "Probe",
             "Changing disciplines replaced the selected player with a more recent folder");
 
-    require(profiles.forget(folder), "Could not remove the test player from the list");
-    exhibition.reload();
-    require(exhibition.selected_path() == second, "Removing the selected player did not activate the first survivor");
+    const int remove = control(exhibition, "ID_DELETE_PLAYER");
+    QTimer::singleShot(0, [] {
+        if (auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+            question->button(QMessageBox::Yes)->click();
+    });
+    require(exhibition.choose(nullptr, remove) == ProfileMenu::Action::refocus &&
+            exhibition.selected_path() == second && !exhibition.focus_bounds(remove).isEmpty(),
+            "Removing a player left Delete focused on the surviving native player");
+    require(exhibition.initial_focus() == control(exhibition, "ID_OK") &&
+            exhibition.choose(nullptr, exhibition.initial_focus()) == ProfileMenu::Action::open &&
+            exhibition.open(nullptr)->player().career.human.name == "Second",
+            "Activating the preferred button after removal did not open the survivor");
     ProfileMenu reopened(game, root, font, sprites, strings, Discipline::Downhill, selected);
     require(reopened.open(nullptr)->player().career.human.name == "Second" &&
             !std::ranges::contains(reopened.names(), std::string_view{"Probe"}) &&
@@ -909,6 +965,16 @@ void check_installed_players(const Installation& game, const fs::path& folder, c
     require(!chooser.warning().isEmpty() && !chooser.focus_bounds(remove).isEmpty() &&
             !chooser.focus_bounds(forward).isEmpty() && chooser.names() == std::vector<std::string>{"Probe"},
             "An invalid Windows index blocked the native player chooser");
+    prompted = false;
+    reply = QMessageBox::Yes;
+    answer.start(0);
+    require(chooser.choose(nullptr, remove) == ProfileMenu::Action::refocus && prompted &&
+            chooser.selected_path().empty() && chooser.focus_bounds(remove).isEmpty() &&
+            chooser.focus_bounds(forward).isEmpty() &&
+            chooser.choose(nullptr, chooser.initial_focus()) == ProfileMenu::Action::create,
+            "Removing the last player did not offer to create a player");
+    require(profiles.remember(folder), "Could not restore the saved native player");
+    reply = QMessageBox::Cancel;
     write_index("005");
     chooser.reload();
     require(!chooser.focus_bounds(remove).isEmpty(), "Restoring Windows slots displaced the same-named native player");
@@ -923,7 +989,7 @@ void check_installed_players(const Installation& game, const fs::path& folder, c
     prompted = false;
     reply = QMessageBox::Yes;
     answer.start(0);
-    require(chooser.choose(nullptr, remove) == ProfileMenu::Action::update && prompted &&
+    require(chooser.choose(nullptr, remove) == ProfileMenu::Action::refocus && prompted &&
             chooser.selected_path() == first_slot &&
             chooser.focus_bounds(remove).isEmpty() && !chooser.focus_bounds(forward).isEmpty() &&
             profiles.read(folder).career.human.name == "Probe" &&
@@ -931,7 +997,8 @@ void check_installed_players(const Installation& game, const fs::path& folder, c
             "Removing a native listing lost its save or failed to select the colliding original slot");
 
     prompted = false;
-    require(chooser.choose(nullptr, forward) == ProfileMenu::Action::open, "Cannot resume the Windows season");
+    require(chooser.choose(nullptr, chooser.initial_focus()) == ProfileMenu::Action::open,
+            "Cannot resume the Windows season");
     answer.start(0);
     auto session = chooser.open(nullptr);
     windows.human.name = "Probe";
@@ -1371,6 +1438,83 @@ void check_disk_confirmation(const Installation& game, const fs::path& root, con
     require(profiles.forget(folder), "Could not unlist the Disk Operations test player");
 }
 
+void check_practice_equipment(const Installation& game, const fs::path& root, const PlayerProfiles& profiles,
+                              const fs::path& directory, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings) {
+    auto session = new_championship(game, root, 26, "Practice", "data/characters/akiko/plrcnf.txt",
+                                    "data/boards/board_1/boardcnf.txt");
+    session.fixed_clock = 0x12345678;
+    save_championship(directory, session);
+    ClubSession club(game, root, profiles, directory, Discipline::Downhill);
+    const auto* screen = QApplication::primaryScreen();
+    const bool goofy = club.arguments("practice", screen).contains("--goofy");
+    session.enter_series(Discipline::Downhill);
+    const auto clock = session.load_clock();
+    session.draw_lighting(Championship::LightingDraw::Downhill);
+    const auto character = career_character(session.career.human);
+    const auto original = career_board(session.career.human);
+    std::uint32_t placement;
+    unsigned heartbeat;
+    CameraVelocityHistory observer;
+    {
+        std::optional<SnowField> snow;
+        LiveRide ride(game, session.course(), character, original, session.lighting, false, RaceDistance::Full,
+                      goofy, RideLoad{clock, &snow, true});
+        JudgedRide practice(game, ride, session.course(), character, std::move(snow), 0);
+        // During countdown the velocity ring is still empty. Ride beyond
+        // release to exercise both a populated history and nonzero phase.
+        for (unsigned tick = 0; tick < 521; ++tick) practice.step({.forward = true});
+        placement = ride.placement_seed();
+        heartbeat = practice.sound_phase();
+        observer = practice.observer_history();
+        session.seed = practice.random_state();
+        auto stage = std::make_unique<ClubStage>(ride, practice);
+        save_championship(directory, session);
+        club.handoff().published(game, directory, session, std::move(stage));
+    }
+    club.refresh();
+    require(club.player().revision == session.revision && club.player().seed == session.seed &&
+                !club.player().qualifier && heartbeat != 0 && !observer.samples.empty(),
+            "Leaving Practice did not publish a fresh unqualified ride with live observer state");
+
+    RaceMenu equipment(game, font, sprites, strings, club.player(), Discipline::Downhill);
+    equipment.choose(target(equipment, "Board_Next"));
+    equipment.choose(target(equipment, goofy ? "ID_STANCE_SELECTION_REGULAR" : "ID_STANCE_SELECTION_GOOFY"));
+    require(equipment.back() == RaceMenu::Action::play, "Could not confirm the new Practice equipment");
+    const auto selection = equipment.new_player();
+    require(selection.board != original && selection.goofy != goofy, "Expected another available board and stance");
+    club.equip(selection);
+    require(club.player().revision == session.revision + 1 && club.player().seed == session.seed &&
+                club.player().lighting == session.lighting && career_board(club.player().career.human) == selection.board,
+            "Fitting a board lost the published Practice draw or equipment");
+    club.save();
+    club.refresh();
+    require(club.player().revision == session.revision + 2 && club.player().seed == session.seed,
+            "Saving from the Club changed the Practice draw");
+    club.skip_qualification();
+    const auto grid = profiles.read(directory);
+    const bool race_goofy = club.arguments("race", screen).contains("--goofy");
+    auto retained = club.handoff().consume(game, directory, grid);
+    require(retained && grid.revision == session.revision + 3 && grid.qualifier == Qualifier::Skip &&
+                grid.cold_race && !grid.qualifying_placement && race_goofy == selection.goofy &&
+                career_board(grid.career.human) == selection.board,
+            "Changing equipment discarded Practice or published the wrong Skip launch");
+
+    RideLoad load;
+    load.retained = retained->track;
+    LiveRide human(game, grid.course(), career_character(grid.career.human), career_board(grid.career.human),
+                   grid.lighting, false, RaceDistance::Full, race_goofy, load);
+    const ChampionshipMusic music{music_playlist(game, PlaylistUse::race), grid.seed};
+    RaceField field(game, grid, human, retained->draw(music.route_seed()), &retained->snow);
+    field.paint_launch_snow(retained->forward);
+    require(human.placement_seed() == placement && field.sound_phase() == heartbeat && field.draw().observer == observer &&
+                field.human_lane() + 1 == field.size() && human.frame().reversed == selection.goofy &&
+                career_board(field.player(field.human_lane())) == selection.board,
+            "Skip did not combine the Practice scene and heartbeat with the newly equipped last-slot rider");
+    field.step({}, false);
+    require(human.frame().tick == 1 && !club.handoff().consume(game, directory, grid),
+            "The equipped race did not start fresh or left Practice available for a retry");
+}
+
 void check_installation(const fs::path& root, const fs::path& folder) {
     const Installation game(root);
     check_disk_confirmation(game, root, folder.parent_path() / "DiskOperations");
@@ -1498,7 +1642,9 @@ void check_installation(const fs::path& root, const fs::path& folder) {
     check_next_exhibition_return(game, root, profiles, folder.parent_path() / "NextExhibitionReturn", font, sprites, strings);
     check_next_exhibition_after_transfer(root, folder.parent_path() / "TransferredExhibition", strings, font, sprites);
     check_next_race_return(game, root, profiles, folder.parent_path() / "NextRaceReturn", font, sprites, strings);
+    check_downhill_ride_quit(game, root, profiles, folder.parent_path() / "DownhillQuit", font, sprites, strings);
     check_downhill_standings_reentry(game, root, profiles, folder.parent_path() / "DownhillReentry", font, sprites, strings);
+    check_practice_equipment(game, root, profiles, folder.parent_path() / "PracticeEquipment", font, sprites, strings);
     check_shared_loadout(game, root, font, sprites, strings);
 }
 } // namespace

@@ -2,6 +2,8 @@
 #include "championship.hpp"
 #include "club_event.hpp"
 #include "controller_name.hpp"
+#include "gamepad_navigation.hpp"
+#include "ride_device.hpp"
 #include "launcher_workspace.hpp"
 #include "menu_progress.hpp"
 #include "player_profiles.hpp"
@@ -58,6 +60,7 @@ class ChampionshipMenu final : public QDialog {
 public:
     ChampionshipMenu(QWidget* parent, const fs::path& root)
         : QDialog(parent), root_(fs::canonical(root)), game_(root_) {
+        if (!parent) set_raw_gamepad_navigation(raw_navigation_selected(game_));
         setWindowTitle("Championship");
         resize(760, 540);
 

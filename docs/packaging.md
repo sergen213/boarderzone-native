@@ -28,7 +28,7 @@ sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config qt6-qtbase-devel q
 
 ```sh
 sudo apt update
-sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev qt6-base-private-dev libxcb1-dev \
+sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev qt6-base-private-dev libxcb1-dev libxcb-xinput-dev \
   qt6-qpa-plugins qt6-wayland libqt6svg6 libsdl3-dev libarchive-dev \
   libunshield-dev libssl-dev libglm-dev nlohmann-json3-dev libvulkan-dev glslc
 ```
@@ -101,7 +101,7 @@ For repeat builds use identical source, toolchain, library packages, runtime and
 
 ## CI and release checks
 
-[Native Linux CI](../.github/workflows/ci.yml) compiles and tests Debug and Release on pushes and pull requests in Arch containers. Debug runs Clang static analysis; Release checks shell scripts, the installed launcher, desktop metadata and icon. Tests run offscreen with dummy SDL drivers and no original game data.
+[Native Linux CI](../.github/workflows/ci.yml) compiles and tests Debug and Release on pushes and pull requests in Arch containers. Debug runs Clang static analysis; Release checks shell scripts, the installed launcher, desktop metadata and icon. The tests use no original game data. The mouse test uses a private X11 display and checks actual button presses and releases. To include it locally, install Xvfb and the `xcb-xtest` development files before configuring.
 
 To create artifacts, manually dispatch **Native Linux** from the default branch with **package** enabled. This requires a dedicated, disposable Arch Linux runner labelled `self-hosted`, `linux`, `boarderzone-packaging`, with the dependencies above, Git and both packaging tools. Restrict runner access to trusted workflows; do not give it private game files, credentials or a persistent developer workspace. The job rebuilds and tests, packages and checks the hashes, then stores workflow artifacts for seven days. It does not execute the packages, sign, tag, push or publish releases. After downloading a workflow artifact, restore the AppImage's executable bit if needed.
 

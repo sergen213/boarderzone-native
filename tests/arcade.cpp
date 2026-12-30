@@ -5,6 +5,7 @@
 #include "review_recording.hpp"
 #include "rival_routes.hpp"
 #include "simulation_clock.hpp"
+#include "snow_field.hpp"
 #include "workspace.hpp"
 #include <algorithm>
 #include <array>
@@ -420,6 +421,42 @@ void observed_cold_field(const Installation& game) {
           "lane 5 repeated checkpoint one did not keep its latch while posting 21.88");
 }
 
+void installed_snow_retry(const Installation& game, const ArcadeRace& race, RaceField& field) {
+    // Keep the actual Village chase pose from the grab, not the reset eye.
+    const auto pose = field.review_camera().pose;
+    const auto& human = field.rider(field.human_lane());
+    const auto draw = field.draw();
+    const auto check = [&](auto restart, bool keep_snow) {
+        field.restart(draw);
+        auto retained = SnowField::race_weather(game, race.course, human.weather(), human.terrain());
+        if (!retained) throw std::logic_error("Village Night retry needs installed snowfall");
+        auto fresh = SnowField::race_weather(game, race.course, human.weather(), human.terrain());
+
+        // Move from the origin to the recorded observer during reverse playback.
+        constexpr unsigned cycles = 8;
+        auto review = field.random_state();
+        retained->paint_race(pose.eye, pose.forward, cycles, review, -2.f);
+        field.paint_review_snow(pose.eye, pose.forward, cycles, -2.f);
+        if (field.random_state() != review)
+            throw std::logic_error("Arcade review snow did not follow the chase observer");
+
+        restart(cycles);
+        // Both predictions start *after* the new routes. Returning the eye to
+        // zero at launch redraws the distant box but only shifts a fresh one.
+        auto live = field.random_state(), scripted = live;
+        retained->paint_race(glm::vec3(0), pose.forward, 0, live);
+        fresh->paint_race(glm::vec3(0), pose.forward, 0, scripted);
+        if (live == scripted)
+            throw std::logic_error("Village launch did not distinguish retained and fresh snow");
+        field.paint_launch_snow(pose.forward);
+        if (field.random_state() != (keep_snow ? live : scripted))
+            throw std::logic_error(keep_snow ? "Live Arcade retry discarded review snow"
+                                             : "Scripted Arcade restart inherited review snow");
+    };
+    check([&](unsigned cycles) { field.restart_after_review(cycles); }, true);
+    check([&](unsigned) { field.restart(); }, false);
+    check([&](unsigned) { field.restart(draw); }, false);
+}
 void installed_grab_retry(const Installation& game) {
     constexpr auto character = "data/characters/akiko/plrcnf.txt";
     constexpr auto deck = "data/boards/board_1/boardcnf.txt";
@@ -495,6 +532,7 @@ void installed_grab_retry(const Installation& game) {
     field.restart(field.draw());
     if (ride_grab(false) != painted)
         throw std::logic_error("Replaying the Village draw changed grab control, clock, or visible pose");
+    installed_snow_retry(game, race, field);
 }
 void installed(const fs::path& root) {
     const Installation game(root);

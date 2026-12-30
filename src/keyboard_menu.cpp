@@ -65,7 +65,8 @@ class KeyboardMenu final : public QDialog {
     QPointF radio_offset_, button_offset_;
     struct Row { Plane name, code; std::string label; };
     std::array<Row, KeyboardBindings::count> rows_;
-    bool editing_ = false, capturing_ = false;
+    static constexpr int restore = KeyboardBindings::count;
+    bool editing_ = false, capturing_ = false, unsupported_ = false;
     const bool highlight_ = menu_presentation().highlight_focus;
     int selected_ = configure_keyboard, pressed_ = -1;
     struct RadioPress { int index; bool inside; };
@@ -76,9 +77,9 @@ class KeyboardMenu final : public QDialog {
         return {&sprites_.at(mesh), &sprites_.at(mesh + "_focus"), pos};
     }
     const Page& page() const { return editing_ ? keyboard_ : devices_; }
-    int back_index() const { return editing_ ? int(rows_.size()) : devices_back; }
+    int back_index() const { return editing_ ? restore + 1 : devices_back; }
     QTransform canvas() const { return menu_canvas_transform(size()); }
-    QRectF radio_bounds(int index) const {
+    QRectF radio_focus_bounds(int index) const {
         auto bounds = radios_[index].normal.bounds();
         // The stock icons include transparent margins. Stop the focus
         // rectangle at the new row so Down doesn't skip over Auto.
@@ -91,10 +92,13 @@ class KeyboardMenu final : public QDialog {
         if (!menu_canvas.contains(pos)) return -1;
         if (page().back.bounds().contains(pos)) return back_index();
         if (!editing_) {
+            // Hit the full artwork in reverse paint order. Auto and Mouse
+            // cover only part of the stock icons, not the entire row.
             for (int i = int(radios_.size()); i-- > 0;)
-                if (radio_bounds(i).contains(pos)) return i;
+                if (radios_[i].normal.bounds().contains(pos)) return i;
             return configure_.bounds().contains(pos) ? configure_keyboard : -1;
         }
+        if (configure_.bounds().contains(pos)) return restore;
         for (int i = 0; i < int(rows_.size()); ++i)
             if (rows_[i].name.bounds().contains(pos) || rows_[i].code.bounds().contains(pos)) return i;
         return -1;
@@ -111,8 +115,9 @@ class KeyboardMenu final : public QDialog {
         const auto next = menu_neighbor(selected_, vertical ? 0 : direction, vertical ? direction : 0,
                                        back_index() + 1, [&](int index) {
             if (index == back_index()) return page().back.bounds();
+            if (editing_ && index == restore) return configure_.bounds();
             if (editing_) return rows_[index].name.bounds().united(rows_[index].code.bounds());
-            return index == configure_keyboard ? configure_.bounds() : radio_bounds(index);
+            return index == configure_keyboard ? configure_.bounds() : radio_focus_bounds(index);
         });
         if (next != selected_) {
             clear_press();
@@ -145,6 +150,7 @@ class KeyboardMenu final : public QDialog {
         try {
             select_control_device(choice);
             device_ = choice;
+            set_raw_gamepad_navigation(device_ == ControlDevice::joystick);
         } catch (const std::runtime_error& error) {
             QMessageBox::warning(this, windowTitle(), QString::fromUtf8(error.what()));
         }
@@ -152,6 +158,7 @@ class KeyboardMenu final : public QDialog {
     }
     void capture(bool active) {
         capturing_ = active;
+        unsupported_ = false;
         setProperty("capturingKeyboard", active ? QVariant(true) : QVariant{});
     }
     void back() {
@@ -175,6 +182,18 @@ class KeyboardMenu final : public QDialog {
             if (choice == device_) return;
             play_(true);
             return commit_device(choice);
+        }
+        if (editing_ && selected_ == restore) {
+            play_(true);
+            if (QMessageBox::question(this, windowTitle(), tr("Restore all eight keyboard bindings to their original values?"),
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+            try {
+                bindings_.restore_defaults();
+                update();
+            } catch (const std::runtime_error& error) {
+                QMessageBox::warning(this, windowTitle(), QString::fromUtf8(error.what()));
+            }
+            return;
         }
         if (editing_) capture(true);
         else {
@@ -212,8 +231,10 @@ class KeyboardMenu final : public QDialog {
                     bindings_.assign(selected_, key->key(), key->modifiers().testFlag(Qt::KeypadModifier),
                                      xkb_scan_code(*key))) {
                     capture(false);
-                    update();
+                } else {
+                    unsupported_ = true;
                 }
+                update();
             } catch (const std::exception& error) {
                 capture(false);
                 update();
@@ -246,7 +267,7 @@ class KeyboardMenu final : public QDialog {
         if (capturing_ || event->button() != Qt::LeftButton || radio_press_) return;
         const auto target = hit(event->position());
         select(target);
-        if (editing_ && target >= 0 && target < back_index()) {
+        if (editing_ && target >= 0 && target < restore) {
             // Main_Menu 10015f30 captures the row on pointer-down.
             activate();
         } else if (!is_radio(target)) {
@@ -275,6 +296,37 @@ class KeyboardMenu final : public QDialog {
             select(start);
             activate();
         }
+    }
+    QString device_hint(ControlDevice device) const {
+        switch (device) {
+        case ControlDevice::automatic: return tr("Auto: ride with the keyboard or a mapped gamepad.");
+        case ControlDevice::keyboard: return tr("Keyboard: ride with your configured keys. Gamepad steering is off.");
+        case ControlDevice::mouse: return tr("Mouse: move to steer. Hold the left button and release to jump.");
+        case ControlDevice::joystick:
+            return gamepad_connected() ? tr("Joystick: ride with the connected controller instead of the keyboard.")
+                                       : tr("Joystick: using the keyboard until a controller connects.");
+        }
+        return {};
+    }
+    QString key_hint() const {
+        if (capturing_)
+            return unsupported_ ? tr("Unsupported key. Press another key or Esc to cancel.")
+                                : tr("Press a new key or Esc to cancel.");
+        if (selected_ == restore) return tr("Restore the original keys without changing the selected device.");
+        if (selected_ == back_index()) return tr("Return to device selection.");
+        const auto name = KeyboardBindings::default_key(selected_).name;
+        return tr("Click a row or press Enter to rebind.   Default: %1").arg(QString::fromLatin1(name.data(), name.size()));
+    }
+    void hint(QPainter& painter, const QString& first, const QString& second) const {
+        const QRectF area(110, editing_ ? 565 : 172, 804, 72);
+        painter.fillRect(area, QColor(11, 24, 35, 220));
+        auto font = painter.font();
+        font.setPixelSize(19);
+        painter.setFont(font);
+        painter.setPen(Qt::white);
+        painter.drawText(area.adjusted(0, 0, 0, -32), Qt::AlignCenter, first);
+        painter.setPen(QColor(255, 215, 113));
+        painter.drawText(area.adjusted(0, 32, 0, 0), Qt::AlignCenter, second);
     }
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
@@ -305,8 +357,12 @@ class KeyboardMenu final : public QDialog {
             }
             configure_.draw(painter, selected_ == configure_keyboard);
             label(configure_, configure_label_, button_offset_);
+            hint(painter, device_hint(shown),
+                 qEnvironmentVariableIsSet("BZ_CONTROL_DEVICE") || qEnvironmentVariableIsSet("BZ_JOYSTICK")
+                     ? tr("Device override active. Changes apply only to this session.")
+                     : tr("Select a device to save it. Configure Keyboard shows all eight keys."));
             if (highlight_ && selected_ != back_index())
-                draw_menu_focus(painter, selected_ == configure_keyboard ? configure_.bounds() : radio_bounds(selected_));
+                draw_menu_focus(painter, selected_ == configure_keyboard ? configure_.bounds() : radio_focus_bounds(selected_));
             return;
         }
         for (int i = 0; i < int(rows_.size()); ++i) {
@@ -317,6 +373,14 @@ class KeyboardMenu final : public QDialog {
             label(row.code, bindings_[i].name, {7, 0});
             if (highlight_ && selected_ == i) draw_menu_focus(painter, capturing_ ? row.code.bounds() : row.name.bounds());
         }
+        configure_.draw(painter, selected_ == restore);
+        label(configure_, "Restore defaults", button_offset_);
+        if (highlight_ && selected_ == restore) draw_menu_focus(painter, configure_.bounds());
+        hint(painter, key_hint(), qEnvironmentVariableIsSet("BZ_KEYBOARD")
+            ? tr("Keyboard override active. Changes apply only to this session.")
+            : selected_ == KeyboardBindings::menu
+                ? tr("Esc always opens the menu. Riding actions take priority on shared keys.")
+                : device_hint(device_));
     }
 public:
     KeyboardMenu(QWidget* parent, const Installation& game, const MenuBackdrop& background, int still,
@@ -379,6 +443,7 @@ public:
         const auto& configure = find(devices, "ID_OPTIONS_CONTROLS_KBD");
         configure_ = button(configure);
         font_.include(configure_label_ = configure.label);
+        font_.include("Restore defaults");
         font_.include("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
 
         // Main_Menu 1002C0E0: stack one pair of adjacent planes per action.
@@ -395,6 +460,7 @@ public:
         setMouseTracking(true);
         setWindowTitle(QString::fromLatin1(devices_.title.c_str()));
         size_menu_window(*this);
+        set_raw_gamepad_navigation(device_ == ControlDevice::joystick);
     }
 };
 } // namespace

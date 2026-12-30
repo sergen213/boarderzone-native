@@ -7,6 +7,8 @@
 #include "detail_menu.hpp"
 #include "intro_movie.hpp"
 #include "keyboard_menu.hpp"
+#include "gamepad_navigation.hpp"
+#include "ride_device.hpp"
 #include "profile_menu.hpp"
 #include "club_menu.hpp"
 #include "club_event.hpp"
@@ -20,6 +22,7 @@
 #include "world_config.hpp"
 #include <QApplication>
 #include <QDialog>
+#include <QScopedValueRollback>
 #include <QFile>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -157,6 +160,7 @@ class MenuViewer final : public QDialog {
     MenuSoundPlayer sounds_;
     MenuPageSounds page_sounds_;
     MenuMusic music_;
+    std::optional<MenuSurface> surface_;
     QTimer tick_;
     QString warning_;
 
@@ -286,8 +290,9 @@ class MenuViewer final : public QDialog {
             try {
                 repaint();
                 const auto report = [&] {
-                    MenuSurface surface(*this);
-                    surface.music = &music_;
+                    QScopedValueRollback<MenuMusic*> music(surface_->music, &music_);
+                    QScopedValueRollback<ClubHandoff*> club(surface_->club_handoff,
+                        session_ && session_->discipline() == Discipline::Downhill ? &session_->handoff() : nullptr);
                     try {
                         return race_(args);
                     } catch (const std::exception&) {
@@ -299,13 +304,17 @@ class MenuViewer final : public QDialog {
                 remember_music_position(report);
                 returned({});
             } catch (const std::exception& failure) {
+                if (session_) session_->handoff().clear();
                 const auto message = QString::fromUtf8(failure.what());
                 returned(message.isEmpty() ? tr("Could not start race") : message);
             }
         });
     }
-    void launch_club(const char* action) {
+    void launch_club(const char* action) try {
         launch(session_->arguments(action, screen()), session_->loading(strings_, action));
+    } catch (const std::exception&) {
+        session_->handoff().clear();
+        throw;
     }
     void returned(QString error) {
         loading_.reset();
@@ -417,11 +426,13 @@ class MenuViewer final : public QDialog {
         }
         returned({});
         if (target == Target::home) return close_club();
-        if (target == Target::players) return show_players();
         show_club();
     }
     void choose_player() {
         switch (profiles_->choose(this, selected_)) {
+        case ProfileMenu::Action::refocus:
+            selected_ = profiles_->initial_focus();
+            break;
         case ProfileMenu::Action::back: return close_players();
         case ProfileMenu::Action::create:
             selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_,
@@ -504,10 +515,7 @@ class MenuViewer final : public QDialog {
             sounds_.stop();
             music_.stop();
             try {
-                const auto report = [&] {
-                    MenuSurface surface(*this);
-                    return ride_(game_, network_->session(), monitor);
-                }();
+                const auto report = ride_(game_, network_->session(), monitor);
                 if (const auto rounds = report.find("rounds"); rounds != report.end() && !rounds->empty())
                     remember_music_position(rounds->back());
                 action = network_->finish(report);
@@ -976,6 +984,7 @@ public:
         tick_.setInterval(10);
         connect(&tick_, &QTimer::timeout, this, [this] { advance(); });
         if (interactive) {
+            surface_.emplace(*this).prepare_menu();
             try {
                 const auto movie = opening_movie(game_, presentation_);
                 if (!movie.empty()) intro_.emplace(movie, music_gain());
@@ -993,9 +1002,40 @@ public:
 };
 } // namespace
 
+void show_original_controls(const fs::path& root, const std::vector<fs::path>& overlays) {
+    const Installation game(root, overlays);
+    const auto presentation = menu_presentation();
+    // Match the size inherited from the menu without running its intro,
+    // starting music or loading unrelated pages.
+    QDialog host;
+    size_menu_window(host, presentation.size_percent);
+    const auto templates = read_settings(game.require("data/main_menu/templates/page_list.txt"));
+    MenuFilms films;
+    MenuBackdrop background(game, "mainmenu_black", films, &host, block(templates, "mainmenu_black"));
+    background.play(!presentation.reduce_motion);
+    MenuSoundPlayer sounds(game);
+    QTimer tick;
+    tick.setInterval(10);
+    QObject::connect(&tick, &QTimer::timeout, [&] {
+        try {
+            if (!sounds.update()) tick.stop();
+        } catch (const std::exception& error) {
+            qWarning("%s", error.what());
+        }
+    });
+    show_keyboard_menu(&host, game, background, background.transition().still_frame(), [&](bool pressed) {
+        try {
+            if (sounds.play(pressed ? MenuSoundAction::press : MenuSoundAction::focus, effects_gain())) tick.start();
+        } catch (const std::exception& error) {
+            qWarning("%s", error.what());
+        }
+    });
+}
+
 void show_original_menu(const fs::path& root, const std::vector<fs::path>& overlays, const fs::path& capture,
                         NetworkRide& ride, MenuRide& race) {
     const Installation game(root, overlays);
+    if (capture.empty()) set_raw_gamepad_navigation(raw_navigation_selected(game));
     MenuViewer viewer(game, root, overlays, capture.empty(), ride, race);
     if (capture.empty()) {
         viewer.exec();

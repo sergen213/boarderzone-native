@@ -279,6 +279,69 @@ void pipe_score() {
     }
 }
 
+void repeated_wall_grab() {
+    TrickJudge judge;
+    judge.halfpipe = true;
+    judge.non_rotation.grab = 8;
+    judge.min_rot_hits = 0;
+    judge.fall_factor = .25f;
+    TrickTracker tracker;
+    for (int pass = 0; pass < 2; ++pass) {
+        tracker.begin_tick(judge, 0, false);
+        tracker.takeoff(1, false, upright, 0, 1, {});
+        ticks(tracker, 31);
+        tracker.begin_tick(judge, 8, false);
+        ticks(tracker, 32);
+        tracker.landing(-1);
+        if (!pass) {
+            tracker.fall();
+            tracker.fall();
+        }
+    }
+
+    // G 100aa260 starts a fresh grab list even when the wall and name
+    // repeat. Only the first hit receives the fall discount: (1 + 4) / 2.
+    const auto hits = tracker.hits();
+    check(hits.size() == 2 && hits[0].fell && !hits[1].fell &&
+          hits[0].grab_ratio == .5f && hits[1].grab_ratio == .5f &&
+          hits[0].half_turns == 0 && hits[1].half_turns == 0,
+          "a repeated wall grab must neither inherit a hold nor cancel the previous fall");
+    const auto score = judge_tricks(judge, hits);
+    check(score.components[1] == 2.5f && score.components[3] == 2.5f,
+          "both identical wall grabs contribute, with one fall penalty on the first");
+}
+
+void finish_during_flight() {
+    TrickJudge judge;
+    judge.bigair_amplitude = {.max_height = 8, .height_max_points = 8};
+    judge.bigair.landing = 4;
+    TrickTracker tracker;
+    tracker.begin_tick(judge, 0, false);
+    tracker.takeoff(0, false, upright, 0, 1, {});
+    tracker.air(6, upright, {});
+    ticks(tracker, 49);
+    tracker.landing(1);
+    const auto result = judge_tricks(judge, tracker.hits());
+    tracker.finish(judge, result);
+
+    // G 10085527 clears the HUD, not the flight lock. A rejected contact
+    // before the verdict can still be followed by a real runout landing.
+    tracker.begin_tick(judge, 0, false);
+    tracker.takeoff(1, true, upright, 0, 1, {});
+    tracker.air(1, upright, {});
+    tracker.landing(.5f);
+    tracker.landing(-1);
+    check(result.total == 6 && tracker.hits().size() == 1 &&
+          tracker.hits().front().samples == 52 && tracker.hits().front().landing == .5f &&
+          !tracker.hits().front().fakie && tracker.speech().size() == 1,
+          "finish must not force, discard or duplicate a pending landing");
+    tracker.fall();
+    tracker.fall();
+    check(tracker.caption() == "FALL!" && tracker.speech().size() == 2 &&
+          tracker.speech().back().rule == "falling" && tracker.hits().front().fell,
+          "a runout fall still interrupts the landing exactly once");
+}
+
 void caption_lifetime() {
     TrickTracker tracker;
     TrickJudge judge;
@@ -327,6 +390,8 @@ int main() try {
     spin_boundaries();
     ramp_score();
     pipe_score();
+    repeated_wall_grab();
+    finish_during_flight();
     check(fell_after(0, 499) && !fell_after(0, 500), "ramp fall window is five float seconds");
     check(fell_after(1, 200) && !fell_after(2, 201), "pipe fall window is two float seconds");
 } catch (const std::exception& error) {

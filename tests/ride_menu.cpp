@@ -258,6 +258,36 @@ void confirmations(RideMenu& menu) {
         require(press(SDLK_RETURN).empty() && menu.visible(), "Quit bypassed the confirmation");
     };
 
+    constexpr RideMenuState runout{.terminal = true, .running_out = true};
+    for (const auto state : {RideMenuState{}, runout}) {
+        for (const auto key : {SDLK_LCTRL, SDLK_RCTRL, SDLK_F3})
+            require(!menu.open_for_shortcut(key, state, false) && !menu.visible(),
+                    "Control or F3 opened a live command page");
+        for (const auto back : {SDLK_ESCAPE, SDLK_BACKSPACE}) {
+            const auto other = back == SDLK_ESCAPE ? SDLK_BACKSPACE : SDLK_ESCAPE;
+            require(menu.open_for_shortcut(back, state, false) && menu.command_visible(),
+                    "Back did not pause a live ride or finish runout");
+            require(key_edge(menu, SDL_EVENT_KEY_DOWN, back, true).empty() &&
+                    key_edge(menu, SDL_EVENT_KEY_DOWN, other).empty() && menu.visible(),
+                    "Held opening key allowed Back to resume before release");
+            require(key_edge(menu, SDL_EVENT_KEY_UP, back).empty() && menu.visible(),
+                    "Opening key release resumed the ride");
+            key_edge(menu, SDL_EVENT_KEY_UP, other);
+            press(SDLK_TAB);
+            require(press(SDLK_RETURN).empty() && menu.visible(), "Paused Quit bypassed confirmation");
+            require(key_edge(menu, SDL_EVENT_KEY_DOWN, back).empty() && menu.visible(),
+                    "Fresh Back failed to decline Quit");
+            require(key_edge(menu, SDL_EVENT_KEY_DOWN, back, true).empty() && menu.visible(),
+                    "Held Back resumed the ride after declining Quit");
+            key_edge(menu, SDL_EVENT_KEY_UP, back);
+            require(press(other) == "ID_CONTINUE" && !menu.visible(), "Fresh Back did not resume after No");
+        }
+    }
+
+    // A synthetic pause command has no corresponding keyboard release.
+    menu.open();
+    require(press(SDLK_ESCAPE) == "ID_CONTINUE" && !menu.visible(), "Synthetic pause left Back disarmed");
+
     for (const auto back : {SDLK_ESCAPE, SDLK_BACKSPACE}) {
         open_quit();
         require(press(back).empty() && menu.visible(), "Back did not decline the pending quit");
@@ -269,6 +299,17 @@ void confirmations(RideMenu& menu) {
         require(press(back) == "ID_NO" && !menu.visible(), "Back did not decline the ghost and close its prompt");
     }
 
+    open_quit();
+    press(SDLK_RIGHT);
+    require(press(SDLK_SPACE).empty() && menu.command_visible(), "Right did not select No in the quit dialog");
+    require(press(SDLK_RETURN).empty() && menu.command_visible(), "Declining quit lost the underlying selection");
+    press(SDLK_RIGHT);
+    press(SDLK_LEFT);
+    require(press(SDLK_LCTRL) == quit && !menu.visible(), "Left did not return to Yes in the quit dialog");
+    // Without Restart, the first authored command is Return to Menu, below Continue.
+    menu.open({.replaying = true});
+    press(SDLK_UP);
+    require(press(SDLK_RETURN) == "ID_CONTINUE" && !menu.visible(), "Up skipped Continue on the replay page");
     open_quit();
     press(SDLK_TAB);
     require(press(SDLK_RETURN).empty() && menu.visible(), "Selecting No did not decline the pending quit");
@@ -317,6 +358,10 @@ void arcade_music_commands(const CourseSource& source) {
     for (const bool has_music : {false, true}) {
         RideMenu menu(source, "ARCADE", true, has_music, false);
         const Pointer pointer{menu};
+        menu.open({.replaying = true});
+        press_key(menu, SDLK_DOWN);
+        require(press_key(menu, SDLK_RETURN) == "ID_CONTINUE" && !menu.visible(),
+                "Down from Restart skipped Continue on the replay page");
         for (const bool replaying : {false, true}) {
             const glm::vec2 resume(420, replaying ? 290 : 240);
             for (const auto& [point, music_command] : {
@@ -384,11 +429,9 @@ void network_commands(const CourseSource& source) {
 
 void replay_pause_shortcuts(const CourseSource& source) {
     RideMenu menu(source, "PRACTISE", true, false, false);
-    constexpr RideMenuState runout{.terminal = true, .running_out = true};
     constexpr RideMenuState replay{.replaying = true};
-    for (const auto key : {SDLK_LCTRL, SDLK_RCTRL, SDLK_BACKSPACE}) {
-        require(!menu.open_for_shortcut(key, runout, false) && !menu.visible(),
-                "A replay shortcut interrupted live finish runout");
+    require(!menu.open_for_shortcut(SDLK_F3, replay, false) && !menu.visible(), "F3 opened a replay menu");
+    for (const auto key : {SDLK_LCTRL, SDLK_RCTRL, SDLK_BACKSPACE, SDLK_ESCAPE}) {
         require(menu.open_for_shortcut(key, replay, false) && menu.command_visible(),
                 "A replay shortcut did not open the finish command page");
         require(key_edge(menu, SDL_EVENT_KEY_DOWN, key, true).empty() &&
@@ -457,6 +500,7 @@ void career_commands(const CourseSource& source) {
 
 void pointer_priority(const fs::path& root, const fs::path& overlay, render::IRenderer& renderer) {
     constexpr glm::vec2 overlap(160, 200), tie(160, 465);
+    constexpr glm::vec2 right(590, 330);
     const auto file = overlay / "supreme/main_menu/main_menu/id_arcade_in_game_menu.txt";
     fs::create_directories(file.parent_path());
     {
@@ -483,6 +527,7 @@ Null_Render {
         button("ID_IN_GAME_PREV_MUSIC", overlap, 3);
         button("ID_IN_GAME_RESTART", tie, -4);
         button("ID_IN_GAME_NEXT_MUSIC", tie, -4);
+        button("ID_IN_GAME_QUIT_GAME", right, 0);
         page.close();
         require(bool(page), "Cannot write the pointer priority fixture");
     }
@@ -498,6 +543,16 @@ Null_Render {
     constexpr auto tie_center = tie + item_end * .5f;
     constexpr auto bottom_right = overlap + item_end;
     constexpr glm::vec2 outside(20, 20);
+
+    // UIT 1000f220 reverses the bottom-edge penalty on Left. The lower
+    // group wins even though the upper group's centre is five units nearer.
+    for (const bool restart : {true, false}) {
+        menu.open({}, restart);
+        pointer.move(right + item_end * .5f);
+        press_key(menu, SDLK_LEFT);
+        require(press_key(menu, SDLK_RETURN) == (restart ? "ID_IN_GAME_RESTART" : "ID_IN_GAME_NEXT_MUSIC"),
+                "Left chose the wrong edge or focused a disabled Restart");
+    }
 
     menu.open();
     require(pointer.click(center) == "ID_CONTINUE", "Press ignored the active button under the pointer");

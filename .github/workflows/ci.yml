@@ -35,7 +35,7 @@ jobs:
       - name: Install Arch dependencies
         run: |
           pacman -Syu --needed --noconfirm git cmake ninja pkgconf clang shellcheck \
-            qt6-base qt6-wayland qt6-svg libxcb ttf-dejavu sdl3 libarchive unshield \
+            qt6-base qt6-wayland qt6-svg libxcb xorg-server-xvfb ttf-dejavu sdl3 libarchive unshield \
             openssl glm nlohmann-json desktop-file-utils librsvg vulkan-headers vulkan-icd-loader shaderc
       - uses: actions/checkout@v7
         with:

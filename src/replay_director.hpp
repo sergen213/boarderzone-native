@@ -110,6 +110,10 @@ struct CameraSettings {
 CameraSettings camera_order(Settings entries, bool include_head = true, std::optional<int> selected = std::nullopt);
 CameraSettings camera_settings(const Installation& game, bool halfpipe, std::optional<int> selected, bool include_head);
 
+struct ReviewViewStep {
+    bool rewind = false, nearer = false, farther = false;
+};
+
 // Each instance owns its filter history. CPU recovery uses the default
 // observer independently of window size, spectator mode and user zoom.
 struct LiveCamera {
@@ -140,11 +144,10 @@ struct LiveCamera {
     void observe_velocity(glm::vec3 velocity);
     void reset_observer();
     void reset_observer(const CameraVelocityHistory& history);
+    // Select the authored view and reset the eye without previewing a shot.
+    void enter_review();
     void start_review(const ReviewFrame& frame, PoseSampler& sampler);
-    void follow_review(const ReviewFrame& frame, PoseSampler& sampler);
-    // Replaces follow_review on a wrap cycle; the observer ring stays warm.
-    void rewind_review(const ReviewFrame& frame, PoseSampler& sampler);
-    void refresh_review(const ReviewFrame& frame, PoseSampler& sampler);
+    void follow_review(const ReviewFrame& frame, PoseSampler& sampler, ReviewViewStep step = {});
     bool toggle_review_view(const ReviewFrame& frame, PoseSampler& sampler);
 
 private:

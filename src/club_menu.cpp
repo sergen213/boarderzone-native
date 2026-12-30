@@ -199,10 +199,11 @@ ClubResume resume_club(const Installation& game, MenuFont& font, MenuSprites& sp
                        const MenuStrings& strings, ClubSession& session, const QString& next_action) {
     using Target = ClubResume::Target;
     session.refresh();
-    if (next_action == "ID_QUIT_CHAMPIONSHIP") return {nullptr, Target::players};
-    // B/E 428c70 and 4335bb propagate STOP out of the entire Exhibition sequence.
+    // B/E 405d15 maps EXIT to STOP_SEQUENCE. Both Quit actions unwind
+    // the whole series, including after acknowledgement of the last round.
     // Practice returns normally with ID_IN_GAME_QUIT_GAME instead.
-    if (next_action == "ID_QUIT_OEE") return {nullptr, Target::home};
+    if (next_action == "ID_QUIT_CHAMPIONSHIP" || next_action == "ID_QUIT_OEE")
+        return {nullptr, Target::home};
 
     // B/E 405dab and 40de77 return the parent club page after a race or event.
     // Rebuild from the current profile: the Exhibition ceremony may have moved clubs (43841c).
