@@ -175,10 +175,11 @@ QImage resize_texture(const QImage& source, int width, int height) {
 } // namespace
 
 TextureLibrary::TextureLibrary(const Installation& game, render::IRenderer& renderer, TextureChoice choice,
-                               bool enable_mipmaps, bool smooth_mips)
+                               bool enable_mipmaps, bool smooth_mips, ArtPack art)
     : game_(game), renderer_(renderer), choice_(choice),
       filter_(!enable_mipmaps ? render::Filter::Linear :
-              smooth_mips ? render::Filter::Trilinear : render::Filter::BilinearMip) {}
+              smooth_mips ? render::Filter::Trilinear : render::Filter::BilinearMip),
+      art_(std::move(art)) {}
 
 render::MipFilter TextureLibrary::mesh_filter(const Settings& settings) const {
     // HMG 10012a23: both the handler and the material must request mips.
@@ -188,12 +189,9 @@ render::MipFilter TextureLibrary::mesh_filter(const Settings& settings) const {
         ? render::MipFilter::Linear : render::MipFilter::None;
 }
 
-TextureLibrary::Entry& TextureLibrary::cached(const TextureFile& file, std::string_view format, std::array<int, 2> extent) {
+TextureLibrary::Entry& TextureLibrary::cached(const TextureFile& file, TexturePrecision precision, std::array<int, 2> extent) {
     constexpr std::array<int, 2> inherit{};
     const auto name = std::string_view(file.first);
-    // HMG 100127ef / 10012798: automatic depth conversion only applies
-    // without extent overrides. Explicit 565/4444/1555 still apply.
-    const auto precision = texture_precision(format, extent == inherit && choice_.depth != TextureDepth::true_color);
     const auto normalize = [&](std::array<int, 2> source_extent) {
         for (std::size_t axis = 0; axis < extent.size(); ++axis)
             if (extent[axis] == source_extent[axis]) extent[axis] = 0;
@@ -218,21 +216,70 @@ TextureLibrary::Entry& TextureLibrary::cached(const TextureFile& file, std::stri
     return cache_.emplace(CacheKey{name, precision, extent}, Entry{std::move(image), source_extent}).first->second;
 }
 
+void TextureLibrary::release_sources(bool keep_art_pack) {
+    cutouts_.clear();
+    cache_.clear();
+    if (!keep_art_pack) art_ = {};
+}
+
+std::vector<std::string> TextureLibrary::take_art_pack_resources() && {
+    release_sources(false);
+    std::vector<std::string> resources;
+    resources.reserve(art_cache_.size());
+    while (!art_cache_.empty()) {
+        auto item = art_cache_.extract(art_cache_.begin());
+        if (std::ranges::any_of(item.mapped(), [](auto handle) { return handle && *handle; }))
+            resources.push_back(std::move(item.key()));
+    }
+    return resources;
+}
+
 const QImage& TextureLibrary::image(std::string_view game_path, std::string_view format) {
-    return cached(texture_file(game_, game_path, choice_), format).image;
+    const auto precision = texture_precision(format, choice_.depth != TextureDepth::true_color);
+    return cached(texture_file(game_, game_path, choice_), precision).image;
 }
 
 render::TextureHandle TextureLibrary::texture(std::string_view game_path, std::string_view format,
-                                               std::array<int, 2> extent, bool mipmaps, render::MipRounding rounding) {
+                                               std::array<int, 2> extent, bool mipmaps, render::MipRounding rounding,
+                                               bool cutout) {
+    // Resolve the required game asset even when its visual replacement exists.
     const auto& file = texture_file(game_, game_path, choice_);
-    auto& entry = cached(file, format, extent);
+    // HMG 100127ef / 10012798: automatic depth conversion only applies
+    // without extent overrides. Explicit 565/4444/1555 still apply.
+    const auto precision = texture_precision(format, extent == std::array<int, 2>{} && choice_.depth != TextureDepth::true_color);
     // HMG US 10012405 / EU 100123c3 includes the mip request in the texture key.
     // When global mips are off both requests use the same base-only upload.
     const bool use_mips = mipmaps && filter_ != render::Filter::Linear;
-    auto& handle = entry.handles[use_mips ? 1 + static_cast<std::size_t>(rounding) : 0];
-    if (handle) return handle;
-    const auto& name = file.first;
-    const auto& pixels = entry.image;
+    const auto variant = use_mips ? 1 + static_cast<std::size_t>(rounding) : 0;
+    render::TextureHandle handle = 0;
+    if (!art_.empty()) {
+        // Look up the material path before resolution/depth substitution (even
+        // a JPG can resolve to a TGA). Keep authored UVs but not the low-res size.
+        auto key = resource_key(game_path);
+        if (const auto bytes = art_.find(key); !bytes.empty()) {
+            auto& replacement = art_cache_[std::move(key)][variant];
+            if (!replacement) {
+                // Both backends consume the RGBA span during createTexture.
+                // Don't retain a full course of decoded high-resolution images.
+                const auto pixels = QImage::fromData(bytes.data(), int(bytes.size())).convertToFormat(QImage::Format_RGBA8888);
+                replacement = pixels.isNull() ? 0 : upload(pixels, file.first, use_mips, rounding);
+            }
+            handle = *replacement;
+        }
+    }
+    if (!handle) {
+        auto& entry = cached(file, precision, extent);
+        auto& original = entry.handles[variant];
+        if (!original) original = upload(entry.image, file.first, use_mips, rounding);
+        if (!original) throw std::runtime_error("Cannot upload texture: " + file.first);
+        handle = original;
+    }
+    if (cutout) cutouts_.try_emplace(handle, &file, precision, extent);
+    return handle;
+}
+
+render::TextureHandle TextureLibrary::upload(const QImage& pixels, const std::string& name, bool use_mips,
+                                             render::MipRounding rounding) {
     render::TextureDesc desc;
     desc.debugName = name;
     desc.width = static_cast<std::uint32_t>(pixels.width());
@@ -244,18 +291,16 @@ render::TextureHandle TextureLibrary::texture(std::string_view game_path, std::s
     desc.generateMips = use_mips;
     // Never filter across the opposite edge of a separate panorama panel.
     if (name.contains("/bgr/")) desc.wrapU = desc.wrapV = render::Wrap::Clamp;
-    handle = renderer_.createTexture(desc);
-    if (!handle) throw std::runtime_error("Cannot upload texture: " + name);
-    return handle;
+    return renderer_.createTexture(desc);
 }
 
-void TextureLibrary::load_coverage(LightOcclusion& occlusion) const {
+void TextureLibrary::load_coverage(LightOcclusion& occlusion) {
     if (!occlusion.enabled) return;
-    for (const auto& [key, entry] : cache_) {
-        for (const auto handle : entry.handles) {
-            if (handle && cutouts_.contains(handle))
-                occlusion.cutout(handle, entry.image.width(), entry.image.height(), entry.image.constBits());
-        }
+    // Lamps and the sun probe the original alpha, including format reduction.
+    // Resampling a mask for display can otherwise turn holes into blockers.
+    for (const auto& [handle, source] : cutouts_) {
+        const auto& pixels = cached(*source.file, source.precision, source.extent).image;
+        occlusion.cutout(handle, pixels.width(), pixels.height(), pixels.constBits());
     }
 }
 
@@ -320,8 +365,7 @@ MeshSurface mesh_surface(TextureLibrary& textures, const Settings* settings, boo
                           (material.blend == render::BlendMode::AlphaCoverage || material.blend == render::BlendMode::AlphaBlend);
     const auto rounding = weighted ? render::MipRounding::AlphaWeighted : render::MipRounding::UpForExactHalves;
     material.baseTexture = textures.texture(text(*settings, type == "additive" ? "additive_texture" : "texture"),
-                                            mesh_texture_format(*settings), {}, true, rounding);
-    if (test && material.depthWrite) textures.mark_cutout(material.baseTexture);
+                                            mesh_texture_format(*settings), {}, true, rounding, test && material.depthWrite);
     return surface;
 }
 
@@ -492,7 +536,9 @@ void build_sky(const CourseSource& source, CourseScene& scene) {
             const std::array extent{authored_texture_extent(material, "tex_width"),
                                     authored_texture_extent(material, "tex_height")};
             const bool mipmaps = mesh_mipmaps(material);
-            draw.material.baseTexture = source.textures.texture(texture, mesh_texture_format(material), extent, mipmaps);
+            const bool cutout = scene.occlusion.enabled && draw.material.depthWrite && (shader & alpha_test);
+            draw.material.baseTexture = source.textures.texture(texture, mesh_texture_format(material), extent, mipmaps,
+                                                                render::MipRounding::UpForExactHalves, cutout);
             if (!mipmaps) draw.material.mipFilter = render::MipFilter::None;
             desc.debugName = texture;
         }
@@ -513,7 +559,6 @@ void build_sky(const CourseSource& source, CourseScene& scene) {
                 }
                 const bool cutout = (shader & alpha_test) && draw.material.baseTexture;
                 scene.occlusion.mesh(draw.mesh, panel.vertices, std::span(occlusion_indices).first(size), cutout);
-                if (cutout) source.textures.mark_cutout(draw.material.baseTexture);
             }
         }
         scene.sky.push_back(draw);

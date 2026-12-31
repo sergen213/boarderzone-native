@@ -26,6 +26,8 @@ public:
     [[nodiscard]] bool translate_input(SDL_Event& event) const;
     void release_video();
     void pump();
+    // Inherit the menu's resource policy across solo and network launches.
+    bool skip_art_pack = false;
     // Borrow the same stream across championship celebrations and menu return.
     MenuMusic* music = nullptr;
     // Borrowed only while launching a downhill ride from the open club.

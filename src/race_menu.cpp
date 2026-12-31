@@ -168,8 +168,8 @@ std::string ghost_label(std::string_view id, const RecordBook& book) {
 } // namespace
 
 RaceMenu::RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
-                   std::string_view action, const Unlocks& available)
-    : game_(game), font_(font), sprites_(sprites), strings_(strings),
+                   std::string_view action, const Unlocks& available, const ArtPack& pack)
+    : game_(game), pack_(pack), font_(font), sprites_(sprites), strings_(strings),
       unlocks_{available.track_mask, available.levels, {}},
       offsets_(read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"))),
       choices_(read_course_defaults(game)), event_(action) {
@@ -201,7 +201,7 @@ void RaceMenu::load_page(std::string_view id) {
         if (c.id == forward && (!equipment() || c.mesh == "forward_button")) found = true;
         for (const auto* key : {&c.mesh, &c.selected_mesh}) {
             if (key->empty() || c.kind == "Board_Logo") continue;
-            if (!sprites_.contains(*key)) load_menu_sprites(sprites_, game_, *key);
+            if (!sprites_.contains(*key)) load_menu_sprites(sprites_, game_, *key, {}, {}, pack_);
             if (!sprites_.contains(*key) || ((interactive(c) || c.kind == "Quality_Bar") &&
                                             !sprites_.contains(*key + "_focus")))
                 throw std::runtime_error("Missing control plane: " + *key);
@@ -224,10 +224,10 @@ void RaceMenu::load_equipment(const QSettings& prefs, std::string_view rider, st
 }
 
 RaceMenu::RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
-                   const Championship& profile, Discipline discipline)
+                   const Championship& profile, Discipline discipline, const ArtPack& pack)
     : RaceMenu(game, font, sprites, strings,
                discipline == Discipline::Downhill ? championship_equipment : exhibition_equipment,
-               profile.unlocks.value()) {
+               profile.unlocks.value(), pack) {
     load_page(event_);
     const auto& human = profile.career.human;
     name_ = human.name;
@@ -238,8 +238,8 @@ RaceMenu::RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprite
 
 RaceMenu::RaceMenu(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
                    const MenuStrings& strings, std::string_view action, bool modded,
-                   std::span<const std::string> profile_names, std::optional<std::string>* saved_text)
-    : RaceMenu(game, font, sprites, strings, action, menu_unlocks(game, root)) {
+                   std::span<const std::string> profile_names, std::optional<std::string>* saved_text, const ArtPack& pack)
+    : RaceMenu(game, font, sprites, strings, action, menu_unlocks(game, root), pack) {
     auto steps = menu_sequence(game, action);
     if (event_ == hall) {
         if (steps.size() != 2 || steps.front() != "ID_HALL_OF_FAME_CHOOSE_TRACK" || steps.back() != "ID_HALL_OF_FAME_RESULTS")
@@ -396,11 +396,12 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
             venue.front() = char(std::toupper(static_cast<unsigned char>(venue.front())));
             item.text = strings_.at("TEXT_ID_" + venue + "_" + track->type + "_" + track->level);
         } else if (c.kind == "Character_Shower") {
-            model = std::make_unique<MenuModel>(game_, c, character_path);
+            model = std::make_unique<MenuModel>(game_, c, character_path, pack_);
         } else if (c.kind == "Board_Shower" || c.kind == "Board_Logo" || c.kind == "Quality_Bar") {
             if (board.empty()) board = read_settings(game_.require(directory(boards_[board_index]) + "menu_board_cnf.txt"));
             if (c.kind == "Board_Shower") board_preview = &c;
-            else if (c.kind == "Board_Logo") load_menu_sprites(item.normal, game_, c.mesh, text(board, "logo_texture"));
+            else if (c.kind == "Board_Logo")
+                load_menu_sprites(item.normal, game_, c.mesh, text(board, "logo_texture"), {}, pack_);
             else {
                 item.quality = board_quality(board, c.property);
                 const auto offset = vector3(offsets_, "quality_bar_label_offset");
@@ -408,8 +409,8 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
                 item.label_scale = number(offsets_, "quality_bar_label_scale");
             }
         } else if (c.kind == "Track_Radio_Button") {
-            load_menu_sprites(item.normal, game_, c.plate_mesh, c.track_texture(false, choices_.environment));
-            load_menu_sprites(item.down, game_, c.plate_mesh, c.track_texture(true, choices_.environment));
+            load_menu_sprites(item.normal, game_, c.plate_mesh, c.track_texture(false, choices_.environment), {}, pack_);
+            load_menu_sprites(item.down, game_, c.plate_mesh, c.track_texture(true, choices_.environment), {}, pack_);
             if (!item.normal.contains(c.plate_mesh + "_focus") || !item.down.contains(c.plate_mesh) ||
                 !item.down.contains(c.plate_mesh + "_focus")) throw std::runtime_error("Incomplete track plate");
             // Main_Menu US 100299d0 / EU 100299c0 checks the down renderer
@@ -457,7 +458,7 @@ void RaceMenu::prepare(std::size_t page_index, std::size_t board_index) {
         if (step_ == page_index && model_) {
             model_->set_board(game_, board);
             model = std::move(model_);
-        } else model = std::make_unique<MenuModel>(game_, *board_preview, board);
+        } else model = std::make_unique<MenuModel>(game_, *board_preview, board, pack_);
         quality_start_ = -1;
     }
     board_ = board_index;
@@ -814,7 +815,7 @@ void RaceMenu::draw(QPainter& painter, int focus, double seconds, bool reduce_mo
             // 10014a10/10014b48: Move_After each plane, then paint the label over them.
             const auto& off = sprites_.at(c.mesh);
             const auto& on = sprites_.at(c.mesh + "_focus");
-            const auto width = off.image.width();
+            const auto width = off.bounds({}).width();
             // The original sets all segments at once. Reveal them in order
             // on the club page, using the preview clock rather than frame count.
             if (quality_start_ < 0) quality_start_ = seconds;

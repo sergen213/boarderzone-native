@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <utility>
 
 namespace boarder {
 namespace {
@@ -379,6 +380,7 @@ QSize selected_display_resolution() {
 struct GraphicsEditor::Form final : QWidget {
     QSettings& settings;
     Graphics saved;
+    std::function<void()> quality_changed;
     QComboBox* renderer = new QComboBox;
     QComboBox* original_preset = new QComboBox;
     QComboBox* preset = new QComboBox;
@@ -708,6 +710,7 @@ struct GraphicsEditor::Form final : QWidget {
     void match_preset() {
         const auto choice = std::ranges::find(graphics_presets, quality(), &GraphicsPreset::quality);
         preset->setCurrentIndex(int(choice - graphics_presets.begin()));
+        if (quality_changed) quality_changed();
     }
 
     void display_quality(const GraphicsQuality& value) {
@@ -843,6 +846,14 @@ void GraphicsEditor::save() {
     if (merged != disk) write_graphics(settings, merged, form_->replay_hud != nullptr);
     form_->saved = merged;
     form_->show_selection(merged, draft);
+}
+
+GraphicsQuality GraphicsEditor::quality() const {
+    return form_->quality();
+}
+
+void GraphicsEditor::on_quality_changed(std::function<void()> callback) {
+    form_->quality_changed = std::move(callback);
 }
 
 void GraphicsEditor::append_rider_arguments(QStringList& arguments) const {

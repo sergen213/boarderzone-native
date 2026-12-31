@@ -90,6 +90,18 @@ qt_plugins=(
     imageformats/{libqgif,libqico,libqjpeg,libqsvg}.so
     iconengines/libqsvgicon.so
 )
+art_setting=$(grep '^BOARDERZONE_ART_URL:[^=]*=' "$build/CMakeCache.txt") ||
+    fail 'missing art pack configuration; reconfigure the build first'
+art_url=${art_setting#*=}
+if [[ -n $art_url ]]; then
+    qt_plugins+=(tls/libqopensslbackend.so)
+    art_notes='After import, click Download art pack beside Storage in Game data to
+download, verify and enable the optional artwork. HTTPS needs system CA
+certificates. If Qt loads OpenSSL at runtime, the system must also provide
+matching libssl and libcrypto libraries.'
+else
+    art_notes='This build supports local art pack installation only.'
+fi
 deps=()
 for plugin in "${qt_plugins[@]}"; do
     target=$usr/plugins/$plugin
@@ -217,6 +229,9 @@ payload_manifest() (
     done < "$work/payload.paths"
     [[ ! ${required[*]:-} && ! ${links[*]:-} ]] ||
         fail "incomplete AppDir (missing: ${!required[*]} ${!links[*]})"
+    if [[ -n $art_url && ! -f usr/lib/libQt6Network.so.6 ]]; then
+        fail 'missing Qt Network library for art pack downloads'
+    fi
     [[ -x AppRun && -x usr/bin/boarderzone-native ]] || fail 'AppDir launcher is not executable'
     cmp -s -- AppRun "$root/packaging/AppRun" || fail 'unexpected AppRun'
     sha256sum -- "${files[@]}"
@@ -286,7 +301,7 @@ find "$appdir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
     runtime_abi=$(readelf --version-info --wide "$name.AppImage" | print_abi)
     runtime_isa=$(readelf --notes "$name.AppImage" | print_isa)
     cat > RELEASE-NOTES.txt <<NOTES
-Boarder Zone Native $version — Linux $arch, development preview
+Boarder Zone Native $version — Linux $arch, test preview
 
 Experimental downhill, Arcade races, Practice, time trials, Big Air, Halfpipe,
 Championship and Exhibition. Use Discipline in the profile for Exhibition events.
@@ -322,6 +337,11 @@ testing, and hardware performance remain unverified.
 Install ffmpeg on PATH for the disc opening movie and replay export.
 Supply your own original installation or supported media in the importer.
 No original game files, Wine or Windows executable are included.
+
+$art_notes
+The art pack is separate and applies only to Enhanced rendering.
+For offline installation, open Game data > Storage > Choose art pack
+and select BoarderZone-Native-Art-2.tar without extracting it.
 
 Mark $name.AppImage executable to launch it. For systems without FUSE,
 extract $name.tar.zst and open $name/AppRun instead.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
-project(boarderzone_native VERSION 0.4.0 LANGUAGES C CXX)
+project(boarderzone_native VERSION 0.5.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -25,7 +25,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 add_library(surrender STATIC libs/surrender/hx.cpp)
 target_include_directories(surrender PUBLIC libs)
 add_library(boarder_data STATIC
-    src/config.cpp src/installation.cpp src/import.cpp src/terrain.cpp src/surface.cpp src/ground_row.cpp
+    src/config.cpp src/installation.cpp src/import.cpp src/art_pack.cpp src/terrain.cpp src/surface.cpp src/ground_row.cpp
     src/material_tile.cpp src/material_blend.cpp src/material_masks.cpp src/material_mips.cpp
     src/course_materials.cpp src/material_profile.cpp
     src/cue_sheet.cpp src/cd_audio.cpp src/cd_track.cpp src/offline_setup.cpp src/save_data.cpp
@@ -104,6 +104,19 @@ add_library(boarder_launcher STATIC src/launcher.cpp src/menu_progress.cpp src/m
     src/keyboard_menu.cpp src/keyboard_bindings.cpp src/ride_device.cpp src/music_session.cpp
     src/gamepad.cpp src/gamepad_navigation.cpp src/controller_name.cpp src/replay_snapshot.cpp)
 target_link_libraries(boarder_launcher PUBLIC boarder_data Qt6::Widgets PRIVATE SDL3::SDL3 Qt6::GuiPrivate PkgConfig::Xcb)
+# Art releases are independent of the application version. Keep this URL
+# with the release that hosts the archive pinned in src/art_release.hpp.
+set(BOARDERZONE_ART_URL
+    "https://github.com/sergen213/boarderzone-native/releases/download/v0.5.0/BoarderZone-Native-Art-2.tar"
+    CACHE STRING "HTTPS download for the pinned art pack (empty for local installation only)")
+if(NOT BOARDERZONE_ART_URL STREQUAL "")
+    if(NOT BOARDERZONE_ART_URL MATCHES "^https://[^ \t\r\n\"\\\\;#]+$")
+        message(FATAL_ERROR "BOARDERZONE_ART_URL must be an HTTPS URL")
+    endif()
+    find_package(Qt6 REQUIRED COMPONENTS Network)
+    target_link_libraries(boarder_launcher PRIVATE Qt6::Network)
+    target_compile_definitions(boarder_launcher PRIVATE BOARDERZONE_ART_URL="${BOARDERZONE_ART_URL}")
+endif()
 set(launcher_icon packaging/io.github.sergen213.BoarderZoneNative.svg)
 set_source_files_properties(${launcher_icon} PROPERTIES QT_RESOURCE_ALIAS icon.svg)
 set(launcher_entry packaging/io.github.sergen213.BoarderZoneNative.desktop)
@@ -128,7 +141,7 @@ add_executable(boarderzone-native src/main.cpp)
 target_link_libraries(boarderzone-native PRIVATE boarder_game)
 
 if(BUILD_TESTING)
-    foreach(suite IN ITEMS resources banner_sequence texture_sequence scenery_detail detail_arguments terrain media import camera music pose sound path_report course_project mod_profiles
+    foreach(suite IN ITEMS resources art_pack banner_sequence texture_sequence scenery_detail detail_arguments terrain media import camera music pose sound path_report course_project mod_profiles
                            downhill_terrain downhill_scene downhill_routes downhill_weather
                            mesh_normals lamp_grid ground_strip ground_paint ground_shadows rider_detail snow_field
                            material_tile material_blend material_masks material_mips

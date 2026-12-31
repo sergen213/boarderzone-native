@@ -1,5 +1,6 @@
 #include "course_view.hpp"
 #include "detail_arguments.hpp"
+#include "enhanced_art.hpp"
 #include "follow_camera.hpp"
 #include "frame_pacer.hpp"
 #include "ride_surface.hpp"
@@ -544,6 +545,12 @@ struct CourseAppearance {
           powder(options.powder.value_or(rider && (options.quality.wobble_snow || detail.player_snow_particles))) {}
 };
 
+ArtPack course_art(const ViewOptions& options) {
+    if (!use_enhanced_art(options.quality, options.skip_art_pack)) return {};
+    if (const auto* host = MenuSurface::active(); host && host->skip_art_pack) return {};
+    return ArtPack::load();
+}
+
 struct CoursePresentation {
     const ViewOptions& options;
     const CourseAppearance& appearance;
@@ -566,6 +573,7 @@ struct CoursePresentation {
     bool separate_sky = false;
     unsigned visible_halos = 0, flare_sprites = 0;
     std::size_t ray_triangles = 0;
+    std::optional<TextureLibrary> textures;
     bool generated_ground_shadows = false;
     int width = 0, height = 0, frames = 0;
     glm::vec3 submitted_camera_eye{};
@@ -596,9 +604,9 @@ struct CoursePresentation {
         {
             const auto& quality = appearance.detail;
             auto level = read_settings(game.require(light_file));
-            TextureLibrary textures(game, *display.renderer, quality.textures, quality.enable_mipmaps(level),
-                                    options.quality.anisotropy > 1);
-            CourseSource source{game, grid, directory, config, options.weather, std::move(level), textures,
+            textures.emplace(game, *display.renderer, quality.textures, quality.enable_mipmaps(level),
+                             options.quality.anisotropy > 1, course_art(options));
+            CourseSource source{game, grid, directory, config, options.weather, std::move(level), *textures,
                                 *display.renderer};
             source.cover.map = ride_materials;
             source.placement_seed = placement_seed;
@@ -701,7 +709,7 @@ struct CoursePresentation {
                 scene.snow_refill = .055f * powder_refill_rate(options.wind, snow_rate);
             if (options.quality.clouds) clouds.load(source, scene);
             load_riders(source, quality);
-            textures.load_coverage(scene.occlusion);
+            textures->load_coverage(scene.occlusion);
             const bool drifting = options.quality.drifting_snow && options.wind != 0;
             if (drifting) drift.load(source);
             // Night has a directional fill too, but no direct sunlight.
@@ -719,6 +727,9 @@ struct CoursePresentation {
                 if (source.replay_materials)
                     snow_cover.map = &snow_materials.emplace(std::move(*source.replay_materials));
             }
+            // Only menu-selected pace riders can appear for the first time on
+            // restart. Reuse the same verified art and uploaded handles for them.
+            textures->release_sources(options.menu_guide || options.menu_ghosts.has_value());
         }
         load_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         for (const auto& warning : scene.warnings) std::cerr << "Scene: " << warning << '\n';
@@ -953,7 +964,7 @@ struct CoursePresentation {
         ++frames;
     }
 
-    void finish(nlohmann::json& report, const BoardSnowMap& coat) const {
+    void finish(nlohmann::json& report, const BoardSnowMap& coat) {
         auto& renderer = *display.renderer;
         if (!options.capture.empty()) {
             if (frames != frame_limit) throw std::runtime_error("Course capture interrupted");
@@ -996,6 +1007,9 @@ struct CoursePresentation {
         report["outside_visibility_cells"] = outside_cells;
         report["below_minimum_size"] = below_minimum;
         report["animated_banners"] = scene.motion.banners.size();
+        auto art_pack_resources = std::move(*textures).take_art_pack_resources();
+        report["art_pack_textures"] = art_pack_resources.size();
+        report["art_pack_resources"] = std::move(art_pack_resources);
         report["animated_textures"] = scene.motion.textures.size();
         report["lamps"] = scene.lamps.size();
         report["active_lamps"] = scene.active_lamps().size();
@@ -2704,7 +2718,6 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             ghosts[i].reset();
         }
     };
-    std::optional<TextureLibrary> restart_pace_textures;
     const auto refresh_pace_riders = [&](std::optional<unsigned> inserted) {
         refresh_ghosts(inserted);
         if (options.menu_guide) {
@@ -2718,14 +2731,9 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             }
         }
         if (!needs_pace_models()) return;
-        const auto& quality = appearance.detail;
         auto level = read_settings(game.require(directory + options.weather + "/level_data.txt"));
-        auto& renderer = *view.display.renderer;
-        if (!restart_pace_textures)
-            restart_pace_textures.emplace(game, renderer, quality.textures, quality.enable_mipmaps(level),
-                                          options.quality.anisotropy > 1);
         const CourseSource source{game, ride.terrain(), directory, config, options.weather, std::move(level),
-                                  *restart_pace_textures, renderer};
+                                  *view.textures, *view.display.renderer};
         add_pace_models(source);
     };
 

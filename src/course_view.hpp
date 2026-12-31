@@ -34,6 +34,7 @@ struct ViewOptions {
     float vertical_fov = original_vertical_fov;
     GraphicsQuality quality;
     OriginalGraphics original_graphics;
+    bool skip_art_pack = false;
     // An explicitly enlarged visibility cube can reach past the stock
     // far plane on a diagonal. Leave the original preset's clip intact.
     float far_clip() const {

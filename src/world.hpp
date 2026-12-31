@@ -1,5 +1,6 @@
 #pragma once
 
+#include "art_pack.hpp"
 #include "world_config.hpp"
 #include "ground_strip.hpp"
 #include "ground_bands.hpp"
@@ -170,32 +171,45 @@ struct CourseScene {
 class TextureLibrary {
 public:
     TextureLibrary(const Installation& game, render::IRenderer& renderer, TextureChoice choice = {},
-                   bool enable_mipmaps = true, bool smooth_mips = false);
+                   bool enable_mipmaps = true, bool smooth_mips = false, ArtPack art = {});
+    void release_sources(bool keep_art_pack);
+    std::vector<std::string> take_art_pack_resources() &&;
     render::MipFilter mesh_filter(const std::vector<Setting>& settings) const;
-    // Top-down RGBA8888; use the same format as the upload to share its decoded pixels.
+    // CPU lighting samples the installed RGBA8888 image, never a visual replacement.
     const QImage& image(std::string_view game_path, std::string_view format = {});
-    // A zero axis retains the source extent; callers validate authored overrides.
+    // A zero axis retains the source extent; overrides resize original images only.
     // Mips also require the library-wide option.
     render::TextureHandle texture(std::string_view game_path, std::string_view format = {}, std::array<int, 2> extent = {},
-                                  bool mipmaps = true, render::MipRounding rounding = render::MipRounding::UpForExactHalves);
-    void mark_cutout(render::TextureHandle texture) { cutouts_.insert(texture); }
-    void load_coverage(LightOcclusion& occlusion) const;
+                                  bool mipmaps = true, render::MipRounding rounding = render::MipRounding::UpForExactHalves,
+                                  bool cutout = false);
+    void load_coverage(LightOcclusion& occlusion);
 private:
     const Installation& game_;
     render::IRenderer& renderer_;
     TextureChoice choice_;
     render::Filter filter_;
-    std::set<render::TextureHandle> cutouts_;
+    struct CutoutSource {
+        const TextureFile* file;
+        TexturePrecision precision;
+        std::array<int, 2> extent;
+    };
+    std::map<render::TextureHandle, CutoutSource> cutouts_;
+    // Base-only, then one upload per MipRounding.
+    static constexpr std::size_t variants = 4;
     struct Entry {
         QImage image;
         std::array<int, 2> source_extent;
-        // Base-only, then one upload per MipRounding, all sharing the decoded image.
-        std::array<render::TextureHandle, 4> handles{};
+        std::array<render::TextureHandle, variants> handles{};
     };
     // Keys borrow the installation's normalized names; an unchanged axis is zero.
     using CacheKey = std::tuple<std::string_view, TexturePrecision, std::array<int, 2>>;
     std::map<CacheKey, Entry> cache_;
-    Entry& cached(const TextureFile& file, std::string_view format, std::array<int, 2> extent = {});
+    Entry& cached(const TextureFile& file, TexturePrecision precision, std::array<int, 2> extent = {});
+    // Keep only GPU handles for replacement art. An attempted upload returning
+    // zero falls back to the installed texture on every subsequent placement.
+    ArtPack art_;
+    std::map<std::string, std::array<std::optional<render::TextureHandle>, variants>> art_cache_;
+    render::TextureHandle upload(const QImage& pixels, const std::string& name, bool mipmaps, render::MipRounding rounding);
 };
 
 struct MeshSurface {

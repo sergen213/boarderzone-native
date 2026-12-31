@@ -28,9 +28,10 @@ class RaceMenu {
 public:
     RaceMenu(const Installation& game, const fs::path& root, MenuFont& font, MenuSprites& sprites,
              const MenuStrings& strings, std::string_view action, bool modded,
-             std::span<const std::string> profile_names = {}, std::optional<std::string>* saved_text = nullptr);
+             std::span<const std::string> profile_names = {}, std::optional<std::string>* saved_text = nullptr,
+             const ArtPack& pack = {});
     RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
-             const Championship& profile, Discipline discipline);
+             const Championship& profile, Discipline discipline, const ArtPack& pack = {});
     ~RaceMenu();
     const MenuSelectionPage& page() const { return pages_[step_]; }
     bool animated() const;
@@ -54,8 +55,9 @@ public:
     void draw(QPainter& painter, int focus, double seconds, bool reduce_motion) const;
 private:
     RaceMenu(const Installation& game, MenuFont& font, MenuSprites& sprites, const MenuStrings& strings,
-             std::string_view action, const Unlocks& available);
+             std::string_view action, const Unlocks& available, const ArtPack& pack);
     const Installation& game_;
+    const ArtPack pack_;
     MenuFont& font_;
     MenuSprites& sprites_;
     const MenuStrings& strings_;

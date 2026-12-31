@@ -9,6 +9,7 @@
 class QListWidget;
 
 namespace boarder {
+class ArtPack;
 class Installation;
 struct Catalog;
 
@@ -22,7 +23,7 @@ struct LauncherGalleryArt {
     QImage rating_off, rating_on;
 };
 
-LauncherGalleryArt load_gallery_art(const Installation& game, const Catalog& catalog);
+LauncherGalleryArt load_gallery_art(const Installation& game, const Catalog& catalog, const ArtPack& pack);
 
 class LauncherGallery final : public QWidget {
 public:

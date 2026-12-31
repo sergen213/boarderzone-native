@@ -1,6 +1,7 @@
 #include "arcade.hpp"
 #include "menu_art.hpp"
 #include "menu_progress.hpp"
+#include "menu_view.hpp"
 #include "race_field.hpp"
 #include "race_menu.hpp"
 #include <QApplication>
@@ -8,6 +9,7 @@
 #include <QKeyEvent>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QWidget>
 #include <algorithm>
 #include <fstream>
 #include <initializer_list>
@@ -394,6 +396,137 @@ void arcade_forest_routes(const Installation& game, const fs::path& progress, Me
     }
 }
 
+void art_cases(const fs::path& root, const fs::path& work, const fs::path& captures, const fs::path& archive) {
+    require(qputenv("XDG_DATA_HOME", fs::absolute(work).c_str()), "Cannot isolate artwork");
+    require(fs::create_directories(captures), "Choose a new directory for menu captures");
+    const auto save = [&](const QImage& image, const char* name) {
+        QFile file(QFile::decodeName((captures / name).c_str()));
+        require(file.open(QIODevice::WriteOnly | QIODevice::NewOnly) && image.save(&file, "PNG"), "Cannot save menu art");
+    };
+    const auto frame = [](auto draw) {
+        QImage picture(2048, 1536, QImage::Format_ARGB32);
+        picture.fill(Qt::black);
+        {
+            QPainter painter(&picture);
+            set_menu_canvas(painter, picture.size());
+            draw(painter);
+        }
+        return picture;
+    };
+    const Installation game(root);
+    const auto strings = menu_captions(game);
+    MenuFont font(game, {});
+    const auto launch = race_loading(strings, "data/levels/practice/tracks/easy/resource_config.txt", "TEXT_ID_PRACTISE");
+    const auto loading = [&](const Installation& source, const ArtPack& art) {
+        const MenuLoadingScreen screen(source, font, launch, art);
+        return frame([&](QPainter& painter) { screen.draw(painter, font, menu_canvas); });
+    };
+    QSettings prefs("boarderzone-native", "viewer");
+    prefs.setValue("quality", "Enhanced");
+    const auto original = loading(game, menu_art_pack({}, false));
+    save(original, "loading-stock.png");
+    install_art_pack(archive);
+    prefs.setValue("quality", "Classic");
+    require(loading(game, menu_art_pack({}, false)) == original, "Installed art displaced the Classic loading screen");
+    prefs.setValue("quality", "Enhanced");
+    require(loading(game, menu_art_pack({}, true)) == original, "Safe mode replaced loading artwork");
+    const auto pack = menu_art_pack({}, false);
+    const auto enhanced = loading(game, pack);
+    require(enhanced != original, "Enhanced loading screen did not use installed artwork");
+    save(enhanced, "loading-enhanced.png");
+
+    // Each edition has the same source filenames but a different tiled picture.
+    // Check the centers, away from the resampled gutters and the caption bands.
+    const bool us = game_edition(game) == "Boarder Zone";
+    const auto page = loading_backdrop(game, pack);
+    require(page.size() == QSize(4096, 3072), "Loading artwork was flattened to the legacy canvas");
+    for (int slot = 0; slot < 12; ++slot) {
+        const auto key = std::string(us ? "data/general/loading/us/load" : "data/general/loading/load") +
+                         std::to_string(slot) + ".tga";
+        const auto bytes = pack.find(key);
+        const auto source = QImage::fromData(bytes.data(), int(bytes.size()));
+        require(source.size() == QSize(1024, 1024), "Missing enhanced loading tile");
+        const auto a = source.pixel(512, 512);
+        const auto b = page.pixel(slot % 4 * 1024 + 512, slot / 4 * 1024 + 512);
+        require(std::max({std::abs(qRed(a) - qRed(b)), std::abs(qGreen(a) - qGreen(b)),
+                          std::abs(qBlue(a) - qBlue(b))}) <= 5, "Wrong loading tile, edition or crop");
+    }
+
+    const auto overlay = work / "overlay";
+    tile(overlay / "data/general/loading/load0.tga", 143);
+    const Installation modded(root, {overlay});
+    const auto mod_art = menu_art_pack({overlay}, false);
+    const auto custom = loading(modded, mod_art);
+    require(custom.pixel(256, 256) == qRgb(143, 0, 0) && custom == loading(modded, {}),
+            "Installed artwork overrode a modded loading screen");
+    // Compare the adjacent tile before the 2x canvas filter blends its first
+    // column with the changed edge of the modded tile.
+    const QRect adjacent(256, 0, 256, 256);
+    require(loading_backdrop(modded, mod_art).copy(adjacent) == loading_backdrop(game, {}).copy(adjacent),
+            "A modded tile displaced the adjacent stock tile");
+
+    const auto devices = menu_selection_page(game, strings, "ID_OPTIONS_CONTROLS");
+    for (const auto& device : devices.controls) {
+        if (device.id != "ID_CONTROL_DEVICE_SELECTION_KEYBOARD" && device.id != "ID_CONTROL_DEVICE_SELECTION_JOYSTICK")
+            continue;
+        for (const auto* name : {&device.mesh, &device.selected_mesh}) {
+            MenuSprites stock, updated;
+            load_menu_sprites(stock, game, *name);
+            load_menu_sprites(updated, game, *name, {}, {}, pack);
+            const QPointF anchor(device.position.x, device.position.y);
+            for (const auto& key : {*name, *name + "_focus"}) {
+                const auto& a = stock.at(key);
+                const auto& b = updated.at(key);
+                require(a.bounds(anchor) == b.bounds(anchor) && b.image.width() > a.image.width(),
+                        "Controls lost high-resolution art or changed hit areas");
+            }
+        }
+    }
+
+    const auto templates = read_settings(game.require("data/main_menu/templates/page_list.txt"));
+    QWidget viewer;
+    MenuFilms films;
+    const auto draw = [&](const RaceMenu& menu, const ArtPack& art) {
+        const auto& name = menu.page().background_template;
+        MenuBackdrop background(game, name, films, &viewer, block(templates, name), art);
+        background.play(false);
+        return frame([&](QPainter& painter) {
+            background.draw(painter, background.transition().pose());
+            menu.draw(painter, menu.initial_focus(), 0, true);
+        });
+    };
+    for (const auto* event : {"ID_HALL_OF_FAME_SEQUENCE", "ID_PRACTISE_MENU_SEQUENCE"}) {
+        MenuSprites classic_sprites, enhanced_sprites;
+        RaceMenu classic(game, root, font, classic_sprites, strings, event, false);
+        RaceMenu updated(game, root, font, enhanced_sprites, strings, event, false, {}, nullptr, pack);
+        const auto check = [&](const char* before, const char* after) {
+            for (int i = 0; i < int(classic.page().controls.size()); ++i) {
+                const auto box = classic.focus_bounds(i);
+                require(updated.focus_bounds(i) == box && updated.hit(box.center()) == classic.hit(box.center()),
+                        "Enhanced menu art changed a control's size or click target");
+            }
+            // Compare the actual controls and previews independently of the
+            // background; a changed backdrop alone must not pass this check.
+            const auto foreground = [&](const RaceMenu& menu) {
+                return frame([&](QPainter& painter) { menu.draw(painter, menu.initial_focus(), 0, true); });
+            };
+            require(foreground(classic) != foreground(updated), "Menu preview still used the stock artwork");
+            save(draw(classic, {}), before);
+            save(draw(updated, pack), after);
+        };
+        if (std::string_view(event) == "ID_HALL_OF_FAME_SEQUENCE") {
+            check("courses-stock.png", "courses-enhanced.png");
+        } else {
+            check("rider-stock.png", "rider-enhanced.png");
+            for (auto* menu : {&classic, &updated})
+                require(menu->choose(control(*menu, "ID_OK")) == RaceMenu::Action::page, "Cannot open board selector");
+            check("board-stock.png", "board-enhanced.png");
+        }
+    }
+    set_art_pack_enabled(false);
+    require(loading(game, menu_art_pack({}, false)) == original, "Disabling the pack did not restore the loading screen");
+}
+
 void installed(const fs::path& root, const fs::path& fixture, const fs::path& work, const char* capture) {
     const Installation game(root);
     const auto strings = menu_captions(game);
@@ -488,14 +621,19 @@ void installed(const fs::path& root, const fs::path& fixture, const fs::path& wo
 int main(int argc, char** argv) try {
     QApplication app(argc, argv);
     QTemporaryDir temporary;
-    if (!temporary.isValid() || (argc != 2 && argc != 3)) return 1;
+    if (!temporary.isValid() || argc < 2 || argc > 4) return 1;
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, temporary.path());
+    QSettings::setPath(QSettings::NativeFormat, QSettings::SystemScope, temporary.path());
     const fs::path work(temporary.path().toStdString());
     const auto fixture = work / "Game";
     auto root = fs::canonical(argv[1]);
     if (!fs::is_directory(root)) {
         import_game(root, fixture, {});
         root = fixture;
+    }
+    if (argc == 4) {
+        art_cases(root, work, argv[2], argv[3]);
+        return 0;
     }
     captions();
     rider_names(work);

@@ -1,3 +1,6 @@
+#include "art_pack.hpp"
+#include "art_release.hpp"
+#include "diagnostics.hpp"
 #include "asset_recovery.hpp"
 #include "course_project.hpp"
 #include "course_view.hpp"
@@ -29,6 +32,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QSlider>
@@ -47,6 +51,10 @@ QString original;
 QString game_directory, picked_replay, saved_replay, stale_replay;
 QString recorded_replay, exported_replay;
 QString storage_root;
+QString art_pack_file;
+bool download_art = false;
+bool cancel_download = false;
+bool saw_download_progress = false;
 const QString village = "data/levels/village/tracks/easy/resource_config.txt";
 
 QSpinBox* field(QWidget* parent, const QString& label) {
@@ -1221,12 +1229,13 @@ void drive_storage() {
     const auto migrate_target = QDir(migrate_parent).filePath("BoarderZone/game");
     auto* timer = new QTimer(qApp);
     timer->setInterval(25);
-    QObject::connect(timer, &QTimer::timeout, [=, step = 0, attempts = 0, chosen_language = QString{}]() mutable {
+    QObject::connect(timer, &QTimer::timeout, [=, step = 0, attempts = 0, chosen_language = QString{},
+                                             before_art = nlohmann::json{}]() mutable {
         const auto fail = [step](const char* message) {
             std::cerr << "Launcher storage step " << step << ": " << message << '\n';
             QApplication::exit(1);
         };
-        if (++attempts > 1600) return fail("timed out");
+        if (++attempts > (download_art && step >= 2 ? 24000 : 1600)) return fail("timed out");
         QWidget* window = nullptr;
         for (auto* widget : QApplication::topLevelWidgets())
             if (widget->objectName() == "launcher") window = widget;
@@ -1318,6 +1327,95 @@ void drive_storage() {
                 if (label->isVisible() && label->text().startsWith(prefix)) return true;
             return false;
         };
+        if ((download_art || !art_pack_file.isEmpty()) && step >= 1) {
+            if (!is_active(game_directory) || !saved_location.isEmpty() || saved_source != original ||
+                source->text() != original)
+                return fail("art pack changed the active game or import source");
+            auto* toggle = action("Use art pack");
+            switch (step) {
+            case 1: {
+                before_art = boarder::inventory(boarder::Installation(game_directory.toStdString()));
+                if (download_art) {
+                    auto* download = window->findChild<QPushButton*>("downloadArt");
+                    auto* progress = window->findChild<QProgressBar*>("installationProgress");
+                    if (!progress || boarder::art_pack_installed())
+                        return fail("expected a clean art pack installation");
+                    QObject::connect(progress, &QProgressBar::valueChanged, window, [progress, cancel](int value) {
+                        if (value <= 0 || !progress->isVisible() || !cancel->isVisible() || !cancel->isEnabled()) return;
+                        saw_download_progress = true;
+                        if (cancel_download) cancel->click();
+                    });
+                    if (!click_visible(download) || !cancel->isVisible() || !cancel->isEnabled() || download->isEnabled())
+                        return fail("one-click download unavailable or not cancellable (check BOARDERZONE_ART_URL)");
+                    break;
+                }
+                storage->menu()->popup(storage->mapToGlobal(storage->rect().bottomLeft()));
+                auto* install = action("Install " + QString::fromLatin1(boarder::art_filename));
+                if (!install || !install->isVisible() || !install->isEnabled() ||
+                    QFileInfo(install->data().toString()) != QFileInfo(art_pack_file))
+                    return fail("one-click installation did not locate the adjacent art pack");
+                storage->menu()->hide();
+                install->trigger();
+                break;
+            }
+            case 2:
+                if (download_art) {
+                    if (auto* report = window->findChild<QPlainTextEdit*>(); report && report->isVisible())
+                        std::cerr << report->toPlainText().toStdString() << '\n';
+                    if (!saw_download_progress) return fail("no visible art pack transfer progress");
+                    if (cancel_download) {
+                        if (!status_starts_with("Download cancelled") || boarder::art_pack_installed() ||
+                            !window->findChild<QPushButton*>("downloadArt")->isEnabled() ||
+                            before_art != boarder::inventory(boarder::Installation(game_directory.toStdString())))
+                            return fail("cancel did not leave the game intact and allow retry");
+                        std::cout << "Cancelled an in-progress art download; no pack installed, game unchanged\n";
+                        return QApplication::exit(0);
+                    }
+                }
+                if (!toggle || !toggle->isEnabled() || !toggle->isChecked() ||
+                    !boarder::art_pack_installed() || !boarder::art_pack_enabled() || boarder::ArtPack::load().empty())
+                    return fail("verified art pack was not installed and enabled");
+                if (!status_starts_with("Art pack updated   /   On for Enhanced rendering only"))
+                    return fail("launcher did not explain when the art pack is used");
+                toggle->trigger();
+                break;
+            case 3: {
+                if (!toggle || toggle->isChecked() || boarder::art_pack_enabled() || !boarder::ArtPack::load().empty())
+                    return fail("turning the art pack off did not persist");
+                if (!status_starts_with("Art pack updated   /   Original artwork"))
+                    return fail("launcher did not report the return to original artwork");
+                auto* pick = action("Choose art pack");
+                QFile invalid(root.filePath("Corrupt.tar"));
+                if (!invalid.open(QIODevice::WriteOnly) || !invalid.resize(static_cast<qint64>(boarder::art_bytes)))
+                    return fail("could not create same-size corrupt pack");
+                invalid.close();
+                if (!pick || !choose([&] { pick->trigger(); }, invalid.fileName()))
+                    return fail("local pack picker unavailable");
+                break;
+            }
+            case 4:
+                if (!status_starts_with("Could not update the art pack") || !toggle || toggle->isChecked() ||
+                    !boarder::art_pack_installed() || boarder::art_pack_enabled())
+                    return fail("corrupt pack did not preserve the installed archive and preference");
+                toggle->trigger();
+                break;
+            case 5:
+                if (!toggle || !toggle->isChecked() || !boarder::art_pack_enabled() || boarder::ArtPack::load().empty())
+                    return fail("turning the art pack back on did not persist");
+                if (before_art != boarder::inventory(boarder::Installation(game_directory.toStdString())))
+                    return fail("art pack actions changed imported file names, sizes or contents");
+                if (!click_visible(verify)) return fail("verification did not start");
+                break;
+            case 6:
+                if (!status_starts_with("Verified ")) return fail("base verification failed after art pack install");
+                std::cout << "Verified art pack " << (download_art ? "HTTPS download and " : "")
+                          << "install, disable, rejected same-size replacement, re-enable; "
+                          << before_art.size() << " imported files unchanged\n";
+                return QApplication::exit(0);
+            }
+            ++step;
+            return;
+        }
         switch (step) {
         case 0: {
             if (destination->text() != game_directory || QFileInfo::exists(disconnected) ||
@@ -1858,9 +1956,15 @@ Q_COREAPP_STARTUP_FUNCTION(drive_launcher)
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool storage = argc == 3 && QString::fromLocal8Bit(argv[1]) == "--storage";
-    if (!storage && argc != 2) return 1;
-    original = QFileInfo(QString::fromLocal8Bit(argv[storage ? 2 : 1])).absoluteFilePath();
+    if (argc != 2 && argc != 3) return 1;
+    const bool storage = argc == 3;
+    // The two live HTTPS cases are explicit invocations only, never part of CTest.
+    const auto option = QString::fromLocal8Bit(argv[1]);
+    cancel_download = storage && option == "--cancel-art-download";
+    download_art = cancel_download || (storage && option == "--download-art");
+    const bool storage_option = storage && (option == "--storage" || download_art);
+    if (storage && !storage_option) art_pack_file = QFileInfo(QString::fromLocal8Bit(argv[2])).absoluteFilePath();
+    original = QFileInfo(QString::fromLocal8Bit(argv[storage_option ? 2 : 1])).absoluteFilePath();
     QTemporaryDir destination("launcher-test-XXXXXX");
     if (!destination.isValid()) return 1;
     const QDir root(QDir(destination.path()).absolutePath());

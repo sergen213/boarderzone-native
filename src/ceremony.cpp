@@ -153,10 +153,10 @@ class ClubCeremony final : public QDialog {
     }
 public:
     ClubCeremony(QWidget* parent, const Installation& game, const MenuStrings& strings, const Settings& templates,
-                 const nlohmann::json& round, bool exhibition, int next_club, MenuMusic* menu_music)
+                 const nlohmann::json& round, bool exhibition, int next_club, MenuMusic* menu_music, const ArtPack& pack)
         : QDialog(parent), page_(menu_selection_page(game, strings,
               (exhibition ? "ID_OEE_CEREMONY_" : "ID_CHAMPIONSHIP_CEREMONY_") + std::to_string(round.at("previous_club").get<int>()))),
-          background_(game, page_.background_template, films_, this, block(templates, page_.background_template)),
+          background_(game, page_.background_template, films_, this, block(templates, page_.background_template), pack),
           font_(game, {}), forward_(find("ID_OK")),
           results_(font_, find("Results"), round), music_(menu_music ? *menu_music : own_music_.emplace(game)) {
         const auto previous = round.at("previous_club").get<int>();
@@ -165,7 +165,7 @@ public:
                             next_club < previous ? "TEXT_ID_DROP_TO_" : "TEXT_ID_STAY_IN_";
         for (auto& control : page_.controls) {
             if (!control.mesh.empty()) {
-                if (!sprites_.contains(control.mesh)) load_menu_sprites(sprites_, game, control.mesh);
+                if (!sprites_.contains(control.mesh)) load_menu_sprites(sprites_, game, control.mesh, {}, {}, pack);
                 if (!sprites_.contains(control.mesh)) throw std::runtime_error("Missing ceremony mesh: " + control.mesh);
             }
             if (control.id.ends_with("_YOUR_RESULT")) control.label = strings.at(prefix + std::to_string(next_club));
@@ -211,6 +211,7 @@ bool show_club_ceremony(QWidget* parent, const Installation& game, const nlohman
     const auto* surface = MenuSurface::active();
     return ClubCeremony(parent, game, menu_captions(game),
                         read_settings(game.require("data/main_menu/templates/page_list.txt")),
-                        round, exhibition, next_club, surface ? surface->music : nullptr).exec() == QDialog::Accepted;
+                        round, exhibition, next_club, surface ? surface->music : nullptr,
+                        surface ? menu_art_pack({}, surface->skip_art_pack) : ArtPack{}).exec() == QDialog::Accepted;
 }
 } // namespace boarder

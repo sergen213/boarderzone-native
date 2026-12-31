@@ -2,6 +2,39 @@
 
 This development build contains a Linux launcher, graphical importer, experimental races and trick events, and inspection tools. It is not a complete game release. No original game files are required to build or run the synthetic tests. A player supplies their own [installation or supported media](import.md) **after** starting the launcher.
 
+## Optional enhanced artwork
+
+[Art Pack 2](rendering.md#enhanced-art-pack) is a separate, optional download for both editions. Neither the application packages nor the source archive contain the artwork. The launcher checks `BoarderZone-Native-Art-2.tar` against the expected size (294,451,200 bytes) and SHA-256 in [`src/art_release.hpp`](../src/art_release.hpp), whether downloaded or selected locally.
+
+Fresh source builds use the [v0.5.0 release asset](https://github.com/sergen213/boarderzone-native/releases/download/v0.5.0/BoarderZone-Native-Art-2.tar) by default. Only the launcher downloads it, at the player's request. This requires Qt Network, Qt's OpenSSL TLS plugin, system OpenSSL and CA certificates. To offer **only local installation**, pass `-DBOARDERZONE_ART_URL=` when configuring. To restore the default in a build directory with a cached empty or custom URL, configure with `-UBOARDERZONE_ART_URL`. A different direct HTTPS URL must serve the same verified archive.
+
+### Preparing a new pack
+
+Keep working images and unpublished archives private. With both game directories available, `python3 tools/banner-inventory.py "$US" "$EU"` inventories placed banners, not every file in the texture folders. Prepare one image per logical `assets` key under a private root, preserving the normalized path and appending `.jpg` for opaque images or `.png` for cutouts. Reassemble the four rows of wide banners in reading order before redrawing, then split them back into the original texture layout. Preserve the fence alpha from the original. Check logos and lettering before packaging.
+
+For pack 2, use a fresh private `$WORK` directory with the prepared banner tree in `$WORK/pack/data`. The other inventories and image tools require Python, Pillow and NumPy. Use an unmodified US and European installation for `$US` and `$EU`.
+
+```sh
+mkdir -p "$WORK/lists" "$WORK/masters"
+python3 tools/banner-inventory.py "$US" "$EU" > "$WORK/banners.json"
+python3 tools/world-art.py "$US" "$EU" "$WORK/banners.json" > "$WORK/lists/world.json"
+python3 tools/rider-art.py "$US" "$EU" > "$WORK/lists/rider.json"
+python3 tools/menu-art.py prepare "$US" "$EU" "$WORK"
+python3 tools/sky-art.py prepare --us "$US" --eu "$EU" --work "$WORK"
+python3 tools/texture-art.py prepare "$WORK" "$US" "$EU" rider world menu
+```
+
+Redraw each PNG from `queue` with LocalSR’s Kandinsky ImageSR 2.0 Q8 at 4×, creativity 0. Save each result as `masters/<input stem>_localsr_4x.png`. Keep the assembled panoramas and menu panels together until the final cuts. Inspect the sky join measurements in `sky/all-seams.json`, lettering and silhouettes before packing.
+
+```sh
+python3 tools/sky-art.py finalize --us "$US" --eu "$EU" --work "$WORK"
+python3 tools/menu-art.py finish "$US" "$EU" "$WORK"
+python3 tools/texture-art.py finish "$WORK" "$US" "$EU" rider world menu
+python3 packaging/make-art-pack.py "$WORK/pack" dist src/art_release.hpp --version 2
+```
+
+Use a new number for changed artwork. Build the application with the generated header and keep the tar separate. Verify the real archive with `build/test_art_pack "$PWD/dist/BoarderZone-Native-Art-2.tar"`. Do not publish game-derived artwork without permission.
+
 ## Build dependencies
 
 Use a recent C++26 compiler and standard library, CMake with C++26 support, Ninja and pkg-config. Package names below are for current distributions, not a promise that every stable or LTS toolchain is new enough. If configuration rejects C++26 or SDL3, use a newer toolchain or distribution rather than lowering the language standard or substituting SDL2.
@@ -12,7 +45,7 @@ For the optional [opening movie](media.md#opening-movie) and replay export, inst
 
 ```sh
 sudo pacman -Syu --needed base-devel cmake ninja pkgconf qt6-base qt6-wayland qt6-svg libxcb \
-  ttf-dejavu sdl3 libarchive unshield openssl glm nlohmann-json vulkan-headers vulkan-icd-loader shaderc \
+  ttf-dejavu sdl3 libarchive unshield openssl ca-certificates glm nlohmann-json vulkan-headers vulkan-icd-loader shaderc \
   desktop-file-utils librsvg squashfs-tools tar zstd
 ```
 
@@ -21,7 +54,7 @@ sudo pacman -Syu --needed base-devel cmake ninja pkgconf qt6-base qt6-wayland qt
 ```sh
 sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config qt6-qtbase-devel qt6-qtbase-private-devel libxcb-devel \
   qt6-qtwayland qt6-qtsvg SDL3-devel libarchive-devel unshield-devel \
-  openssl-devel glm-devel json-devel vulkan-loader-devel vulkan-headers glslc
+  openssl-devel ca-certificates glm-devel json-devel vulkan-loader-devel vulkan-headers glslc
 ```
 
 **Ubuntu** (enable Universe for [SDL3](https://packages.ubuntu.com/resolute/libsdl3-dev) and [unshield](https://packages.ubuntu.com/source/resolute/unshield)) **and Debian** ([SDL3 availability](https://packages.debian.org/search?keywords=libsdl3-dev)):
@@ -30,7 +63,7 @@ sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config qt6-qtbase-devel q
 sudo apt update
 sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev qt6-base-private-dev libxcb1-dev libxcb-xinput-dev \
   qt6-qpa-plugins qt6-wayland libqt6svg6 libsdl3-dev libarchive-dev \
-  libunshield-dev libssl-dev libglm-dev nlohmann-json3-dev libvulkan-dev glslc
+  libunshield-dev libssl-dev ca-certificates libglm-dev nlohmann-json3-dev libvulkan-dev glslc
 ```
 
 ## Compile, test and install
@@ -50,23 +83,25 @@ A normal game import in a current source build registers **Boarder Zone Native**
 
 ## Linux preview download
 
-The [0.4.0 test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.4.0) requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Both the AppImage and the portable archive use your system libraries; the local packaging recipe below builds a different AppImage with bundled dependencies. Install `qt6-base qt6-wayland qt6-svg libxcb libxkbcommon ttf-dejavu sdl3 libarchive unshield openssl vulkan-icd-loader` and a suitable graphics driver.
+The [v0.5.0 Linux test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.5.0) requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Both the AppImage and the portable archive use your system libraries; the local packaging recipe below builds a different AppImage with bundled dependencies. Install `qt6-base qt6-wayland qt6-svg libxcb libxkbcommon ttf-dejavu sdl3 libarchive unshield openssl ca-certificates vulkan-icd-loader` and a suitable graphics driver.
 
 Download either package and `SHA256SUMS` to the same folder, then run `sha256sum --check --ignore-missing SHA256SUMS`. To use the AppImage, mark it executable and run it:
 
 ```sh
-chmod +x BoarderZone-Native-0.4.0-x86_64.AppImage
-./BoarderZone-Native-0.4.0-x86_64.AppImage
+chmod +x BoarderZone-Native-0.5.0-x86_64.AppImage
+./BoarderZone-Native-0.5.0-x86_64.AppImage
 ```
 
 If FUSE is unavailable or you prefer the portable archive:
 
 ```sh
-tar --zstd -xf BoarderZone-Native-0.4.0-x86_64.tar.zst
-./BoarderZone-Native-0.4.0-x86_64/AppRun
+tar --zstd -xf BoarderZone-Native-0.5.0-x86_64.tar.zst
+./BoarderZone-Native-0.5.0-x86_64/AppRun
 ```
 
 Supply your own media in the importer. A normal import adds an Applications menu shortcut. It uses an installed copy of the AppImage or the extracted archive's own `AppRun`; you can remove the AppImage download but must keep the extracted folder in place. To update the shortcut from the new build without copying your game again, use **Game data → Storage → Install application shortcut**.
+
+For the optional artwork, open **Game data** and click **Download art pack** beside **Storage** to install and enable it. For offline installation, transfer `BoarderZone-Native-Art-2.tar` separately and select it with **Game data → Storage → Choose art pack…**. Do not unpack the art archive. See [Art Pack 2](rendering.md#enhanced-art-pack) for graphics settings and limits.
 
 The archive does not turn on portable storage by itself. Add `--portable` to either launch command each time to skip shortcut installation and keep data, settings and cache in `BoarderZoneData` beside the AppImage or `AppRun`. For an older extracted archive, back up any `usr/bin/BoarderZoneData` and move it beside `AppRun` before launching; the application does not move or merge it. See [import and storage](import.md).
 

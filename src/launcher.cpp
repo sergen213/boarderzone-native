@@ -1,4 +1,8 @@
 #include "installation.hpp"
+#include "art_pack.hpp"
+#include "art_release.hpp"
+#include "enhanced_art.hpp"
+#include "launcher_payload.hpp"
 #include "menu_data.hpp"
 #include "launcher_home.hpp"
 #include "desktop_entry.hpp"
@@ -55,10 +59,17 @@
 #include <QStackedWidget>
 #include <QStringListModel>
 #include <QTabWidget>
+#include <QTemporaryDir>
 #include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#ifdef BOARDERZONE_ART_URL
+#include <QEventLoop>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -89,6 +100,74 @@ QString file_size(std::uintmax_t bytes) {
     return QLocale().formattedDataSize(static_cast<qint64>(bytes));
 }
 
+#ifdef BOARDERZONE_ART_URL
+// Runs on the same serial worker as local installation. Keep the download
+// private and bounded even if the server omits or lies about Content-Length.
+std::shared_ptr<QTemporaryDir> download_art_pack(const std::atomic_bool& cancelled, auto progress) {
+    if (cancelled) return {};
+    const QUrl url(QString::fromUtf8(BOARDERZONE_ART_URL), QUrl::StrictMode);
+    if (!url.isValid() || url.scheme() != "https" || url.host().isEmpty())
+        throw std::runtime_error("The art pack download requires an HTTPS address.");
+    auto staging = std::make_shared<QTemporaryDir>();
+    if (!staging->isValid()) throw std::runtime_error(staging->errorString().toStdString());
+    QFile archive(staging->filePath(art_filename));
+    if (!archive.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+        throw std::runtime_error(archive.errorString().toStdString());
+    QNetworkAccessManager network;
+    QNetworkRequest request(url);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(30000);
+    request.setRawHeader("User-Agent", "BoarderZone-Native");
+    request.setRawHeader("Accept-Encoding", "identity");
+    auto* reply = network.get(request);
+    reply->setReadBufferSize(256 * 1024);
+    QEventLoop loop;
+    QString error;
+    int last_percent = 0;
+    const auto consume = [&] {
+        std::array<char, 64 * 1024> buffer;
+        while (reply->bytesAvailable() > 0) {
+            if (cancelled) {
+                reply->abort();
+                return;
+            }
+            const auto bytes = reply->read(buffer.data(), buffer.size());
+            if (bytes <= 0) error = "Could not read the art pack download.";
+            else if (bytes > static_cast<qint64>(art_bytes) - archive.pos())
+                error = "The art pack download exceeds the expected size.";
+            else if (archive.write(buffer.data(), bytes) != bytes) error = archive.errorString();
+            else continue;
+            reply->abort();
+            return;
+        }
+        const auto percent = static_cast<int>(archive.pos() * 100 / static_cast<qint64>(art_bytes));
+        if (percent > last_percent) {
+            last_percent = percent;
+            progress(percent);
+        }
+    };
+    QObject::connect(reply, &QIODevice::readyRead, &loop, consume);
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QTimer stop;
+    QObject::connect(&stop, &QTimer::timeout, &loop, [&] {
+        if (cancelled) reply->abort();
+    });
+    stop.start(100);
+    if (!reply->isFinished()) loop.exec();
+    if (cancelled) return {};
+    if (error.isEmpty() && reply->error() == QNetworkReply::NoError) consume();
+    if (cancelled) return {};
+    if (!error.isEmpty()) throw std::runtime_error(error.toStdString());
+    const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status >= 400)
+        throw std::runtime_error("The art pack server returned HTTP " + std::to_string(status) + ".");
+    if (reply->error() != QNetworkReply::NoError) throw std::runtime_error(reply->errorString().toStdString());
+    if (status != 200 || archive.pos() != static_cast<qint64>(art_bytes))
+        throw std::runtime_error("The server did not send the complete art pack.");
+    if (!archive.flush()) throw std::runtime_error(archive.errorString().toStdString());
+    return staging;
+}
+#endif
 QString display_name(QString name) {
     name.replace('_', ' ');
     for (qsizetype index = 0; index < name.size(); ++index) {
@@ -256,10 +335,21 @@ private:
     int sample_ = 0;
 };
 
-struct Inspection {
-    Catalog catalog;
+struct LauncherImages {
+    ArtPack pack;
     LauncherArt art;
     LauncherSectionArt section_art;
+
+    void load(const Installation& game) {
+        art = load_launcher_art(game, pack);
+        section_art = load_section_art(game, pack);
+        section_art.ice = art.ice;
+    }
+};
+
+struct Inspection {
+    Catalog catalog;
+    LauncherImages images;
     QString shortcut_warning;
     CourseDefaults defaults;
     Unlocks unlocks;
@@ -291,9 +381,9 @@ class Launcher final : public QWidget {
     };
 
 public:
-    Launcher(const fs::path& destination, bool desktop_integration)
+    Launcher(const fs::path& destination, bool desktop_integration, bool skip_art_pack)
         : destination_(destination.empty() ? default_installation() : fs::absolute(destination)),
-          desktop_integration_(desktop_integration) {
+          desktop_integration_(desktop_integration), skip_art_pack_(skip_art_pack) {
         setWindowTitle("Boarder Zone  /  Supreme Snowboarding");
         setAcceptDrops(true);
         setObjectName("launcher");
@@ -370,8 +460,15 @@ public:
             storage_menu->addSeparator();
             shortcut_ = storage_menu->addAction("Install application shortcut", this, &Launcher::install_shortcut);
         }
+        add_art_actions(*storage_menu);
         storage_->setMenu(storage_menu);
         location->addWidget(storage_);
+#ifdef BOARDERZONE_ART_URL
+        download_art_->setObjectName("downloadArt");
+        download_art_->setToolTip("Download, verify and enable the optional art pack for Enhanced rendering.");
+        connect(download_art_, &QPushButton::clicked, download_action_, &QAction::trigger);
+        location->addWidget(download_art_);
+#endif
         layout->addLayout(location);
         auto* controls = new QHBoxLayout;
         source_->setPlaceholderText("Drop a disc image, archive or game folder here");
@@ -395,6 +492,7 @@ public:
         status_->setTextFormat(Qt::PlainText);
         status_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         activity->addWidget(status_, 1);
+        progress_->setObjectName("installationProgress");
         progress_->setRange(0, 0);
         progress_->setTextVisible(false);
         progress_->setFixedHeight(6);
@@ -435,7 +533,7 @@ public:
             }
             cancelled_ = true;
             cancel_->setEnabled(false);
-            status_->setText("Cancelling import…");
+            status_->setText("Cancelling…");
         });
 
         // Serialize disk access so reimport cannot swap a tree under a terrain read.
@@ -446,6 +544,9 @@ public:
             change_location(QFile::encodeName(saved).toStdString(), Location::Restore);
         else
             inspect();
+#ifdef BOARDERZONE_ART_URL
+        worker_.start([this] { report_art(); });
+#endif
     }
 
     ~Launcher() override {
@@ -722,19 +823,63 @@ private:
         tabs_->addTab(graphics_page_, "3D settings");
         connect(tabs_, &QTabWidget::currentChanged, this, [this, riders](int index) {
             const auto* page = tabs_->widget(index);
-            if (!gallery_source_ || (page != riders && page != board_gallery_)) return;
-            // Don't render sixteen menu models on the path to Play. The same
-            // serial queue handles imports and previews, in installation order.
-            rider_gallery_->set_loading();
-            board_gallery_->set_loading();
-            worker_.start([this, source = std::move(*gallery_source_)] {
-                auto art = load_gallery_art(*installation_, source);
-                QMetaObject::invokeMethod(this, [this, art = std::move(art)] {
-                    rider_gallery_->set_art(art);
-                    board_gallery_->set_art(art);
-                });
+            if (gallery_source_ && !gallery_loaded_ && (page == riders || page == board_gallery_)) load_gallery();
+        });
+        // Changing a preset sets many individual controls before its final quality is known.
+        art_refresh_.setSingleShot(true);
+        connect(&art_refresh_, &QTimer::timeout, this, [this] { refresh_art(); });
+        graphics_->on_quality_changed([this] { art_refresh_.start(0); });
+    }
+
+    bool allow_art() const {
+        return use_enhanced_art(graphics_->quality(), skip_art_pack_);
+    }
+
+    // Don't render sixteen menu models on the path to Play. The same serial
+    // queue handles imports and previews, in installation order.
+    void load_gallery() {
+        gallery_loaded_ = true;
+        rider_gallery_->set_loading();
+        board_gallery_->set_loading();
+        worker_.start([this, source = gallery_source_, pack = gallery_pack_] {
+            auto art = load_gallery_art(*installation_, *source, pack);
+            QMetaObject::invokeMethod(this, [this, art = std::move(art)] {
+                rider_gallery_->set_art(art);
+                board_gallery_->set_art(art);
             });
-            gallery_source_.reset();
+        });
+    }
+
+    void show_art(const LauncherImages& images, bool european) {
+        gallery_pack_ = images.pack;
+        home_->set_art(images.art, european);
+        workspace_->set_art(images.art, european);
+        workspace_controls_.set_art(images.art.buttons);
+        sections_.set_art(images.section_art);
+    }
+
+    void refresh_art() {
+        if (!ready_) return;
+        if (busy_) {
+            refresh_after_busy_ = true;
+            return;
+        }
+        worker_.start([this, request = ++art_request_, allowed = allow_art(), original = gallery_pack_.empty()] {
+            LauncherImages images;
+            if (allowed) images.pack = ArtPack::load();
+            if (original == images.pack.empty()) return;
+            images.load(*installation_);
+            QMetaObject::invokeMethod(this, [this, request, images = std::move(images)] {
+                if (request != art_request_ || !gallery_source_) return;
+                // An import may already be replacing the tree on the worker.
+                // Do not queue a gallery load against the previous catalog.
+                if (busy_) {
+                    refresh_after_busy_ = true;
+                    return;
+                }
+                show_art(images, gallery_source_->edition == "Supreme Snowboarding");
+                if (gallery_loaded_) load_gallery();
+            });
         });
     }
 
@@ -755,6 +900,7 @@ private:
             if (success) recording_error_->setText("Video saved: " + viewer_.arguments().at(movie + 1));
         }
         if (viewer_.arguments().contains("--menu")) graphics_->refresh();
+        if (viewer_.arguments().contains("--menu") || viewer_.arguments().contains("--mods")) art_refresh_.start(0);
         if (viewer_.arguments().contains("--championship") && installation_) {
             try {
                 const auto unlocks = menu_unlocks(*installation_, destination_);
@@ -904,6 +1050,110 @@ private:
         show_rider_->setEnabled(ready_ && clips_->count() && rider_boards_->count());
     }
 
+    void add_art_actions(QMenu& menu) {
+        menu.addSeparator();
+        use_art_ = menu.addAction("Checking art pack…", this, [this](bool checked) {
+            change_art("Saving art pack preference…", [this, checked] {
+                set_art_pack_enabled(checked);
+                report_art("Art pack updated");
+            });
+        });
+        use_art_->setCheckable(true);
+        use_art_->setEnabled(false);
+        auto* nearby = menu.addAction("Install " + QString::fromLatin1(art_filename));
+        connect(nearby, &QAction::triggered, this, [this, nearby] { install_art(nearby->data().toString()); });
+        menu.addAction("Choose art pack…", this, [this] {
+            const auto file = QFileDialog::getOpenFileName(this, "Choose " + QString::fromLatin1(art_filename),
+                                                           {}, "Art pack (*.tar);;All files (*)");
+            if (!file.isEmpty()) install_art(file);
+        });
+#ifdef BOARDERZONE_ART_URL
+        download_action_ = menu.addAction("Download and install art pack (" + file_size(art_bytes) + ")",
+                                          this, &Launcher::download_art);
+#endif
+        connect(&menu, &QMenu::aboutToShow, this, [this, nearby] {
+            const auto path = adjacent_launcher_file(art_filename);
+            nearby->setVisible(path.has_value());
+            if (path) nearby->setData(QFile::decodeName(path->c_str()));
+            worker_.start([this] { report_art(); });
+        });
+    }
+
+#ifdef BOARDERZONE_ART_URL
+    void download_art() {
+        progress_->setRange(0, 100);
+        progress_->setValue(0);
+        change_art("Downloading art pack…", [this] {
+            auto staging = download_art_pack(cancelled_, [this](int percent) {
+                QMetaObject::invokeMethod(this, [this, percent] {
+                    if (cancelled_) return;
+                    status_->setText(QString("Downloading art pack… %1% of %2").arg(percent).arg(file_size(art_bytes)));
+                    progress_->setValue(percent);
+                });
+            });
+            // End the cancellable phase on the UI thread before queuing any
+            // installation. A click during the last read must still win.
+            QMetaObject::invokeMethod(this, [this, staging = std::move(staging)] {
+                if (cancelled_) {
+                    worker_.start([this] { report_art("Download cancelled"); });
+                    return;
+                }
+                install_art(staging->filePath(art_filename), staging);
+            });
+        }, true);
+    }
+#endif
+
+    void install_art(const QString& file, std::shared_ptr<QTemporaryDir> staging = {}) {
+        change_art("Verifying and installing art pack…",
+                   [this, source = QFile::encodeName(file).toStdString(), staging = std::move(staging)] {
+            install_art_pack(source);
+            report_art("Art pack updated");
+        });
+    }
+
+    void change_art(const QString& message, auto action, bool cancellable = false) {
+        cancelled_ = false;
+        set_busy(true, cancellable);
+        errors_->hide();
+        status_->setText(message);
+        worker_.start([this, action = std::move(action), cancellable] {
+            try {
+                action();
+            } catch (const std::exception& error) {
+                QString reason = QString::fromUtf8(error.what());
+                if (cancellable)
+                    reason += "\nTry again or use Storage → Choose art pack… with " + QString::fromLatin1(art_filename);
+                report_art("Could not update the art pack", reason);
+            }
+        });
+    }
+
+    // Hashing an existing installation can require reading the whole archive.
+    void report_art(const QString& message = {}, const QString& error = {}) {
+        const bool installed = art_pack_installed();
+        const bool enabled = installed && art_pack_enabled();
+        QMetaObject::invokeMethod(this, [this, installed, enabled, message, error] {
+            use_art_->setText(installed ? "Use art pack (Enhanced rendering only)"
+                                        : "Art pack not installed (Enhanced rendering only)");
+            use_art_->setEnabled(installed);
+            use_art_->setChecked(enabled);
+#ifdef BOARDERZONE_ART_URL
+            download_action_->setVisible(!installed);
+            download_art_->setVisible(!installed);
+#endif
+            if (!message.isEmpty()) set_busy(false);
+            if ((enabled && allow_art()) != !gallery_pack_.empty()) refresh_art();
+            if (message.isEmpty()) return;
+            status_->setText(message + (enabled ? "   /   On for Enhanced rendering only"
+                                                : "   /   Original artwork"));
+            if (!error.isEmpty()) {
+                errors_->setPlainText(error);
+                errors_->show();
+            }
+        });
+    }
+
     void add_game_language_menu(QMenu& tools) {
         auto* menu = tools.addMenu("&Game language");
         auto* choices = new QActionGroup(menu);
@@ -979,6 +1229,9 @@ private:
                 return;
             }
         }
+        if (skip_art_pack_ && (arguments.contains("--menu") || arguments.contains("--view-rider") ||
+                              arguments.contains("--play-course") || arguments.contains("--view-course")))
+            arguments.append("--safe-mode");
         arguments.prepend(QFile::decodeName(destination_.c_str()));
         arguments.prepend("--game-dir");
         errors_->hide();
@@ -1257,7 +1510,7 @@ private:
         set_busy(true);
         errors_->hide();
         status_->setText("Checking selected game data folder…");
-        worker_.start([this, next, action] {
+        worker_.start([this, next, action, enhanced = allow_art()] {
             Inspection result;
             std::unique_ptr<Installation> candidate;
             bool prepare = false;
@@ -1267,7 +1520,7 @@ private:
                 if (action == Location::Migrate && exists)
                     result.error = "The destination already exists. Open it separately or choose a new location.";
                 else if (!prepare)
-                    result = read_inspection(next, true, candidate);
+                    result = read_inspection(next, true, candidate, enhanced);
             } catch (const std::exception& exception) {
                 result.error = QString::fromUtf8(exception.what());
             }
@@ -1367,13 +1620,21 @@ private:
         event->accept();
     }
 
-    void set_busy(bool busy, bool importing = false) {
+    void set_busy(bool busy, bool cancellable = false) {
         if (busy) pause_replay();
         busy_ = busy;
+        if (!busy && refresh_after_busy_) {
+            refresh_after_busy_ = false;
+            art_refresh_.start(0);
+        }
         source_->setEnabled(!busy);
         file_->setEnabled(!busy);
         folder_->setEnabled(!busy);
         storage_->setEnabled(!busy && !pending_location_);
+#ifdef BOARDERZONE_ART_URL
+        download_art_->setEnabled(storage_->isEnabled());
+        if (!cancellable) progress_->setRange(0, 0);
+#endif
         if (shortcut_) shortcut_->setEnabled(ready_ && storage_->isEnabled());
         disc_language_->setEnabled(!busy);
         verify_->setEnabled(!busy && !pending_location_);
@@ -1383,7 +1644,7 @@ private:
         home_->setEnabled(tools_->isEnabled());
         tabs_->setEnabled(!busy && !pending_location_);
         progress_->setVisible(busy);
-        const bool can_cancel = importing || (!busy && pending_location_);
+        const bool can_cancel = cancellable || (!busy && pending_location_);
         cancel_->setVisible(can_cancel);
         cancel_->setEnabled(can_cancel);
         import_->setText(!pending_location_ && present_ ? "&Reimport" : "&Import");
@@ -1402,7 +1663,7 @@ private:
         errors_->hide();
         status_->setText(importing ? "Preparing import…" : "Checking game data…");
         worker_.start([this, source = std::move(source), target, verify, language, switching, migration_source,
-                       restore_failure = std::move(restore_failure)]() mutable {
+                       enhanced = allow_art(), restore_failure = std::move(restore_failure)]() mutable {
             QString saved_source;
             if (!source.empty()) {
                 bool stopped = false;
@@ -1428,7 +1689,7 @@ private:
                 });
             }
             std::unique_ptr<Installation> candidate;
-            auto result = read_inspection(target, verify, candidate);
+            auto result = read_inspection(target, verify, candidate, enhanced);
             if (desktop_integration_ && !source.empty() && result.complete())
                 result.shortcut_warning = shortcut_warning(target);
             if (!switching || result.complete()) installation_ = std::move(candidate);
@@ -1464,7 +1725,8 @@ private:
         });
     }
 
-    static Inspection read_inspection(const fs::path& path, bool verify, std::unique_ptr<Installation>& installation) {
+    static Inspection read_inspection(const fs::path& path, bool verify, std::unique_ptr<Installation>& installation,
+                                      bool enhanced) {
         Inspection result;
         try {
             result.present = fs::exists(path) && !fs::is_empty(path);
@@ -1484,9 +1746,8 @@ private:
                         result.menu_language_catalogs[index] = QFile::decodeName(catalog->c_str());
                 }
             }
-            result.art = load_launcher_art(*installation);
-            result.section_art = load_section_art(*installation);
-            result.section_art.ice = result.art.ice;
+            if (enhanced) result.images.pack = ArtPack::load();
+            result.images.load(*installation);
             const auto roster = "data/characters/player_types.txt";
             if (installation->files().contains(roster)) {
                 std::map<std::string, std::string> skeleton_by_rig;
@@ -1568,11 +1829,10 @@ private:
                                   : QStringLiteral("Boarder Zone  /  Supreme Snowboarding");
         QApplication::setApplicationDisplayName(title);
         setWindowTitle(title);
-        home_->set_art(result.art, european);
-        workspace_->set_art(result.art, european);
-        workspace_controls_.set_art(result.art.buttons);
-        sections_.set_art(result.section_art);
+        ++art_request_;
+        show_art(result.images, european);
         gallery_source_.reset();
+        gallery_loaded_ = false;
         rider_gallery_->set_art({});
         board_gallery_->set_art({});
         files_->setStringList(result.files);
@@ -1640,13 +1900,13 @@ private:
             else if (verified) prefix = "Verified   /   ";
             status_->setText(prefix + QString::fromStdString(catalog.edition) + "   /   " + result.revision
                              + "   /   " + QString::fromStdString(catalog.language) + "   /   " + file_size(catalog.bytes));
-            if (!result.art.warning.isEmpty()) {
-                errors_->setPlainText("Launcher artwork:\n" + result.art.warning);
+            if (!result.images.art.warning.isEmpty()) {
+                errors_->setPlainText("Launcher artwork:\n" + result.images.art.warning);
                 errors_->show();
             }
         }
         if (ready_) {
-            gallery_source_ = std::move(result.catalog);
+            gallery_source_ = std::make_shared<Catalog>(std::move(result.catalog));
             if (!result.shortcut_warning.isEmpty()) {
                 if (!errors_->isHidden()) errors_->appendPlainText(result.shortcut_warning);
                 else errors_->setPlainText(result.shortcut_warning);
@@ -1893,13 +2153,24 @@ private:
 
     fs::path destination_;
     const bool desktop_integration_;
+    const bool skip_art_pack_;
     QAction* shortcut_ = nullptr;
+    QAction* use_art_ = nullptr;
+#ifdef BOARDERZONE_ART_URL
+    QAction* download_action_ = nullptr;
+    QPushButton* download_art_ = new QPushButton("Download art pack (" + file_size(art_bytes) + ")");
+#endif
     QStackedWidget* screens_ = new QStackedWidget;
     LauncherWorkspace* workspace_ = new LauncherWorkspace;
     LauncherControls workspace_controls_{workspace_};
     LauncherSections sections_;
     QWidget* graphics_page_ = nullptr;
-    std::optional<Catalog> gallery_source_;
+    std::shared_ptr<const Catalog> gallery_source_;
+    ArtPack gallery_pack_;
+    bool gallery_loaded_ = false;
+    QTimer art_refresh_;
+    unsigned art_request_ = 0;
+    bool refresh_after_busy_ = false;
     LauncherHome* home_ = new LauncherHome;
     QPushButton* home_button_ = new QPushButton("&Home");
     std::optional<PendingLocation> pending_location_;
@@ -1992,13 +2263,13 @@ private:
 
 } // namespace
 
-int show_launcher(const fs::path& destination, int argc, char** argv, bool desktop_integration) {
+int show_launcher(const fs::path& destination, int argc, char** argv, bool desktop_integration, bool skip_art_pack) {
     QApplication application(argc, argv);
     QApplication::setDesktopFileName("io.github.sergen213.BoarderZoneNative");
     QApplication::setApplicationName("boarderzone-native");
     QApplication::setApplicationDisplayName("Boarder Zone");
     install_gamepad_navigation();
-    Launcher launcher(destination, desktop_integration);
+    Launcher launcher(destination, desktop_integration, skip_art_pack);
     launcher.show();
     return application.exec();
 }

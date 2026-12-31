@@ -3,6 +3,8 @@
 #include "menu_keys.hpp"
 #include "menu_surface.hpp"
 #include "display_modes.hpp"
+#include "course_view.hpp"
+#include "enhanced_art.hpp"
 #include "graphics_menu.hpp"
 #include "detail_menu.hpp"
 #include "intro_movie.hpp"
@@ -40,6 +42,12 @@
 #include <utility>
 
 namespace boarder {
+ArtPack menu_art_pack(const std::vector<fs::path>& overlays, bool skip_art_pack) {
+    ViewOptions view;
+    apply_live_graphics(view);
+    return use_enhanced_art(view.quality, skip_art_pack || !overlays.empty()) ? ArtPack::load() : ArtPack{};
+}
+
 void size_menu_window(QDialog& menu, int size_percent) {
     if (const auto* parent = menu.parentWidget()) {
         menu.resize(parent->size());
@@ -119,6 +127,7 @@ class MenuViewer final : public QDialog {
     const Installation& game_;
     const fs::path& root_;
     const std::vector<fs::path>& overlays_;
+    ArtPack pack_;
     const MenuStrings strings_;
     const std::map<std::string, MenuPage> pages_;
     const MenuSelectionPage prompt_dialog_;
@@ -268,8 +277,39 @@ class MenuViewer final : public QDialog {
         play(MenuSoundAction::focus);
         update();
     }
+    MenuSprites load_controls(const ArtPack& pack) const {
+        MenuSprites sprites;
+        auto load_button = [&](const std::string& mesh) {
+            if (!sprites.contains(mesh)) load_menu_sprites(sprites, game_, mesh, {}, {}, pack);
+            if (!sprites.contains(mesh) || !sprites.contains(mesh + "_focus"))
+                throw std::runtime_error("Missing menu focus states for " + mesh);
+        };
+        for (const auto& [id, page] : pages_) for (const auto& button : page.buttons) load_button(button.mesh);
+        load_menu_sprites(sprites, game_, prompt_dialog_.mesh, {}, prompt_dialog_.mesh, pack);
+        for (const auto& button : prompt_dialog_.controls) load_button(button.mesh);
+        return sprites;
+    }
     MenuBackdrop* background(const std::string& name) {
-        return &backgrounds_.try_emplace(name, game_, name, films_, this, block(templates_, name)).first->second;
+        return &backgrounds_.try_emplace(name, game_, name, films_, this, block(templates_, name), pack_).first->second;
+    }
+    void refresh_art() {
+        auto pack = menu_art_pack(overlays_, surface_->skip_art_pack);
+        if (pack.empty() == pack_.empty()) return open_detail();
+        // Switching presets invalidates the cached planes, not their VUE pose
+        // or the playing movie. Only the detail page is open at this point.
+        auto sprites = load_controls(pack);
+        const auto& name = detail_->page().background_template;
+        std::map<std::string, MenuBackdrop> backgrounds;
+        auto& current = backgrounds.try_emplace(name, game_, name, films_, this, block(templates_, name), pack).first->second;
+        current.transition() = background_->transition();
+        // DetailMenu keeps pointers to the planes. Swapping the maps
+        // preserves those pointers even as the old cache goes away.
+        detail_ = std::make_unique<DetailMenu>(game_, font_, sprites, strings_, detail_preferences_);
+        selected_ = detail_->initial_focus();
+        sprites_.swap(sprites);
+        backgrounds_.swap(backgrounds);
+        background_ = &current;
+        pack_ = std::move(pack);
     }
     bool page_ready() const {
         return !race_active_ && !incoming_ && background_->transition().phase() == MenuTransition::Phase::idle;
@@ -278,7 +318,7 @@ class MenuViewer final : public QDialog {
         for (const auto& overlay : overlays_) args << "--overlay" << QFile::decodeName(overlay.c_str());
         args.prepend(QFile::decodeName(root_.c_str()));
         args.prepend("--game-dir");
-        loading_.emplace(game_, font_, loading);
+        loading_.emplace(game_, font_, loading, pack_);
         race_active_ = true;
         sounds_.stop();
         music_.stop();
@@ -398,7 +438,7 @@ class MenuViewer final : public QDialog {
         case Action::save: return confirm(Prompt::save);
         case Action::equip:
             selection_ = std::make_unique<RaceMenu>(game_, font_, sprites_, strings_, session_->player(),
-                                                    session_->discipline());
+                                                    session_->discipline(), pack_);
             return step(RaceMenu::Action::page);
         case Action::skip:
             session_->skip_qualification();
@@ -436,7 +476,7 @@ class MenuViewer final : public QDialog {
         case ProfileMenu::Action::back: return close_players();
         case ProfileMenu::Action::create:
             selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_,
-                                                    "ID_CREATE_PLAYER_SEQUENCE", false, profiles_->names());
+                                                    "ID_CREATE_PLAYER_SEQUENCE", false, profiles_->names(), nullptr, pack_);
             return step(RaceMenu::Action::page);
         case ProfileMenu::Action::open:
             if (auto session = profiles_->open(this)) {
@@ -472,12 +512,12 @@ class MenuViewer final : public QDialog {
         }
         const auto resolution = selected_display_resolution();
         show_graphics_menu(this);
+        refresh_art();
         const auto previous = presentation_;
         presentation_ = menu_presentation();
         background_->play(!presentation_.reduce_motion);
         if (presentation_.size_percent != previous.size_percent || selected_display_resolution() != resolution)
             size_menu();
-        open_detail();
         update();
     }
     void step(NetworkFlow::Action action) {
@@ -497,7 +537,7 @@ class MenuViewer final : public QDialog {
         case Action::select:
         case Action::select_course:
             selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_, network_->sequence(),
-                                                    false, std::span<const std::string>{}, &network_->player_name_draft());
+                                                    false, std::span<const std::string>{}, &network_->player_name_draft(), pack_);
             if (action == Action::select_course) selection_->select_network_course(network_->session().lobby().rules);
             return step(RaceMenu::Action::page);
         case Action::back:
@@ -612,7 +652,7 @@ class MenuViewer final : public QDialog {
                 action == "ID_PRACTISE_MENU_SEQUENCE" || action == "ID_HALL_OF_FAME_SEQUENCE") {
                 return_focus_ = selected_;
                 selection_ = std::make_unique<RaceMenu>(game_, root_, font_, sprites_, strings_, action, !overlays_.empty(),
-                                                        std::span<const std::string>{}, &arcade_text_);
+                                                        std::span<const std::string>{}, &arcade_text_, pack_);
                 return step(RaceMenu::Action::page);
             }
             if (action == "ID_CHAMPIONSHIP_SEQUENCE" || action == "ID_OEE_HALF_PIPE" || action == "ID_OEE_STADIUM_RAMP") {
@@ -892,7 +932,7 @@ class MenuViewer final : public QDialog {
         const QPointF title(16, 30);
         const auto text_id = prompt_ == Prompt::exit ? "TEXT_ID_REALLY_QUIT" : "ID_ARE_YOU_SURE";
         font_.draw(painter, anchor + title, strings_.at(text_id), 1,
-                   panel.image.width() - 2 * (title.x() - panel.origin.x()));
+                    panel.bounds(anchor).width() - 2 * (title.x() - panel.origin.x()));
         for (int i = 0; i < int(prompt_dialog_.controls.size()); ++i) {
             const auto& sprite = prompt_button(i);
             const auto position = prompt_position(i);
@@ -948,8 +988,9 @@ class MenuViewer final : public QDialog {
     }
 public:
     MenuViewer(const Installation& game, const fs::path& root, const std::vector<fs::path>& overlays, bool interactive,
-               NetworkRide& ride, MenuRide& race)
-        : game_(game), root_(root), overlays_(overlays), strings_(menu_captions(game)),
+               NetworkRide& ride, MenuRide& race, bool skip_art_pack)
+        : game_(game), root_(root), overlays_(overlays), pack_(menu_art_pack(overlays, skip_art_pack)),
+          strings_(menu_captions(game)),
           pages_(load_pages(game, strings_)), prompt_dialog_(menu_selection_page(game, strings_, "ID_ARE_YOU_SURE_DIALOG")),
           templates_(read_settings(game.require("data/main_menu/templates/page_list.txt"))),
           font_(game, pages_), ride_(ride), race_(race), sounds_(game), page_sounds_(game, templates_), music_(game) {
@@ -962,29 +1003,21 @@ public:
         subtitle_ = point(headlines.subtitle_position);
         title_scale_ = headlines.title_scale;
         subtitle_scale_ = headlines.subtitle_scale;
-        auto load_button = [&](const std::string& mesh) {
-            if (!sprites_.contains(mesh)) load_menu_sprites(sprites_, game, mesh);
-            if (!sprites_.contains(mesh) || !sprites_.contains(mesh + "_focus"))
-                throw std::runtime_error("Missing menu focus states for " + mesh);
-        };
-        for (const auto& [id, page] : pages_) for (const auto& button : page.buttons) load_button(button.mesh);
         const auto& choices = prompt_dialog_.controls;
         if (choices.size() != 2 || choices[0].id != "ID_YES" || choices[1].id != "ID_NO")
             throw std::runtime_error("Invalid confirmation buttons");
-        load_menu_sprites(sprites_, game, prompt_dialog_.mesh, {}, prompt_dialog_.mesh);
+        sprites_ = load_controls(pack_);
         const auto offsets = read_settings(game.require("supreme/main_menu/main_menu/menu_text_offsets.txt"));
         button_label_offset_ = point(vector3(offsets, "button_label_offset"));
         font_.include(strings_.at("TEXT_ID_REALLY_QUIT"));
         font_.include(strings_.at("ID_ARE_YOU_SURE"));
-        for (const auto& button : choices) {
-            load_button(button.mesh);
-            font_.include(button.label);
-        }
+        for (const auto& button : choices) font_.include(button.label);
         background_ = background("mainmenu_black");
         tick_.setInterval(10);
         connect(&tick_, &QTimer::timeout, this, [this] { advance(); });
         if (interactive) {
             surface_.emplace(*this).prepare_menu();
+            surface_->skip_art_pack = skip_art_pack || !overlays.empty();
             try {
                 const auto movie = opening_movie(game_, presentation_);
                 if (!movie.empty()) intro_.emplace(movie, music_gain());
@@ -1002,7 +1035,7 @@ public:
 };
 } // namespace
 
-void show_original_controls(const fs::path& root, const std::vector<fs::path>& overlays) {
+void show_original_controls(const fs::path& root, const std::vector<fs::path>& overlays, bool skip_art_pack) {
     const Installation game(root, overlays);
     const auto presentation = menu_presentation();
     // Match the size inherited from the menu without running its intro,
@@ -1011,7 +1044,8 @@ void show_original_controls(const fs::path& root, const std::vector<fs::path>& o
     size_menu_window(host, presentation.size_percent);
     const auto templates = read_settings(game.require("data/main_menu/templates/page_list.txt"));
     MenuFilms films;
-    MenuBackdrop background(game, "mainmenu_black", films, &host, block(templates, "mainmenu_black"));
+    MenuBackdrop background(game, "mainmenu_black", films, &host, block(templates, "mainmenu_black"),
+                            menu_art_pack(overlays, skip_art_pack));
     background.play(!presentation.reduce_motion);
     MenuSoundPlayer sounds(game);
     QTimer tick;
@@ -1033,10 +1067,10 @@ void show_original_controls(const fs::path& root, const std::vector<fs::path>& o
 }
 
 void show_original_menu(const fs::path& root, const std::vector<fs::path>& overlays, const fs::path& capture,
-                        NetworkRide& ride, MenuRide& race) {
+                        NetworkRide& ride, MenuRide& race, bool skip_art_pack) {
     const Installation game(root, overlays);
     if (capture.empty()) set_raw_gamepad_navigation(raw_navigation_selected(game));
-    MenuViewer viewer(game, root, overlays, capture.empty(), ride, race);
+    MenuViewer viewer(game, root, overlays, capture.empty(), ride, race, skip_art_pack);
     if (capture.empty()) {
         viewer.exec();
         return;

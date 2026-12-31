@@ -73,7 +73,7 @@ class KeyboardMenu final : public QDialog {
     std::optional<RadioPress> radio_press_;
 
     Plane plane(const Installation& game, const std::string& mesh, QPointF pos) {
-        if (!sprites_.contains(mesh)) load_menu_sprites(sprites_, game, mesh);
+        if (!sprites_.contains(mesh)) load_menu_sprites(sprites_, game, mesh, {}, {}, background_.art_pack());
         return {&sprites_.at(mesh), &sprites_.at(mesh + "_focus"), pos};
     }
     const Page& page() const { return editing_ ? keyboard_ : devices_; }

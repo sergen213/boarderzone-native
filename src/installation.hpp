@@ -66,5 +66,6 @@ struct HeightField {
 HeightField read_terrain_base(const Installation& installation, std::string_view resource_config);
 HeightField read_terrain(const Installation& installation, std::string_view resource_config);
 
-int show_launcher(const fs::path& destination, int argc, char** argv, bool desktop_integration = false);
+int show_launcher(const fs::path& destination, int argc, char** argv, bool desktop_integration = false,
+                  bool skip_art_pack = false);
 } // namespace boarder

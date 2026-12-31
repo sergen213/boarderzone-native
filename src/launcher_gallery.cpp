@@ -120,7 +120,7 @@ private:
 };
 } // namespace
 
-LauncherGalleryArt load_gallery_art(const Installation& game, const Catalog& catalog) {
+LauncherGalleryArt load_gallery_art(const Installation& game, const Catalog& catalog, const ArtPack& pack) {
     LauncherGalleryArt art;
     MenuSelectionPage riders, boards;
     // Only the authored geometry and anchors matter here, not the menu language.
@@ -129,7 +129,7 @@ LauncherGalleryArt load_gallery_art(const Installation& game, const Catalog& cat
     const auto* rider = control(riders, "Character_Shower");
     const auto* deck = control(boards, "Board_Shower");
     const auto* logo = control(boards, "Board_Logo");
-    QImage canvas(1024, 768, QImage::Format_ARGB32_Premultiplied);
+    auto canvas = launcher_model_canvas(pack);
 
     std::array<bool, playable_riders.size()> rendered{};
     for (const auto& key : catalog.characters) optional_art([&] {
@@ -142,7 +142,7 @@ LauncherGalleryArt load_gallery_art(const Installation& game, const Catalog& cat
         auto& claimed = rendered[found - playable_riders.begin()];
         if (!claimed && rider && !canvas.isNull()) {
             claimed = true;
-            item.model = launcher_model_still(canvas, MenuModel(game, *rider, key));
+            item.model = launcher_model_still(canvas, MenuModel(game, *rider, key, pack));
         }
     });
 
@@ -177,13 +177,13 @@ LauncherGalleryArt load_gallery_art(const Installation& game, const Catalog& cat
             auto [cached, uncached] = logos.try_emplace(texture);
             if (uncached) {
                 MenuSprites sprites;
-                load_menu_sprites(sprites, game, logo->mesh, texture, logo->mesh);
+                load_menu_sprites(sprites, game, logo->mesh, texture, logo->mesh, pack);
                 cached->second = sprites.at(logo->mesh).image;
             }
             item.logo = cached->second;
         });
         if (deck && !canvas.isNull())
-            item.model = launcher_model_still(canvas, MenuModel(game, *deck, settings));
+            item.model = launcher_model_still(canvas, MenuModel(game, *deck, settings, pack));
     });
     return art;
 }

@@ -1,6 +1,6 @@
 # Boarder Zone Native
 
-[Download the v0.4.0 Linux x86-64 test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.4.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
+[Download the v0.5.0 Linux x86-64 test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.5.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
 
 The system-linked preview requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Install the [runtime dependencies](docs/packaging.md#linux-preview-download), verify the download against `SHA256SUMS`, then run the executable AppImage or extract the archive and run `AppRun`. On other systems, build from source. The download does not include game data.
 
@@ -17,6 +17,10 @@ If you moved your imported game, the startup warning identifies the folder that 
 After import, **Play** opens the original game menus for Arcade, Practice and other events. The launcher reads the ice backdrop, buttons, rider and snowboard from your copy of Boarder Zone or Supreme Snowboarding. **Game data** brings back import, repair, storage and the **Tools** menu. Choose **Home** to return to the title screen.
 
 Races started from the game menu stay in that window. In **3D settings → Resolution**, **Automatic** follows your current screen. Choose a fixed size for a smaller window. Widescreen expands the view to the sides without stretching the rider or the menu controls. New graphics settings start on **Enhanced**. To try it on an existing installation, select **Enhanced** under **Modern graphics preset**.
+
+**Optional enhanced artwork:** After import, open **Game data** and click **Download art pack** beside **Storage**. The launcher downloads, verifies, installs and enables [Art Pack 2](docs/rendering.md#enhanced-art-pack) in one step. This separate download (about 281 MiB) adds sharper banners, panoramas, scenery, snowboards, rider outfits and menu illustrations. Choose **Enhanced** to see it. Classic and Classic Plus keep the original artwork.
+
+**Offline installation:** Copy [BoarderZone-Native-Art-2.tar](https://github.com/sergen213/boarderzone-native/releases/download/v0.5.0/BoarderZone-Native-Art-2.tar) to the computer without unpacking it. Open **Game data → Storage → Choose art pack…** and select the file. If it’s beside the executable, AppImage or `AppRun`, choose **Install BoarderZone-Native-Art-2.tar** in **Storage** instead.
 
 Choose **Tracks & replays** to select a rider, board, course and lighting, then **Ride solo (test)**. Check **Goofy** to start with the opposite foot forward. Without saved settings the game starts on Alpine Easy in daylight. Try Village Easy at night for the truck approach. Hard courses are previewable before they unlock. **Characters** and **Boards** browse all installed assets independently of your racing selection. Movement, falls, camera, sound and results are experimental.
 
@@ -120,6 +124,8 @@ cmake --build build --parallel 6
 ctest --test-dir build --output-on-failure
 build/boarderzone-native --help
 ```
+
+Fresh builds offer the same optional art download as the preview. To keep only local installation, add `-DBOARDERZONE_ART_URL=` to the first command. Building does not download artwork.
 
 For the private offscreen launcher test, add `-DBOARDERZONE_TEST_SOURCE:FILEPATH=/absolute/path/to/game.zip` at configure time. It imports into a temporary directory, selects Village Easy recordings and writes private captures in the build tree. No original assets are needed by the default tests or included in packages.
 

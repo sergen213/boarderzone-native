@@ -1,5 +1,6 @@
 #include "launcher_sections.hpp"
 #include "installation.hpp"
+#include "launcher_home.hpp"
 #include "menu_art.hpp"
 #include <QFontMetrics>
 #include <QPainter>
@@ -19,9 +20,9 @@ constexpr QColor ice_text(192, 217, 241);
 constexpr QColor navy(10, 25, 45, 239);
 constexpr std::array light_names{"Day", "Sunset", "Cloudy", "Night"};
 
-QImage optional_texture(const Installation& game, const std::string& key) {
+QImage optional_texture(const Installation& game, const std::string& key, const ArtPack& pack) {
     try {
-        return menu_texture(game, key, 256);
+        return menu_texture(game, key, 256, pack);
     } catch (const std::runtime_error&) {
         // Presentation is optional on incomplete or modified installations.
         return {};
@@ -85,7 +86,7 @@ constexpr std::array designs{
 };
 } // namespace
 
-LauncherSectionArt load_section_art(const Installation& game) {
+LauncherSectionArt load_section_art(const Installation& game, const ArtPack& pack) {
     LauncherSectionArt art;
     constexpr char level_root[] = "data/levels/";
     constexpr std::string_view plate_leaf = "menu_texture_normal.tga";
@@ -93,17 +94,17 @@ LauncherSectionArt load_section_art(const Installation& game) {
          entry != game.files().end() && entry->first.starts_with(level_root); ++entry) {
         const auto& key = entry->first;
         if (!key.ends_with("/menu_texture_normal.tga")) continue;
-        auto image = optional_texture(game, key);
+        auto image = optional_texture(game, key, pack);
         if (!image.isNull())
             art.courses.insert(QString::fromUtf8(key.data(), key.size() - plate_leaf.size()), std::move(image));
     }
     constexpr std::array light_keys{"data/main_menu/day2.tga", "data/main_menu/sunset2.tga",
                                     "data/main_menu/cloudy2.tga", "data/main_menu/night2.tga"};
     for (std::size_t i = 0; i != art.lighting.size(); ++i)
-        art.lighting[i] = optional_texture(game, light_keys[i]);
-    art.housemarque = optional_texture(game, "data/main_menu/hmg_logo_selected.tga");
-    art.ink = optional_texture(game, "data/main_menu/inksplash.tga");
-    art.warning_stripe = optional_texture(game, "data/main_menu/warning_stripe.tga");
+        art.lighting[i] = optional_texture(game, light_keys[i], pack);
+    art.housemarque = optional_texture(game, "data/main_menu/hmg_logo_selected.tga", pack);
+    art.ink = optional_texture(game, "data/main_menu/inksplash.tga", pack);
+    art.warning_stripe = optional_texture(game, "data/main_menu/warning_stripe.tga", pack);
     return art;
 }
 
@@ -163,7 +164,7 @@ private:
             painter.save();
             painter.setClipPath(mask);
             if (photo) cover(painter, slope, *photo);
-            else cover(painter, slope, art_.ice, {211, 0, 502, 712});
+            else cover(painter, slope, art_.ice, launcher_snow(art_.ice));
             QLinearGradient shade(slope.topLeft(), slope.bottomLeft());
             shade.setColorAt(0, QColor(12, 36, 64, 15));
             shade.setColorAt(1, QColor(9, 28, 53, 92));
@@ -185,7 +186,8 @@ private:
         painter.fillRect(rect(), plate);
         if (!art_.ink.isNull()) {
             const QRectF image(w * .58, 0, w * .42, h);
-            cover(painter, image, art_.ink, {24, 110, 232, 103});
+            const auto scale = art_.ink.devicePixelRatio();
+            cover(painter, image, art_.ink, {24 * scale, 110 * scale, 232 * scale, 103 * scale});
         }
         const bool emblem = !art_.housemarque.isNull();
         if (emblem) painter.drawImage(QRectF(5, 2, h - 4, h - 4), art_.housemarque);

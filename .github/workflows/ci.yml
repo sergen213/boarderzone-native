@@ -36,7 +36,7 @@ jobs:
         run: |
           pacman -Syu --needed --noconfirm git cmake ninja pkgconf clang shellcheck \
             qt6-base qt6-wayland qt6-svg libxcb xorg-server-xvfb ttf-dejavu sdl3 libarchive unshield \
-            openssl glm nlohmann-json desktop-file-utils librsvg vulkan-headers vulkan-icd-loader shaderc
+            openssl ca-certificates glm nlohmann-json desktop-file-utils librsvg vulkan-headers vulkan-icd-loader shaderc
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -60,6 +60,7 @@ jobs:
           stage="$RUNNER_TEMP/install"
           cmake --install build --prefix "$stage"
           test -x "$stage/bin/boarderzone-native"
+          test -s "$(qmake6 -query QT_INSTALL_PLUGINS)/tls/libqopensslbackend.so"
           desktop-file-validate "$stage/share/applications/io.github.sergen213.BoarderZoneNative.desktop"
           rsvg-convert "$stage/share/icons/hicolor/scalable/apps/io.github.sergen213.BoarderZoneNative.svg" > /dev/null
 
@@ -74,7 +75,7 @@ jobs:
           persist-credentials: false
       - name: Build and test with the provisioned Arch toolchain
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+          cmake --fresh -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
             -DCMAKE_CXX_STANDARD=26 -DCMAKE_CXX_STANDARD_REQUIRED=ON
           cmake --build build
           ctest --test-dir build --no-tests=error --output-on-failure

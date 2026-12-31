@@ -199,6 +199,20 @@ std::optional<fs::path> running_appimage() {
     return std::nullopt;
 }
 
+std::optional<fs::path> adjacent_launcher_file(const fs::path& name) {
+    const auto executable = process_executable();
+    if (executable.empty()) return std::nullopt;
+    std::error_code error;
+    if (const auto appdir = packaged_directory(executable); !appdir.empty()) {
+        // Prefer the file beside the AppImage or the extracted package's AppRun.
+        const auto image = running_appimage();
+        auto candidate = (image ? image->parent_path() : appdir) / name;
+        if (fs::is_regular_file(candidate, error)) return candidate;
+    }
+    auto candidate = executable.parent_path() / name;
+    if (fs::is_regular_file(candidate, error)) return candidate;
+    return std::nullopt;
+}
 LauncherPayload install_launcher_payload(const fs::path& launcher_directory) {
     const auto executable = process_executable();
     if (executable.empty()) throw std::runtime_error("Cannot locate the running launcher executable");

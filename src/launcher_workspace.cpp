@@ -1,4 +1,5 @@
 #include "launcher_workspace.hpp"
+#include "art_pack.hpp"
 #include "installation.hpp"
 #include <QHBoxLayout>
 #include <QLabel>
@@ -15,8 +16,7 @@ namespace {
 const QColor gold(255, 195, 38);
 
 void paint_snow(QPainter& painter, const QRectF& bounds, const QImage& ice) {
-    // The Home screen uses the same tile region, clear of the printed credits and dial.
-    const auto snow = QRectF(211, 0, 502, 712).intersected(QRectF(ice.rect()));
+    const auto snow = launcher_snow(ice);
     if (snow.isEmpty()) {
         painter.fillRect(bounds, QColor(25, 55, 89));
         return;
@@ -250,7 +250,7 @@ void LauncherTool::load(const Installation& game) {
 }
 
 void LauncherTool::read_art(const Installation& game) {
-    post_art(load_launcher_art(game), game_edition(game) == "Supreme Snowboarding");
+    post_art(load_launcher_art(game, {}), game_edition(game) == "Supreme Snowboarding");
 }
 
 void LauncherTool::post_art(LauncherArt art, bool european) {

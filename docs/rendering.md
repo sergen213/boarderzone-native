@@ -143,6 +143,21 @@ Computer opponents appear only within 120 world units and inside the original ca
 
 In Network Race the camera tests each other rider’s predicted position. A rider can go out of view without disappearing from the course map. The first position update brings the rider into the scene; after a recovery, the last picture holds until a new update arrives. The capture report’s `rival_effects` lists opponents in reverse joining order, identified by `lane`. `gameplay_visible` reports the camera decision, `sample_valid` says whether the position can update, and `model_submitted` says whether the board and any selected body mesh were sent to the renderer.
 
+### Enhanced art pack
+
+Art Pack 2 includes the earlier banners and adds Alpine, Forest and Village panoramas in all four lighting conditions, buildings, trees, rocks, tunnels, vehicles, signs, barriers and ski lifts. It also covers all 13 snowboards, rider clothing and equipment, menu artwork, track illustrations and the loading screen for each edition. Faces, fonts and video clips use the original assets. The pack does not change terrain, physics, scenery placement or collisions.
+
+The pack is optional and separate from the program. You still need to import your own game. Pack 2 includes Pack 1; install only Pack 2.
+
+- **From the launcher:** Open **Game data** and click **Download art pack** beside **Storage**, or choose **Storage → Download and install art pack**. Either action downloads about 281 MiB from GitHub and installs and enables the pack. The launcher only downloads artwork when you ask.
+- **From a file:** Transfer [BoarderZone-Native-Art-2.tar](https://github.com/sergen213/boarderzone-native/releases/download/v0.5.0/BoarderZone-Native-Art-2.tar) without unpacking it. Open **Game data → Storage → Choose art pack…** and select it. If the file is beside the executable, AppImage or `AppRun`, you can choose **Install BoarderZone-Native-Art-2.tar** from **Storage** instead.
+
+In both cases the launcher checks the file size and SHA-256 before installing the archive in `$XDG_DATA_HOME/boarderzone-native/art` (normally `~/.local/share/boarderzone-native/art`). In portable mode the pack stays with the portable data. The original installation is untouched.
+
+Use **Storage → Use art pack (Enhanced rendering only)** to switch it off or on. Choose **Enhanced** in **3D settings** or use `--enhanced` in the course viewer. Low through Cinematic also use the pack. Classic, Classic Plus, safe mode and courses launched with mod overlays use the supplied textures. A missing or damaged pack does not prevent a race. Move a damaged copy aside before reinstalling.
+
+The frame report lists the replacement textures uploaded for the scene in `art_pack_resources` and their count in `art_pack_textures`. Not every uploaded texture is visible from the current camera.
+
 ### Rider shadows
 
 **Volumetric shadows** shade the lit rider and board using the course's [ground shadow grid](ground.md#baked-shadows). They affect direct light, not ambient light or lamps. They do not turn on modern shadow maps.

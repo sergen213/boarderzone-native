@@ -25,9 +25,25 @@ QRectF set_menu_canvas(QPainter& painter, QSize viewport) {
     return transform.inverted().mapRect(QRectF(QPointF{}, viewport));
 }
 
-QImage menu_texture(const Installation& game, const std::string& key, int limit) {
+namespace {
+constexpr int menu_art_scale = 4;
+}
+
+QImage menu_texture(const Installation& game, const std::string& key, int limit, const ArtPack& pack,
+                    std::string_view logical_key) {
+    const auto& file = game.require(key);
+    if (!pack.empty()) {
+        const auto bytes = logical_key.empty() ? pack.find(resource_key(key)) : pack.find(logical_key);
+        if (!bytes.empty()) {
+            auto image = QImage::fromData(bytes.data(), int(bytes.size()));
+            if (!image.isNull()) {
+                image.setDevicePixelRatio(menu_art_scale);
+                return image;
+            }
+        }
+    }
     QImage image;
-    decode_tga(game.require(key), [&](int width, int height) -> std::span<std::uint8_t> {
+    decode_tga(file, [&](int width, int height) -> std::span<std::uint8_t> {
         if (width > limit || height > limit) throw std::runtime_error("Oversized menu texture: " + key);
         image = QImage(width, height, QImage::Format_RGBA8888);
         if (image.isNull()) throw std::runtime_error("Cannot allocate menu texture: " + key);
@@ -86,8 +102,15 @@ MenuSprite bake(const surrender::Mesh& mesh, const std::map<std::uint32_t, MenuP
     }
     const glm::ivec2 size(glm::ceil(hi - lo));
     if (size.x < 1 || size.y < 1 || size.x > 2048 || size.y > 2048) throw std::runtime_error("Invalid menu plane bounds");
-    QImage image(size.x, size.y, QImage::Format_ARGB32);
+    // Preserve HX bounds in canvas units. Bake the extra samples only for
+    // planes with new art, keeping even a full backdrop within the panel budget.
+    const bool enhanced = replacement.isNull() ? std::ranges::any_of(mesh.material_ids, [&](auto id) {
+        return materials.at(id).texture.devicePixelRatio() > 1;
+    }) : replacement.devicePixelRatio() > 1;
+    const int scale = enhanced ? std::min(menu_art_scale, 2048 / std::max(size.x, size.y)) : 1;
+    QImage image(size.x * scale, size.y * scale, QImage::Format_ARGB32);
     if (image.isNull()) throw std::runtime_error("Cannot allocate menu panel");
+    image.setDevicePixelRatio(scale);
     image.fill(Qt::transparent);
     for (std::size_t face = 0; face < count; ++face) {
         const auto* material = replacement.isNull() ? &materials.at(mesh.material_ids[face]) : nullptr;
@@ -96,7 +119,7 @@ MenuSprite bake(const surrender::Mesh& mesh, const std::map<std::uint32_t, MenuP
         const auto& uv = mesh.texture_coordinates[face];
         auto point = [&](int corner) {
             const auto& p = mesh.positions.at(mesh.triangles[face][corner]);
-            return screen(p) - lo;
+            return (screen(p) - lo) * float(scale);
         };
         const auto a = point(0), b = point(1), c = point(2);
         const auto area = cross(b - a, c - a);
@@ -125,12 +148,12 @@ MenuSprite bake(const surrender::Mesh& mesh, const std::map<std::uint32_t, MenuP
 
 MenuMoviePlane load_menu_planes(MenuSprites& output, const Installation& game, const std::string& name,
                                 std::string_view plate_texture, std::string_view only_mesh,
-                                const MenuTracks* tracks, MenuSprites* opaque_planes = nullptr) {
+                                const ArtPack& pack, const MenuTracks* tracks, MenuSprites* opaque_planes = nullptr) {
     MenuMoviePlane movie;
     const auto base = "data/main_menu/" + name;
     // Track_Plate uses a placeholder binding, Logo_Plate has no face
     // materials. The selected course or board supplies the whole surface.
-    const auto replacement = plate_texture.empty() ? QImage{} : menu_texture(game, std::string(plate_texture), 1024);
+    const auto replacement = plate_texture.empty() ? QImage{} : menu_texture(game, std::string(plate_texture), 1024, pack);
     const auto bindings = plate_texture.empty() ? read_settings(game.require(base + ".txt")) : Settings{};
     const auto database = surrender::load_hx(game.require(base + ".hx"));
     if (database.meshes.size() > 32 || database.material_names.size() > 32)
@@ -156,7 +179,7 @@ MenuMoviePlane load_menu_planes(MenuSprites& output, const Installation& game, c
             const auto& settings = binding->children;
             const bool opaque = opaque_planes && resource_key(text(settings, "material_type", "normal")) == "normal" &&
                                 number(settings, "alpha_test", 0) == 0;
-            materials.emplace(id, MenuPlaneMaterial{menu_texture(game, text(settings, "texture"), 1024), opaque});
+            materials.emplace(id, MenuPlaneMaterial{menu_texture(game, text(settings, "texture"), 1024, pack), opaque});
         }
         const auto prefix = std::string_view(key).substr(0, 5);
         if (std::ranges::equal(prefix, std::string_view("anim_"), [](char c, char lower) {
@@ -198,8 +221,8 @@ MenuMoviePlane load_menu_planes(MenuSprites& output, const Installation& game, c
 } // namespace
 
 MenuMoviePlane load_menu_sprites(MenuSprites& output, const Installation& game, const std::string& name,
-                                std::string_view plate_texture, std::string_view only_mesh) {
-    return load_menu_planes(output, game, name, plate_texture, only_mesh, nullptr);
+                                std::string_view plate_texture, std::string_view only_mesh, const ArtPack& pack) {
+    return load_menu_planes(output, game, name, plate_texture, only_mesh, pack, nullptr);
 }
 
 MenuFilm::MenuFilm(const fs::path& file, QWidget* viewer)
@@ -354,10 +377,10 @@ bool MenuTransition::advance(float delta) {
 }
 
 MenuBackdrop::MenuBackdrop(const Installation& game, const std::string& name, MenuFilms& films, QWidget* viewer,
-                           const Settings& animation)
-    : tracks_(menu_tracks(game.require("data/main_menu/templates/" + name + ".vue"))),
+                           const Settings& animation, const ArtPack& pack)
+    : pack_(pack), tracks_(menu_tracks(game.require("data/main_menu/templates/" + name + ".vue"))),
       transition_(animation, tracks_.empty() ? 0 : tracks_.begin()->second.size()),
-      plane_(load_menu_planes(panels_, game, "templates/" + name, {}, {}, &tracks_, &opaque_panels_)),
+      plane_(load_menu_planes(panels_, game, "templates/" + name, {}, {}, pack, &tracks_, &opaque_panels_)),
       loop_animation_(number(animation, "loop_animation", 1.f) != 0) {
     if (plane_.mesh.empty()) return;
     // Main_Menu US/EU 100222b0/100222a0 strips the last character before
@@ -368,7 +391,7 @@ MenuBackdrop::MenuBackdrop(const Installation& game, const std::string& name, Me
     const auto movie = resource_key(std::string_view(plane_.mesh).substr(5, end - 6));
     const bool has_movies = game.files().contains("data/anims/snow.hms");
     if (!has_movies) {
-        fallback_art_ = menu_texture(game, "data/main_menu/inksplash.tga", 1024).convertToFormat(QImage::Format_RGB32);
+        fallback_art_ = menu_texture(game, "data/main_menu/inksplash.tga", 1024, pack).convertToFormat(QImage::Format_RGB32);
         // Keep the diagnostic film at ceremonies, not behind transparent
         // menu controls. A static snow replacement needs no player or timer.
         if (movie == "snow") return;
@@ -465,16 +488,18 @@ const QImage& MenuFont::Glyph::for_tone(Tone tone) const {
     }
     return result;
 }
-namespace {
-QImage make_loading_page() {
-    QImage page(1024, 768, QImage::Format_ARGB32);
-    if (page.isNull()) throw std::runtime_error("Cannot allocate the race loading screen");
-    page.fill(Qt::black);
-    return page;
-}
 
-void draw_loading_tiles(QPainter& painter, const Installation& game,
+QImage loading_backdrop(const Installation& game, const ArtPack& pack,
                         std::optional<std::string_view> course_directory) {
+    // The two editions print different artwork on the same twelve filenames.
+    const auto edition = pack.empty() ? std::string{} : game_edition(game);
+    const bool us = edition == "Boarder Zone";
+    const int scale = us || edition == "Supreme Snowboarding" ? menu_art_scale : 1;
+    QImage page(1024 * scale, 768 * scale, QImage::Format_ARGB32);
+    if (page.isNull()) throw std::runtime_error("Cannot allocate the race loading screen");
+    page.setDevicePixelRatio(scale);
+    page.fill(Qt::black);
+    QPainter painter(&page);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
     // G 100da3e0 and 100dafe0: files run across each row, even though
     // the original node array stores columns. Each tile has its own fallback.
@@ -488,32 +513,25 @@ void draw_loading_tiles(QPainter& painter, const Installation& game,
             if (!key.empty() && !key.ends_with('/')) key += '/';
             key += name;
         }
+        std::string variant;
         if (!course_directory || !game.files().contains(key)) {
             key = "data/general/loading/" + name;
             if (course_directory && !game.files().contains(key)) continue;
+            if (us) variant = "data/general/loading/us/" + name;
         }
-        const auto image = menu_texture(game, key, 1024);
+        const auto image = scale == 1 ? menu_texture(game, key, 1024) : menu_texture(game, key, 1024, pack, variant);
         const double u = image.width() / 256., v = image.height() / 256.;
         painter.drawImage(QRectF(256 * (slot % 4), 256 * (slot / 4), 256, 256),
                           image, QRectF(u, v, 254 * u, 254 * v));
     }
-}
-} // namespace
-
-QImage loading_backdrop(const Installation& game, std::string_view course_directory) {
-    auto page = make_loading_page();
-    {
-        QPainter painter(&page);
-        draw_loading_tiles(painter, game, course_directory.empty() ? std::nullopt : std::optional{course_directory});
-    }
+    painter.end();
     return page;
 }
 
-MenuLoadingScreen::MenuLoadingScreen(const Installation& game, MenuFont& font, const RaceLoading& loading)
-    : artwork_(make_loading_page()), location_(loading.location), event_(loading.event) {
-    QPainter painter(&artwork_);
-    const auto course = course_content_directory(loading.course);
-    draw_loading_tiles(painter, game, std::string_view(course));
+MenuLoadingScreen::MenuLoadingScreen(const Installation& game, MenuFont& font, const RaceLoading& loading,
+                                     const ArtPack& pack)
+    : artwork_(loading_backdrop(game, pack, course_content_directory(loading.course))),
+      location_(loading.location), event_(loading.event) {
     font.include(location_);
     font.include(event_);
 }

@@ -1,4 +1,5 @@
 #include "rider_view.hpp"
+#include "enhanced_art.hpp"
 #include "frame_pacer.hpp"
 #include "pose.hpp"
 #include "rider_model.hpp"
@@ -15,8 +16,10 @@ namespace boarder {
 nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
                              const Installation& game, const ViewOptions& options) {
     const auto detail = original_course_quality(game, options.original_graphics);
-    TextureLibrary textures(game, renderer, detail.textures, detail.enable_mipmaps(), options.quality.anisotropy > 1);
+    TextureLibrary textures(game, renderer, detail.textures, detail.enable_mipmaps(), options.quality.anisotropy > 1,
+                            use_enhanced_art(options.quality, options.skip_art_pack) ? ArtPack::load() : ArtPack{});
     RiderModel rider(game, renderer, textures, options.player, options.animation, options.board);
+    auto art_pack_resources = std::move(textures).take_art_pack_resources();
     const double duration = rider.duration();
     if (!(duration > 0)) throw std::runtime_error("No animation time range");
     double seconds = std::min(duration, options.seconds);
@@ -89,6 +92,8 @@ nlohmann::json animate_rider(SDL_Window* window, render::IRenderer& renderer,
                           {"seconds", seconds}, {"duration", duration}, {"width", width}, {"height", height},
                           {"renderer", render::backendName(renderer.backend())}, {"device", renderer.capabilities().deviceName},
                           {"draw_calls", stats.drawCalls}, {"triangles", stats.triangles}};
+    report["art_pack_textures"] = art_pack_resources.size();
+    report["art_pack_resources"] = std::move(art_pack_resources);
     if (recorded_pose) {
         const auto [current, next, fraction] = recorded_pose->pair;
         const auto& sampler = rider.recorded_sampler();

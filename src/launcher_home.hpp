@@ -13,7 +13,8 @@ struct LauncherArt {
     QString warning;
 };
 
-LauncherArt load_launcher_art(const Installation& game);
+LauncherArt load_launcher_art(const Installation& game, const ArtPack& pack);
+QRectF launcher_snow(const QImage& ice);
 
 class LauncherHome final : public QWidget {
     LauncherArt art_;

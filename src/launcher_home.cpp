@@ -8,7 +8,7 @@
 #include <stdexcept>
 
 namespace boarder {
-LauncherArt load_launcher_art(const Installation& game) {
+LauncherArt load_launcher_art(const Installation& game, const ArtPack& pack) {
     LauncherArt art;
     // Nonessential artwork can be absent in a modified installation. Keep the
     // other layers usable and report the affected files in Game data.
@@ -20,10 +20,16 @@ LauncherArt load_launcher_art(const Installation& game) {
             art.warning += QString::fromUtf8(error.what());
         }
     };
-    layer([&] { art.ice = loading_backdrop(game); });
+    layer([&] { art.ice = loading_backdrop(game, pack); });
     layer([&] { art.buttons = launcher_buttons(game); });
-    layer([&] { art.equipment = launcher_rider(game); });
+    layer([&] { art.equipment = launcher_rider(game, pack); });
     return art;
+}
+
+QRectF launcher_snow(const QImage& ice) {
+    // Keep the same crop, clear of the dial, version and credits, at either density.
+    const auto scale = ice.devicePixelRatio();
+    return QRectF(211 * scale, 0, 502 * scale, 712 * scale).intersected(QRectF(ice.rect()));
 }
 
 LauncherHome::LauncherHome() {
@@ -98,8 +104,7 @@ void LauncherHome::paintEvent(QPaintEvent*) {
     const QRectF slope(.41 * w, 0, .59 * w, h);
     p.fillRect(rect(), QColor(222, 238, 252));
     if (!art_.ice.isNull()) {
-        // Frame the printed snow, not the progress dial, version or credits.
-        const QRectF snow(211, 0, 502, 712);
+        const auto snow = launcher_snow(art_.ice);
         const auto size = slope.size().scaled(snow.size(), Qt::KeepAspectRatio);
         QRectF source(QPointF(), size);
         source.moveCenter(snow.center());

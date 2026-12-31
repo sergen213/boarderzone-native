@@ -3,6 +3,7 @@
 
 #include <QTemporaryDir>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -99,7 +100,9 @@ void make_assets(const fs::path& root) {
 }
 
 struct Fixture {
-    explicit Fixture(const fs::path& root) : game(root) {}
+    explicit Fixture(const fs::path& root, ArtPack art = {})
+        : game(root), textures(game, capture, {TextureResolution::medium, TextureDepth::high_color}, true, false,
+                               std::move(art)) {}
 
     void load(std::string_view options, bool texturing, bool fog) {
         scene.enable_texturing = texturing;
@@ -125,7 +128,7 @@ struct Fixture {
     Installation game;
     HeightField terrain{16, 16, 4, std::vector<float>(16 * 16)};
     OpticsCapture capture;
-    TextureLibrary textures{game, capture, {TextureResolution::medium, TextureDepth::high_color}};
+    TextureLibrary textures;
     CourseScene scene;
 };
 
@@ -210,16 +213,54 @@ void mixed_panels(const fs::path& root) {
                 "Sky depth writes must block markers only behind finite covered triangles");
     }
 }
+// Optional real-pack check: a fully opaque panorama replaces a synthetic
+// half-transparent panel. A light behind the original hole must stay visible.
+void packed_panels(const fs::path& root, const fs::path& archive) {
+    require(!setenv("XDG_DATA_HOME", root.parent_path().c_str(), 1), "Cannot isolate art installation");
+    install_art_pack(archive);
+    const auto variant = root / "data/levels/alpine/bgr/day/medres/24bit";
+    fs::create_directories(variant);
+    save_tga(variant / "front1.tga", additive_color, Pixel{255, 32, 128, 0});
+    save(root / "data/weather.txt", R"(
+        material { material_name="a.tga"; texture="data/a.tga"; }
+        material { material_name="b.tga"; material_type="additive"; alpha_test=1;
+                   additive_texture="Data/Levels/Alpine/bgr/Day/front1.TGA"; tex_format="8888";
+                   tex_width=4; material_mipmap=0; }
+    )");
+    Fixture mixed(root, ArtPack::load());
+    auto& occlusion = mixed.scene.occlusion;
+    occlusion.enabled = true;
+    mixed.load("", true, false);
+    const auto& panel = mixed.image(1);
+    require(panel.width > 4 && panel.height > 2 && !panel.generateMips,
+            "An authored size override suppressed or shrank the replacement");
+    const std::string key = "data/levels/alpine/bgr/day/front1.tga";
+    const auto& original = mixed.textures.image(key, "8888");
+    require(original.width() == 2 && original.height() == 2 && original.constScanLine(1)[3] == 0,
+            "CPU lighting received replacement pixels");
+    mixed.textures.load_coverage(occlusion);
+    const glm::vec3 eye(0, -18, 16);
+    occlusion.begin(eye, {1, 0, 0}, .1f);
+    for (const auto& draw : mixed.scene.sky) occlusion.submit(draw, {}, mixed.scene.sky_radius);
+    require(!occlusion.visible(eye + glm::vec3(8, -4.2f, 1.6f)) && occlusion.visible(eye + glm::vec3(8, -.6f, .8f)),
+            "High-resolution artwork changed marker occlusion");
+    mixed.textures.release_sources(true);
+    require(mixed.textures.texture(key, {}, {}, false) == mixed.scene.sky[1].material.baseTexture,
+            "Reloading a logical resource duplicated the scene upload");
+    require(std::move(mixed.textures).take_art_pack_resources() == std::vector{key},
+            "Scene report lost or duplicated the logical panorama key");
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const QTemporaryDir temp;
         require(temp.isValid(), "Cannot create sky fixture directory");
-        const fs::path root = temp.path().toStdString();
+        const fs::path root = fs::path(temp.path().toStdString()) / "game";
         make_assets(root);
         uniform_panels(root);
         mixed_panels(root);
+        if (argc == 2) packed_panels(root, argv[1]);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

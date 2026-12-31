@@ -10,6 +10,7 @@
 class QWidget;
 
 namespace boarder {
+class ArtPack;
 class Installation;
 
 struct LauncherSectionArt {
@@ -18,7 +19,7 @@ struct LauncherSectionArt {
     QImage housemarque, ink, warning_stripe, ice;
 };
 
-LauncherSectionArt load_section_art(const Installation& game);
+LauncherSectionArt load_section_art(const Installation& game, const ArtPack& pack);
 
 class LauncherSections {
 public:

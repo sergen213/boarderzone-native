@@ -22,6 +22,13 @@ MenuSelectionControl preview_control(const Installation& game, const MenuStrings
 }
 } // namespace
 
+QImage launcher_model_canvas(const ArtPack& pack) {
+    const int scale = pack.empty() ? 1 : 2;
+    QImage canvas(1024 * scale, 768 * scale, QImage::Format_ARGB32_Premultiplied);
+    canvas.setDevicePixelRatio(scale);
+    return canvas;
+}
+
 QImage launcher_model_still(QImage& canvas, MenuModel&& model) {
     canvas.fill(Qt::transparent);
     {
@@ -47,18 +54,18 @@ QImage launcher_model_still(QImage& canvas, MenuModel&& model) {
     return cropped;
 }
 
-LauncherRider launcher_rider(const Installation& game) {
+LauncherRider launcher_rider(const Installation& game, const ArtPack& pack) {
     const auto strings = menu_strings(game);
-    QImage canvas(1024, 768, QImage::Format_ARGB32_Premultiplied);
+    auto canvas = launcher_model_canvas(pack);
     if (canvas.isNull()) throw std::runtime_error("Cannot allocate launcher model canvas");
 
     return {
         launcher_model_still(canvas, MenuModel(game,
             preview_control(game, strings, "ID_ARCADE_CHOOSE_CHARACTER", "Character_Shower"),
-            "data/characters/akiko/plrcnf.txt")),
+            "data/characters/akiko/plrcnf.txt", pack)),
         launcher_model_still(canvas, MenuModel(game,
             preview_control(game, strings, "ID_ARCADE_CHOOSE_BOARD", "Board_Shower"),
-            read_settings(game.require("data/boards/board_8/menu_board_cnf.txt")))),
+            read_settings(game.require("data/boards/board_8/menu_board_cnf.txt")), pack)),
     };
 }
 } // namespace boarder

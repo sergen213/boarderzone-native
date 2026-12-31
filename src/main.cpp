@@ -122,11 +122,11 @@ Usage: boarderzone-native [--game-dir PATH] [command]
   --studio CONFIG PROJECT          Edit a course in a separate overlay directory
   --mods                           Manage mod profiles
   --overlay DIR | --profile FILE   Views and ride diagnostics: repeat directories or choose one profile
-  --safe-mode | --no-mods          Ignore all supplied overlays and profiles
+  --safe-mode | --no-mods          Ignore overlays, profiles and the enhanced art pack
   --check-paths CONFIG             Measure course-relative AI and recorded paths
   --pose PLAYER SKL_OR_DAT SECONDS Sample a clip or a v5 replay's local pose blend
   --view-rider PLAYER SKL_OR_DAT BOARD  Show a rider with an installed clip or replay
-    [--seconds TIME] [--speed RATE] [--paused] [--dump-frame NEW.png]
+    [--seconds TIME] [--speed RATE] [--paused] [--classic|--enhanced|--preset NAME] [--dump-frame NEW.png]
   --records RESOURCE_CONFIG        Show high times or trick scores; add --record-book DIR for local results
   --play-course RESOURCE_CONFIG    Downhill, Practice, Big Air or Halfpipe (experimental)
     [--guide]                      Follow the Guide in Practice, tricks or Time Attack
@@ -901,6 +901,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
     if (course_option && !course) throw std::runtime_error("Course options require a course viewer");
     if (rider_time && command != "--view-rider")
         throw std::runtime_error("--seconds requires --view-rider");
+    view.skip_art_pack = safe_mode || !overlays.empty() || !profile.empty() || !ai_path_project.empty();
     if (safe_mode) {
         overlays.clear();
         profile.clear();
@@ -999,8 +1000,8 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
         if (headless) qputenv("QT_QPA_PLATFORM", "offscreen");
         QApplication application(argc, argv);
         if (capture.empty()) install_gamepad_navigation();
-        if (command == "--controls") show_original_controls(destination, overlays);
-        else show_original_menu(destination, overlays, capture, play_network_session, menu_race);
+        if (command == "--controls") show_original_controls(destination, overlays, view.skip_art_pack);
+        else show_original_menu(destination, overlays, capture, play_network_session, menu_race, view.skip_art_pack);
         return 0;
     }
     if (command == "--preview") {
@@ -1051,7 +1052,7 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
     }
     if (command.empty()) {
         if (headless) throw std::runtime_error("Select a headless command; see --help");
-        return show_launcher(destination, argc, argv, !portable);
+        return show_launcher(destination, argc, argv, !portable, view.skip_art_pack);
     }
     if (destination.empty() && !self_check) destination = default_installation();
     if (command == "--network-menu") {

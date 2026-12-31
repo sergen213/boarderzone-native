@@ -1,7 +1,7 @@
 #include "menu_model.hpp"
 #include "board_config.hpp"
 #include "bone_math.hpp"
-#include "media.hpp"
+#include "menu_art.hpp"
 #include "menu_data.hpp"
 #include "mesh_materials.hpp"
 #include "pose.hpp"
@@ -41,21 +41,19 @@ dvec3 board_offset() {
 }
 
 struct Texture {
+    QImage pixels;
+    const uchar* rgba;
     int width, height;
-    std::vector<std::uint8_t> pixels;
 
-    Texture(const Installation& game, const std::string& name) {
-        decode_tga(texture_file(game, name).second, [&](int w, int h) -> std::span<std::uint8_t> {
-            if (w > 1024 || h > 1024) throw std::runtime_error("Oversized menu model texture: " + name);
-            width = w;
-            height = h;
-            pixels.resize(std::size_t(w) * h * 4);
-            return pixels;
-        });
+    Texture(const Installation& game, const std::string& name, const ArtPack& pack)
+        : pixels(menu_texture(game, texture_file(game, name).first, 1024, pack,
+                              pack.empty() ? std::string{} : resource_key(name)).convertToFormat(QImage::Format_RGBA8888)),
+          rgba(pixels.constBits()), width(pixels.width()), height(pixels.height()) {
+        if (pixels.isNull()) throw std::runtime_error("Cannot allocate menu model texture: " + name);
     }
 
     vec3 texel(int x, int y) const {
-        const auto* p = pixels.data() + (y * width + x) * 4;
+        const auto* p = rgba + (y * width + x) * 4;
         return {float(p[0]), float(p[1]), float(p[2])};
     }
 
@@ -149,9 +147,11 @@ struct Surface {
     QImage image;
     std::vector<float> depth;
 
-    Surface() : image(right_edge - left_edge, bottom_edge - top_edge, QImage::Format_ARGB32),
-                depth(image.width() * image.height()) {
+    explicit Surface(int scale)
+        : image((right_edge - left_edge) * scale, (bottom_edge - top_edge) * scale, QImage::Format_ARGB32),
+          depth(image.width() * image.height()) {
         if (image.isNull()) throw std::runtime_error("Cannot allocate menu model image");
+        image.setDevicePixelRatio(scale);
     }
 
     void clear() {
@@ -210,7 +210,8 @@ struct Geometry {
     bool reflective = false;
     std::vector<Vertex> vertices;
 
-    void load(const Installation& game, const Settings& geometry, const Settings& list, PoseSampler* sampler) {
+    void load(const Installation& game, const Settings& geometry, const Settings& list, PoseSampler* sampler,
+              const ArtPack& pack) {
         auto database = surrender::load_hx(game.require(text(geometry, sampler ? "mesh_file" : "hx_file")));
         const auto name = resource_key(sampler ? text(geometry, "skin_mesh_name_lod0") : first_board_mesh(geometry).name);
         const auto mesh = std::ranges::find_if(database.meshes, [&](const auto& m) { return resource_key(m.name) == name; });
@@ -248,10 +249,10 @@ struct Geometry {
         for (const auto* entry : bindings.entries) {
             auto& material = textures.emplace_back();
             if (!entry) continue;
-            material.base.emplace(game, text(*entry, "texture"));
+            material.base.emplace(game, text(*entry, "texture"), pack);
             const auto map = environment_texture(*entry);
             if (!map.empty()) {
-                material.reflection.emplace(game, map);
+                material.reflection.emplace(game, map, pack);
                 reflective = true;
             }
         }
@@ -266,15 +267,16 @@ struct MenuModel::Data {
     dvec3 orientation, spin, offset;
     glm::dvec2 pivot;
     Lighting lighting;
+    ArtPack pack;
     Surface surface;
     double cycles_per_second, first_seconds = 0, last_seconds = -1;
     bool frozen = false;
 
-    Data(const Installation& game, const MenuSelectionControl& control)
+    Data(const Installation& game, const MenuSelectionControl& control, const ArtPack& art)
         : orientation(control.orientation), spin(control.rot_speed),
           offset(control.kind == "Board_Shower" ? board_offset() : dvec3(control.offset)),
           pivot(unproject(control)), lighting(game, control.kind == "Character_Shower", vec3(offset + dvec3(pivot, 0))),
-          cycles_per_second((spin.z == 0 ? 0.3 : spin.z) * 0.5) {}
+          pack(art), surface(art.empty() ? 1 : 2), cycles_per_second((spin.z == 0 ? 0.3 : spin.z) * 0.5) {}
 
     std::optional<glm::mat3> pose(double seconds, double previous) {
         std::optional<glm::mat3> light_rotation;
@@ -329,13 +331,14 @@ struct MenuModel::Data {
         }
         // Keep the authored projection unless the pose would obscure controls.
         const auto extent = glm::max(hi - lo, glm::dvec2(1));
-        const glm::dvec2 room(surface.image.width(), surface.image.height());
+        const glm::dvec2 room(right_edge - left_edge, bottom_edge - top_edge);
         const double zoom = std::min({1.0, (room.x - 2) / extent.x, (room.y - 2) / extent.y});
         const auto origin = glm::clamp(glm::dvec2(-left_edge, -top_edge) + (lo + hi) * (0.5 * (1 - zoom)),
                                        glm::dvec2(0) - lo * zoom, room - hi * zoom);
+        const auto scale = surface.image.devicePixelRatio();
         for (auto& vertex : vertices) {
-            vertex.point.x = float(vertex.point.x * zoom + origin.x);
-            vertex.point.y = float(vertex.point.y * zoom + origin.y);
+            vertex.point.x = float((vertex.point.x * zoom + origin.x) * scale);
+            vertex.point.y = float((vertex.point.y * zoom + origin.y) * scale);
         }
     }
 
@@ -388,8 +391,9 @@ struct MenuModel::Data {
     }
 };
 
-MenuModel::MenuModel(const Installation& game, const MenuSelectionControl& control, std::string_view character)
-    : data_(std::make_unique<Data>(game, control)) {
+MenuModel::MenuModel(const Installation& game, const MenuSelectionControl& control, std::string_view character,
+                     const ArtPack& pack)
+    : data_(std::make_unique<Data>(game, control, pack)) {
     const auto path = std::string(character.substr(0, character.rfind('/') + 1)) + "menu_character_cnf.txt";
     const auto menu = read_settings(game.require(path));
     auto& sampler = data_->sampler.emplace(game, character, text(menu, "bone_file"));
@@ -399,11 +403,12 @@ MenuModel::MenuModel(const Installation& game, const MenuSelectionControl& contr
         text(menu, "skin_name_lod0") != text(skin, "skin_name_lod0"))
         throw std::runtime_error("Menu skin differs from player rig: " + path);
     const auto list = read_settings(game.require(text(menu, "mat_list")));
-    data_->geometry.load(game, menu, block(list, "mat_list"), &sampler);
+    data_->geometry.load(game, menu, block(list, "mat_list"), &sampler, pack);
 }
 
-MenuModel::MenuModel(const Installation& game, const MenuSelectionControl& control, const Settings& board)
-    : data_(std::make_unique<Data>(game, control)) {
+MenuModel::MenuModel(const Installation& game, const MenuSelectionControl& control, const Settings& board,
+                     const ArtPack& pack)
+    : data_(std::make_unique<Data>(game, control, pack)) {
     set_board(game, board);
 }
 MenuModel::~MenuModel() = default;
@@ -412,7 +417,7 @@ void MenuModel::set_board(const Installation& game, const Settings& board) {
     // Swap only after the new menu-specific HX and materials have loaded.
     Geometry replacement;
     replacement.load(game, read_settings(game.require(text(board, "tri_file"))),
-                     read_settings(game.require(text(board, "mat_file"))), nullptr);
+                     read_settings(game.require(text(board, "mat_file"))), nullptr, data_->pack);
     data_->geometry = std::move(replacement);
     data_->last_seconds = -1;
 }

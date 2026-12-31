@@ -1,4 +1,5 @@
 #pragma once
+#include "art_pack.hpp"
 #include "font_data.hpp"
 #include "menu_data.hpp"
 #include "movie_data.hpp"
@@ -8,6 +9,7 @@
 #include <QTimer>
 #include <array>
 #include <cstdint>
+#include <optional>
 
 namespace boarder {
 inline constexpr QRectF menu_canvas(0, 0, 1024, 768);
@@ -18,7 +20,7 @@ QRectF set_menu_canvas(QPainter& painter, QSize viewport);
 struct MenuSprite {
     QImage image;
     QPointF origin;
-    QRectF bounds(QPointF anchor) const { return {anchor + origin, image.size()}; }
+    QRectF bounds(QPointF anchor) const { return {anchor + origin, image.size() / image.devicePixelRatio()}; }
     void draw(QPainter& painter, QPointF anchor) const { painter.drawImage(anchor + origin, image); }
     QSizeF mesh_size{};
 };
@@ -29,7 +31,8 @@ struct MenuMoviePlane {
     QRectF bounds, uv;
 };
 MenuMoviePlane load_menu_sprites(MenuSprites& output, const Installation& game, const std::string& name,
-                                 std::string_view plate_texture = {}, std::string_view only_mesh = {});
+                                 std::string_view plate_texture = {}, std::string_view only_mesh = {},
+                                 const ArtPack& pack = {});
 
 class MenuFilm {
     MenuHmsPlayback movie_;
@@ -82,6 +85,7 @@ private:
 
 // The settings dialogs share the main page's current texture and VUE pose.
 class MenuBackdrop {
+    ArtPack pack_;
     MenuSprites opaque_panels_, panels_;
     MenuTracks tracks_;
     MenuTransition transition_;
@@ -91,7 +95,8 @@ class MenuBackdrop {
     MenuFilm* film_ = nullptr;
 public:
     MenuBackdrop(const Installation& game, const std::string& name, MenuFilms& films, QWidget* viewer,
-                 const Settings& animation);
+                 const Settings& animation, const ArtPack& pack = {});
+    const ArtPack& art_pack() const { return pack_; }
     MenuTransition& transition() { return transition_; }
     void play(bool animated) const { if (film_) film_->play(animated, loop_animation_); }
     void stop() const { if (film_) film_->stop(); }
@@ -126,13 +131,15 @@ public:
     void draw(QPainter& painter, QPointF position, std::string_view text, float scale, float available, Tone tone) const;
     void draw_text_shower(QPainter& painter, std::string_view text, const MenuSelectionControl& control) const;
 };
-QImage menu_texture(const Installation& game, const std::string& key, int limit);
-QImage loading_backdrop(const Installation& game, std::string_view course_directory = {});
+QImage menu_texture(const Installation& game, const std::string& key, int limit, const ArtPack& pack = {},
+                    std::string_view logical_key = {});
+QImage loading_backdrop(const Installation& game, const ArtPack& pack,
+                        std::optional<std::string_view> course_directory = std::nullopt);
 class MenuLoadingScreen {
     QImage artwork_;
     std::string location_, event_;
 public:
-    MenuLoadingScreen(const Installation& game, MenuFont& font, const RaceLoading& loading);
+    MenuLoadingScreen(const Installation& game, MenuFont& font, const RaceLoading& loading, const ArtPack& pack = {});
     void draw(QPainter& painter, const MenuFont& font, QRectF visible) const;
 };
 } // namespace boarder

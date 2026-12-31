@@ -3,12 +3,14 @@
 #include <QScrollArea>
 #include <QSize>
 #include <QStringList>
+#include <functional>
 
 class QScreen;
 class QSettings;
 
 namespace boarder {
 struct ViewOptions;
+struct GraphicsQuality;
 
 enum class IntroPreference { installed, play, skip };
 struct MenuPresentation {
@@ -29,6 +31,8 @@ public:
 
     void refresh();
     void save();
+    GraphicsQuality quality() const;
+    void on_quality_changed(std::function<void()> callback);
     void append_rider_arguments(QStringList& arguments) const;
     void append_course_arguments(QStringList& arguments, CourseLaunch mode) const;
     bool record_ride() const;
