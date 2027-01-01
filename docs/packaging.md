@@ -83,20 +83,20 @@ A normal game import in a current source build registers **Boarder Zone Native**
 
 ## Linux preview download
 
-The [v0.5.0 Linux test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.5.0) requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Both the AppImage and the portable archive use your system libraries; the local packaging recipe below builds a different AppImage with bundled dependencies. Install `qt6-base qt6-wayland qt6-svg libxcb libxkbcommon ttf-dejavu sdl3 libarchive unshield openssl ca-certificates vulkan-icd-loader` and a suitable graphics driver.
+The [v0.6.0 Linux test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.6.0) requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Both the AppImage and the portable archive use your system libraries; the local packaging recipe below builds a different AppImage with bundled dependencies. Install `qt6-base qt6-wayland qt6-svg libxcb libxkbcommon ttf-dejavu sdl3 libarchive unshield openssl ca-certificates vulkan-icd-loader` and a suitable graphics driver.
 
 Download either package and `SHA256SUMS` to the same folder, then run `sha256sum --check --ignore-missing SHA256SUMS`. To use the AppImage, mark it executable and run it:
 
 ```sh
-chmod +x BoarderZone-Native-0.5.0-x86_64.AppImage
-./BoarderZone-Native-0.5.0-x86_64.AppImage
+chmod +x BoarderZone-Native-0.6.0-x86_64.AppImage
+./BoarderZone-Native-0.6.0-x86_64.AppImage
 ```
 
 If FUSE is unavailable or you prefer the portable archive:
 
 ```sh
-tar --zstd -xf BoarderZone-Native-0.5.0-x86_64.tar.zst
-./BoarderZone-Native-0.5.0-x86_64/AppRun
+tar --zstd -xf BoarderZone-Native-0.6.0-x86_64.tar.zst
+./BoarderZone-Native-0.6.0-x86_64/AppRun
 ```
 
 Supply your own media in the importer. A normal import adds an Applications menu shortcut. It uses an installed copy of the AppImage or the extracted archive's own `AppRun`; you can remove the AppImage download but must keep the extracted folder in place. To update the shortcut from the new build without copying your game again, use **Game data → Storage → Install application shortcut**.

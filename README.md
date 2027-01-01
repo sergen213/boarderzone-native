@@ -1,6 +1,6 @@
 # Boarder Zone Native
 
-[Download the v0.5.0 Linux x86-64 test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.5.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
+[Download the v0.6.0 Linux x86-64 test preview](https://github.com/sergen213/boarderzone-native/releases/tag/v0.6.0) · [Build from source](#build-and-test) · [Known issues](docs/known-issues.md)
 
 The system-linked preview requires an **x86-64-v3** CPU and current Arch Linux or CachyOS system libraries, including `libcrypto.so.4`. Install the [runtime dependencies](docs/packaging.md#linux-preview-download), verify the download against `SHA256SUMS`, then run the executable AppImage or extract the archive and run `AppRun`. On other systems, build from source. The download does not include game data.
 
