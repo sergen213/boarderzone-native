@@ -75,6 +75,7 @@ void GroundDraw::prepare(render::IRenderer& renderer, CourseScene& scene, const 
     part_count_ = draws = 0;
     const auto previous_powder = powder_mesh_slot_;
     powder_mesh_slot_.reset();
+    far_slot_.reset();
     visibility.scan(bands_);
     deck_slabs_.clear();
     const auto near_patch = scene.snow_field
@@ -91,6 +92,18 @@ void GroundDraw::prepare(render::IRenderer& renderer, CourseScene& scene, const 
     for (unsigned level = 0; level < bands_.size(); ++level) {
         const auto& band = bands_[level];
         auto& mesh = meshes_[level];
+        if (retain_far && band.level == 2 && !scene.ground_surface.levels[2].points.empty()) {
+            far_slot_ = level;
+            far_.prepare(renderer, scene.ground_surface, band, eye, clip_from_world, scene.occlusion);
+            visible_rows[level] = far_.rows();
+            mesh.ranges = mesh.draw_ranges = {};
+            for (unsigned pass = 0; pass < mesh.ranges.size(); ++pass) {
+                bool used = false;
+                far_.for_each_range(pass, [&](auto, auto, auto) { used = true; });
+                part_count_ += used;
+            }
+            continue;
+        }
         const bool deck_ground = scene.display_ground == this && band.level == 0;
         const bool track_slabs = deck_ground || scene.occlusion.enabled;
         scratch_.vertices.clear();
@@ -205,44 +218,63 @@ void GroundDraw::submit(render::IRenderer& renderer, CourseScene& scene, double 
     for (unsigned id = 0; id < scroll.size(); ++id) {
         if (scene.scrolling_materials & (1u << id)) scroll[id] = ground_scroll(scene.ground_velocity[id], ticks);
     }
-    for (const auto& mesh : meshes_) {
+    const auto& surface = scene.ground_surface;
+    glm::vec4 map(0);
+    if (surface.light_map) {
+        // Texel centres lie on the level-zero samples.
+        const glm::vec2 size(surface.levels[0].columns + 1, surface.levels[0].rows + 1);
+        map = glm::vec4(1.f / (surface.step * size), .5f / size);
+    }
+    const auto submit_range = [&](render::MeshHandle handle, unsigned pass, std::uint32_t first,
+                                  std::uint32_t count, bool displaced) {
+        const unsigned id = pass % 16;
+        render::DrawItem draw;
+        draw.mesh = handle;
+        draw.firstIndex = first;
+        draw.indexCount = count;
+        draw.material.lit = false;
+        draw.material.groundLight = surface.light_map;
+        draw.material.groundNormal = surface.normal_map;
+        draw.material.groundMap = map;
+        // Base and additive paint must lose the same light at a seam.
+        draw.material.contactReceiver = scene.lighting.deckCount || scene.lighting.skyRays ||
+                                        scene.lighting.bounceRays || scene.lighting.reflectionRays;
+        const auto& layer = scene.ground_surface.palette[id];
+        draw.material.snowReceiver = scene.lighting.reflectionRays && layer.snow;
+        if (layer.powder > 0 && !layer.void_surface) {
+            draw.material.snowPowder = layer.powder;
+            draw.material.snowField = scene.snow_field;
+            draw.material.powderLight = scene.powder_light;
+            if (scene.sunlit_crystals) draw.material.specularColor = scene.lighting.sun.color;
+            draw.material.baseTexture = scene.crystals;
+            draw.material.secondTexture = scene.clods;
+            draw.material.envTexture = scene.drifts;
+        } else {
+            draw.material.baseTexture = layer.texture;
+            draw.material.baseOffset = scroll[id];
+            // A hard or void paint layer retains its original shading,
+            // but its vertices must follow the coincident snow layer.
+            if (displaced) draw.material.snowField = scene.snow_field;
+        }
+        if (pass >= 16) {
+            draw.material.blend = render::BlendMode::Sum;
+            draw.material.depthWrite = false;
+            // Finish the two-layer surface before its translucent tracks.
+            draw.submitInOrder = true;
+        }
+        renderer.draw(draw);
+        ++draws;
+    };
+    for (unsigned slot = 0; slot < meshes_.size(); ++slot) {
+        const auto& mesh = meshes_[slot];
         for (unsigned pass = 0; pass < mesh.draw_ranges.size(); ++pass) {
-            const auto [first, count] = mesh.draw_ranges[pass];
-            if (!count) continue;
-            const unsigned id = pass % 16;
-            render::DrawItem draw;
-            draw.mesh = mesh.handle;
-            draw.firstIndex = first;
-            draw.indexCount = count;
-            draw.material.lit = false;
-            // Base and additive paint must lose the same light at a seam.
-            draw.material.contactReceiver = scene.lighting.deckCount || scene.lighting.skyRays ||
-                                            scene.lighting.bounceRays || scene.lighting.reflectionRays;
-            const auto& layer = scene.ground_surface.palette[id];
-            draw.material.snowReceiver = scene.lighting.reflectionRays && layer.snow;
-            if (layer.powder > 0 && !layer.void_surface) {
-                draw.material.snowPowder = layer.powder;
-                draw.material.snowField = scene.snow_field;
-                draw.material.powderLight = scene.powder_light;
-                if (scene.sunlit_crystals) draw.material.specularColor = scene.lighting.sun.color;
-                draw.material.baseTexture = scene.crystals;
-                draw.material.secondTexture = scene.clods;
-                draw.material.envTexture = scene.drifts;
-            } else {
-                draw.material.baseTexture = layer.texture;
-                draw.material.baseOffset = scroll[id];
-                // A hard or void paint layer retains its original shading,
-                // but its vertices must follow the coincident snow layer.
-                if (mesh.refined && powder_.displaces(pass)) draw.material.snowField = scene.snow_field;
+            if (far_slot_ == slot) {
+                far_.for_each_range(pass, [&](render::MeshHandle handle, std::uint32_t first, std::uint32_t count) {
+                    submit_range(handle, pass, first, count, false);
+                });
+            } else if (const auto [first, count] = mesh.draw_ranges[pass]; count) {
+                submit_range(mesh.handle, pass, first, count, mesh.refined && powder_.displaces(pass));
             }
-            if (pass >= 16) {
-                draw.material.blend = render::BlendMode::Sum;
-                draw.material.depthWrite = false;
-                // Finish the two-layer surface before its translucent tracks.
-                draw.submitInOrder = true;
-            }
-            renderer.draw(draw);
-            ++draws;
         }
     }
 }

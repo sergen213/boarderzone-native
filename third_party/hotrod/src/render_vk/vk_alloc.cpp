@@ -1,5 +1,7 @@
 #include "render_vk/vk_alloc.h"
 
+#include <algorithm>
+
 namespace hr::render::vk {
 
 void Allocator::init(VkPhysicalDevice phys, VkDevice device)
@@ -138,6 +140,39 @@ void Allocator::free(Allocation& a)
         }
     }
     a = Allocation{};
+}
+
+bool Allocator::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, Buffer& out,
+                             VkMemoryPropertyFlags hostPreferred)
+{
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = std::max<VkDeviceSize>(size, 4);
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &ci, nullptr, &out.buffer) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device_, out.buffer, &req);
+    const bool ok =
+        hostVisible ? allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                               hostPreferred, true, out.mem)
+                    : allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true, out.mem);
+    if (!ok || vkBindBufferMemory(device_, out.buffer, out.mem.memory, out.mem.offset) != VK_SUCCESS) {
+        free(out.mem);
+        vkDestroyBuffer(device_, out.buffer, nullptr);
+        out = Buffer{};
+        return false;
+    }
+    out.size = ci.size;
+    return true;
+}
+
+void Allocator::destroyBuffer(Buffer& b)
+{
+    if (b.buffer)
+        vkDestroyBuffer(device_, b.buffer, nullptr);
+    free(b.mem);
+    b = Buffer{};
 }
 
 } // namespace hr::render::vk

@@ -384,7 +384,7 @@ void trail_endpoints(const boarder::Installation& game, const boarder::ReplayAni
      reject([&] { live.info_point("boots"); }, "Missing info skin point");
      reject([&] { live.head_markers(turn); }, "Missing info skin point");
      near(live.live_pose().positions[0].x, .75);
-     const auto board = live.live_board();
+     const auto board = live.composed_deck();
      const double span = std::sqrt(5.);
      near(board[2].x, 2 / span);
      near(board[2].z, -1 / span);
@@ -680,7 +680,7 @@ void exercise(const Fixture& fixture) {
     std::array<glm::vec3, 1> probe_position;
     live.info_points(probe, probe_position, live_frame);
     near(glm::distance(probe_position[0], glm::vec3(0, 0, 3)), 0);
-    const auto board_start = live.live_board();
+    const auto board_start = live.composed_deck();
     near(board_start[0].x, 1);
     near(board_start[1].y, 1);
     near(board_start[2].z, 1);
@@ -691,17 +691,17 @@ void exercise(const Fixture& fixture) {
     auto outside = live_frame;
     outside.pose.first.first.phase = 1;
     live.set_live_pose(outside);
-    const auto at_duration = live.live_board();
+    const auto at_duration = live.composed_deck();
     outside.pose.first.first.phase = 2;
     live.set_live_pose(outside);
-    check(live.live_board() == at_duration, "Sample exceeded the clip header duration");
+    check(live.composed_deck() == at_duration, "Sample exceeded the clip header duration");
     outside.pose.first.first.phase = -.25f;
     live.set_live_pose(outside);
-    check(live.live_board() == board_start, "Negative clip phase extrapolated before the first key");
+    check(live.composed_deck() == board_start, "Negative clip phase extrapolated before the first key");
     const auto resting = live.live_pose();
     near(resting.positions.front().x, 1.25);
     live.set_live_pose(only);
-    const auto turned = live.live_board();
+    const auto turned = live.composed_deck();
     near(turned[2].x, 1);
     near(turned[3].x, 3);
     near(turned[3].z, -1);
@@ -710,7 +710,7 @@ void exercise(const Fixture& fixture) {
     near(resting.positions.front().x, 1.25);
     only.pose.first.first.phase = 0;
     live.set_live_pose(only);
-    near(live.live_board()[3].z, 3);
+    near(live.composed_deck()[3].z, 3);
     const auto flipped = live.live_pose();
     check(flipped.flip_z, "Lost live stance");
     near(flipped.positions.front().x, 1.25);

@@ -34,7 +34,7 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 spotColor[16]; // rgb, w cos inner
     vec4 haze;
     vec4 snowWindow;
-    DeckOccluder decks[8];
+    DeckOccluder decks[16];
     vec4 powderOrigin;
     ivec4 secondaryRays;
 } frame;
@@ -69,6 +69,7 @@ layout(location = 3) out vec2 vUv1;
 layout(location = 4) out vec4 vColor;
 layout(location = 5) out float vViewDepth;
 layout(location = 6) out vec2 vEnvUv; // ReflectionLerp: per-vertex camera-space reflection (D3D TCI), xy
+layout(location = 7) out vec4 vRest;  // rider snow: rest-pose metres so patches stay on the cloth, w the creases
 
 const int BLEND_SUM = 6;
 
@@ -88,6 +89,12 @@ void main()
         position += right ? inNormal : -inNormal;
         position += top ? halfUp : -halfUp;
         uv0 = vec2(right, top);
+    }
+    vRest = vec4(0.0);
+    if (draw.snowEffects.w < -.5) {
+        // CoatSkin::rest_texels.
+        vec4 texel = texelFetch(snowField, ivec2(int(inUv1.x + .5), 0), 0);
+        vRest = vec4(texel.rgb * 2.55, texel.a);
     }
     vec4 world = draw.model * vec4(position, 1.0);
     if (draw.snowEffects.w > .5 && inUv1.x > 0.0) {

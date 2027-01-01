@@ -36,6 +36,10 @@ private:
 
 bool near_snow(const HeightField& grid, const TrackPoint& point, glm::vec3 along);
 
+// Metres of loose snow over the ground at full softness: what a rider's deck
+// and body sink into.
+inline constexpr float loose_snow_depth = .165f;
+
 struct DeckSnowContact {
     glm::vec3 point;
     SnowCover::Trail snow;

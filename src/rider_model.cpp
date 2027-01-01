@@ -4,6 +4,8 @@
 #include "board_snow_map.hpp"
 #include "ground_draw.hpp"
 #include "live_ride.hpp"
+#include "media_reader.hpp"
+#include "rider_coating.hpp"
 #include "rider_detail.hpp"
 #include "rider_faces.hpp"
 #include "mesh_materials.hpp"
@@ -169,6 +171,7 @@ class ModelMesh {
         }
     };
     std::unique_ptr<SnowTexture> snow_texture_;
+    render::TextureHandle rest_texture_ = 0; // rider skins: rest position per vertex
 
     void bind_snow_coat(render::TextureHandle texture, glm::vec2 half_extent) {
         for (auto& draw : draws_) {
@@ -184,7 +187,24 @@ public:
     ~ModelMesh() {
         if (renderer_.deviceLost()) return;
         if (snow_texture_ && snow_texture_->handle) renderer_.destroyTexture(snow_texture_->handle);
+        if (rest_texture_) renderer_.destroyTexture(rest_texture_);
         if (handle_) renderer_.destroyMesh(handle_);
+    }
+
+    void load_rest(std::span<const std::uint8_t> texels, const std::string& name) {
+        rest_texture_ = renderer_.createTexture({
+            .width = static_cast<std::uint32_t>(texels.size() / 4), .height = 1,
+            .filter = render::Filter::Linear, .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp,
+            .generateMips = false, .pixels = texels, .debugName = name,
+        });
+        if (!rest_texture_) throw std::runtime_error("Cannot upload rider rest pose: " + name);
+    }
+
+    void set_rider_snow(bool clinging) {
+        for (auto& draw : draws_) {
+            draw.material.riderSnow = clinging;
+            draw.material.snowField = clinging ? rest_texture_ : 0;
+        }
     }
 
     void load(const surrender::Database& database, const surrender::Mesh& mesh, const Settings& materials,
@@ -304,7 +324,8 @@ public:
             draw.mesh = handle_;
             draw.model = model;
             const float opacity = opacity_scale.value_or(1.f);
-            const bool hide_coat = opacity_scale && draw.material.snowCoatHalfExtent.x > 0.f;
+            const bool hide_coat = opacity_scale &&
+                                   (draw.material.snowCoatHalfExtent.x > 0.f || draw.material.riderSnow);
             if (opacity == 1.f && !hide_coat) renderer_.draw(draw);
             else {
                 render::DrawItem faded = draw;
@@ -312,6 +333,7 @@ public:
                 if (hide_coat) {
                     faded.material.snowField = 0;
                     faded.material.snowCoatHalfExtent = glm::vec2(0.f);
+                    faded.material.riderSnow = false;
                 }
                 renderer_.draw(faded);
             }
@@ -328,10 +350,16 @@ struct RiderModel::Data {
         ModelMesh mesh;
         Geometry skin;
         unsigned slot;
+        std::optional<CoatSkin> snow; // course riders only, never ghosts
+        // What the skin's vertex amounts were last written from.
+        std::array<std::uint8_t, body_parts * coat_sides> covered{};
+        bool covered_mirrored = false;
 
         Body(render::IRenderer& renderer, unsigned authored_slot) : mesh(renderer), slot(authored_slot) {}
     };
     std::array<std::optional<Body>, 5> bodies;
+    std::array<std::uint8_t, body_parts * coat_sides> snow_bytes{}; // the coat to show, all zero when clean
+    bool mirrored = false;
     RiderDetail detail;
     std::optional<unsigned> active;
     ModelMesh board;
@@ -412,6 +440,9 @@ struct RiderModel::Data {
         std::array<std::optional<surrender::Database>, 5> models;
         const bool bake_light = scene && !live_light;
         std::vector<dvec3> bind_positions;
+        const bool coatable = scene && !ghost;
+        std::string skin_file, skin_bytes;
+        media::Skin weights;
         for (unsigned i = 0; i < skins.size(); ++i) {
             const auto& source = skins[i];
             auto& file = models[std::ranges::find(skins, source.mesh_file, &RiderSkin::mesh_file) - skins.begin()];
@@ -422,17 +453,28 @@ struct RiderModel::Data {
             auto& body = bodies[i].emplace(renderer, source.slot);
             body.mesh.load(*file, mesh, clothing, textures, body.skin, on_course);
             if (on_course) detail.add(mesh, rig.uniform_scale(), source.pixels);
-            if (bake_light) {
-                // G 1008daf0 lights all registered skins before animating
-                // them. The original applies the skin axes at registration.
-                const double scale = rig.uniform_scale();
-                bind_positions.resize(mesh.positions.size());
-                std::ranges::transform(mesh.positions, bind_positions.begin(), [scale](const auto& p) {
-                    return dvec3(p[0], p[1], p[2]) * scale;
-                });
-                body.skin.deform(bind_positions, false);
-                shade(*scene, body.skin, {}, glm::mat3(skeleton_to_recording(false)), {}, false);
+            if (!bake_light && !coatable) continue;
+            const double scale = rig.uniform_scale();
+            bind_positions.resize(mesh.positions.size());
+            std::ranges::transform(mesh.positions, bind_positions.begin(), [scale](const auto& p) {
+                return dvec3(p[0], p[1], p[2]) * scale;
+            });
+            if (scene->smooth_normals) body.skin.faces.smooth(bind_positions);
+            body.skin.deform(bind_positions, false);
+            if (coatable) {
+                if (source.skin_file != skin_file) {
+                    skin_file = source.skin_file;
+                    skin_bytes = media::media_bytes(game.require(skin_file));
+                    weights = media::read_skn(skin_bytes);
+                }
+                body.snow.emplace(bind_positions, body.skin.faces.normals, weights, source.skin_name);
+                body.mesh.load_rest(body.snow->rest_texels(), "Rider rest pose");
+                for (std::size_t v = 0; v < body.skin.vertices.size(); ++v)
+                    body.skin.vertices[v].uv1 = {float(body.skin.faces.source_vertex[v]), 0.f};
             }
+            // G 1008daf0 lights all registered skins before animating
+            // them. The original applies the skin axes at registration.
+            if (bake_light) shade(*scene, body.skin, {}, glm::mat3(skeleton_to_recording(false)), {}, false);
         }
         const BoardAsset asset(game, board_config);
         const auto& mesh = asset.mesh();
@@ -458,8 +500,42 @@ struct RiderModel::Data {
         if (!on_course) deck = {};
     }
 
+    void set_snow(const RiderCoat* coat) {
+        std::array<std::uint8_t, body_parts * coat_sides> bytes{};
+        if (coat)
+            for (unsigned part = 0; part < body_parts; ++part)
+                for (unsigned side = 0; side < coat_sides; ++side)
+                    bytes[part * coat_sides + side] = std::uint8_t((*coat)[part][side] * 255.f + .5f);
+        if (bytes == snow_bytes) return;
+        snow_bytes = bytes;
+        // scene.frag draws nothing below 0.02.
+        const bool clinging = std::ranges::max(bytes) > 5;
+        for (auto& body : bodies)
+            if (body && body->snow) body->mesh.set_rider_snow(clinging);
+        replay_pose.reset(); // a held pose uploads its skin again
+    }
+
+    // Write each vertex's snow amount before the skin is uploaded.
+    void cover(Body& body) {
+        if (!body.snow || std::ranges::max(snow_bytes) == 0 ||
+            (body.covered == snow_bytes && body.covered_mirrored == mirrored))
+            return;
+        RiderCoat coat;
+        for (unsigned part = 0; part < body_parts; ++part)
+            for (unsigned side = 0; side < coat_sides; ++side)
+                coat[part][side] = snow_bytes[part * coat_sides + side] / 255.f;
+        auto& skin = body.skin;
+        const auto count = skin.faces.normals.size();
+        for (std::size_t v = 0; v < count; ++v) skin.vertices[v].uv1.y = body.snow->amount(coat, v, mirrored);
+        for (std::size_t v = count; v < skin.vertices.size(); ++v)
+            skin.vertices[v].uv1.y = skin.vertices[skin.faces.source_vertex[v]].uv1.y;
+        body.covered = snow_bytes;
+        body.covered_mirrored = mirrored;
+    }
+
     void deform_skin(const RiderPose& pose, std::optional<unsigned> level) {
         active = level;
+        mirrored = on_course && pose.flip_z;
         if (active) bodies[*active]->skin.deform(pose.positions, on_course && pose.flip_z);
     }
 
@@ -529,6 +605,7 @@ struct RiderModel::Data {
         if (active) {
             auto& body = *bodies[*active];
             light_geometry(body.skin, glm::mat3(axes), {});
+            cover(body);
             body.mesh.update(body.skin);
         }
         // G 1008e0c1/1008e123 use the same destination pose for lighting
@@ -650,6 +727,10 @@ void RiderModel::set_board_snow_coat(const CourseScene& scene, const BoardSnowMa
         data_->board.set_snow_coat(map, extent);
     else
         data_->board.clear_snow_coat();
+}
+
+void RiderModel::set_snow_coat(const CourseScene& scene, const RiderCoating* coating) {
+    data_->set_snow(coating && scene.wobble_snow && data_->on_course && !data_->ghost ? &coating->coat() : nullptr);
 }
 
 void RiderModel::set_powder_settle(float depth) {

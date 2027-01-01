@@ -55,7 +55,8 @@ struct DrawUBO {
     glm::vec2 baseOffset;
     float atInfinity;
     float snowPowder;
-    glm::vec4 snowEffects; // ribbon (1) or volume (-1), clock in ticks, then -deck half extents or (contact receiver, displacement).
+    glm::vec4 snowEffects; // ribbon (1) or volume (-1), clock in ticks, then -deck half extents or (contact receiver,
+                           // 1 displacement or -1 rider snow).
 };
 static_assert(sizeof(DrawUBO) == 2 * 64 + 8 * 16);
 

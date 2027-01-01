@@ -1,0 +1,697 @@
+#version 450
+// variants: GRAINS CLUMPS SUM GRAINS_OUT CLUMPS_OUT
+// Flight, landing and lighting of the airborne snow, adapted from Wobble FX (MIT),
+// snow/docs/powder/grains.mjs at 23a6b012003b0ae1994ba65cafcb7a7c25182bf7.
+// Copyright (c) 2026 dxu; the licence is in powder_plume.cpp.
+//
+// Launches never change, so their ring stays on the GPU and every frame poses it
+// afresh, in three passes so that only what puts something on the screen is
+// written and drawn:
+// GRAINS and CLUMPS pose each launch and count the visible ones of a workgroup,
+// SUM turns the counts into each workgroup's place and writes the indirect draw
+// command, GRAINS_OUT and CLUMPS_OUT write the visible ones there, in launch
+// order: grains blend.
+CONSTANTS {
+    uvec4 range; // ring slots and launch counts of two stretches; for SUM: workgroups, command word, multiplier
+    uvec4 clock; // plume tick, picture tick, rider capsules
+} c;
+
+// Visible launches of each workgroup, after SUM the output place of its first.
+layout(BUFFER(13)) buffer Groups { uint groups[]; };
+
+#ifdef SUM
+// Each invocation sums one stretch of the workgroups, then places its own
+// behind the stretches before it: one serial loop over them all is slow.
+layout(local_size_x = 64) in;
+layout(BUFFER(14)) writeonly buffer Command { uint command[]; };
+shared uint stretches[64];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex, stretch = (c.range.x + 63u) / 64u;
+    uint first = min(lane * stretch, c.range.x), end = min(first + stretch, c.range.x);
+    uint total = 0u;
+    for (uint group = first; group < end; ++group) total += groups[group];
+    stretches[lane] = total;
+    memoryBarrierShared();
+    barrier();
+    uint place = 0u;
+    for (uint i = 0u; i < lane; ++i) place += stretches[i];
+    if (lane == 63u) command[c.range.y] = (place + total) * c.range.z;
+    for (uint group = first; group < end; ++group) {
+        uint count = groups[group];
+        groups[group] = place;
+        place += count;
+    }
+}
+#else
+layout(local_size_x = 64) in;
+shared uint shown[64];
+
+// The launch in ring order: the first stretch, then the second.
+uint ring_slot(uint i) {
+    return i < c.range.y ? c.range.x + i : c.range.z + (i - c.range.y);
+}
+
+// Where this invocation's launch goes, if it is visible: behind the visible
+// ones before it in the workgroup.
+uint output_place() {
+    uint at = groups[gl_WorkGroupID.x];
+    for (uint i = 0u; i < gl_LocalInvocationIndex; ++i) at += shown[i];
+    return at;
+}
+
+// Shares who is visible; invocation 0 records the workgroup's count.
+void count_visible(bool visible) {
+    shown[gl_LocalInvocationIndex] = uint(visible);
+    memoryBarrierShared();
+    barrier();
+    if (gl_LocalInvocationIndex != 0u) return;
+    uint total = 0u;
+    for (uint i = 0u; i < 64u; ++i) total += shown[i];
+    groups[gl_WorkGroupID.x] = total;
+}
+
+struct Lamp {
+    vec4 position_range;
+    vec4 colour;
+};
+
+layout(BUFFER(0)) readonly buffer Frame {
+    mat4 view;           // eye from world
+    vec4 camera;         // world position, focal length in pixels
+    vec4 lens;           // near plane, far plane, half the screen in pixels
+    vec4 sun;            // towards the sun, fastest drift of a grain
+    vec4 sun_colour;     // w: 1 with volumetric shadows
+    vec4 ambient;
+    vec4 drift;          // wind XZ, sun heading
+    vec4 snow_window;    // snow field minimum XZ, inverse extent, 1 when the snow is displaced
+    vec4 spacing;        // 1/terrain spacing, terrain spacing, 1/shadow grid spacing
+    vec4 displaceable;   // XZ bounds a clump path must cross to be displaced
+    vec4 cover;          // 1/material map width and depth, snow depth without a map
+    vec4 refill;         // millimetres of new snow a tick, as a float and its remainder
+    vec4 planes[6];      // view frustum, normalised
+    uvec4 size;          // terrain columns and rows, shadow grid columns and rows
+    uvec4 shadow;        // shadow map width and height, 1 when baked, lamp count
+    uvec4 ground;        // displaced ground faces, words a pool slot, rows of triangles a face
+    uvec4 cover_size;    // material map columns and rows, 0 without a map
+    Lamp lamps[8];
+} frame;
+
+// PowderPlume::Launch.
+struct Launch {
+    float x, y, z, vx, vy, vz;
+    uint tick;
+    float luck;
+};
+layout(BUFFER(1)) readonly buffer Launches { Launch launches[]; };
+layout(BUFFER(2)) readonly buffer Terrain { float heights[]; };
+layout(BUFFER(3)) readonly buffer ShadowGrid { float shadow_heights[]; };
+layout(BUFFER(4)) readonly buffer ShadowMap { uint shadow_depths[]; }; // four samples a word
+
+// PowderGeometry's search over the displaced ground mesh, sorted by bounds.x.
+// Each face's slot of the pool holds its rows (XZ bounds, end triangle) and
+// then its triangles' corners (x, z, weight).
+struct Face {
+    vec4 bounds;
+    float prefix_right;
+    uint slot, pad0, pad1;
+};
+layout(BUFFER(5)) readonly buffer Faces { Face faces[]; };
+layout(BUFFER(6)) readonly buffer Pool { uint pool[]; };
+layout(BUFFER(7)) writeonly buffer Vertices { uint vertices[]; };
+
+struct Capsule {
+    vec4 from_radius;
+    vec4 to;
+};
+layout(BUFFER(11)) readonly buffer Body { Capsule body[]; };
+
+#if defined(GRAINS) || defined(GRAINS_OUT)
+layout(BUFFER(8)) readonly buffer Gradients { vec2 gradients[]; };
+// One render::Vertex per launch in ring order, colour 0 for an invisible one.
+layout(BUFFER(12)) buffer Posed { uint posed[]; };
+#else
+layout(BUFFER(9)) readonly buffer Shape { float shape[]; };      // render::Vertex records
+layout(BUFFER(10)) readonly buffer Cover { float cover_depths[]; }; // replacement snow per material cell
+struct Pose {
+    vec3 centre;
+    float radius, spin, flying;
+    uint visible, pad;
+};
+layout(BUFFER(12)) buffer Posed { Pose posed[]; };
+#endif
+
+layout(TEXTURE(0)) uniform sampler2D snow_field;
+
+const float tick_seconds = 0.01;
+const uint vertex_words = 11u;
+// The cubic B-spline of ride_surface.cpp (G 100ca9f0), without its gradient.
+vec4 spline(float position, uint count, out uvec4 index) {
+    float offset = clamp(position - 2.0, -16777216.0, 16777216.0);
+    int base = int(roundEven(offset - 0.5));
+    // As there, the unsigned upper bound precedes the signed lower one.
+    index = min(uvec4(ivec4(base) + ivec4(0, 1, 2, 3)), uvec4(count - 1u));
+    float t = offset - float(base);
+    float square = t * t, cube = square * t;
+    float sixth = 1.0 / 6.0, last = cube * sixth, cubic = 0.5 * cube;
+    return vec4(sixth - t * 0.5 + square * 0.5 - last,
+                2.0 / 3.0 - square + cubic,
+                (square + t) * 0.5 + sixth - cubic, last);
+}
+
+float ground_height(vec2 p) {
+    uvec4 across, downhill;
+    vec4 wx = spline(p.x * frame.spacing.x, frame.size.x, across);
+    vec4 wz = spline(p.y * frame.spacing.x, frame.size.y, downhill);
+    vec4 values;
+    for (int i = 0; i < 4; ++i) {
+        uint row = downhill[i] * frame.size.x;
+        vec4 taps = vec4(heights[row + across.x], heights[row + across.y],
+                         heights[row + across.z], heights[row + across.w]) * frame.spacing.x;
+        values[i] = (wx.x * taps.x + wx.y * taps.y) + (wx.z * taps.z + wx.w * taps.w);
+    }
+    return ((wz.x * values.x + wz.y * values.y) + (wz.z * values.z + wz.w * values.w)) * frame.spacing.y;
+}
+
+// Kahan's difference of products: on a shared edge the sign must be right.
+float area(vec2 a, vec2 b) {
+    precise float w = a.y * b.x;
+    precise float error = fma(-a.y, b.x, w);
+    precise float difference = fma(a.x, b.y, -w);
+    return difference + error;
+}
+
+// A pool word as the float it holds.
+float pooled(uint at) {
+    return uintBitsToFloat(pool[at]);
+}
+
+// PowderGeometry::displacement_weight.
+float powder_weight(vec2 p) {
+    uint count = frame.ground.x, rows = frame.ground.z, low = 0u, high = count;
+    while (low < high) {
+        uint middle = (low + high) / 2u;
+        if (faces[middle].prefix_right < p.x) low = middle + 1u;
+        else high = middle;
+    }
+    for (uint n = low; n < count && faces[n].bounds.x <= p.x; ++n) {
+        Face face = faces[n];
+        if (p.x > face.bounds.z || p.y < face.bounds.y || p.y > face.bounds.w) continue;
+        uint base = face.slot * frame.ground.y, triangles = base + rows * 5u, first = 0u;
+        for (uint row = 0u; row < rows; ++row) {
+            uint at = base + row * 5u, i = first, end = pool[at + 4u];
+            first = end;
+            if (p.x < pooled(at) || p.x > pooled(at + 2u) || p.y < pooled(at + 1u) || p.y > pooled(at + 3u)) continue;
+            for (; i < end; ++i) {
+                uint t = triangles + i * 9u;
+                vec2 u = vec2(pooled(t), pooled(t + 1u)) - p;
+                vec2 v = vec2(pooled(t + 3u), pooled(t + 4u)) - p;
+                vec2 w = vec2(pooled(t + 6u), pooled(t + 7u)) - p;
+                float wa = area(v, w), wb = area(w, u), wc = area(u, v);
+                if (min(wa, min(wb, wc)) < 0.0 && max(wa, max(wb, wc)) > 0.0) continue;
+                float sum = wa + wb + wc;
+                if (sum == 0.0) continue;
+                return clamp((wa * pooled(t + 2u) + wb * pooled(t + 5u) + wc * pooled(t + 8u)) / sum, 0.0, 1.0);
+            }
+        }
+    }
+    return 0.0;
+}
+
+float field_height(ivec2 at) {
+    return roundEven(texelFetch(snow_field, at, 0).r * 255.0);
+}
+
+// CourseScene::snow_rise: metres the drawn snow lies above the ride terrain.
+float snow_rise(vec2 p) {
+    vec2 uv = (p - frame.snow_window.xy) * frame.snow_window.z;
+    vec2 offset = abs(uv - 0.5);
+    float border = max(offset.x, offset.y);
+    if (border >= 0.48) return 0.0;
+    vec2 cell = uv * float(textureSize(snow_field, 0).x) - 0.5;
+    vec2 part = fract(cell);
+    ivec2 at = ivec2(cell);
+    float near = mix(field_height(at), field_height(at + ivec2(1, 0)), part.x);
+    float beyond = mix(field_height(at + ivec2(0, 1)), field_height(at + ivec2(1, 1)), part.x);
+    float height = mix(near, beyond, part.y) - 128.0;
+    float rise = (0.20 * height / (height < 0.0 ? 128.0 : 127.0)) * (1.0 - smoothstep(0.34, 0.48, border));
+    return rise != 0.0 ? rise * powder_weight(p) : 0.0;
+}
+
+// The sparkle's phase reaches 1e5 radians, beyond what sin() keeps: reduce it first.
+float reduced_sin(float x) {
+    float turns = roundEven(x * 0.15915494309189535);
+    precise float rest = fma(turns, -6.28125, x);
+    rest = fma(turns, -0.0019353071795864769, rest);
+    return sin(rest);
+}
+
+uint shadow_depth(uint i) {
+    return (shadow_depths[i >> 2] >> ((i & 3u) * 8u)) & 0xffu;
+}
+
+// GroundShadows::visibility (G 10048010).
+float map_visibility(vec2 at) {
+    float column = roundEven(at.x * 0.5), row = roundEven(at.y * 0.5);
+    uint width = frame.shadow.x, height = frame.shadow.y;
+    if (!(column >= 0.0 && row >= 0.0 && column + 1.0 < float(width) && row + 1.0 < float(height))) return 0.0;
+    if (frame.shadow.z == 0u) return 1.0;
+    uint i = uint(row) * width + uint(column);
+    return 1.0 - float(shadow_depth(i) + shadow_depth(i + 1u) + shadow_depth(i + width) +
+                       shadow_depth(i + width + 1u)) / 1024.0;
+}
+
+uint receiver_index(float position, uint count) {
+    precise float cell = roundEven(fma(position, frame.spacing.z, -0.5));
+    if (!(cell > 0.0 && cell < 2147483648.0)) return 0u;
+    return min(uint(cell), count - 1u);
+}
+
+// GroundShadows::volume_visibility (G 10047f70): one clamped control, +Y down.
+float sunlight(vec3 at) {
+    if (frame.sun_colour.w == 0.0) return 1.0;
+    uint column = receiver_index(at.x, frame.size.z), row = receiver_index(at.z, frame.size.w);
+    float ground = shadow_heights[row * frame.size.z + column];
+    precise float clearance = fma(-0.1, at.y, ground);
+    if (!(clearance >= 0.5)) return map_visibility(at.xz);
+    float x = roundEven(at.x * 0.5), z = roundEven(at.z * 0.5);
+    uint depth = 0u;
+    if (frame.shadow.z != 0u && x >= 0.0 && x < float(frame.shadow.x) && z >= 0.0 && z < float(frame.shadow.y))
+        depth = shadow_depth(uint(z) * frame.shadow.x + uint(x));
+    precise float above = fma(-0.1, float(depth), ground);
+    return above > at.y ? 1.0 : 0.0;
+}
+
+// Snow flying into the rider is not seen inside him: this picture's pose only.
+bool inside_body(vec3 p) {
+    for (uint i = 0u; i < c.clock.z; ++i) {
+        vec3 from = body[i].from_radius.xyz, axis = body[i].to.xyz - from;
+        float along = clamp(dot(p - from, axis) / max(dot(axis, axis), 1e-12), 0.0, 1.0);
+        vec3 off = p - from - axis * along;
+        float radius = body[i].from_radius.w;
+        if (dot(off, off) < radius * radius) return true;
+    }
+    return false;
+}
+
+#if defined(GRAINS) || defined(GRAINS_OUT)
+uint scramble(uint x) {
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x = (x ^ (x >> 15)) * 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+// Upstream gradient noise, its directions quantised into a table.
+float wave(vec2 p) {
+    ivec2 truncated = ivec2(p);
+    ivec2 lattice = truncated - ivec2(greaterThan(vec2(truncated), p));
+    uvec2 base = uvec2(lattice);
+    vec2 f = p - vec2(lattice);
+    vec2 fade = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    const uint salt = 0x9e3779b9u;
+    vec4 corner;
+    for (uint y = 0u; y < 2u; ++y) {
+        uint row = scramble(base.y + y + salt);
+        for (uint x = 0u; x < 2u; ++x) {
+            uint seed = scramble(base.x + x + row);
+            corner[y * 2u + x] = dot(gradients[scramble(seed + salt) >> 22], f - vec2(x, y));
+        }
+    }
+    return 1.5 * mix(mix(corner.x, corner.y, fade.x), mix(corner.z, corner.w, fade.x), fade.y);
+}
+
+vec3 swirl(vec3 p, float age) {
+    return vec3(wave(vec2(p.z, -p.y) * 0.9 + vec2(age * 0.23, 7.0)),
+                -0.6 * wave(vec2(p.x, p.z) * 0.8 + vec2(age * 0.19, 31.0)),
+                wave(vec2(p.x, -p.y) * 0.9 + vec2(age * 0.21, 57.0)));
+}
+
+vec3 dust_light(vec3 position, float toward, float open) {
+    // Henyey-Greenstein air scattering. Sky is installed ambient light;
+    // only the amount of direct sunlight depends on direction/visibility.
+    const float forward = 0.66;
+    float g = 1.0 + forward * forward - 2.0 * forward * toward;
+    float phase = min(1.1, (1.0 - forward * forward) / (g * sqrt(g)) * 0.105 + 0.07);
+    const vec3 warmth = 0.62 * vec3(0.92, 0.95, 1.05) + 0.38 * vec3(1.04, 0.87, 0.64);
+    vec3 light = frame.ambient.rgb * 1.05 + frame.sun_colour.rgb * warmth * (phase * open);
+    for (uint i = 0u; i < frame.shadow.w; ++i) {
+        vec4 lamp = frame.lamps[i].position_range;
+        float fade = max(0.0, 1.0 - distance(lamp.xyz, position) / lamp.w);
+        light += frame.lamps[i].colour.rgb * fade * fade;
+    }
+    return light;
+}
+
+void store(uint launch, vec3 position, vec3 right, vec3 up, uint colour) {
+    uint at = launch * vertex_words;
+    uvec3 p = floatBitsToUint(position), r = floatBitsToUint(right), u = floatBitsToUint(up);
+    posed[at] = p.x;
+    posed[at + 1u] = p.y;
+    posed[at + 2u] = p.z;
+    posed[at + 3u] = r.x;
+    posed[at + 4u] = r.y;
+    posed[at + 5u] = r.z;
+    posed[at + 6u] = u.x;
+    posed[at + 7u] = u.y;
+    posed[at + 8u] = u.z;
+    posed[at + 9u] = 0u;
+    posed[at + 10u] = colour;
+}
+
+// False for a grain that leaves nothing on the screen.
+bool grain(Launch g, out vec3 position, out vec3 right, out vec3 up, out uint colour) {
+    float elapsed = float(c.clock.x - g.tick) * tick_seconds;
+    float age = float(c.clock.y - g.tick) * tick_seconds;
+    float luck = g.luck;
+    vec3 start = vec3(g.x, g.y, g.z), velocity = vec3(g.vx, g.vy, g.vz);
+    mat3 eye_from_world = mat3(frame.view), world_from_eye = transpose(eye_from_world);
+    float near_plane = frame.lens.x, far_plane = frame.lens.y;
+
+    // Smearing changes screen position but not the quad's depth. Bound that
+    // depth before the noise and terrain lookup: drag can only shorten launch
+    // travel, and the two swirls move a grain less than 1 m.
+    vec3 ahead_of_eye = -world_from_eye[2];
+    float launch_depth = dot(ahead_of_eye, start - frame.camera.xyz);
+    if (!(launch_depth >= near_plane && launch_depth <= far_plane)) {
+        float travel = age * dot(ahead_of_eye, velocity);
+        float reach = 1.0 + age * frame.sun.w;
+        if (!(launch_depth + max(0.0, travel) + reach >= near_plane &&
+              launch_depth + min(0.0, travel) - reach <= far_plane)) return false;
+    }
+
+    if (elapsed <= 0.0) return false;
+    float life = 1.1 + 3.4 * luck * luck;
+    if (elapsed >= life) return false;
+    float heft = fract(luck * 7.31);
+    float heavy = 0.20 + 0.42 * (heft * heft);
+    float fall = 0.30 + 1.7 * heavy;
+    float sail = 0.95 - 1.1 * heavy;
+    float slowed = -heavy * (exp(-elapsed / heavy) - 1.0);
+    float drifted = elapsed - slowed;
+    vec3 wind = vec3(frame.drift.x, 0.0, frame.drift.y);
+    vec3 centre = start + velocity * slowed + wind * (sail * drifted);
+    centre.y += fall * drifted;
+    if (elapsed > 0.05) {
+        float loose = smoothstep(0.05, 1.4, elapsed);
+        centre += loose * (0.24 * swirl(start * 1.3 + velocity * 0.35 + vec3(luck * 2.0, -luck * 2.0, luck * 2.0),
+                                        elapsed) +
+                           0.05 * swirl(start * 5.0 + velocity * 1.6 + vec3(luck * 9.0, -luck * 9.0, luck * 9.0),
+                                        elapsed * 2.0));
+    }
+    float surface = ground_height(centre.xz);
+    if (frame.snow_window.w != 0.0) surface -= snow_rise(centre.xz);
+    float above = surface - centre.y;
+    if (above < 0.0) return false;
+    float size = fract(luck * 91.7), size2 = size * size;
+    float radius = 0.0009 + 0.0022 * (size2 * size2 * size);
+    float fade = 1.0 - smoothstep(life * 0.55, life, elapsed);
+    float rare = fract(luck * 57.31), rare2 = rare * rare;
+    float alpha = 0.35 * fade * smoothstep(0.0, 0.02, above) * (0.16 + 1.9 * (rare2 * rare2));
+    if (alpha <= 0.0) return false;
+
+    // Wobble projects both ends of the exposure. Integrate drag over that
+    // interval; both ends use the same swirl.
+    const float shutter = 1.0 / 90.0;
+    float duration = min(elapsed, shutter);
+    float previous_slowed = elapsed > shutter ? -heavy * (exp((shutter - elapsed) / heavy) - 1.0) : 0.0;
+    float travelled = slowed - previous_slowed;
+    vec3 flow = wind * sail + vec3(0.0, fall, 0.0);
+    vec3 streak = velocity * travelled + flow * (duration - travelled);
+    float light_gain = 1.0;
+    if (fract(luck * 13.7) >= 0.72) {
+        float time = float(c.clock.x) * tick_seconds;
+        precise float phase = time * (4.0 + 9.0 * luck) + luck * 60.0;
+        light_gain += 9.0 * pow(abs(reduced_sin(phase)), 24.0);
+    }
+
+    vec3 offset = centre - frame.camera.xyz;
+    vec3 eye = eye_from_world * offset;
+    float depth = -eye.z;
+    if (depth < near_plane || depth > far_plane) return false;
+    float focal = frame.camera.w;
+    vec2 screen_half = frame.lens.zw;
+    vec2 now = eye.xy * (focal / depth);
+
+    vec3 exposure = eye_from_world * streak;
+    float fraction = exposure.z < 0.0 ? min(1.0, (depth - near_plane) / -exposure.z) : 1.0;
+    vec3 previous = eye - fraction * exposure;
+    vec2 along = now - previous.xy * (focal / -previous.z);
+    float smear = length(along);
+    vec2 ahead = smear > 0.01 ? along / smear : vec2(1.0, 0.0);
+    vec2 side = vec2(-ahead.y, ahead.x);
+
+    float far = length(offset);
+    // The donor's ordinary aperture with the neutral 4 m focus when there is
+    // no gameplay lens or focus control.
+    float blur = min(90.0, abs(0.25 - 1.0 / far) * 0.008 * focal);
+    float real = radius * focal / far;
+    float disc = max(real, 2.3 * screen_half.y / 1350.0) + blur;
+    float width = 0.6 * disc, extent_along = width + 0.5 * smear;
+    vec2 right_pixels = ahead * extent_along, up_pixels = side * width;
+    vec2 half_exposure = along * 0.5;
+    // Cull the whole quad, not the closing shutter position. Long streaks
+    // and defocused discs can reach in across the screen edge.
+    vec2 reach = abs(right_pixels) + abs(up_pixels);
+    if (any(greaterThan(abs(now - half_exposure), screen_half + reach + 1.0))) return false;
+    float coverage = min(1.0, real * real / (disc * disc)) * disc / (disc + smear);
+
+    // The shaded side of a fresh crown sees mostly sky. Once it thins entirely
+    // the direction of launch cannot change its lighting.
+    float open = 1.0;
+    if (age < 1.1) {
+        vec2 heading = normalize(velocity.xz + 1e-4);
+        float sun_side = mix(0.34, 1.0, smoothstep(-0.7, 0.6, dot(heading, frame.drift.zw)));
+        open = mix(sun_side, 1.0, smoothstep(0.1, 1.1, age));
+    }
+    vec3 lit = dust_light(centre, dot(offset / far, frame.sun.xyz), sunlight(centre));
+    vec3 scatter = mix(frame.ambient.rgb * 1.15, lit, open);
+    float opacity = alpha * min(1.0, coverage * 2.6);
+    // Wobble weights RGB by particle coverage but uses only .35 of that
+    // coverage to hide the background. The RGBA disc attenuates both once.
+    float energy = (1.15 / 0.35) * opacity * light_gain;
+    uvec3 rgb = uvec3(clamp(scatter * vec3(0.95, 0.97, 1.0) * energy, 0.0, 1.0) * 255.0 + 0.5);
+    colour = (uint(opacity * 255.0 + 0.5) << 24) | rgb.r | (rgb.g << 8) | (rgb.b << 16);
+    if (colour == 0u || inside_body(centre)) return false;
+
+    // Rebuild the projected screen quad at the grain's current depth;
+    // camera-axis projection of a world-space streak omits its change in
+    // perspective when moving toward or away from the camera.
+    float scale = depth / focal;
+    position = centre - world_from_eye * vec3(half_exposure * scale, 0.0);
+    right = world_from_eye * vec3(right_pixels * scale, 0.0);
+    up = world_from_eye * vec3(up_pixels * scale, 0.0);
+    return true;
+}
+
+#ifdef GRAINS
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    bool visible = false;
+    if (i < c.range.y + c.range.w) {
+        vec3 position, right, up;
+        uint colour;
+        visible = grain(launches[ring_slot(i)], position, right, up, colour);
+        if (visible) store(i, position, right, up, colour);
+        else posed[i * vertex_words + 10u] = 0u;
+    }
+    count_visible(visible);
+}
+#else
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    bool visible = i < c.range.y + c.range.w && posed[i * vertex_words + 10u] != 0u;
+    shown[gl_LocalInvocationIndex] = uint(visible);
+    memoryBarrierShared();
+    barrier();
+    if (!visible) return;
+    uint from = i * vertex_words, to = output_place() * vertex_words;
+    for (uint word = 0u; word < vertex_words; ++word) vertices[to + word] = posed[from + word];
+}
+#endif
+#else
+const float gravity = 8.6;
+const float clump_step = 0.085;
+const int clump_steps = 18;
+
+vec3 clump_at(Launch launch, float flight) {
+    vec3 p = vec3(launch.x, launch.y, launch.z) + 0.94 * flight * vec3(launch.vx, launch.vy, launch.vz);
+    p.y += 0.5 * gravity * flight * flight;
+    return p;
+}
+
+// The surface a clump falls onto: the current snow where its path can cross it.
+float landing_height(vec2 p, bool displaced) {
+    float ride = ground_height(p);
+    return displaced ? ride - snow_rise(p) : ride;
+}
+
+struct Landing {
+    float time;
+    vec3 place;
+};
+
+// Probes up to the bracket holding the drawn age; a later hit is still flying.
+Landing clump_landing(Launch launch, float elapsed, bool displaced) {
+    float low = 0.0;
+    for (int i = 1; i <= clump_steps; ++i) {
+        float high = float(i) * clump_step;
+        vec3 place = clump_at(launch, high);
+        // On uneven ground a rising piece can still hit an upslope bank.
+        if (place.y > landing_height(place.xz, displaced)) {
+            for (int j = 0; j < 5; ++j) {
+                float middle = (low + high) * 0.5;
+                vec3 p = clump_at(launch, middle);
+                if (p.y > landing_height(p.xz, displaced)) high = middle;
+                else low = middle;
+            }
+            if (high > elapsed) return Landing(high, vec3(0.0));
+            place = clump_at(launch, high);
+            place.y = landing_height(place.xz, displaced);
+            return Landing(high, place);
+        }
+        if (high >= elapsed) break;
+        low = high;
+    }
+    return Landing(-1.0, vec3(0.0));
+}
+
+// ride_surface.cpp's material_index: nearest even, clamped to the map.
+uint material_index(float position, float reciprocal, uint samples) {
+    float value = position * reciprocal * float(samples);
+    if (!(value > 0.0 && value < 2147483648.0)) return 0u;
+    if (value >= float(samples - 1u)) return samples - 1u;
+    uint lower = uint(value);
+    float fraction = value - float(lower);
+    return lower + uint(fraction > 0.5 || (fraction == 0.5 && (lower & 1u) != 0u));
+}
+
+// Replacement snow under a point; painted lanes, water and ice have none.
+float snow_depth(vec2 p) {
+    float spacing = frame.spacing.y;
+    if (p.x < 0.0 || p.y < 0.0 || p.x >= float(frame.size.x) * spacing || p.y >= float(frame.size.y) * spacing)
+        return 0.0;
+    if (frame.cover_size.x == 0u) return frame.cover.z;
+    uint column = material_index(p.x, frame.cover.x, frame.cover_size.x);
+    uint row = material_index(p.y, frame.cover.y, frame.cover_size.y);
+    return cover_depths[row * frame.cover_size.x + column];
+}
+
+bool clump(Launch launch, out Pose pose) {
+    uint age_ticks = c.clock.x - launch.tick;
+    float elapsed = float(age_ticks) * tick_seconds;
+    if (elapsed <= 0.0 || elapsed > 240.0) return false;
+    // Wobble stores the fallen snow at launch in whole millimetres. The run's
+    // constant weather lets us recover that baseline from its tick. Keep the
+    // product's error, or a launch near a whole millimetre takes the wrong one.
+    float born = float(launch.tick), now = float(c.clock.x);
+    precise float fallen = born * frame.refill.x;
+    precise float error = fma(born, frame.refill.x, -fallen) + born * frame.refill.y;
+    float whole = floor(fallen);
+    whole += floor((fallen - whole) + error);
+    precise float today = now * frame.refill.x;
+    precise float buried = ((today - whole) + (fma(now, frame.refill.x, -today) + now * frame.refill.y)) * 0.001;
+    float luck = launch.luck;
+    float size = fract(luck * 17.3), size2 = size * size;
+    float radius = 0.0018 + 0.020 * (size2 * size2 * size2);
+    if (launch.vy > 0.0) radius *= 1.9;
+    if (buried > 2.0 * radius) return false;
+    // Like the donor's clump vertex shader, fall onto the current snow where
+    // it differs from the ride terrain. Clumps fly straight in XZ.
+    vec2 from = vec2(launch.x, launch.z), to = clump_at(launch, float(clump_steps) * clump_step).xz;
+    bool displaced = frame.snow_window.w != 0.0 && max(from.x, to.x) >= frame.displaceable.x &&
+                     min(from.x, to.x) <= frame.displaceable.z && max(from.y, to.y) >= frame.displaceable.y &&
+                     min(from.y, to.y) <= frame.displaceable.w;
+    Landing landing = clump_landing(launch, elapsed, displaced);
+    bool settled = landing.time > 0.0 && elapsed >= landing.time;
+    if ((landing.time < 0.0 && elapsed > 1.5) || (settled && !(snow_depth(landing.place.xz) > 0.004))) return false;
+
+    float fly = settled ? landing.time : elapsed;
+    vec3 p = clump_at(launch, fly);
+    radius *= smoothstep(0.2, 2.0, distance(frame.camera.xyz, p));
+    if (buried > 2.0 * radius) return false;
+    if (settled) {
+        p = landing.place;
+        p.y += 0.15 * radius + buried;
+    }
+    pose.centre = p;
+    pose.radius = radius;
+    pose.spin = fly * (6.0 + 16.0 * fract(luck * 3.1)) + luck * 40.0;
+    pose.flying = settled ? 1.0 - smoothstep(0.0, 0.1, elapsed - landing.time) : 1.0;
+    for (int i = 0; i < 6; ++i)
+        if (dot(frame.planes[i], vec4(p, 1.0)) < -radius) return false;
+    return radius > 0.0 && !inside_body(p);
+}
+
+#ifdef CLUMPS
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    bool visible = false;
+    if (i < c.range.y) {
+        Pose pose;
+        visible = clump(launches[c.range.x + i], pose);
+        pose.visible = uint(visible);
+        posed[i] = pose;
+    }
+    count_visible(visible);
+}
+#else
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    bool visible = i < c.range.y && posed[i].visible != 0u;
+    shown[gl_LocalInvocationIndex] = uint(visible);
+    memoryBarrierShared();
+    barrier();
+    if (!visible) return;
+    uint corners = uint(shape.length()) / vertex_words;
+    uint first = output_place() * corners * vertex_words;
+    Launch launch = launches[c.range.x + i];
+    Pose pose = posed[i];
+    float luck = launch.luck, co = cos(pose.spin), si = -sin(pose.spin);
+    vec3 axis = normalize(fract(vec3(5.3, 9.7, 2.9) * luck) - 0.49) * vec3(1.0, -1.0, 1.0);
+
+    vec3 sun = frame.sun.xyz;
+    float sunny = sunlight(pose.centre - vec3(0.0, 0.008, 0.0));
+    float toward = max(0.0, dot(normalize(pose.centre - frame.camera.xyz), sun));
+    float toward2 = toward * toward;
+    float thickness = 0.003 + 0.9 * pose.radius;
+    vec3 direct_sun = frame.sun_colour.rgb * sunny;
+    float backlight = 0.90 + 0.90 * toward2 * toward2;
+    vec3 transmission = (1.0 / (thickness + 0.0028)) * 0.0014 * (0.10 + 0.90 * toward2 * toward) *
+                        exp(-thickness * vec3(9.0, 4.0, 0.0));
+    vec3 fill = frame.sun_colour.rgb * mix(0.17 * sunny, 0.05 + 0.13 * sunny, pose.flying) +
+                frame.ambient.rgb * (0.55 * pose.flying);
+
+    for (uint corner = 0u; corner < corners; ++corner) {
+        uint from = corner * vertex_words, at = first + from;
+        vec3 local = vec3(shape[from], shape[from + 1u], shape[from + 2u]);
+        vec3 bent = vec3(shape[from + 3u], shape[from + 4u], shape[from + 5u]);
+        vec3 position = pose.centre + pose.radius * (co * local + si * cross(axis, local) +
+                                                     (1.0 - co) * dot(axis, local) * axis);
+        vec3 normal = co * bent + si * cross(axis, bent) + (1.0 - co) * dot(axis, bent) * axis;
+
+        float facing = dot(normal, sun);
+        float lands = max(0.0, (facing + 0.02) / 1.02);
+        vec3 through = transmission * (1.0 - smoothstep(-0.35, 0.35, facing));
+        vec3 direct = (lands + through) * backlight * direct_sun;
+        float open = mix(clamp(0.5 - 0.42 * normal.y, 0.25, 1.0), 1.0, pose.flying);
+        vec3 bounce = direct_sun * (max(0.0, -sun.y) * 0.07 * (0.5 + 0.5 * normal.y));
+        vec3 ambient = (frame.ambient.rgb + bounce) * open / (1.0 - vec3(0.69, 0.81, 0.91) * (1.0 - open));
+        // At these sizes the crystal texture is unresolved; .55 is the donor's
+        // mean gap lighting before applying fresh snow reflectance.
+        vec3 lit = (direct + ambient) * vec3(0.91, 0.94, 0.97) * ((0.52 + 0.84 * 0.55) * 1.3) + fill;
+        uvec3 rgb = uvec3(clamp(lit, 0.0, 1.0) * 255.0);
+
+        uvec3 p = floatBitsToUint(position), n = floatBitsToUint(normal);
+        vertices[at] = p.x;
+        vertices[at + 1u] = p.y;
+        vertices[at + 2u] = p.z;
+        vertices[at + 3u] = n.x;
+        vertices[at + 4u] = n.y;
+        vertices[at + 5u] = n.z;
+        for (uint word = 6u; word < 10u; ++word) vertices[at + word] = 0u;
+        vertices[at + 10u] = 0xff000000u | rgb.r | (rgb.g << 8) | (rgb.b << 16);
+    }
+}
+#endif
+#endif
+#endif

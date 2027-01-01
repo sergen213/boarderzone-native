@@ -24,18 +24,26 @@ struct PowderCloudSlices {
                bool desktop = false);
 };
 
+// Live play bounds what one frame solves and catches up over the next ones;
+// recordings, seeks, captures and exports are exact in the frame they draw.
+enum class PowderPlay { live, recorded };
+
 class PowderCloud {
 public:
     PowderCloud();
     ~PowderCloud();
 
-    // The plume must outlive this presenter. Attach before stepping or seeking.
-    void load(PowderPlume& plume, float wind, bool desktop);
-    // Uses the current camera and lighting. Call before beginFrame for streaming uploads.
-    void prepare(CourseScene& scene, hr::render::IRenderer& renderer);
+    // Create the volume, its GPU buffers, kernels, textures and mesh, so the first
+    // landing costs no more than any other. The plume and the renderer must
+    // outlive this presenter. Attach before stepping or seeking.
+    void load(PowderPlume& plume, float wind, bool desktop, hr::render::IRenderer& renderer);
+    // Records the volume's GPU steps and, for the current camera and lighting,
+    // what it shows. Call before beginFrame, every frame: the air moves on unseen.
+    void prepare(CourseScene& scene, hr::render::IRenderer& renderer, PowderPlay play);
     void draw(hr::render::IRenderer& renderer) const;
     void reset();
     bool active() const { return visible_; }
+    std::uint64_t steps() const; // Solver steps run so far.
 
 private:
     struct SliceView {
@@ -46,18 +54,16 @@ private:
     };
 
     template<bool Desktop>
-    void prepare_flow(PowderFlowGrid<Desktop>& flow, CourseScene& scene, hr::render::IRenderer& renderer);
+    void prepare_flow(PowderFlowGrid<Desktop>& flow, CourseScene& scene, hr::render::IRenderer& renderer,
+                      PowderPlay play);
 
     using MobileFlow = std::unique_ptr<PowderFlowGrid<false>>;
     using DesktopFlow = std::unique_ptr<PowderFlowGrid<true>>;
     PowderPlume* plume_ = nullptr;
     std::variant<MobileFlow, DesktopFlow> flow_;
     float wind_ = 0.f;
-    glm::vec3 lit_toward_sun_{};
-    const HeightField* flow_terrain_ = nullptr;
     bool density_dirty_ = false, stretch_dirty_ = false;
     bool mesh_dirty_ = false, visible_ = false;
-    bool desktop_textures_ = false;
     PowderRows density_rows_, stretch_rows_;
     std::optional<SliceView> slice_view_;
     PowderCloudSlices slices_;

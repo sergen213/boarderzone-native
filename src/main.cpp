@@ -171,6 +171,7 @@ Usage: boarderzone-native [--game-dir PATH] [command]
     [--anisotropy 1|2|4|8|16] [--msaa 1|2|4] [--no-snow] [--no-lamps] [--sunlight PERCENT] [--paused]
     [--[no-]light-snow] [--[no-]replay-clearance] [--[no-]smooth-rider] [--[no-]shadows] [--[no-]smooth-camera]
     [--[no-]foliage-mips] [--[no-]transparent-mips]
+    [--[no-]smooth-normals]       Smooth lighting across rounded terrain, scenery and riders.
     [--[no-]terrain-occlusion] [--[no-]lamp-halos] [--[no-]snow-bounce] [--[no-]snow-glints]
     [--[no-]bloom] [--[no-]auto-exposure]  SDR highlights and scene brightness, before the HUD
     [--[no-]contact-shadows] [--[no-]powder-shadows] [--[no-]wobble-snow] [--[no-]fine-powder]
@@ -526,7 +527,8 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                    option == "--mountain-fog" || option == "--no-mountain-fog" ||
                    option == "--course-fog" || option == "--no-course-fog" ||
                    option == "--replay-clearance" || option == "--no-replay-clearance" ||
-                   option == "--smooth-rider" || option == "--no-smooth-rider") {
+                   option == "--smooth-rider" || option == "--no-smooth-rider" ||
+                   option == "--smooth-normals" || option == "--no-smooth-normals") {
             course_option = true;
             if (option == "--weather") {
                 view.weather = argument();
@@ -604,6 +606,8 @@ int run(int argc, char** argv, nlohmann::json* menu_result) {
                 view.quality.snow_glints = option == "--snow-glints";
             else if (option == "--wobble-snow" || option == "--no-wobble-snow")
                 view.quality.wobble_snow = option == "--wobble-snow";
+            else if (option == "--smooth-normals" || option == "--no-smooth-normals")
+                view.quality.smooth_normals = option == "--smooth-normals";
             else if (option == "--deck-clearance" || option == "--no-deck-clearance")
                 view.quality.deck_clearance = option == "--deck-clearance";
             else if (option == "--fade-ghosts" || option == "--no-fade-ghosts")

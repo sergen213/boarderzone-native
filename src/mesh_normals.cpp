@@ -5,7 +5,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <numbers>
+#include <numeric>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 namespace boarder {
@@ -204,6 +207,95 @@ std::vector<glm::vec3> shade_normals(ShadeGroups& groups, std::span<const glm::v
     return normals;
 }
 } // namespace
+
+std::vector<std::uint32_t> weld_positions(std::span<const glm::vec3> points) {
+    // Cells as wide as the tolerance hold one representative at most.
+    using Cell = std::array<std::int64_t, 3>;
+    struct Hash {
+        std::size_t operator()(const Cell& c) const {
+            return std::size_t(c[0]) * 73856093u ^ std::size_t(c[1]) * 19349663u ^ std::size_t(c[2]) * 83492791u;
+        }
+    };
+    std::unordered_map<Cell, std::uint32_t, Hash> cells;
+    cells.reserve(points.size());
+    std::vector<std::uint32_t> result(points.size());
+    for (std::uint32_t i = 0; i < points.size(); ++i) {
+        const auto p = points[i];
+        const Cell cell{std::llround(p.x / weld_tolerance), std::llround(p.y / weld_tolerance),
+                        std::llround(p.z / weld_tolerance)};
+        std::uint32_t found = i;
+        for (int near = 0; near < 27 && found == i; ++near) {
+            const auto at = cells.find({cell[0] + near % 3 - 1, cell[1] + near / 3 % 3 - 1, cell[2] + near / 9 - 1});
+            if (at == cells.end()) continue;
+            const auto q = points[at->second];
+            if (std::abs(p.x - q.x) <= weld_tolerance && std::abs(p.y - q.y) <= weld_tolerance &&
+                std::abs(p.z - q.z) <= weld_tolerance)
+                found = at->second;
+        }
+        result[i] = found;
+        if (found == i) cells.try_emplace(cell, i);
+    }
+    return result;
+}
+
+std::vector<glm::vec3> smooth_corner_normals(std::span<const glm::vec3> corners,
+                                             std::span<const std::uint32_t> masks) {
+    const auto weld = weld_positions(corners);
+    const auto next = [](std::uint32_t c) { return c % 3 == 2 ? c - 2 : c + 1; };
+    std::vector<glm::dvec3> faces(masks.size(), glm::dvec3(0));
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> edges; // Welded ends, first corner.
+    edges.reserve(corners.size());
+    for (std::uint32_t c = 0; c < 3 * masks.size(); c += 3) {
+        const glm::dvec3 a(corners[c]);
+        const auto area = glm::cross(glm::dvec3(corners[c + 1]) - a, glm::dvec3(corners[c + 2]) - a);
+        const auto length = glm::length(area);
+        if (!(length > 0) || weld[c] == weld[c + 1] || weld[c + 1] == weld[c + 2] || weld[c] == weld[c + 2])
+            continue;
+        faces[c / 3] = area / length;
+        for (std::uint32_t i = c; i < c + 3; ++i) {
+            const auto [low, high] = std::minmax(weld[i], weld[next(i)]);
+            edges.emplace_back(std::uint64_t(low) << 32 | high, i);
+        }
+    }
+    std::ranges::sort(edges);
+
+    std::vector<std::uint32_t> parent(corners.size());
+    std::iota(parent.begin(), parent.end(), 0u);
+    const auto root = [&](std::uint32_t c) {
+        while (parent[c] != c) c = parent[c] = parent[parent[c]];
+        return c;
+    };
+    const auto cosine = [](float degrees) { return std::cos(double(degrees) * std::numbers::pi / 180); };
+    const double crease = cosine(crease_degrees), authored = cosine(authored_crease_degrees);
+    for (std::size_t first = 0, end = 0; first < edges.size(); first = end) {
+        while (end < edges.size() && edges[end].first == edges[first].first) ++end;
+        for (std::size_t i = first; i < end; ++i)
+            for (std::size_t j = i + 1; j < end; ++j) {
+                const auto a = edges[i].second, b = edges[j].second;
+                const auto one = masks[a / 3], other = masks[b / 3];
+                if (glm::dot(faces[a / 3], faces[b / 3]) < (one && other && !(one & other) ? authored : crease))
+                    continue;
+                const bool same = weld[a] == weld[b];
+                parent[root(a)] = root(same ? b : next(b));
+                parent[root(next(a))] = root(same ? next(b) : b);
+            }
+    }
+
+    std::vector<glm::dvec3> sums(corners.size(), glm::dvec3(0));
+    for (std::uint32_t c = 0; c < 3 * masks.size(); ++c) {
+        const auto& face = faces[c / 3];
+        if (face == glm::dvec3(0)) continue;
+        const glm::dvec3 origin(corners[c]);
+        const auto to_next = glm::dvec3(corners[next(c)]) - origin;
+        const auto to_previous = glm::dvec3(corners[next(next(c))]) - origin;
+        const double angle = std::atan2(glm::length(glm::cross(to_next, to_previous)), glm::dot(to_next, to_previous));
+        sums[root(c)] += angle * face;
+    }
+    std::vector<glm::vec3> normals(corners.size(), glm::vec3(0));
+    for (std::uint32_t c = 0; c < 3 * masks.size(); ++c)
+        if (faces[c / 3] != glm::dvec3(0)) normals[c] = mesh_unit_normal(glm::vec3(sums[root(c)]));
+    return normals;
+}
 
 std::vector<std::uint32_t> mesh_render_indices(const surrender::Mesh& mesh) {
     ShadeGroups groups{mesh, mesh.material_ids, std::vector<Corner>(3 * mesh.triangles.size(), discarded), 0};

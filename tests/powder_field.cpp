@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace boarder;
@@ -280,6 +281,118 @@ void slump_and_refill() {
           "Expired contacts still disturbed the surface");
 }
 
+int height_above_neutral(std::span<const std::uint8_t> image, int x0, int x1, int z0, int z1) {
+    int sum = 0;
+    for (int z = z0; z < z1; ++z)
+        for (int x = x0; x < x1; ++x) sum += std::max(0, cell(image, x, z)[0] - 128);
+    return sum;
+}
+
+void body_imprint() {
+    PowderField field;
+    // A forearm lying along Z, set down hard: a rounded bed .10 m deep.
+    const glm::vec2 a(8.03125f, 7.78125f), b(8.03125f, 8.28125f);
+    field.clear({0, 0}, 100, 0, 0);
+    field.press(BodyStroke{a, b, a, b, .14f, .10f, 2.f, 100, 0});
+    const auto pixels = field.pixels();
+    const auto bed = sample(pixels, {8.03125f, 8.03125f}), flank = sample(pixels, {8.15625f, 8.03125f});
+    check(bed[0] == 64 && bed[1] > 0, "A landing limb did not press a packed bed to its depth");
+    check(flank[0] > bed[0] && flank[0] < 128, "The bed under a limb is not round");
+    check(sample(pixels, {8.28125f, 8.03125f})[0] > 128 && sample(pixels, {8.28125f, 8.03125f})[2] > 0,
+          "Displaced snow did not heap into a loose rim");
+    check(sample(pixels, {9.5f, 8.03125f}) == untouched, "A limb disturbed snow out of reach");
+    // Resting without an impact only presses: nothing is thrown up.
+    field.clear({0, 0}, 200, 0, 0);
+    field.press(BodyStroke{a, b, a, b, .14f, .10f, 0.f, 200, 0});
+    check(height_above_neutral(field.pixels(), 0, size, 0, size) == 0, "A resting limb heaped snow around itself");
+}
+
+void body_drag() {
+    PowderField field;
+    // A limb lying across its motion, dragged along +X in .02 m steps.
+    field.clear({0, 0}, 160, 0, 0);
+    for (int tick = 0; tick < 100; ++tick) {
+        const float x = 6.f + .02f * tick;
+        field.press(BodyStroke{{x, 7.8f}, {x, 8.2f}, {x + .02f, 7.8f}, {x + .02f, 8.2f}, .10f, .08f, 0.f,
+                               double(61 + tick), 3});
+    }
+    const auto pixels = field.pixels();
+    for (float x = 6.05f; x < 7.9f; x += .0625f)
+        check(sample(pixels, {x, 8})[0] < 90, "A slow drag left a gap in its trench");
+    check(height_above_neutral(pixels, int(6.4f * resolution), int(7.6f * resolution), int(8.3f * resolution), 10 * size / 16) > 0 &&
+          height_above_neutral(pixels, int(6.4f * resolution), int(7.6f * resolution), 6 * size / 16, int(7.7f * resolution)) > 0,
+          "A drag did not roll snow to both sides");
+    const int ahead = height_above_neutral(pixels, int(8.15f * resolution), 9 * size / 16, int(7.7f * resolution), int(8.3f * resolution));
+    const int behind = height_above_neutral(pixels, 5 * size / 16, int(5.87f * resolution), int(7.7f * resolution), int(8.3f * resolution));
+    check(ahead > behind, "A drag did not heap more snow ahead than behind");
+}
+
+void body_and_board_order() {
+    const SnowStroke cut{{5, 8}, {11, 8}, .22f, .6f, 0.f, 0.f, 100};
+    // Its rim reaches into the board's groove.
+    const BodyStroke limb{{8, 7.6f}, {8.4f, 7.6f}, {8, 7.6f}, {8.4f, 7.6f}, .16f, .10f, 3.f, 100, 1};
+    PowderField field;
+    const auto run = [&](bool board_first) {
+        field.clear({0, 0}, 101, 0, 0);
+        if (board_first) field.press(cut);
+        field.press(limb);
+        if (!board_first) field.press(cut);
+        const auto pixels = field.pixels();
+        int sum = 0;
+        for (int x = 8 * 16; x < 8 * 16 + 7; ++x) sum += cell(pixels, x, 8 * 16 - 2)[0];
+        return sum;
+    };
+    check(run(true) > run(false), "Equal ticks did not keep the order of board and body contacts");
+    auto later = cut;
+    later.tick = 101;
+    field.clear({0, 0}, 101, 0, 0);
+    field.press(later);
+    field.press(limb);
+    const std::vector<std::uint8_t> unordered(field.pixels().begin(), field.pixels().end());
+    PowderField sorted;
+    sorted.clear({0, 0}, 101, 0, 0);
+    sorted.press(limb);
+    sorted.press(later);
+    check(std::ranges::equal(unordered, sorted.pixels()), "Body and board contacts did not mix by tick");
+}
+
+void body_seek_matches_play() {
+    std::vector<SnowStroke> board;
+    std::vector<BodyStroke> body;
+    PowderField play;
+    for (int tick = 0; tick < 90; ++tick) {
+        // A board, and a tumbling rider's two parts beside it, at changing speeds.
+        const float x = 5.f + .03f * tick, turn = .12f * tick;
+        board.push_back({{x, 9}, {x + .03f, 9}, .2f, .5f, .2f, 0.f, double(tick)});
+        for (std::uint32_t part = 0; part < 2; ++part) {
+            const float z = 7.f + .5f * part, speed = tick < 45 ? .03f : .004f;
+            const float at = 5.f + (tick < 45 ? speed * tick : 1.35f + speed * (tick - 45));
+            const glm::vec2 spine(.25f * std::cos(turn), .25f * std::sin(turn));
+            const glm::vec2 next(.25f * std::cos(turn + .12f), .25f * std::sin(turn + .12f));
+            body.push_back({glm::vec2(at, z) - spine, glm::vec2(at, z) + spine,
+                            glm::vec2(at + speed, z) - next, glm::vec2(at + speed, z) + next,
+                            .08f + .08f * part, .03f + .001f * (tick % 30), tick % 37 ? 0.f : 1.5f, double(tick), part});
+        }
+        play.clear({0, 0}, tick, 6.f, 1.f);
+        std::size_t next = 0;
+        for (const auto& stroke : board) {
+            play.press(stroke);
+            for (; next < body.size() && body[next].tick <= stroke.tick; ++next) play.press(body[next]);
+        }
+        const auto pixels = play.pixels();
+        if (tick % 29 && tick != 89) continue;
+        PowderField seek;
+        seek.clear({0, 0}, tick, 6.f, 1.f);
+        next = 0;
+        for (const auto& stroke : board) {
+            seek.press(stroke);
+            for (; next < body.size() && body[next].tick <= stroke.tick; ++next) seek.press(body[next]);
+        }
+        check(std::ranges::equal(pixels, seek.pixels()) && play.bounds() == seek.bounds(),
+              "A seek did not reproduce the body tracks of continuous play");
+    }
+}
+
 void seek_and_clear() {
     const SnowStroke early{{3, 8}, {13, 8}, .26f, 1.f, .4f, 0.f, 120};
     const SnowStroke late{{8, 5}, {8, 11}, .27f, .65f, -.3f, .4f, 195};
@@ -342,6 +455,11 @@ void recollected_tracks_match_a_fresh_raster() {
     frame(142, -5.f, {first, last});
     frame(142, -5.f, {});
     frame(149, -5.f, {first, inserted, last});
+    // A field rasterised ahead of its window carries on from there.
+    replay.clear({0, 0}, 150, -5.f, .5f);
+    replay.press(first);
+    replay.rasterize_queued();
+    frame(155, -5.f, {first, inserted, last});
 }
 } // namespace
 
@@ -356,6 +474,10 @@ int main() {
         slump_and_refill();
         seek_and_clear();
         recollected_tracks_match_a_fresh_raster();
+        body_imprint();
+        body_drag();
+        body_and_board_order();
+        body_seek_matches_play();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

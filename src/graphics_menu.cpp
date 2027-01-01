@@ -124,6 +124,7 @@ struct Graphics {
 constexpr std::pair<const char*, bool GraphicsQuality::*> quality_switches[] = {
     {"replayClearance", &GraphicsQuality::clear_replay_camera},
     {"smoothRider", &GraphicsQuality::smooth_rider},
+    {"smoothNormals", &GraphicsQuality::smooth_normals},
     {"shadows", &GraphicsQuality::shadows},
     {"contactShadows", &GraphicsQuality::contact_shadows},
     {"powderShadows", &GraphicsQuality::powder_shadows},
@@ -335,6 +336,7 @@ void append_course(QStringList& args, const Graphics& graphics, GraphicsEditor::
     if (const auto lit = graphics.quality.light_snow) args << (*lit ? "--light-snow" : "--no-light-snow");
     args << (graphics.quality.foliage_mips ? "--foliage-mips" : "--no-foliage-mips");
     args << (graphics.quality.transparent_mips ? "--transparent-mips" : "--no-transparent-mips");
+    args << (graphics.quality.smooth_normals ? "--smooth-normals" : "--no-smooth-normals");
     if (graphics.quality.terrain_occlusion) args << "--terrain-occlusion";
     args << (graphics.quality.lamp_halos ? "--lamp-halos" : "--no-lamp-halos");
     if (graphics.quality.ray_shadows) args << "--ray-shadows";
@@ -397,6 +399,7 @@ struct GraphicsEditor::Form final : QWidget {
     QComboBox* light_snow = new QComboBox;
     QCheckBox* clear_replay_camera = new QCheckBox("Lift race replay cameras over terrain");
     QCheckBox* smooth_rider = new QCheckBox("Smooth recorded rider and board turns");
+    QCheckBox* smooth_normals = new QCheckBox("Smooth surface lighting");
     QComboBox* camera = new QComboBox;
     QCheckBox* snow = new QCheckBox("Snowfall");
     QCheckBox* lamps = new QCheckBox("Course lights");
@@ -479,6 +482,9 @@ struct GraphicsEditor::Form final : QWidget {
         transparent_mips->setToolTip("Reduce color fringes on other distant, non-animated scenery with transparency and mipmaps.");
         layout->addRow(foliage_mips);
         layout->addRow(transparent_mips);
+        smooth_normals->setToolTip("Hide the facets and seams on snow, rocks, trees and riders. "
+                                   "Sharp edges stay sharp and riding stays unchanged.");
+        layout->addRow(smooth_normals);
         antialiasing->addItems(sampling);
         antialiasing->setAccessibleName("Anti-aliasing");
         layout->addRow("Anti-aliasing (MSAA)", antialiasing);
@@ -607,8 +613,8 @@ struct GraphicsEditor::Form final : QWidget {
         });
         for (auto* box : {filtering, antialiasing, visibility, light_snow, ray_samples})
             connect(box, &QComboBox::currentIndexChanged, this, &Form::match_preset);
-        for (auto* box : {foliage_mips, transparent_mips, clear_replay_camera, smooth_rider, shadows,
-                          contact_shadows, powder_shadows,
+        for (auto* box : {foliage_mips, transparent_mips, clear_replay_camera, smooth_rider, smooth_normals,
+                          shadows, contact_shadows, powder_shadows,
                           smooth, occlusion, halos, ray_shadows, ray_occlusion, ray_bounce, ray_reflections,
                           ray_denoise, snow_bounce, snow_glints,
                           bloom, auto_exposure, drifting_snow, clouds, mountain_fog,
@@ -679,6 +685,7 @@ struct GraphicsEditor::Form final : QWidget {
                 .light_snow = override_values[light_snow->currentIndex()],
                 .clear_replay_camera = clear_replay_camera->isChecked(),
                 .smooth_rider = smooth_rider->isChecked(),
+                .smooth_normals = smooth_normals->isChecked(),
                 .shadows = shadows->isChecked(),
                 .contact_shadows = contact_shadows->isChecked(),
                 .powder_shadows = powder_shadows->isChecked(),
@@ -719,6 +726,7 @@ struct GraphicsEditor::Form final : QWidget {
         light_snow->setCurrentIndex(!value.light_snow ? 0 : *value.light_snow ? 1 : 2);
         clear_replay_camera->setChecked(value.clear_replay_camera);
         smooth_rider->setChecked(value.smooth_rider);
+        smooth_normals->setChecked(value.smooth_normals);
         shadows->setChecked(value.shadows);
         contact_shadows->setChecked(value.contact_shadows);
         powder_shadows->setChecked(value.powder_shadows);

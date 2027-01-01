@@ -55,7 +55,7 @@ void gpu_pass_times() {
     queries.reserve(GpuPass::shadow);
     queries.reserve(GpuPass::scene);
     std::array<std::uint64_t, PassQueries::maxQueries> stamps{100, 200, 101, 114, 117, 121, 125, 140};
-    check(queries.durations(stamps, .25) == std::array{1., 7., 0.},
+    check(queries.durations(stamps, .25) == std::array{1., 7., 0., 0.},
           "Repeated scene flushes lost time or charged the shadow interval to the scene");
     stamps[7] = 124;
     check(queries.durations(stamps, .25)[1] < 0, "Backwards GPU time became a large positive spike");
@@ -66,7 +66,7 @@ void gpu_pass_times() {
     queries.reset();
     queries.reserve(GpuPass::sprites);
     stamps[1] = stamps[3] = 112;
-    check(queries.durations(stamps, .25) == std::array{0., 0., 3.},
+    check(queries.durations(stamps, .25) == std::array{0., 0., 3., 0.},
           "Reusing a query slot inherited the previous frame's draws");
 }
 

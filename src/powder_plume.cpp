@@ -27,11 +27,8 @@
 namespace boarder {
 namespace {
 constexpr float dispatch = .01f, gravity = 8.6f;
-constexpr float turn = 2 * std::numbers::pi_v<float>;
 constexpr float emission_turn = 6.283f;
 constexpr float fresh_depth = .165f;
-constexpr float clump_step = .085f;
-constexpr int clump_steps = 18;
 
 glm::vec2 horizontal(glm::vec3 position) { return {position.x, position.z}; }
 float height(const PowderGround& ground, glm::vec3 place) { return ground.height(ground.context, horizontal(place)); }
@@ -41,115 +38,6 @@ glm::vec3 on_slope(glm::vec3 along, glm::vec3 normal) {
     return glm::normalize(along - glm::dot(along, normal) * normal);
 }
 
-glm::vec3 clump_at(const PowderPlume::Launch& launch, float flight) {
-    auto p = launch.position + .94f * flight * launch.velocity;
-    p.y += .5f * gravity * flight * flight;
-    return p;
-}
-float clump_radius(const PowderPlume::Launch& launch) {
-    const float size = .0018f + .020f * std::pow(glm::fract(launch.luck * 17.3f), 6.f);
-    return launch.velocity.y > 0 ? 1.9f * size : size;
-}
-
-struct ClumpLanding {
-    float time = -1.f;
-    glm::vec3 place{};
-    bool stays_on_snow = false;
-};
-
-ClumpLanding clump_landing(const PowderGround& ground, const PowderPlume::Launch& launch, float elapsed) {
-    float low = 0;
-    for (int i = 1; i <= clump_steps; ++i) {
-        float high = i * clump_step;
-        auto place = clump_at(launch, high);
-        // On uneven ground a rising piece can still hit an upslope bank.
-        if (place.y > height(ground, place)) {
-            for (int j = 0; j < 5; ++j) {
-                const float mid = (low + high) * .5f;
-                const auto p = clump_at(launch, mid);
-                if (p.y > height(ground, p)) high = mid;
-                else low = mid;
-            }
-            if (high > elapsed) return {.time = high};
-            place = clump_at(launch, high);
-            place.y = height(ground, place);
-            return {high, place, depth(ground, place) > .004f};
-        }
-        // Probe the bracket containing the draw age, but not later ones.
-        if (high >= elapsed) break;
-        low = high;
-    }
-    return {};
-}
-
-bool clump_path_may_displace(const PowderGround& ground, const PowderPlume::Launch& launch) {
-    return !ground.may_displace ||
-           ground.may_displace(ground.context, horizontal(launch.position),
-                               horizontal(clump_at(launch, clump_steps * clump_step)));
-}
-
-std::uint32_t scramble(std::uint32_t x) {
-    x = (x ^ (x >> 16)) * 0x7feb352du;
-    x = (x ^ (x >> 15)) * 0x846ca68bu;
-    return x ^ (x >> 16);
-}
-
-const std::array<glm::vec2, 1024>& wave_directions() {
-    // Upstream gradient noise. Quantize the directions into a small table
-    // instead of running eight trigonometric functions per CPU noise sample.
-    static const auto gradients = [] {
-        std::array<glm::vec2, 1024> table{};
-        for (unsigned i = 0; i < table.size(); ++i) {
-            const float angle = i * (turn / table.size());
-            table[i] = {std::cos(angle), std::sin(angle)};
-        }
-        return table;
-    }();
-    return gradients;
-}
-
-struct WaveCell {
-    std::uint64_t key;
-    std::array<glm::vec2, 4> gradients;
-    bool occupied;
-};
-using WaveCache = std::array<WaveCell, 512>;
-
-float wave(WaveCache& cache, glm::vec2 p) {
-    // This lattice already uses integer cells. Convert once, correcting
-    // truncation on the negative side before recovering the fraction.
-    const glm::ivec2 truncated(p);
-    const auto lattice = truncated - glm::ivec2(glm::greaterThan(glm::vec2(truncated), p));
-    const auto base = glm::uvec2(lattice);
-    const std::uint64_t key = (std::uint64_t(base.y) << 32) | base.x;
-    auto& cell = cache[(base.x + 13u * base.y) % cache.size()];
-    if (!cell.occupied || cell.key != key) {
-        constexpr std::uint32_t salt = 0x9e3779b9u;
-        const auto& directions = wave_directions();
-        for (unsigned y = 0; y < 2; ++y) {
-            const auto row = scramble(base.y + y + salt);
-            for (unsigned x = 0; x < 2; ++x) {
-                const auto seed = scramble(base.x + x + row);
-                cell.gradients[y * 2 + x] = directions[scramble(seed + salt) >> 22];
-            }
-        }
-        cell.key = key;
-        cell.occupied = true;
-    }
-    const auto f = p - glm::vec2(lattice);
-    const auto fade = f * f * f * (f * (f * 6.f - 15.f) + 10.f);
-    float corner[4];
-    for (int i = 0; i < 4; ++i)
-        corner[i] = glm::dot(cell.gradients[i], f - glm::vec2(i & 1, i >> 1));
-    return 1.5f * glm::mix(glm::mix(corner[0], corner[1], fade.x), glm::mix(corner[2], corner[3], fade.x), fade.y);
-}
-
-glm::vec3 swirl(WaveCache& cache, glm::vec3 p, float age) {
-    return {wave(cache, glm::vec2(p.z, -p.y) * .9f + glm::vec2(age * .23f, 7)),
-            -.6f * wave(cache, glm::vec2(p.x, p.z) * .8f + glm::vec2(age * .19f, 31)),
-            wave(cache, glm::vec2(p.x, -p.y) * .9f + glm::vec2(age * .21f, 57))};
-}
-
 template<class T>
 void admit(std::vector<T>& pieces, unsigned& next, unsigned limit, const T& piece) {
     if (pieces.size() == limit) pieces[next] = piece;
@@ -157,20 +45,37 @@ void admit(std::vector<T>& pieces, unsigned& next, unsigned limit, const T& piec
     if (++next == limit) next = 0;
 }
 
-void throw_grain(std::vector<PowderPlume::Puff>& grains, unsigned& next, unsigned capacity,
-                 const PowderPlume::Launch& launch) {
-    const float radius = .0009f + .0022f * std::pow(glm::fract(launch.luck * 91.7f), 5.f);
-    admit(grains, next, capacity, PowderPlume::Puff{launch, radius, .35f, 0, true});
+// The slide along the surface that throws snow. A board or a body can travel
+// much faster than the ball: keep the ejecta in the demo's 8 m/s drive range
+// rather than outpacing the rider.
+struct Drive {
+    glm::vec3 speed;
+    float flat;
+};
+Drive drive(glm::vec3 velocity, glm::vec3 up) {
+    Drive result{velocity - glm::dot(velocity, up) * up, 0};
+    result.flat = glm::length(horizontal(result.speed));
+    if (result.flat > 8.f) {
+        result.speed *= 8.f / result.flat;
+        result.flat = glm::length(horizontal(result.speed));
+    }
+    return result;
 }
+
+// The donor's ball is .30 m. grains.mjs: a finger moves far less snow than it.
+float finger_share(float radius) { return std::min(1.f, 3 * radius * radius / (.30f * .30f)); }
+// A body has ten parts that hit and drag together; by area they make one ball.
+float part_share(float half_width) { return std::min(1.f, half_width * half_width / (.30f * .30f)); }
 } // namespace
 
 PowderPlume::PowderPlume(float wind, glm::vec3 toward_sun, Detail detail)
     : wind_(.93f * wind, 0, .37f * wind), sun_angle_(std::atan2(toward_sun.z, toward_sun.x)),
-      grain_capacity_(detail == Detail::rider ? 140000 : 3072), clump_capacity_(detail == Detail::rider ? 6000 : 1024) {
+      grain_capacity_(detail == Detail::rider ? 140000 : 3072), clump_capacity_(detail == Detail::rider ? rider_clumps : 1024) {
     clumps_.reserve(clump_capacity_);
     grains_.reserve(grain_capacity_);
     mist_.reserve(max_mist);
     carriers_.reserve(max_carriers);
+    body_carriers_.reserve(max_carriers);
 }
 
 float PowderPlume::grain_share() const {
@@ -183,15 +88,19 @@ void PowderPlume::reset() {
     grains_.clear();
     mist_.clear();
     carriers_.clear();
+    body_carriers_.clear();
     deposited_ = next_tick_ = next_clump_ = next_grain_ = next_mist_ = 0;
+    grains_launched_ = clumps_launched_ = 0;
+    ++resets_;
     seed_ = 3;
-    if (flow_observer_) flow_observer_(flow_context_, flow_reset, {});
+    body_seed_ = 5;
+    if (flow_observer_) flow_observer_(flow_context_, flow_reset, {}, nullptr);
 }
 
 void PowderPlume::set_flow_observer(void* context, FlowObserver observer) {
     flow_context_ = context;
     flow_observer_ = observer;
-    if (flow_observer_) flow_observer_(flow_context_, flow_reset, {});
+    if (flow_observer_) flow_observer_(flow_context_, flow_reset, {}, nullptr);
 }
 
 void PowderPlume::break_contact() {
@@ -207,7 +116,8 @@ float PowderPlume::random() {
     return float((value ^ (value >> 14)) >> 8) * (1.f / 16777216.f);
 }
 
-void PowderPlume::step(const PowderGround& ground, const PowderContact& contact) {
+void PowderPlume::step(const PowderGround& ground, const PowderContact& contact, const RiderBodyTick* body,
+                       std::span<const BodyImprint> imprints) {
     if (contact.airborne) {
         airborne_ = true;
         approach_ = contact.velocity;
@@ -220,31 +130,59 @@ void PowderPlume::step(const PowderGround& ground, const PowderContact& contact)
             // turning into a crown. Native vertical coordinates point down.
             if (airborne_) {
                 const float impact = -glm::dot(approach_, contact.up);
-                if (impact > 1.2f) splash(ground, contact, impact, snow);
+                if (impact > 1.2f) splash(ground, contact, impact, snow, 1, false);
             }
             const auto delta = last_plough_ ? horizontal(contact.edge - *last_plough_) : glm::vec2(0);
             if (!last_plough_ || glm::dot(delta, delta) > .004f * .004f) {
-                auto speed = contact.velocity - glm::dot(contact.velocity, contact.up) * contact.up;
-                // A board can travel much faster than the ball. Keep the
-                // ejecta in the demo's 8 m/s drive range rather than outpacing the rider.
-                float flat = glm::length(horizontal(speed));
-                if (flat > 8.f) {
-                    speed *= 8.f / flat;
-                    flat = glm::length(horizontal(speed));
-                }
-                plough(ground, contact, speed, flat, std::min(snow, depth(ground, contact.edge)));
+                const auto [speed, flat] = drive(contact.velocity, contact.up);
+                plough(ground, contact, speed, flat, std::min(snow, depth(ground, contact.edge)),
+                       finger_share(contact.radius));
                 last_plough_ = contact.edge;
             }
         } else last_plough_.reset();
         airborne_ = false;
     }
     drag(ground);
-    if (flow_observer_) flow_observer_(flow_context_, next_tick_, std::span(deposits_).first(deposited_));
+    if (!imprints.empty() || !body_carriers_.empty()) {
+        // The body sprays into the board's rings, but from its own stream and
+        // its own lumps.
+        std::swap(seed_, body_seed_);
+        carriers_.swap(body_carriers_);
+        for (const auto& part : imprints) strike(ground, part);
+        drag(ground);
+        carriers_.swap(body_carriers_);
+        std::swap(seed_, body_seed_);
+    }
+    if (flow_observer_) flow_observer_(flow_context_, next_tick_, std::span(deposits_).first(deposited_), body);
     deposited_ = 0;
     ++next_tick_;
 }
 
-void PowderPlume::splash(const PowderGround& ground, const PowderContact& contact, float impact, float snow) {
+// A part of the body meets the snow as the donor's ball does (world/ball.mjs):
+// a splash on the first touch, then a plough while it drags.
+void PowderPlume::strike(const PowderGround& ground, const BodyImprint& part) {
+    const auto middle = .5f * (part.to_a + part.to_b);
+    const float snow = depth(ground, middle);
+    if (snow <= .015f) return;
+    if (part.impact > 1.2f) {
+        auto along = part.to_b - part.to_a;
+        along -= glm::dot(along, part.up) * part.up;
+        const float length = glm::length(along);
+        // The rounded ends reach half a width beyond the axis; the disc has
+        // the footprint's area, as splash expects.
+        const float half_length = .5f * length + part.half_width;
+        PowderContact lying{.center = middle, .velocity = part.velocity, .up = part.up,
+                            .radius = std::sqrt(4 * part.half_width * half_length / std::numbers::pi_v<float>)};
+        if (length > 0) lying.deck_half_length = along * (half_length / length);
+        splash(ground, lying, part.impact, snow, part_share(part.half_width), true);
+    }
+    const auto [speed, flat] = drive(part.velocity, part.up);
+    const PowderContact dragging{.edge = middle, .up = part.up, .radius = part.half_width};
+    plough(ground, dragging, speed, flat, std::min(part.depth, snow), part_share(part.half_width));
+}
+
+void PowderPlume::splash(const PowderGround& ground, const PowderContact& contact, float impact, float snow,
+                         float size, bool lying) {
     const float radius = .95f * contact.radius;
     const float power = std::min(1.1f, .34f + impact * .13f);
     const float amount = std::min(1.f, .2f + impact * .15f) * std::min(1.f, snow / fresh_depth);
@@ -256,7 +194,7 @@ void PowderPlume::splash(const PowderGround& ground, const PowderContact& contac
     const float travel = glm::length(sweep);
     if (travel > 2 * contact.radius) sweep *= (2 * contact.radius) / travel;
 
-    const float board_share = glm::smoothstep(0.f, contact.radius, travel);
+    const float board_share = lying ? 1.f : glm::smoothstep(0.f, contact.radius, travel);
     const float half_length = board_share > 0 ? glm::length(contact.deck_half_length) : 0;
     const auto along_deck = half_length > 0 ? contact.deck_half_length / half_length : glm::vec3(0);
     const auto across_deck = glm::cross(contact.up, along_deck);
@@ -299,25 +237,25 @@ void PowderPlume::splash(const PowderGround& ground, const PowderContact& contac
             const float fast = driven_speed * tongue(angle) * std::pow(kick, gather);
             const float up = rise + spread * (rise_a + rise_b - 1);
             const auto way = tangent * std::cos(up) + contact.up * std::sin(up);
-            const Launch launch{position, fast * way, next_tick_, luck};
-            if (clump) throw_clump(ground, launch);
-            else throw_grain(grains_, next_grain_, grain_capacity_, launch);
+            const Launch launch{position, fast * way, std::uint32_t(next_tick_), luck};
+            if (clump) throw_clump(launch);
+            else throw_grain(launch);
         }
     };
     // After sun-side thinning, the rider ring buffer has room for both
     // sheets in donor order and the plough wake that follows the landing.
     const float share = grain_share();
-    ring(std::lround(46000 * amount * share), false, 6.4f, .42f, 1.17f, .16f, .12f, .55f);
-    ring(std::lround(22000 * amount * share), false, 3.6f, .8f, .95f, .5f, .30f, .75f);
-    ring(std::lround(640 * amount), true, 4.4f, .55f, 1.12f, .30f, .2f, 0);
+    ring(std::lround(46000 * amount * share * size), false, 6.4f, .42f, 1.17f, .16f, .12f, .55f);
+    ring(std::lround(22000 * amount * share * size), false, 3.6f, .8f, .95f, .5f, .30f, .75f);
+    ring(std::lround(640 * amount * size), true, 4.4f, .55f, 1.12f, .30f, .2f, 0);
     auto center = contact.center - .5f * sweep;
     if (travel > 0) center.y = height(ground, center);
     center.y -= .02f;
     const auto velocity = contact.up * (1.2f * power);
-    deposit(center, velocity, radius * 1.4f, 3.4f * power, .15f * amount);
-    cloud_mesh(center, velocity, radius * 1.4f, 3.4f * power, .15f * amount);
+    deposit(center, velocity, radius * 1.4f, 3.4f * power, .15f * amount * size);
+    cloud_mesh(center, velocity, radius * 1.4f, 3.4f * power, .15f * amount * size);
     unsigned replaced = 0;
-    const int count = std::lround(20 + 76 * amount);
+    const int count = std::lround((20 + 76 * amount) * size);
     for (int i = 0; i < count; ++i) {
         const float jitter = random();
         const float angle = phase + (i + .8f * jitter) / count * emission_turn;
@@ -337,10 +275,9 @@ void PowderPlume::splash(const PowderGround& ground, const PowderContact& contac
 }
 
 void PowderPlume::plough(const PowderGround& ground, const PowderContact& contact, glm::vec3 speed, float fast,
-                         float snow) {
+                         float snow, float size) {
     const float radius = contact.radius;
     if (fast < .15f || snow <= .004f) return;
-    const float small = std::min(1.f, 3 * radius * radius / (.30f * .30f));
     const float much = std::min(1.6f, snow / radius * 1.8f) * dispatch;
     const auto forward = horizontal(speed) / fast;
     const auto outside = [&](float angle) {
@@ -348,7 +285,7 @@ void PowderPlume::plough(const PowderGround& ground, const PowderContact& contac
         return glm::vec3(forward.x * c - forward.y * s, 0, forward.y * c + forward.x * s);
     };
     const auto spray = [&](float rate, bool clump, float lift) {
-        const float expected = rate * much * small * std::min(2.4f, fast);
+        const float expected = rate * much * size * std::min(2.4f, fast);
         const int count = int(expected) + (random() < glm::fract(expected));
         for (int i = 0; i < count; ++i) {
             const auto out = outside((random() - .5f) * 2.7f);
@@ -361,10 +298,10 @@ void PowderPlume::plough(const PowderGround& ground, const PowderContact& contac
             place.y = height(ground, place) - above;
             const float lateral = fast * (.25f + .62f * std::pow(kick, 1.6f));
             const float up = fast * lift * lift_a * (.6f + .8f * lift_b);
-            const auto way = .42f * speed + lateral * on_slope(out, contact.up) + (.25f * small + up) * contact.up;
-            const Launch launch{place, way, next_tick_, luck};
-            if (clump) throw_clump(ground, launch);
-            else throw_grain(grains_, next_grain_, grain_capacity_, launch);
+            const auto way = .42f * speed + lateral * on_slope(out, contact.up) + (.25f * size + up) * contact.up;
+            const Launch launch{place, way, std::uint32_t(next_tick_), luck};
+            if (clump) throw_clump(launch);
+            else throw_grain(launch);
         }
     };
     spray(15000 * grain_share(), false, .72f);
@@ -383,9 +320,14 @@ void PowderPlume::plough(const PowderGround& ground, const PowderContact& contac
     }
 }
 
-void PowderPlume::throw_clump(const PowderGround& ground, const Launch& launch) {
-    const auto landing = clump_landing(ground, launch, clump_steps * clump_step);
-    admit(clumps_, next_clump_, clump_capacity_, Clump{launch, landing.time, landing.place, landing.stays_on_snow});
+void PowderPlume::throw_grain(const Launch& launch) {
+    admit(grains_, next_grain_, grain_capacity_, launch);
+    ++grains_launched_;
+}
+
+void PowderPlume::throw_clump(const Launch& launch) {
+    admit(clumps_, next_clump_, clump_capacity_, launch);
+    ++clumps_launched_;
 }
 
 void PowderPlume::deposit(glm::vec3 position, glm::vec3 velocity, float radius, float out, float amount) {
@@ -395,8 +337,8 @@ void PowderPlume::deposit(glm::vec3 position, glm::vec3 velocity, float radius, 
 void PowderPlume::cloud_mesh(glm::vec3 position, glm::vec3 velocity, float radius, float out, float amount) {
     // The native mesh fallback uses the existing soft particle image; it is
     // not the demo's volumetric fluid. Integrate carrier density before splatting.
-    const Launch launch{position, velocity, next_tick_, 0};
-    admit(mist_, next_mist_, max_mist, Puff{launch, radius, amount, out, false});
+    const Launch launch{position, velocity, std::uint32_t(next_tick_), 0};
+    admit(mist_, next_mist_, max_mist, Puff{launch, radius, amount, out});
 }
 
 void PowderPlume::lump(const PowderGround& ground, glm::vec3 position, glm::vec3 velocity, float size,
@@ -434,107 +376,33 @@ void PowderPlume::drag(const PowderGround& ground) {
     carriers_.erase(keep, carriers_.end());
 }
 
-std::array<std::span<const PowderPlume::Puff>, 2> PowderPlume::visible_grain_ranges() const {
+std::array<std::span<const PowderPlume::Launch>, 2> PowderPlume::visible_grain_ranges() const {
     if (grains_.empty()) return {};
     // Grain life is less than 4.5 seconds. At age zero it has no exposure yet.
     constexpr std::size_t oldest_age = 449;
-    const std::size_t now = next_tick_ - 1, first = now > oldest_age ? now - oldest_age : 0;
-    const auto tick = [](const Puff& puff) { return puff.launch.tick; };
-    const auto trim = [&](std::span<const Puff> range) -> std::span<const Puff> {
-        const auto start = std::ranges::lower_bound(range, first, {}, tick);
-        return {start, std::ranges::lower_bound(start, range.end(), now, {}, tick)};
+    const std::size_t newest = now(), first = newest > oldest_age ? newest - oldest_age : 0;
+    const auto trim = [&](std::span<const Launch> range) -> std::span<const Launch> {
+        const auto start = std::ranges::lower_bound(range, first, {}, &Launch::tick);
+        return {start, std::ranges::lower_bound(start, range.end(), newest, {}, &Launch::tick)};
     };
     // Only the write cursor can split the launch ticks into two sorted ranges.
-    const std::span<const Puff> grains = grains_;
+    const std::span<const Launch> grains = grains_;
     const auto split = grains.size() == grain_capacity_ && next_grain_ ? next_grain_ : grains.size();
     return {trim(grains.first(split)), trim(grains.subspan(split))};
 }
 
-float PowderPlume::age(const Launch& launch) const { return float(next_tick_ - 1 - launch.tick) * dispatch; }
-
-std::optional<PowderPlume::Shape> PowderPlume::sample(const Clump& clump, float refill_rate,
-                                                     std::optional<glm::vec3> eye,
-                                                     const PowderGround* visible_surface) const {
-    const float elapsed = age(clump.launch);
-    if (elapsed <= 0 || elapsed > 240.f) return {};
-    // Wobble stores the fallen snow at launch in whole millimetres. The
-    // run's constant weather lets us recover that baseline from its tick.
-    const double refill_per_tick = refill_rate / 100.;
-    const double fallen_at_launch = clump.launch.tick * refill_per_tick;
-    const double fallen_now = (next_tick_ - 1) * refill_per_tick;
-    const float buried = static_cast<float>(fallen_now - std::floor(1000. * fallen_at_launch) / 1000.);
-    float radius = clump_radius(clump.launch);
-    if (buried > 2 * radius) return {};
-    // Like the donor's clump vertex shader, sample the current snow surface
-    // where it differs. Do not change the cached ride-terrain intersection.
-    const auto landing = visible_surface && clump_path_may_displace(*visible_surface, clump.launch)
-        ? clump_landing(*visible_surface, clump.launch, elapsed)
-        : ClumpLanding{clump.touchdown, clump.settled, clump.stays_on_snow};
-    const bool settled = landing.time > 0 && elapsed >= landing.time;
-    if ((landing.time < 0 && elapsed > 1.5f) || (settled && !landing.stays_on_snow)) return {};
-
-    const float fly = settled ? landing.time : elapsed;
-    auto p = !settled || eye ? clump_at(clump.launch, fly) : landing.place;
-    if (eye) {
-        radius *= glm::smoothstep(.2f, 2.f, glm::distance(*eye, p));
-        if (buried > 2 * radius) return {};
-    }
-    if (settled) {
-        p = landing.place;
-        p.y += .15f * radius + buried;
-    }
-    const float luck = clump.launch.luck;
-    const float spin = fly * (6 + 16 * glm::fract(luck * 3.1f)) + luck * 40;
-    const float flying = settled ? 1.f - glm::smoothstep(0.f, .1f, elapsed - landing.time) : 1.f;
-    return Shape{.center = p, .radius = radius, .opacity = 1, .spin = spin, .settled = settled, .flying = flying};
-}
-
 std::optional<PowderPlume::Shape> PowderPlume::sample(const Puff& puff, const PowderGround& visible_surface) const {
-    const float elapsed = age(puff.launch), luck = puff.launch.luck;
-    if (elapsed <= 0) return {};
-    const float life = puff.grain ? 1.1f + 3.4f * luck * luck : 2.8f;
-    if (elapsed >= life) return {};
-    const float heavy = puff.grain ? .20f + .42f * std::pow(glm::fract(luck * 7.31f), 2.f) : .35f;
-    const float fall = puff.grain ? .30f + 1.7f * heavy : .16f;
-    const float sail = puff.grain ? .95f - 1.1f * heavy : 1.f;
+    constexpr float life = 2.8f, heavy = .35f, fall = .16f;
+    const float elapsed = float(next_tick_ - 1 - puff.launch.tick) * dispatch;
+    if (elapsed <= 0 || elapsed >= life) return {};
     const float slowed = -heavy * std::expm1(-elapsed / heavy);
     const float drift = elapsed - slowed;
-    auto p = puff.launch.position + puff.launch.velocity * slowed + wind_ * (sail * drift);
+    auto p = puff.launch.position + puff.launch.velocity * slowed + wind_ * drift;
     p.y += fall * drift;
-    if (puff.grain && elapsed > .05f) {
-        // Nearby grains reuse the same lattice corners. Cache only their
-        // gradients; the full fractional coordinates still drive each pose.
-        // Per-thread storage also leaves concurrent const sampling independent.
-        static thread_local WaveCache cache{};
-        const float loose = glm::smoothstep(.05f, 1.4f, elapsed);
-        p += loose * (.24f * swirl(cache, puff.launch.position * 1.3f + puff.launch.velocity * .35f +
-                                  glm::vec3(luck * 2, -luck * 2, luck * 2), elapsed) +
-                      .05f * swirl(cache, puff.launch.position * 5.f + puff.launch.velocity * 1.6f +
-                                  glm::vec3(luck * 9, -luck * 9, luck * 9), elapsed * 2));
-    }
     const float above = height(visible_surface, p) - p.y;
-    const float radius = puff.grain ? puff.radius : puff.radius * (1 + 1.5f * elapsed) + puff.out * slowed;
-    if (above < (puff.grain ? 0.f : -.25f * radius)) return {};
+    const float radius = puff.radius * (1 + 1.5f * elapsed) + puff.out * slowed;
+    if (above < -.25f * radius) return {};
     const float fade = 1 - glm::smoothstep(life * .55f, life, elapsed);
-    const float alpha = puff.grain ? puff.opacity * fade * glm::smoothstep(0.f, .02f, above) *
-                                        (.16f + 1.9f * std::pow(glm::fract(luck * 57.31f), 4.f)) :
-                                   std::min(.3f, 1.3f * puff.opacity) * fade * std::exp(-elapsed * 1.6f);
-    Shape shape{p, radius, alpha};
-    if (puff.grain) {
-        // Wobble projects both ends of the exposure. Integrate drag over
-        // that interval; the shader uses the same swirl at both ends.
-        constexpr float shutter = 1.f / 90.f;
-        const float duration = std::min(elapsed, shutter);
-        const float previous = elapsed > shutter ? -heavy * std::expm1((shutter - elapsed) / heavy) : 0.f;
-        const float travel = slowed - previous;
-        const glm::vec3 flow = wind_ * sail + glm::vec3(0, fall, 0);
-        shape.streak = puff.launch.velocity * travel + flow * (duration - travel);
-        if (glm::fract(luck * 13.7f) >= .72f) {
-            const float clock = float(next_tick_ - 1) * dispatch;
-            const float sparkle = std::abs(std::sin(clock * (4 + 9 * luck) + luck * 60));
-            shape.light_gain += 9 * std::pow(sparkle, 24.f);
-        }
-    }
-    return shape;
+    return Shape{p, radius, std::min(.3f, 1.3f * puff.opacity) * fade * std::exp(-elapsed * 1.6f)};
 }
 } // namespace boarder

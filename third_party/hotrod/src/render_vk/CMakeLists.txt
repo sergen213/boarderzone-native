@@ -27,7 +27,7 @@ foreach(stage scene.vert scene.frag shadow.vert shadow.frag sprite.vert sprite.f
     list(APPEND HR_VK_SPV ${out})
 endforeach()
 
-add_library(hr_render_vk STATIC vk_renderer.cpp vk_alloc.cpp vk_ray_scene.cpp ${HR_VK_SPV})
+add_library(hr_render_vk STATIC vk_renderer.cpp vk_compute.cpp vk_alloc.cpp vk_ray_scene.cpp ${HR_VK_SPV})
 target_include_directories(hr_render_vk PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # Vulkan idiom `VkFooInfo ci{VK_STRUCTURE_TYPE_...}` zero-fills the rest on purpose.
 target_compile_options(hr_render_vk PRIVATE -Wno-missing-field-initializers)

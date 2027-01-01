@@ -56,7 +56,7 @@ std::optional<DeckSnowContact> deck_snow_contact(const HeightField& grid, const 
         const auto snow = cover.trail_at(point.x, point.z);
         if (snow.softness <= 0.f) continue;
         const float gap = float(ride_surface_height(grid, point.x, point.z) - point.y);
-        const float loose = .165f * snow.softness;
+        const float loose = loose_snow_depth * snow.softness;
         if (gap < -.2f || gap >= reach + loose) continue;
         const float load = std::clamp((reach + loose - gap) / loose, 0.f, 1.f);
         total += load;

@@ -43,6 +43,10 @@ struct GroundSurface {
     // Stride-four lights at odd two-unit Z rows. Even rows already exist in levels[1].
     std::vector<std::uint32_t> seam_colors;
     float step = 2; // world units per level-zero interval
+    // Under smooth normals: the level-zero light and normals, a texel per
+    // sample, which every band reads per pixel. Zero keeps vertex light.
+    hr::render::TextureHandle light_map = 0, normal_map = 0;
+    std::size_t map_bytes = 0;
 };
 
 // A clipped slab, in lattice indices at band.level. Raw rows remain available
@@ -71,6 +75,8 @@ struct GroundGeometry {
     }
 };
 
+// Uploads the level-zero light and normals as mipped maps into surface.
+void prepare_ground_maps(GroundSurface& surface, hr::render::IRenderer& renderer);
 void append_ground_runs(GroundGeometry& geometry, const GroundSlab& slab);
 void append_ground_seams(GroundGeometry& geometry, const GroundSlab& slab);
 } // namespace boarder

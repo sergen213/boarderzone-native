@@ -5,16 +5,33 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace boarder {
 namespace {
-// Include cells that returned to neutral since the last *upload*. Several
-// solves can be skipped while clipped, or only the shadow can be visible.
-void update_sheet(render::IRenderer& renderer, render::TextureHandle sheet, std::span<const std::uint8_t> pixels,
-                  PowderRows previous, PowderRows current) {
-    const unsigned first = std::min(previous.begin, current.begin);
-    renderer.updateTextureRows(sheet, pixels, first, std::max(previous.end, current.end) - first);
+// Whole batches one live frame may run; a hitch is made up over the next frames.
+constexpr unsigned live_batches = 4;
+
+// Include rows that returned to clear since the last *copy*. Several solves can
+// be skipped while clipped, or only the shadow can be visible.
+void copy_sheet(render::Compute& compute, render::BufferHandle atlas, render::TextureHandle sheet, unsigned width,
+                PowderRows previous, PowderRows current) {
+    const unsigned first = previous.begin < previous.end ? std::min(previous.begin, current.begin) : current.begin;
+    compute.copyToTexture(atlas, std::size_t(first) * width * 4, sheet, first, std::max(previous.end, current.end) - first);
+}
+
+render::TextureHandle create_sheet(render::IRenderer& renderer, unsigned width, unsigned height, std::uint32_t clear,
+                                   const char* name) {
+    const std::vector<std::uint32_t> pixels(std::size_t(width) * height, clear);
+    const auto sheet = renderer.createTexture({
+        .width = width, .height = height,
+        .filter = render::Filter::Linear, .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp,
+        .generateMips = false, .pixels = {reinterpret_cast<const std::uint8_t*>(pixels.data()), 4 * pixels.size()},
+        .debugName = name, .streaming = true,
+    });
+    if (!sheet) throw std::runtime_error(std::string("Cannot create the ") + name);
+    return sheet;
 }
 
 template<class Grid>
@@ -298,58 +315,73 @@ PowderCloud::~PowderCloud() {
     if (plume_) plume_->set_flow_observer(nullptr, nullptr);
 }
 
-void PowderCloud::load(PowderPlume& plume, float wind, bool desktop) {
+void PowderCloud::load(PowderPlume& plume, float wind, bool desktop, render::IRenderer& renderer) {
     if (plume_) plume_->set_flow_observer(nullptr, nullptr);
-    if (desktop != std::holds_alternative<DesktopFlow>(flow_)) {
-        if (desktop) flow_.emplace<DesktopFlow>();
-        else flow_.emplace<MobileFlow>();
-        slice_view_.reset();
-    }
     plume_ = &plume;
     wind_ = wind;
-    plume.set_flow_observer(this, [](void* context, std::size_t tick, std::span<const PowderPlume::Deposit> deposits) {
+    slice_view_.reset();
+    if (desktop) flow_.emplace<DesktopFlow>();
+    else flow_.emplace<MobileFlow>();
+    std::visit([&]<bool Desktop>(std::unique_ptr<PowderFlowGrid<Desktop>>& flow) {
+        using Grid = PowderFlowGrid<Desktop>;
+        flow = std::make_unique<Grid>();
+        flow->allocate(*renderer.compute());
+        for (auto* sheet : {&draw_.material.baseTexture, &draw_.material.snowField})
+            if (*sheet) renderer.destroyTexture(std::exchange(*sheet, 0));
+        draw_.material.baseTexture = create_sheet(renderer, Grid::width, Grid::height * Grid::depth,
+                                                  Grid::clear_density, "Snow powder volume");
+        draw_.material.snowField = create_sheet(renderer, 3 * Grid::width, Grid::height * Grid::depth,
+                                                Grid::clear_stretch, "Snow powder stretch");
+    }, flow_);
+    density_rows_ = stretch_rows_ = {};
+    density_dirty_ = stretch_dirty_ = false;
+    if (!draw_.mesh) {
+        // Streamed, not retained: on Vulkan a retained mesh rewritten before
+        // beginFrame takes a new buffer every time.
+        const render::Vertex empty{};
+        draw_.mesh = renderer.createMesh({.vertices = {&empty, 1}, .dynamic = true, .debugName = "Snow powder slices"});
+        if (!draw_.mesh) throw std::runtime_error("Cannot upload snow powder slices");
+    }
+    if (!draw_.material.secondTexture) {
+        draw_.material.secondTexture = renderer.createTexture({
+            .width = billow_width, .height = billow_height,
+            .filter = render::Filter::Linear, .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp,
+            .generateMips = false, .pixels = billow_atlas(), .debugName = "Snow powder billows",
+        });
+        if (!draw_.material.secondTexture) throw std::runtime_error("Cannot upload snow powder billows");
+    }
+    plume.set_flow_observer(this, [](void* context, std::size_t tick, std::span<const PowderPlume::Deposit> deposits,
+                                     const RiderBodyTick* body) {
         auto& self = *static_cast<PowderCloud*>(context);
         if (tick == PowderPlume::flow_reset) {
             self.reset();
             return;
         }
-        std::visit([&]<bool Desktop>(std::unique_ptr<PowderFlowGrid<Desktop>>& flow) {
-            if (!flow) {
-                if (deposits.empty()) return;
-                flow = std::make_unique<PowderFlowGrid<Desktop>>();
-            }
-            flow->push(unsigned(tick), deposits);
-        }, self.flow_);
+        std::visit([&](const auto& flow) { flow->push(unsigned(tick), deposits, body); }, self.flow_);
     });
 }
 
-void PowderCloud::prepare(CourseScene& scene, render::IRenderer& renderer) {
+void PowderCloud::prepare(CourseScene& scene, render::IRenderer& renderer, PowderPlay play) {
     visible_ = false;
     scene.powder_light = 0;
     scene.lighting.powderOrigin = {};
     std::visit([&](const auto& flow) {
-        if (flow && flow->active()) prepare_flow(*flow, scene, renderer);
+        if (flow && flow->active()) prepare_flow(*flow, scene, renderer, play);
     }, flow_);
 }
 
 template<bool Desktop>
-void PowderCloud::prepare_flow(PowderFlowGrid<Desktop>& flow, CourseScene& scene, render::IRenderer& renderer) {
+void PowderCloud::prepare_flow(PowderFlowGrid<Desktop>& flow, CourseScene& scene, render::IRenderer& renderer,
+                               PowderPlay play) {
     using Grid = PowderFlowGrid<Desktop>;
+    auto& compute = *renderer.compute();
+    flow.advance(compute, wind_, scene.shadow_grid, play == PowderPlay::live ? live_batches : ~0u);
     constexpr auto domain_corners = box_corners(glm::vec3(0.f), grid_extent<Grid>);
     const auto& lighting = scene.lighting;
-    const auto low = flow.low();
-    if (!within_frustum(lighting, low - lighting.cameraPosition, domain_corners)) return;
+    if (!within_frustum(lighting, flow.low() - lighting.cameraPosition, domain_corners)) return;
+    if (!flow.place()) return;
 
-    const auto toward_sun = -lighting.sun.direction;
-    const bool flow_changed = flow.pixels().empty() || flow_terrain_ != scene.shadow_grid;
-    if (flow_changed || lit_toward_sun_ != toward_sun) {
-        if (!flow.solve(wind_, toward_sun, scene.shadow_grid)) return;
-        flow_terrain_ = scene.shadow_grid;
-        lit_toward_sun_ = toward_sun;
-        density_dirty_ = true;
-        // A relight changes transmission, but not the noise coordinates carried by the wind.
-        stretch_dirty_ |= flow_changed;
-    }
+    const auto low = flow.low();
     const SliceView next{low, lighting.cameraPosition, lighting.view, lighting.projection,
                          flow.visible_begin(), flow.visible_end()};
     if (slice_view_ != next) {
@@ -358,25 +390,16 @@ void PowderCloud::prepare_flow(PowderFlowGrid<Desktop>& flow, CourseScene& scene
         mesh_dirty_ = true;
     }
     const bool draw_cloud = !slices_.indices.empty();
+    // A hidden cloud that casts no shadow needs no picture.
     if (!draw_cloud && !scene.powder_shadows) return;
 
-    if (desktop_textures_ != Desktop) {
-        if (draw_.material.baseTexture) renderer.destroyTexture(std::exchange(draw_.material.baseTexture, 0));
-        if (draw_.material.snowField) renderer.destroyTexture(std::exchange(draw_.material.snowField, 0));
-        desktop_textures_ = Desktop;
-    }
+    const auto update = flow.solve(-lighting.sun.direction);
+    density_dirty_ |= update != PowderUpdate::none;
+    stretch_dirty_ |= update == PowderUpdate::advanced;
+
     if (density_dirty_) {
         const auto rows = flow.density_rows();
-        if (!draw_.material.baseTexture) {
-            draw_.material.baseTexture = renderer.createTexture({
-                .width = Grid::width, .height = Grid::height * Grid::depth,
-                .filter = render::Filter::Linear, .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp,
-                .generateMips = false, .pixels = flow.pixels(), .debugName = "Snow powder volume", .streaming = true,
-            });
-            if (!draw_.material.baseTexture) throw std::runtime_error("Cannot upload the snow powder volume");
-        } else {
-            update_sheet(renderer, draw_.material.baseTexture, flow.pixels(), density_rows_, rows);
-        }
+        copy_sheet(compute, flow.density_atlas(), draw_.material.baseTexture, Grid::width, density_rows_, rows);
         density_rows_ = rows;
         density_dirty_ = false;
     }
@@ -386,37 +409,15 @@ void PowderCloud::prepare_flow(PowderFlowGrid<Desktop>& flow, CourseScene& scene
     if (!draw_cloud) return;
 
     draw_.material.snowClock = float(flow.stretch_ticks() % 75);
-    if (!draw_.material.secondTexture) {
-        draw_.material.secondTexture = renderer.createTexture({
-            .width = billow_width, .height = billow_height,
-            .filter = render::Filter::Linear, .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp,
-            .generateMips = false, .pixels = billow_atlas(), .debugName = "Snow powder billows",
-        });
-        if (!draw_.material.secondTexture) throw std::runtime_error("Cannot upload snow powder billows");
-    }
     if (stretch_dirty_) {
+        const auto atlas = flow.stretch_atlas();
         const auto rows = flow.stretch_rows();
-        if (!draw_.material.snowField) {
-            draw_.material.snowField = renderer.createTexture({
-                .width = Grid::width * 3, .height = Grid::height * Grid::depth,
-                .filter = render::Filter::Linear, .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp,
-                .generateMips = false, .pixels = flow.stretch(), .debugName = "Snow powder stretch", .streaming = true,
-            });
-            if (!draw_.material.snowField) throw std::runtime_error("Cannot upload the snow powder stretch");
-        } else {
-            update_sheet(renderer, draw_.material.snowField, flow.stretch(), stretch_rows_, rows);
-        }
+        copy_sheet(compute, atlas, draw_.material.snowField, 3 * Grid::width, stretch_rows_, rows);
         stretch_rows_ = rows;
         stretch_dirty_ = false;
     }
     if (mesh_dirty_) {
-        if (!draw_.mesh) {
-            draw_.mesh = renderer.createMesh({.vertices = slices_.vertices, .indices = slices_.indices, .dynamic = true,
-                                              .debugName = "Snow powder slices", .retainUpdates = true});
-            if (!draw_.mesh) throw std::runtime_error("Cannot upload snow powder slices");
-        } else {
-            renderer.updateMesh(draw_.mesh, slices_.vertices, slices_.indices);
-        }
+        renderer.updateMesh(draw_.mesh, slices_.vertices, slices_.indices);
         draw_.indexCount = std::uint32_t(slices_.indices.size());
         draw_.sortDepth = slices_.sort_depth;
         mesh_dirty_ = false;
@@ -428,11 +429,15 @@ void PowderCloud::draw(render::IRenderer& renderer) const {
     if (visible_) renderer.draw(draw_);
 }
 
+std::uint64_t PowderCloud::steps() const {
+    return std::visit([](const auto& flow) { return flow ? flow->steps() : std::uint64_t{}; }, flow_);
+}
+
 void PowderCloud::reset() {
     std::visit([](const auto& flow) {
         if (flow) flow->reset();
     }, flow_);
     draw_.material.snowClock = 0.f;
-    density_dirty_ = stretch_dirty_ = visible_ = false;
+    visible_ = false;
 }
 } // namespace boarder

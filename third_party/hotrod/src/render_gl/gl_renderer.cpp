@@ -6,15 +6,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <GL/glcorearb.h>
 #include <SDL3/SDL.h>
 
 #include "render/canvas.h"
+#include "render/kernels.h"
 #include "render/pass_queries.h"
 #include "render/shader_interface.h"
 
@@ -53,12 +57,37 @@ const char* loadGlFunctions()
 constexpr GLuint kUboFrame = 0, kUboDraw = 1, kUboSprite = 2;
 constexpr GLuint kUnitBase = 0, kUnitSecond = 1, kUnitEnv = 2, kUnitShadow = 3;
 constexpr GLuint kUnitSnowField = 4, kUnitPowderLight = 5;
+constexpr GLuint kUnitGroundLight = 6, kUnitGroundNormal = 7;
 constexpr int kTimerQueries = 4;
+// The CPU runs at most this far ahead of the GPU: beginFrame waits, uploads never do. Two, as in Vulkan,
+// left the GPU idle often enough to cost a sixth of the live frame rate.
+constexpr std::uint64_t kFramesInFlight = 3;
+// Uploads staged while no frame is drawn (minimised window) before the GPU is waited for, so that neither
+// they nor the driver's command memory pile up.
+constexpr unsigned kMaxUndrawnUploads = 1024;
+constexpr std::size_t kMaxUndrawnBytes = 64 << 20;
+// New compute buffers are zero-filled by copies from a buffer of zeros: on NVIDIA, glClearNamedBufferSubData
+// of a new buffer can wait for the GPU for hundreds of milliseconds.
+constexpr std::size_t kZeroBytes = 1 << 20;
+// What Compute::barrier() must order: later dispatches, buffer updates and reads, texture copies and draws.
+constexpr GLbitfield kComputeBarriers = GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
+                                        GL_PIXEL_BUFFER_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT |
+                                        GL_COMMAND_BARRIER_BIT;
 
 struct GlTimerSlot {
     std::array<GLuint, PassQueries::maxQueries> ids{};
     PassQueries passes;
     bool pending = false;
+    // First and last command of the compute work issued before this frame's start timestamp.
+    std::array<GLuint, 2> preCompute{};
+    bool hasPreCompute = false;
+};
+
+struct GlBuffer {
+    GLuint id = 0;
+    std::size_t bytes = 0;
+    bool vertices = false;
+    bool indirect = false;
 };
 
 void endPassTimer(GLuint endQuery)
@@ -66,6 +95,77 @@ void endPassTimer(GLuint endQuery)
     if (endQuery)
         glQueryCounter(endQuery, GL_TIMESTAMP);
 }
+
+// Staging for uploads that never wait for the GPU: one persistently mapped slice per frame in flight and one
+// for the frame being prepared, so the slice written is one the GPU has finished with. Slices grow when a
+// frame needs more, and keep their largest block.
+class UploadRing {
+public:
+    struct Range {
+        GLuint buffer;
+        std::size_t offset;
+        std::byte* data;
+    };
+    Range allocate(std::size_t bytes, std::size_t align)
+    {
+        auto& blocks = slices_[slice_];
+        std::size_t offset = (used_ + align - 1) / align * align;
+        if (blocks.empty() || offset + bytes > blocks.back().size) {
+            constexpr GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            Block block;
+            // Room for everything this frame has staged so far, so the kept block soon holds a whole frame.
+            block.size = std::max(kBlockBytes, (total_ + bytes) / 2 * 3);
+            glCreateBuffers(1, &block.buffer);
+            glNamedBufferStorage(block.buffer, GLsizeiptr(block.size), nullptr, access);
+            block.data =
+                static_cast<std::byte*>(glMapNamedBufferRange(block.buffer, 0, GLsizeiptr(block.size), access));
+            if (!block.data)
+                throw std::runtime_error("OpenGL: cannot map upload memory");
+            blocks.push_back(block);
+            offset = 0;
+        }
+        used_ = offset + bytes;
+        total_ += bytes;
+        return {blocks.back().buffer, offset, blocks.back().data + offset};
+    }
+    std::size_t pending() const { return total_; } // bytes handed out since the slice was last rewound
+    // The next frame's slice. The GPU has finished the frame that last used it.
+    void next()
+    {
+        slice_ = (slice_ + 1) % slices_.size();
+        rewind();
+    }
+    // Reuses the current slice; the GPU has finished reading it.
+    void rewind()
+    {
+        auto& blocks = slices_[slice_];
+        if (blocks.size() > 1) {
+            for (auto block = blocks.begin(); block != blocks.end() - 1; ++block)
+                glDeleteBuffers(1, &block->buffer); // unmaps
+            blocks.erase(blocks.begin(), blocks.end() - 1);
+        }
+        used_ = total_ = 0;
+    }
+    void destroy()
+    {
+        for (auto& blocks : slices_) {
+            for (const Block& block : blocks)
+                glDeleteBuffers(1, &block.buffer);
+            blocks.clear();
+        }
+    }
+
+private:
+    struct Block {
+        GLuint buffer = 0;
+        std::byte* data = nullptr;
+        std::size_t size = 0;
+    };
+    static constexpr std::size_t kBlockBytes = 1 << 20;
+
+    std::array<std::vector<Block>, kFramesInFlight + 1> slices_;
+    std::size_t slice_ = 0, used_ = 0, total_ = 0;
+};
 
 struct GlTexture {
     GLuint id = 0;
@@ -102,7 +202,8 @@ void APIENTRY debugCallback(GLenum, GLenum type, GLuint, GLenum severity, GLsize
                    type == GL_DEBUG_TYPE_ERROR ? SDL_LOG_PRIORITY_ERROR : SDL_LOG_PRIORITY_WARN, "GL: %s", msg);
 }
 
-GLuint compileProgram(const char* vs, const char* fs, RendererProfile& profile, std::string& error)
+GLuint compileProgram(std::initializer_list<std::pair<GLenum, const char*>> sources, RendererProfile& profile,
+                      std::string& error)
 {
     using Clock = std::chrono::steady_clock;
     using Milliseconds = std::chrono::duration<double, std::milli>;
@@ -124,23 +225,27 @@ GLuint compileProgram(const char* vs, const char* fs, RendererProfile& profile, 
         }
         return s;
     };
-    const GLuint v = stage(GL_VERTEX_SHADER, vs), f = stage(GL_FRAGMENT_SHADER, fs);
-    if (!v || !f) {
-        glDeleteShader(v);
-        glDeleteShader(f);
+    std::array<GLuint, 2> shaders{};
+    std::size_t count = 0;
+    bool compiled = true;
+    for (const auto& [type, src] : sources)
+        compiled &= (shaders[count++] = stage(type, src)) != 0;
+    if (!compiled) {
+        for (const GLuint shader : shaders)
+            glDeleteShader(shader);
         return 0;
     }
     const GLuint p = glCreateProgram();
-    glAttachShader(p, v);
-    glAttachShader(p, f);
+    for (std::size_t i = 0; i < count; ++i)
+        glAttachShader(p, shaders[i]);
     const auto start = Clock::now();
     glLinkProgram(p);
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     profile.pipelineBuildMs += Milliseconds(Clock::now() - start).count();
     ++profile.pipelineBuilds;
-    glDeleteShader(v);
-    glDeleteShader(f);
+    for (const GLuint shader : shaders)
+        glDeleteShader(shader);
     if (!ok) {
         char log[4096] = {};
         glGetProgramInfoLog(p, sizeof log, nullptr, log);
@@ -180,7 +285,7 @@ void applyBlend(BlendMode b)
     glEnable(GL_BLEND);
 }
 
-class GlRenderer final : public IRenderer, public WorldComposite {
+class GlRenderer final : public IRenderer, public WorldComposite, private Compute {
 public:
     GlRenderer(SDL_Window* window, const InitOptions& opts) : window_(window), opts_(opts) {}
     ~GlRenderer() override;
@@ -205,6 +310,7 @@ public:
     void draw(const DrawItem& item) override;
     WorldComposite* worldComposite() override { return postProg_ ? this : nullptr; }
     void compositeWorld() override;
+    Compute* compute() override { return this; }
     void setCanvas(glm::vec2 canvasSize, const Rect& windowRect) override;
     void sprite(const Sprite& s) override;
     void endFrame(FrameSync sync) override;
@@ -216,6 +322,25 @@ public:
     bool deviceLost() const override { return lost_; }
 
 private:
+    // Compute
+    BufferHandle createBuffer(const BufferDesc& desc) override;
+    void updateBuffer(BufferHandle h, std::size_t offset, std::span<const std::byte> bytes) override;
+    void destroyBuffer(BufferHandle h) override;
+    KernelHandle kernel(std::string_view name) override;
+    void dispatch(KernelHandle kernel, std::span<const BufferHandle> buffers, std::span<const TextureHandle> textures,
+                  std::span<const std::byte> constants, glm::uvec3 groups) override;
+    void barrier() override;
+    void copyToTexture(BufferHandle from, std::size_t offset, TextureHandle to, std::uint32_t firstRow,
+                       std::uint32_t rowCount) override;
+    bool readBuffer(BufferHandle h, std::size_t offset, std::span<std::byte> out) override;
+
+    GlBuffer* findBuffer(BufferHandle h);
+    GlBuffer& buffer(BufferHandle h); // throws on an unknown handle
+    UploadRing::Range stage(std::size_t bytes, std::size_t align);
+    void waitForFrame();
+    void openTimer();
+    void computeBegins();
+    void computeEnds();
     void flush();
     void flushScene();
     void flushSprites();
@@ -267,6 +392,22 @@ private:
     std::map<std::uint32_t, GLuint> isoSamplers_; // by mag filter / wrap
     std::vector<GlMesh> meshes_;
     std::vector<std::uint32_t> freeTextures_, freeMeshes_;
+
+    std::vector<GlBuffer> buffers_;
+    std::vector<std::uint32_t> freeBuffers_;
+    std::vector<GLuint> kernels_;
+    std::map<std::string, KernelHandle, std::less<>> kernelNames_;
+    UploadRing uploads_; // compute buffer updates and dispatch constants
+    std::array<GLsync, kFramesInFlight> frameFences_{};
+    std::uint64_t frameNumber_ = 0;
+    unsigned undrawnUploads_ = 0;
+    GLuint zeros_ = 0;
+    GLuint bufferSlots_ = 0, textureSlots_ = 0;
+    std::array<GLint, 3> maxGroups_{};
+    GLint64 maxStorageBytes_ = 0;
+    bool unbarriered_ = false; // dispatches have written since the last memory barrier
+    bool timerOpen_ = false;   // the current timer slot belongs to the frame being prepared
+    GLuint computeEnd_ = 0;    // end query of the compute pass open inside the frame
 
     enum class Pass { None, Scene, Sprites } pass_ = Pass::None;
     bool inFrame_ = false;
@@ -363,13 +504,21 @@ bool GlRenderer::init(std::string& error)
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &uboAlign_);
     SDL_GL_SetSwapInterval(opts_.vsync ? 1 : 0);
 
-    sceneProg_ = compileProgram(hr_gl_shader_scene_vert, hr_gl_shader_scene_frag, profile_, error);
-    shadowProg_ = compileProgram(hr_gl_shader_shadow_vert, hr_gl_shader_shadow_frag, profile_, error);
-    spriteProg_ = compileProgram(hr_gl_shader_sprite_vert, hr_gl_shader_sprite_frag, profile_, error);
+    sceneProg_ = compileProgram({{GL_VERTEX_SHADER, hr_gl_shader_scene_vert},
+                                   {GL_FRAGMENT_SHADER, hr_gl_shader_scene_frag}},
+                                  profile_, error);
+    shadowProg_ = compileProgram({{GL_VERTEX_SHADER, hr_gl_shader_shadow_vert},
+                                   {GL_FRAGMENT_SHADER, hr_gl_shader_shadow_frag}},
+                                  profile_, error);
+    spriteProg_ = compileProgram({{GL_VERTEX_SHADER, hr_gl_shader_sprite_vert},
+                                   {GL_FRAGMENT_SHADER, hr_gl_shader_sprite_frag}},
+                                  profile_, error);
     if (!sceneProg_ || !shadowProg_ || !spriteProg_)
         return false;
     if (opts_.bloom || opts_.autoExposure) {
-        postProg_ = compileProgram(hr_gl_shader_post_vert, hr_gl_shader_post_frag, profile_, error);
+        postProg_ = compileProgram({{GL_VERTEX_SHADER, hr_gl_shader_post_vert},
+                                    {GL_FRAGMENT_SHADER, hr_gl_shader_post_frag}},
+                                   profile_, error);
         if (!postProg_)
             return false;
         glCreateVertexArrays(1, &postVao_); // fullscreen triangle from gl_VertexID
@@ -418,8 +567,23 @@ bool GlRenderer::init(std::string& error)
     for (GLuint a = 0; a < 3; ++a)
         glVertexArrayAttribBinding(spriteVao_, a, 0);
 
-    for (auto& timer : timers_)
+    for (auto& timer : timers_) {
         glCreateQueries(GL_TIMESTAMP, timerCapacity(), timer.ids.data());
+        glCreateQueries(GL_TIMESTAMP, 2, timer.preCompute.data());
+    }
+
+    GLint storageBlocks = 0, storageBindings = 0, textureUnits = 0;
+    glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &storageBlocks);
+    glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &storageBindings);
+    glGetIntegerv(GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS, &textureUnits);
+    bufferSlots_ = std::min({kKernelBuffers, GLuint(storageBlocks), GLuint(storageBindings)});
+    textureSlots_ = std::min(kKernelTextures, GLuint(textureUnits));
+    for (GLuint axis = 0; axis < 3; ++axis)
+        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, axis, &maxGroups_[axis]);
+    glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxStorageBytes_);
+    glCreateBuffers(1, &zeros_);
+    glNamedBufferStorage(zeros_, kZeroBytes, nullptr, 0);
+    glClearNamedBufferSubData(zeros_, GL_R32UI, 0, kZeroBytes, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
     glFrontFace(GL_CCW);
     glDisable(GL_FRAMEBUFFER_SRGB);
     glDisable(GL_DITHER);
@@ -439,8 +603,18 @@ GlRenderer::~GlRenderer()
         glDeleteBuffers(1, &m.ibo);
     }
     destroyTargets();
-    for (const auto& timer : timers_)
+    for (const auto& timer : timers_) {
         glDeleteQueries(timerCapacity(), timer.ids.data());
+        glDeleteQueries(2, timer.preCompute.data());
+    }
+    for (const auto& b : buffers_)
+        glDeleteBuffers(1, &b.id);
+    for (const GLuint program : kernels_)
+        glDeleteProgram(program);
+    uploads_.destroy();
+    for (const GLsync fence : frameFences_)
+        glDeleteSync(fence);
+    glDeleteBuffers(1, &zeros_);
     const GLuint bufs[] = {frameUbo_, drawUbo_, spriteUbo_, spriteVbo_, postUbo_};
     glDeleteBuffers(5, bufs);
     glDeleteVertexArrays(1, &spriteVao_);
@@ -690,6 +864,225 @@ void GlRenderer::destroyMesh(MeshHandle h)
     freeMeshes_.push_back(h - 1);
 }
 
+// ---- compute --------------------------------------------------------------------------------------
+
+GlBuffer* GlRenderer::findBuffer(BufferHandle h)
+{
+    return h && h <= buffers_.size() && buffers_[h - 1].id ? &buffers_[h - 1] : nullptr;
+}
+
+GlBuffer& GlRenderer::buffer(BufferHandle h)
+{
+    if (GlBuffer* b = findBuffer(h))
+        return *b;
+    throw std::invalid_argument("Unknown compute buffer");
+}
+
+// Compute issued before the frame is timed from its first command to its last and added to the frame's GPU
+// time; inside the frame it is a pass of its own.
+void GlRenderer::computeBegins()
+{
+    if (inFrame_) {
+        if (!computeEnd_)
+            computeEnd_ = beginPassTimer(GpuPass::compute);
+        return;
+    }
+    openTimer();
+    auto& timer = timers_[queryIndex_];
+    if (!timer.hasPreCompute) {
+        glQueryCounter(timer.preCompute[0], GL_TIMESTAMP);
+        timer.hasPreCompute = true;
+    }
+}
+
+// Upload space for the next commands. Without frames nothing paces the CPU, so what piles up is waited for.
+UploadRing::Range GlRenderer::stage(std::size_t bytes, std::size_t align)
+{
+    if (!inFrame_ && (++undrawnUploads_ > kMaxUndrawnUploads || uploads_.pending() > kMaxUndrawnBytes)) {
+        glFinish();
+        uploads_.rewind();
+        undrawnUploads_ = 0;
+    }
+    return uploads_.allocate(bytes, align);
+}
+
+void GlRenderer::computeEnds()
+{
+    // Reissuing the same query moves the end to the latest compute command.
+    endPassTimer(inFrame_ ? computeEnd_ : timers_[queryIndex_].preCompute[1]);
+}
+
+BufferHandle GlRenderer::createBuffer(const BufferDesc& d)
+{
+    if (lost_ || !d.bytes || d.bytes > std::size_t(maxStorageBytes_) || (!d.data.empty() && d.data.size() != d.bytes))
+        return 0;
+    GlBuffer b{0, d.bytes, d.vertices, d.indirect};
+    glCreateBuffers(1, &b.id);
+    // Device-local storage the CPU never touches: contents arrive by GPU copies and clears.
+    const auto size = GLsizeiptr((d.bytes + 3) & ~std::size_t(3));
+    glNamedBufferStorage(b.id, size, nullptr, 0);
+    if (d.data.empty()) {
+        for (GLsizeiptr at = 0; at < size; at += GLsizeiptr(kZeroBytes))
+            glCopyNamedBufferSubData(zeros_, b.id, 0, at, std::min<GLsizeiptr>(size - at, kZeroBytes));
+    } else {
+        const auto from = stage(d.data.size(), 16);
+        std::memcpy(from.data, d.data.data(), d.data.size());
+        glCopyNamedBufferSubData(from.buffer, b.id, GLintptr(from.offset), 0, GLsizeiptr(d.data.size()));
+        profile_.bufferUploadBytes += d.data.size();
+    }
+    if (opts_.validation && !d.debugName.empty())
+        glObjectLabel(GL_BUFFER, b.id, GLsizei(d.debugName.size()), d.debugName.data());
+
+    ++profile_.bufferCreates;
+    if (!freeBuffers_.empty()) {
+        const std::uint32_t slot = freeBuffers_.back();
+        freeBuffers_.pop_back();
+        buffers_[slot] = b;
+        return slot + 1;
+    }
+    buffers_.push_back(b);
+    return BufferHandle(buffers_.size());
+}
+
+void GlRenderer::updateBuffer(BufferHandle h, std::size_t offset, std::span<const std::byte> bytes)
+{
+    if (lost_)
+        return;
+    const GlBuffer& b = buffer(h);
+    if (offset > b.bytes || bytes.size() > b.bytes - offset)
+        throw std::out_of_range("Compute buffer update past its end");
+    if (bytes.empty())
+        return;
+    computeBegins();
+    if (unbarriered_)
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    const auto from = stage(bytes.size(), 16);
+    std::memcpy(from.data, bytes.data(), bytes.size());
+    glCopyNamedBufferSubData(from.buffer, b.id, GLintptr(from.offset), GLintptr(offset), GLsizeiptr(bytes.size()));
+    computeEnds();
+    profile_.bufferUploadBytes += bytes.size();
+}
+
+void GlRenderer::destroyBuffer(BufferHandle h)
+{
+    GlBuffer* b = findBuffer(h);
+    if (!b)
+        return;
+    if (std::ranges::any_of(queue_, [h](const DrawItem& item) { return item.vertices == h || item.indirect == h; }))
+        flush();
+    glDeleteBuffers(1, &b->id);
+    *b = {};
+    freeBuffers_.push_back(h - 1);
+}
+
+KernelHandle GlRenderer::kernel(std::string_view name)
+{
+    if (const auto found = kernelNames_.find(name); found != kernelNames_.end())
+        return found->second;
+    if (lost_)
+        return 0;
+    KernelHandle handle = 0;
+    std::string error;
+    if (const KernelSource* source = findKernel(name)) {
+        if (const GLuint program = compileProgram({{GL_COMPUTE_SHADER, source->glsl}}, profile_, error)) {
+            kernels_.push_back(program);
+            handle = KernelHandle(kernels_.size());
+        }
+    } else {
+        error = "no such compute kernel";
+    }
+    if (!handle)
+        std::fprintf(stderr, "[opengl] kernel %.*s: %s\n", int(name.size()), name.data(), error.c_str());
+    kernelNames_.emplace(name, handle);
+    return handle;
+}
+
+void GlRenderer::dispatch(KernelHandle kernel, std::span<const BufferHandle> buffers,
+                          std::span<const TextureHandle> textures, std::span<const std::byte> constants,
+                          glm::uvec3 groups)
+{
+    if (lost_)
+        return;
+    if (!kernel || kernel > kernels_.size())
+        throw std::invalid_argument("Unknown compute kernel");
+    if (buffers.size() > bufferSlots_ || textures.size() > textureSlots_ ||
+        constants.size() > kKernelConstantBytes || constants.size() % 4)
+        throw std::invalid_argument("Compute dispatch binds more than the kernel slots allow");
+    for (int i = 0; i < 3; ++i)
+        if (groups[i] > GLuint(maxGroups_[i]))
+            throw std::invalid_argument("Compute dispatch exceeds the device's workgroup count");
+
+    for (std::size_t i = 0; i < buffers.size(); ++i)
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, GLuint(i), buffer(buffers[i]).id);
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        const TextureHandle h = textures[i];
+        if (h && textureId(h) == whiteTex_)
+            throw std::invalid_argument("Unknown compute texture");
+        glBindTextureUnit(GLuint(i), textureId(h));
+        glBindSampler(GLuint(i), 0);
+    }
+    if (!textures.empty())
+        boundSnowField_ = boundPowderLight_ = 0; // their units may have been taken
+    if (!constants.empty()) {
+        // The whole block's size is bound, whatever part of it the caller fills.
+        const auto at = stage(kKernelConstantBytes, std::size_t(uboAlign_));
+        std::memcpy(at.data, constants.data(), constants.size());
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, at.buffer, GLintptr(at.offset), kKernelConstantBytes);
+    }
+    computeBegins();
+    glUseProgram(kernels_[kernel - 1]);
+    glDispatchCompute(groups.x, groups.y, groups.z);
+    computeEnds();
+    unbarriered_ = true;
+}
+
+void GlRenderer::barrier()
+{
+    if (lost_ || !unbarriered_)
+        return;
+    glMemoryBarrier(kComputeBarriers);
+    unbarriered_ = false;
+}
+
+void GlRenderer::copyToTexture(BufferHandle from, std::size_t offset, TextureHandle to, std::uint32_t firstRow,
+                               std::uint32_t rowCount)
+{
+    if (lost_)
+        return;
+    const GlBuffer& b = buffer(from);
+    if (!to || to > textures_.size() || !textures_[to - 1].id || !textures_[to - 1].streaming ||
+        textures_[to - 1].levels != 1)
+        throw std::invalid_argument("Compute copies go into single-level streaming textures");
+    const GlTexture& t = textures_[to - 1];
+    if (offset % 4 || firstRow > t.h || rowCount > t.h - firstRow || offset > b.bytes ||
+        std::size_t(rowCount) * t.w * 4 > b.bytes - offset)
+        throw std::out_of_range("Compute texture copy past the end");
+    if (!rowCount)
+        return;
+    computeBegins();
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, b.id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTextureSubImage2D(t.id, 0, 0, GLint(firstRow), GLsizei(t.w), GLsizei(rowCount), GL_RGBA, GL_UNSIGNED_BYTE,
+                        reinterpret_cast<const void*>(offset));
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); // texture uploads pass client memory
+    computeEnds();
+}
+
+bool GlRenderer::readBuffer(BufferHandle h, std::size_t offset, std::span<std::byte> out)
+{
+    if (lost_)
+        return false;
+    if (inFrame_)
+        throw std::logic_error("Compute buffers are read back between frames");
+    const GlBuffer* b = findBuffer(h);
+    if (!b || offset > b->bytes || out.size() > b->bytes - offset)
+        return false;
+    if (unbarriered_)
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetNamedBufferSubData(b->id, GLintptr(offset), GLsizeiptr(out.size()), out.data());
+    return true;
+}
+
 // ---- targets --------------------------------------------------------------------------------------
 
 void GlRenderer::destroyTargets()
@@ -778,8 +1171,10 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
     lastStats_.gpuFrameAge = 0;
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
-    if (lost_ || w <= 0 || h <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED))
+    if (lost_ || w <= 0 || h <= 0 || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) {
+        timerOpen_ = false; // work issued for a skipped frame is not timed
         return false;
+    }
     SDL_GL_MakeCurrent(window_, ctx_);
     if (robust_ && glGetGraphicsResetStatus() != GL_NO_ERROR) {
         lost_ = true;
@@ -787,6 +1182,50 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
     }
     if (!ensureTargets(w, h))
         return false;
+    waitForFrame();
+    if (lost_)
+        return false;
+
+    openTimer();
+    auto& timer = timers_[queryIndex_];
+    glQueryCounter(timer.ids[0], GL_TIMESTAMP);
+    inFrame_ = true;
+    computeEnd_ = 0;
+    pass_ = Pass::None;
+    scene_ = {};
+    bindMainTarget();
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
+    glClearDepth(1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    viewport_ = {0, 0, w, h};
+    return true;
+}
+
+// Blocks until the GPU has finished the frame kFramesInFlight ago: the pacing, and what makes its upload
+// slice free again.
+void GlRenderer::waitForFrame()
+{
+    GLsync& fence = frameFences_[frameNumber_ % kFramesInFlight];
+    if (!fence)
+        return;
+    while (glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1'000'000'000) == GL_TIMEOUT_EXPIRED) {
+        if (robust_ && glGetGraphicsResetStatus() != GL_NO_ERROR)
+            break;
+    }
+    lost_ = robust_ && glGetGraphicsResetStatus() != GL_NO_ERROR;
+    glDeleteSync(fence);
+    fence = nullptr;
+}
+
+// Once per frame, before its first GPU command: takes the oldest finished sample and frees this frame's slot.
+void GlRenderer::openTimer()
+{
+    if (timerOpen_)
+        return;
+    timerOpen_ = true;
 
     // Pair timestamps: the first elapsed-time query on a cold software
     // context can return time since boot. Never count a stale result twice.
@@ -811,13 +1250,23 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
             glGetQueryObjectui64v(timer.ids[i], GL_QUERY_RESULT, &stamp);
             stamps[i] = stamp;
         }
+        std::uint64_t before = 0;
+        if (timer.hasPreCompute) {
+            GLuint64 first = 0, last = 0;
+            glGetQueryObjectui64v(timer.preCompute[0], GL_QUERY_RESULT, &first);
+            glGetQueryObjectui64v(timer.preCompute[1], GL_QUERY_RESULT, &last);
+            before = last - first;
+        }
         if (stamps[0] && stamps[1] >= stamps[0]) {
-            stats_.gpuMs = double(stamps[1] - stamps[0]) / 1e6;
+            stats_.gpuMs = double(stamps[1] - stamps[0] + before) / 1e6;
             // The ring advances once per submission. The slot about to be reused
             // is a full lap old; the last slot scanned is the previous frame.
             stats_.gpuFrameAge = std::uint64_t(kTimerQueries - k);
-            if (opts_.profilePasses)
+            if (opts_.profilePasses) {
                 stats_.gpuPassMs = timer.passes.durations(std::span(stamps).first(count), 1e-6);
+                if (auto& compute = stats_.gpuPassMs[unsigned(GpuPass::compute)]; compute >= 0)
+                    compute += double(before) / 1e6;
+            }
         }
         timer.pending = false;
         break;
@@ -825,20 +1274,8 @@ bool GlRenderer::beginFrame(const glm::vec4& clearColor)
     // Outside benchmarks a still-pending query can be discarded.
     auto& timer = timers_[queryIndex_];
     timer.pending = false;
+    timer.hasPreCompute = false;
     timer.passes.reset();
-    glQueryCounter(timer.ids[0], GL_TIMESTAMP);
-    inFrame_ = true;
-    pass_ = Pass::None;
-    scene_ = {};
-    bindMainTarget();
-    glDisable(GL_SCISSOR_TEST);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_TRUE);
-    glClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
-    glClearDepth(1.0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    viewport_ = {0, 0, w, h};
-    return true;
 }
 
 void GlRenderer::setViewport(const Rect& r)
@@ -866,6 +1303,13 @@ void GlRenderer::draw(const DrawItem& item)
         pass_ = Pass::Scene;
     }
     if (item.mesh && item.mesh <= meshes_.size() && meshes_[item.mesh - 1].vao) {
+        const GlMesh& m = meshes_[item.mesh - 1];
+        if (item.vertices && (!m.indexCount || !buffer(item.vertices).vertices))
+            throw std::invalid_argument("Compute vertices need an indexed mesh and a buffer created for vertices");
+        if (!item.vertices && !m.vertexCount && m.indexCount)
+            throw std::invalid_argument("A mesh without vertices is drawn with DrawItem::vertices");
+        if (item.indirect && (!m.indexCount || !buffer(item.indirect).indirect))
+            throw std::invalid_argument("Indirect draws need an indexed mesh and a buffer created for commands");
         queue_.push_back(item);
         meshes_[item.mesh - 1].queued = true;
     }
@@ -934,6 +1378,7 @@ void GlRenderer::flush()
 {
     if (!inFrame_)
         return;
+    computeEnd_ = 0; // later compute is timed apart from these draws
     if (pass_ == Pass::Scene)
         flushScene();
     else if (pass_ == Pass::Sprites)
@@ -950,20 +1395,30 @@ void GlRenderer::drawMesh(const DrawItem& item)
     if (item.firstIndex >= total)
         return;
     const std::uint32_t count = std::min(item.indexCount ? item.indexCount : total - item.firstIndex, total - item.firstIndex);
-    if (item.quadInstances) {
+    if (item.vertices)
+        glVertexArrayVertexBuffer(m.vao, 0, buffers_[item.vertices - 1].id, 0, sizeof(Vertex));
+    if (item.quadInstances)
         glVertexArrayBindingDivisor(m.vao, 0, 1);
+    if (item.indirect) {
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buffers_[item.indirect - 1].id);
+        glDrawElementsIndirect(m.mode, GL_UNSIGNED_INT, nullptr);
+    } else if (item.quadInstances) {
         glDrawElementsInstanced(m.mode, GLsizei(count), GL_UNSIGNED_INT,
                                 reinterpret_cast<const void*>(std::uintptr_t(item.firstIndex) * 4),
                                 GLsizei(item.quadInstances));
-        glVertexArrayBindingDivisor(m.vao, 0, 0);
     } else if (indexed)
         glDrawElements(m.mode, GLsizei(count), GL_UNSIGNED_INT,
                        reinterpret_cast<const void*>(std::uintptr_t(item.firstIndex) * 4));
     else
         glDrawArrays(m.mode, GLint(item.firstIndex), GLsizei(count));
+    if (item.quadInstances)
+        glVertexArrayBindingDivisor(m.vao, 0, 0);
+    if (item.vertices)
+        glVertexArrayVertexBuffer(m.vao, 0, m.vbo, 0, sizeof(Vertex));
     ++stats_.drawCalls;
-    stats_.triangles += m.mode == GL_TRIANGLES ? count / 3 * std::max(1u, item.quadInstances)
-                      : m.mode == GL_TRIANGLE_STRIP && count >= 3 ? count - 2 : 0;
+    if (!item.indirect)
+        stats_.triangles += m.mode == GL_TRIANGLES ? count / 3 * std::max(1u, item.quadInstances)
+                          : m.mode == GL_TRIANGLE_STRIP && count >= 3 ? count - 2 : 0;
 }
 
 GLuint GlRenderer::beginPassTimer(GpuPass pass)
@@ -982,6 +1437,7 @@ void GlRenderer::flushScene()
 {
     if (queue_.empty())
         return;
+    barrier(); // draws read what compute wrote
     const bool shadow = sceneNeedsShadowMap(scene_, queue_);
     const FrameUBO frame = makeFrameUBO(scene_, shadow);
     glNamedBufferData(frameUbo_, sizeof frame, &frame, GL_DYNAMIC_DRAW);
@@ -1048,6 +1504,10 @@ void GlRenderer::flushScene()
         bindTexture(kUnitEnv, m.envTexture, m.anisotropic);
         bindFieldTexture(kUnitSnowField, m.snowField, boundSnowField_);
         bindFieldTexture(kUnitPowderLight, m.powderLight, boundPowderLight_);
+        if (m.groundLight) {
+            bindTexture(kUnitGroundLight, m.groundLight, m.anisotropic);
+            bindTexture(kUnitGroundNormal, m.groundNormal, m.anisotropic);
+        }
         bindDraw(i);
         drawMesh(it);
         meshes_[it.mesh - 1].queued = false;
@@ -1108,6 +1568,10 @@ void GlRenderer::endFrame(FrameSync sync)
     auto& timer = timers_[queryIndex_];
     glQueryCounter(timer.ids[1], GL_TIMESTAMP);
     timer.pending = true;
+    timerOpen_ = false;
+    frameFences_[frameNumber_++ % kFramesInFlight] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    uploads_.next();
+    undrawnUploads_ = 0;
     glFlush(); // swaps of hidden windows may not flush, which would starve the timer queries
     queryIndex_ = (queryIndex_ + 1) % kTimerQueries;
     // Bind the drawable so Mesa revalidates its size after a resize. A named

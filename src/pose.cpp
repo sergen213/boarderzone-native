@@ -110,6 +110,10 @@ struct Bone {
 
 using BoneIndices = std::map<std::string_view, std::uint32_t, media::BoneNameLess>;
 
+// Share of a part's skin inside its capsule radius: the capsule surface runs
+// through the outer skin without growing to hair, straps and loose cloth.
+constexpr double body_fit_quantile = .75;
+
 void each_track(const Sequence& hierarchy, const Sequence& animation, const BoneIndices& indices, auto bind) {
     if (&hierarchy == &animation) {
         for (std::size_t i = 0; i < hierarchy.tracks.size(); ++i)
@@ -541,6 +545,13 @@ struct PoseSampler::Data {
     std::vector<BoundPart> levels;
     std::vector<InfoPoint> helpers;
     BoundPart *left, *right, *triangle;
+    // A snow capsule between two bone-local points, fitted on first use.
+    struct BodyBone {
+        unsigned from_bone = 0, to_bone = 0;
+        dvec3 from{0}, to{0}; // unscaled skeleton units
+        float radius = 0;     // metres
+    };
+    std::optional<std::array<BodyBone, body_parts>> body;
     std::optional<InfoSkin> pending;
     std::optional<HeadBindings> head_bindings;
     std::vector<bone::Frame> raw;
@@ -794,6 +805,144 @@ struct PoseSampler::Data {
         return part;
     }
 
+    // Capsule axes follow the joints; radii and the ends of head and hands
+    // come from the finest skin, so every character fits its own body.
+    void fit_body() {
+        auto& parts = body.emplace();
+        if (levels.empty()) return;
+        std::vector<Transform> rest;
+        rest.reserve(bones.size());
+        for (const auto& bone : bones) {
+            const auto local = decode(bone.track.key(0));
+            rest.push_back(bone.parent_index < 0 ? local : rest[bone.parent_index].compose(local));
+        }
+        const auto joint = [&](std::string_view name) -> std::optional<unsigned> {
+            const auto found = indices.find(name);
+            if (found == indices.end()) return std::nullopt;
+            return found->second;
+        };
+        // A vertex belongs to the nearest of these above its strongest bone,
+        // otherwise to the torso. Boot vertices are left out: the boot sits on
+        // the board and is no part of the shin capsule.
+        constexpr int torso = int(BodyPart::torso), none = -1;
+        constexpr std::array<std::pair<std::string_view, int>, 11> roots{{
+            {"Bip01 Head", int(BodyPart::head)},
+            {"Bip01 L UpperArm", int(BodyPart::left_upper_arm)}, {"Bip01 L Forearm", int(BodyPart::left_forearm)},
+            {"Bip01 R UpperArm", int(BodyPart::right_upper_arm)}, {"Bip01 R Forearm", int(BodyPart::right_forearm)},
+            {"Bip01 L Thigh", int(BodyPart::left_thigh)}, {"Bip01 L Calf", int(BodyPart::left_shin)},
+            {"Bip01 R Thigh", int(BodyPart::right_thigh)}, {"Bip01 R Calf", int(BodyPart::right_shin)},
+            {"Bip01 L Foot", none}, {"Bip01 R Foot", none},
+        }};
+        std::vector<int> owner(bones.size(), torso);
+        for (std::size_t i = 0; i < bones.size(); ++i) {
+            if (bones[i].parent_index >= 0) owner[i] = owner[bones[i].parent_index];
+            for (const auto& [name, part] : roots)
+                if (joint(name) == i) owner[i] = part;
+        }
+        const auto& skin = *std::ranges::max_element(levels, {}, [](const BoundPart& part) {
+            return part.positions.size();
+        });
+        std::array<std::vector<dvec3>, body_parts> vertices;
+        dvec3 position(0);
+        std::uint32_t index = 0;
+        double strongest = -1;
+        int part = none;
+        const auto finish = [&] {
+            if (part != none) vertices[part].push_back(position);
+            position = dvec3(0);
+            strongest = -1;
+            part = none;
+        };
+        for (const auto& [bone, offset, weight, vertex] : skin.influences) {
+            if (vertex != index) {
+                finish();
+                index = vertex;
+            }
+            position += rest[bone].apply({offset[0], offset[1], offset[2]}) * double(weight);
+            if (weight > strongest) {
+                strongest = weight;
+                part = owner[bone];
+            }
+        }
+        finish();
+
+        // Quantile of an unordered sample, which it reorders.
+        const auto quantile = [](std::vector<double>& values, double q) {
+            const auto at = values.begin() + std::ptrdiff_t(q * double(values.size() - 1) + .5);
+            std::ranges::nth_element(values, at);
+            return *at;
+        };
+        std::vector<double> samples;
+        const auto fit = [&](BodyPart id, std::string_view from, std::string_view to) {
+            const auto a = joint(from), b = joint(to);
+            const auto& points = vertices[unsigned(id)];
+            if (!a || !b || points.empty()) return;
+            auto start = rest[*a].position, end = rest[*b].position;
+            const bool head = id == BodyPart::head;
+            const bool hand = id == BodyPart::left_forearm || id == BodyPart::right_forearm;
+            if (head) {
+                dvec3 centroid(0);
+                for (const auto& p : points) centroid += p;
+                end = centroid / double(points.size());
+            }
+            const auto length = glm::length(end - start);
+            if (!(length > 0)) return;
+            const auto along = (end - start) / length;
+            const auto radius_of = [&](dvec3 p, dvec3 q) {
+                const auto axis = q - p;
+                const auto squared = glm::dot(axis, axis);
+                samples.clear();
+                for (const auto& v : points) {
+                    const double t = squared > 0 ? std::clamp(glm::dot(v - p, axis) / squared, 0., 1.) : 0.;
+                    samples.push_back(glm::length(v - p - axis * t));
+                }
+                return quantile(samples, body_fit_quantile);
+            };
+            double radius = radius_of(start, end);
+            if (head || hand) {
+                samples.clear();
+                for (const auto& v : points) samples.push_back(glm::dot(v - start, along));
+                const double high = quantile(samples, .97), low = quantile(samples, .03);
+                if (head) {
+                    end = start + along * std::max(low + radius, high - radius);
+                    start += along * (low + radius);
+                } else end = start + along * std::max(length, high - radius);
+                radius = radius_of(start, end);
+            }
+            // The head moves as one; a limb end follows its own joint.
+            const unsigned to_bone = head ? *a : *b;
+            const auto local = [&](unsigned bone, dvec3 point) {
+                return glm::conjugate(rest[bone].rotation) * (point - rest[bone].position);
+            };
+            parts[unsigned(id)] = {*a, to_bone, local(*a, start), local(to_bone, end), float(radius * scale)};
+        };
+        fit(BodyPart::head, "Bip01 Head", "Bip01 Head");
+        fit(BodyPart::torso, "Bip01 Pelvis", "Bip01 Neck");
+        fit(BodyPart::left_upper_arm, "Bip01 L UpperArm", "Bip01 L Forearm");
+        fit(BodyPart::left_forearm, "Bip01 L Forearm", "Bip01 L Hand");
+        fit(BodyPart::right_upper_arm, "Bip01 R UpperArm", "Bip01 R Forearm");
+        fit(BodyPart::right_forearm, "Bip01 R Forearm", "Bip01 R Hand");
+        fit(BodyPart::left_thigh, "Bip01 L Thigh", "Bip01 L Calf");
+        fit(BodyPart::left_shin, "Bip01 L Calf", "Bip01 L Foot");
+        fit(BodyPart::right_thigh, "Bip01 R Thigh", "Bip01 R Calf");
+        fit(BodyPart::right_shin, "Bip01 R Calf", "Bip01 R Foot");
+    }
+
+    BodyCapsules body_capsules(const glm::mat4& placement) {
+        if (!body) fit_body();
+        const auto space = glm::dmat4(placement * skeleton_to_recording(flip_z));
+        const auto point = [&](unsigned bone, const dvec3& local) {
+            return glm::vec3(space * glm::dvec4(bones[bone].global.apply(local) * scale, 1));
+        };
+        BodyCapsules result;
+        for (unsigned i = 0; i < body_parts; ++i) {
+            const auto& part = (*body)[i];
+            if (part.radius > 0)
+                result[i] = {point(part.from_bone, part.from), point(part.to_bone, part.to), part.radius};
+        }
+        return result;
+    }
+
     RiderPose pose(std::optional<unsigned> level) {
         std::span<const dvec3> positions;
         if (level) positions = evaluate(*level).positions;
@@ -1010,8 +1159,8 @@ glm::vec2 PoseSampler::board_half_extent(const Installation& game, const BoardCo
     return board_geometry(asset.mesh(), asset.triangle, board.placement, ModelAxes(game)).half_extent;
 }
 
-glm::mat4 PoseSampler::live_board() const {
-    if (!data_->live()) throw std::logic_error("Expected a live pose sampler");
+glm::mat4 PoseSampler::composed_deck() const {
+    if (!data_->blends) throw std::logic_error("A deck frame requires a rider animation");
     auto attachment = glm::mat4(data_->attachment);
     if (data_->flip_z) attachment = reversed_attachment(attachment, float(data_->offset.z));
     return skeleton_to_recording(data_->flip_z) * attachment;
@@ -1020,6 +1169,11 @@ glm::mat4 PoseSampler::live_board() const {
 RiderPose PoseSampler::live_pose(std::optional<unsigned> level) {
     if (!data_->live()) throw std::logic_error("Expected a live pose sampler");
     return data_->pose(level);
+}
+
+BodyCapsules PoseSampler::body_capsules(const glm::mat4& placement) {
+    if (!data_->blends) throw std::logic_error("Body capsules require a rider animation");
+    return data_->body_capsules(placement);
 }
 
 nlohmann::json inspect_pose(const Installation& game, std::string_view character_config,

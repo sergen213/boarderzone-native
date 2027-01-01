@@ -203,7 +203,7 @@ public:
     render::Backend backend() const override { unexpected(); }
     const render::Capabilities& capabilities() const override { unexpected(); }
     render::TextureHandle createTexture(const render::TextureDesc&) override { return ++last_texture; }
-    void destroyTexture(render::TextureHandle) override { unexpected(); }
+    void destroyTexture(render::TextureHandle) override {} // The skins' rest poses.
     void updateTexture(render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
     bool beginFrame(const glm::vec4&) override { unexpected(); }
     void setViewport(const render::Rect&) override { unexpected(); }

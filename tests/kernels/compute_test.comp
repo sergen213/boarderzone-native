@@ -1,0 +1,87 @@
+#version 450
+// Kernels of tests/compute.cpp.
+// variants: AFFINE PINGPONG PIXELS SAMPLE QUAD INSTANCES COMMAND
+layout(local_size_x = 64) in;
+
+CONSTANTS {
+    uvec4 size;  // count or width, height
+    vec4 placement; // centre x, y, half extent
+} c;
+
+#ifdef AFFINE
+// Order-sensitive: the result depends on which update or dispatch came first.
+layout(BUFFER(0)) buffer Values { uint value[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < c.size.x) value[i] = value[i] * 3u + 1u;
+}
+#endif
+
+#ifdef PINGPONG
+layout(BUFFER(0)) readonly buffer Source { uint source[]; };
+layout(BUFFER(1)) writeonly buffer Target { uint target[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < c.size.x) target[i] = source[i] * 3u + 1u;
+}
+#endif
+
+#ifdef PIXELS
+layout(BUFFER(0)) writeonly buffer Pixels { uint pixel[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < c.size.x * c.size.y)
+        pixel[i] = (i % c.size.x) | ((i / c.size.x) << 8) | (c.size.z << 16) | 0xFF000000u;
+}
+#endif
+
+#ifdef SAMPLE
+layout(TEXTURE(0)) uniform sampler2D image;
+layout(BUFFER(0)) writeonly buffer Texels { uint texel[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < c.size.x * c.size.y)
+        texel[i] = packUnorm4x8(texelFetch(image, ivec2(i % c.size.x, i / c.size.x), 0));
+}
+#endif
+
+#ifdef COMMAND
+// One count of an indirect draw command: size.x is its word, size.y the value.
+layout(BUFFER(0)) writeonly buffer Command { uint word[]; };
+void main() {
+    if (gl_GlobalInvocationID.x == 0u) word[c.size.x] = c.size.y;
+}
+#endif
+
+// render::Vertex: position 3, normal 3, uv0 2, uv1 2, RGBA8 colour.
+#if defined(QUAD) || defined(INSTANCES)
+layout(BUFFER(0)) readonly buffer Colours { uint colour[]; };
+layout(BUFFER(1)) writeonly buffer Vertices { uint word[]; };
+void vertex(uint i, vec3 position, vec3 normal, vec2 uv0, vec2 uv1, uint rgba) {
+    uint at = i * 11u;
+    float fields[10] = float[](position.x, position.y, position.z, normal.x, normal.y, normal.z, uv0.x, uv0.y,
+                               uv1.x, uv1.y);
+    for (uint k = 0u; k < 10u; ++k) word[at + k] = floatBitsToUint(fields[k]);
+    word[at + 10u] = rgba;
+}
+#endif
+
+#ifdef QUAD
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 4u) return;
+    vec2 corner = vec2(i == 1u || i == 2u ? 1.0 : -1.0, i >= 2u ? 1.0 : -1.0);
+    vertex(i, vec3(c.placement.xy + corner * c.placement.z, 0.5), vec3(0, 0, 1), vec2(0), vec2(0), colour[0]);
+}
+#endif
+
+#ifdef INSTANCES
+// Particle quads on a grid of four columns: centre, half-right in the normal, half-up in (uv0, uv1.x).
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= c.size.x) return;
+    vec2 centre = vec2(-0.75 + 0.5 * float(i % 4u), -0.75 + 0.5 * float(i / 4u)) + c.placement.xy;
+    vertex(i, vec3(centre, 0.5), vec3(c.placement.z * float(1u + i % 2u), 0, 0), vec2(0, c.placement.z), vec2(0),
+           colour[i]);
+}
+#endif

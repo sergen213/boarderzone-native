@@ -4,7 +4,10 @@
 #include "world.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <compare>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -191,9 +194,198 @@ void signed_powder_rise() {
     interaction.prepare(scene, renderer, center, 101, 0, 0, [](PowderField&) {});
     check(interaction.rise(bed) == 0, "An inactive tile kept the previous bed displacement");
 }
+// Keeps uploads and reports every drawn triangle with its paint pass.
+class GroundPicture final : public GroundUploads {
+public:
+    using Corner = std::array<float, 3>;
+    struct Triangle {
+        bool additive;
+        render::TextureHandle texture;
+        std::array<Corner, 3> corners;
+        std::array<std::uint32_t, 3> colors;
+        auto operator<=>(const Triangle&) const = default;
+    };
+
+    render::MeshHandle createMesh(const render::MeshDesc& desc) override {
+        meshes_.emplace_back();
+        updateMesh(meshes_.size(), desc.vertices, desc.indices);
+        return meshes_.size();
+    }
+    render::TextureHandle createTexture(const render::TextureDesc& desc) override {
+        textures.push_back({desc.width, desc.height, {desc.pixels.begin(), desc.pixels.end()}});
+        return textures.size() + 100;
+    }
+    struct Texture {
+        unsigned width, height;
+        std::vector<std::uint8_t> pixels;
+    };
+    std::vector<Texture> textures;
+    std::vector<render::Material> drawn;
+    void updateMesh(render::MeshHandle handle, std::span<const render::Vertex> vertices,
+                    std::span<const std::uint32_t> indices) override {
+        ++uploads;
+        meshes_[handle - 1] = {{vertices.begin(), vertices.end()}, {indices.begin(), indices.end()}};
+    }
+    void draw(const render::DrawItem& draw) override {
+        drawn.push_back(draw.material);
+        const auto& [vertices, indices] = meshes_.at(draw.mesh - 1);
+        for (auto i = draw.firstIndex; i < draw.firstIndex + draw.indexCount; i += 3) {
+            Triangle triangle{draw.material.blend == render::BlendMode::Sum, draw.material.baseTexture, {}, {}};
+            for (unsigned corner = 0; corner < 3; ++corner) {
+                const auto& vertex = vertices.at(indices.at(i + corner));
+                triangle.corners[corner] = {vertex.position.x, vertex.position.y, vertex.position.z};
+                triangle.colors[corner] = vertex.color;
+            }
+            triangles.push_back(triangle);
+        }
+    }
+    std::vector<Triangle> triangles;
+    unsigned uploads = 0;
+
+private:
+    struct Mesh {
+        std::vector<render::Vertex> vertices;
+        std::vector<std::uint32_t> indices;
+    };
+    std::vector<Mesh> meshes_;
+};
+
+void retained_far_cells() {
+    CourseScene scene;
+    auto& surface = scene.ground_surface;
+    surface.step = 2;
+    surface.palette[0].texture = 1;
+    surface.palette[1].texture = 2;
+    for (unsigned level = 0; level < surface.levels.size(); ++level) {
+        const unsigned columns = 104u >> level, rows = 160u >> level, stride = 2u << level;
+        auto& lattice = surface.levels[level];
+        lattice.columns = columns;
+        lattice.rows = rows;
+        for (unsigned z = 0; z <= rows; ++z) {
+            for (unsigned x = 0; x <= columns; ++x) {
+                const bool mixed = x * stride >= 64 && x * stride < 128;
+                const MaterialBlend paint = mixed ? MaterialBlend{0, 1, 128, 127} : MaterialBlend{0, 0, 255, 0};
+                lattice.points.push_back({0, {0, -1, 0}, 0xff000000u | x | z << 8, paint});
+            }
+        }
+    }
+    surface.seam_colors.assign(std::size_t(surface.levels[1].columns + 1) * (surface.levels[1].rows + 1),
+                               0xffffffffu);
+    // Nothing is clipped, so both paths must draw the same cells of the band.
+    glm::mat4 clip(0);
+    clip[3][3] = 1;
+    constexpr glm::vec3 eye(100, -60, 16);
+
+    GroundDraw regenerated, retained;
+    retained.retain_far = true;
+    GroundPicture expected, actual;
+    unsigned previous_uploads = 0;
+    std::vector<GroundPicture::Triangle> first;
+    for (const float heading : {0.f, .4f, 0.f, -.9f, -.9f}) {
+        glm::mat4 view(1);
+        // Level camera looking along (sin, cos) of the heading; world Y is down.
+        view[0][0] = std::cos(heading);
+        view[2][0] = -std::sin(heading);
+        view[0][2] = -std::sin(heading);
+        view[2][2] = -std::cos(heading);
+        view[1][1] = -1;
+        const GroundVisibility visibility(400, {26, 40, 1}, eye, view, glm::mat4(1));
+        expected.triangles.clear();
+        actual.triangles.clear();
+        previous_uploads = actual.uploads;
+        regenerated.prepare(expected, scene, visibility, eye, clip);
+        regenerated.submit(expected, scene, 0);
+        retained.prepare(actual, scene, visibility, eye, clip);
+        retained.submit(actual, scene, 0);
+        std::ranges::sort(expected.triangles);
+        std::ranges::sort(actual.triangles);
+        check(expected.triangles.size() > 500, "The footprint did not reach the far band");
+        check(actual.triangles == expected.triangles, "Retained far cells drew another picture than the strip writer");
+        if (first.empty()) first = actual.triangles;
+        else if (heading == 0.f)
+            check(actual.triangles == first, "A view depended on the frames before it");
+    }
+    check(actual.uploads == previous_uploads, "An unchanged view uploaded the ground again");
+
+    // Every band, retained or not, reads the same texel for the same world
+    // sample, so no band or tile border can show a step in the light.
+    check(std::ranges::none_of(actual.drawn, [](const auto& material) { return material.groundLight != 0; }),
+          "Vertex-lit ground asked for a ground map");
+    prepare_ground_maps(surface, actual);
+    actual.drawn.clear();
+    retained.submit(actual, scene, 0);
+    const glm::vec2 size(surface.levels[0].columns + 1, surface.levels[0].rows + 1);
+    check(!actual.drawn.empty() && std::ranges::all_of(actual.drawn, [&](const render::Material& material) {
+        const auto map = material.groundMap;
+        const glm::vec2 texel = glm::vec2(20, 12) * surface.step * glm::vec2(map.x, map.y) + glm::vec2(map.z, map.w);
+        return material.groundLight == surface.light_map && material.groundNormal == surface.normal_map &&
+               glm::length(texel * size - glm::vec2(20.5f, 12.5f)) < 1e-3f;
+    }), "A band did not sample the ground maps at its own world position");
+}
+
+// The maps carry the near lattice's light unchanged and its spline normals;
+// flat ground decodes to exactly straight up.
+void ground_maps() {
+    constexpr unsigned side = 33;
+    const auto build = [](auto height) {
+        HeightField grid{side, side, 2.f, {}};
+        for (unsigned z = 0; z < side; ++z)
+            for (unsigned x = 0; x < side; ++x) grid.heights.push_back(float(height(x * 2.0, z * 2.0)));
+        GroundSurface surface;
+        surface.step = 2;
+        auto& lattice = surface.levels[0];
+        lattice.columns = lattice.rows = side - 1;
+        for (unsigned z = 0; z < side; ++z) {
+            for (unsigned x = 0; x < side; ++x) {
+                const auto point = surface_point(grid, x * 2.0, z * 2.0);
+                lattice.points.push_back({float(point.height), glm::vec3(point.normal),
+                                          0xff000000u | (x * 7) | (z * 5) << 8, {0, 0, 255, 0}});
+            }
+        }
+        GroundPicture renderer;
+        prepare_ground_maps(surface, renderer);
+        check(renderer.textures.size() == 2 && surface.map_bytes > 2 * side * side * 4,
+              "Ground maps or their mip levels were not accounted for");
+        return std::pair(std::move(grid), std::move(renderer.textures));
+    };
+    const auto normal = [](const auto& map, unsigned x, unsigned z) {
+        const auto* texel = &map.pixels[(z * map.width + x) * 4];
+        const glm::vec2 n((texel[0] - 128.f) / 127.f, (texel[1] - 128.f) / 127.f);
+        return glm::vec3(n.x, -std::sqrt(1.f - glm::dot(n, n)), n.y);
+    };
+
+    const auto flat = build([](double, double) { return 3.0; });
+    for (unsigned z = 0; z < side; ++z) {
+        for (unsigned x = 0; x < side; ++x) {
+            check(normal(flat.second[1], x, z) == glm::vec3(0, -1, 0), "Flat ground does not decode straight up");
+            std::uint32_t color;
+            std::memcpy(&color, &flat.second[0].pixels[(z * side + x) * 4], 4);
+            check(color == (0xff000000u | (x * 7) | (z * 5) << 8), "The light map changed the baked vertex light");
+        }
+    }
+
+    // A plane has one analytic normal; a bowl's follows the spline's slope.
+    const auto plane = build([](double x, double z) { return .3 * x - .2 * z; });
+    const auto bowl = build([](double x, double z) { return .004 * ((x - 30) * (x - 30) + (z - 34) * (z - 34)); });
+    const auto expected = glm::normalize(glm::vec3(.3f, -1.f, -.2f));
+    for (unsigned z = 3; z < side - 3; ++z) {
+        for (unsigned x = 3; x < side - 3; ++x) {
+            check(glm::length(normal(plane.second[1], x, z) - expected) < .012f,
+                  "The normal map differs from the plane's analytic normal");
+            const double wx = x * 2.0, wz = z * 2.0, d = .01;
+            const auto& grid = bowl.first;
+            const glm::dvec3 slope((surface_height(grid, wx + d, wz) - surface_height(grid, wx - d, wz)) / (2 * d), -1,
+                                   (surface_height(grid, wx, wz + d) - surface_height(grid, wx, wz - d)) / (2 * d));
+            check(glm::length(normal(bowl.second[1], x, z) - glm::vec3(glm::normalize(slope))) < .02f,
+                  "The normal map does not follow the spline surface");
+        }
+    }
+}
 } // namespace
 int main() try {
     raw_row_budget();
+    retained_far_cells();
+    ground_maps();
     custom_rows();
     prepared_powder_contact();
     signed_powder_rise();

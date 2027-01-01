@@ -190,7 +190,8 @@ bool check_default_graphics(QSettings& settings) {
     const auto args = boarder::live_graphics_arguments();
     if (live.quality != boarder::enhanced_quality || !scenery_filters(args, false, false) ||
         !post_effects(args, false, false) || !args.contains("--wobble-snow") ||
-        !args.contains("--snow-glints") || !args.contains("--contact-shadows")) return false;
+        !args.contains("--snow-glints") || !args.contains("--contact-shadows") ||
+        !args.contains("--smooth-normals")) return false;
 
     settings.setValue("quality", "Classic");
     boarder::apply_live_graphics(live);
@@ -276,6 +277,7 @@ bool check_graphics(QWidget* window) {
     auto* bloom = checkbox(launcher, "Bloom");
     auto* exposure = checkbox(launcher, "Auto exposure");
     auto* powder_surface = checkbox(launcher, "Wobble FX snow surface");
+    auto* smooth_normals = checkbox(launcher, "Smooth surface lighting");
     auto* fine_powder = checkbox(launcher, "Fine powder");
     if (!powder_surface || powder_surface->isChecked() ||
         !fine_powder || fine_powder->isChecked() || fine_powder->isEnabled()) return false;
@@ -313,6 +315,8 @@ bool check_graphics(QWidget* window) {
         !post_effects(legacy, false, false)) return false;
     if (!foliage || foliage->isChecked() || !transparent || transparent->isChecked() ||
         !scenery_filters(legacy, false, false)) return false;
+    if (!smooth_normals || smooth_normals->isChecked() || !legacy.contains("--no-smooth-normals") ||
+        legacy.contains("--smooth-normals")) return false;
     if (glints->isChecked() || !legacy.contains("--no-snow-glints") || !contact || contact->isChecked() ||
         !legacy.contains("--no-contact-shadows") || !powder_shadows || powder_shadows->isChecked() ||
         !legacy.contains("--no-powder-shadows") || legacy.contains("--powder-shadows") ||
@@ -355,6 +359,7 @@ bool check_graphics(QWidget* window) {
             fine_powder->isEnabled() != (choice.key == "enhanced" || choice.key == "cinematic")) return false;
         if (contact->isChecked() != (choice.key == "enhanced" || choice.key == "ultra" || choice.key == "cinematic"))
             return false;
+        if (smooth_normals->isChecked() != contact->isChecked()) return false;
     }
     preset->activated(preset->findText("Enhanced"));
     launcher->save();
@@ -369,8 +374,10 @@ bool check_graphics(QWidget* window) {
     if (!enhanced.contains("--contact-shadows") || enhanced.contains("--no-contact-shadows") ||
         !enhanced.contains("--powder-shadows") || enhanced.contains("--no-powder-shadows") ||
         !enhanced.contains("--wobble-snow") || !enhanced.contains("--fade-ghosts") ||
-        !enhanced.contains("--deck-clearance")) return false;
-    for (auto* option : {foliage, transparent, rays, ray_occlusion, ray_bounce, reflections, bloom, exposure}) {
+        !enhanced.contains("--deck-clearance") || !network.quality.smooth_normals ||
+        !enhanced.contains("--smooth-normals") || enhanced.contains("--no-smooth-normals")) return false;
+    for (auto* option : {foliage, transparent, rays, ray_occlusion, ray_bounce, reflections, bloom, exposure,
+                         smooth_normals}) {
         option->click();
         if (preset->currentText() != "Custom") return false;
         option->click();

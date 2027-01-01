@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -312,6 +313,39 @@ void cache_ground_casters(CourseScene& scene, std::vector<glm::vec3>& casters) {
 }
 } // namespace
 
+// The near lattice's baked light and spline normals as mipped textures. Each
+// normal keeps X and Z with flat ground on an exact code; Y is negative (up).
+void prepare_ground_maps(GroundSurface& surface, render::IRenderer& renderer) {
+    const auto& near = surface.levels[0];
+    std::vector<std::uint8_t> light(near.points.size() * 4), normal(near.points.size() * 4, 0);
+    for (std::size_t i = 0; i < near.points.size(); ++i) {
+        const auto& point = near.points[i];
+        std::memcpy(&light[i * 4], &point.color, 4);
+        const auto n = glm::normalize(point.normal);
+        normal[i * 4] = std::uint8_t(std::lround(n.x * 127.f) + 128);
+        normal[i * 4 + 1] = std::uint8_t(std::lround(n.z * 127.f) + 128);
+        normal[i * 4 + 3] = 255;
+    }
+    const auto upload = [&](const char* label, std::span<const std::uint8_t> pixels) {
+        render::TextureDesc texture;
+        texture.width = near.columns + 1;
+        texture.height = near.rows + 1;
+        texture.wrapU = texture.wrapV = render::Wrap::Clamp;
+        texture.pixels = pixels;
+        texture.debugName = label;
+        const auto handle = renderer.createTexture(texture);
+        if (!handle) throw std::runtime_error("Cannot upload ground map: " + texture.debugName);
+        for (std::uint32_t width = texture.width, height = texture.height;;
+             width = std::max(width / 2, 1u), height = std::max(height / 2, 1u)) {
+            surface.map_bytes += std::size_t(width) * height * 4;
+            if (width == 1 && height == 1) break;
+        }
+        return handle;
+    };
+    surface.light_map = upload("Course ground light", light);
+    surface.normal_map = upload("Course ground normals", normal);
+}
+
 void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
     const auto settings = read_settings(source.game.require(source.config));
     const CourseMaterials palette(source.game, settings);
@@ -400,6 +434,7 @@ void build_ground(CourseSource& source, CourseScene& scene, bool occlusion) {
         cache_ground(source, scene, columns, rows, materials, paint,
                      [&](float, float) { return scene.lighting.ambient; });
     }
+    if (scene.smooth_normals) prepare_ground_maps(scene.ground_surface, source.renderer);
     if (!casters) return;
     if (scene.shadow_radiance) cache_ground_casters<true>(scene, *casters);
     else cache_ground_casters<false>(scene, *casters);

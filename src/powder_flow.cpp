@@ -1,41 +1,38 @@
 #include "powder_flow.hpp"
-#include "powder_stretch.hpp"
-#include "powder_workers.hpp"
 #include "ride_surface.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <numbers>
-#include <type_traits>
+#include <optional>
+#include <stdexcept>
+#include <string>
 
 namespace boarder {
 namespace {
+namespace render = hr::render;
+
 // Adapted from dxu/wobble-fx (MIT), 23a6b012, snow/docs/powder/{flow,cloud}.mjs.
-// Stam's semi-Lagrangian flow, Fedkiw/Stam/Jensen curl confinement, and limited
-// MacCormack dust transport. The native world has positive Y pointing down.
-template<bool Desktop>
-constexpr glm::vec3 dimensions{PowderFlowGrid<Desktop>::width, PowderFlowGrid<Desktop>::height,
-                               PowderFlowGrid<Desktop>::depth};
+// The kernels hold the solver; this file keeps its inputs and orders its passes.
+// The native world has positive Y pointing down.
 constexpr glm::vec3 breeze{.93f, 0.f, .37f};
 constexpr glm::vec3 down{0.f, 1.f, 0.f};
 constexpr float fall = .16f, tick_seconds = .01f;
 constexpr unsigned stretch_period = 75, second_turn = (stretch_period + 1) / 2;
-constexpr unsigned wake_gap = 900;
 constexpr float push_reach = 1.6f, dust_reach = 2.f;
 constexpr float push_shape = 2.2f, dust_shape = 2.6f;
 constexpr float push_strength = .92f;
-constexpr float max_density = 4.f;
-constexpr unsigned parallel_cells = 12000; // Below this, dispatch costs more than the small working set.
-template<bool Desktop>
-constexpr int atlas_row_bytes = 4 * PowderFlowGrid<Desktop>::width;
-template<bool Desktop>
-constexpr auto neutral_stretch_row = [] {
-    std::array<std::uint8_t, atlas_row_bytes<Desktop>> row{};
-    for (int i = 1; i < atlas_row_bytes<Desktop>; i += 2) row[i] = 128;
-    return row;
-}();
+constexpr float sun_range = 4.f, sky_range = 2.f;
+// flow.mjs `solids`: air sees the donor's ball at 94 % of its radius.
+constexpr float body_skin = .94f;
+// What a moving limb may give the air; riders move far faster, and would blow the cloud apart.
+constexpr float wall_speed = 4.f;
+constexpr int body_samples = 24; // Along a sweep: 25 m/s over one batch at the thinnest limb.
 
 float cube(float x) { return x * x * x; }
 
@@ -43,116 +40,70 @@ float voxel_reach(float radius, float reach) {
     return radius * reach + .5f; // Include cells whose faces, not just centres, reach the source.
 }
 
-template<bool Desktop>
-struct VoxelGaussian {
-    using Flow = PowderFlowGrid<Desktop>;
-    std::array<float, Flow::width> x;
-    std::array<float, Flow::height> y;
-    std::array<float, Flow::depth> z;
-
-    VoxelGaussian(glm::vec3 at, glm::ivec3 from, glm::ivec3 to, float radius, float shape) {
-        const float scale = std::sqrt(shape) / radius;
-        const float integral = .5f * std::sqrt(std::numbers::pi_v<float>) / scale;
-        // In cell coordinates the integration volume is one: this averages
-        // the guide's Gaussian, preserving world-space mass as pitch changes
-        // or a narrow carrier crosses a voxel corner.
-        const auto weights = [&](auto& axis, float center, int begin, int end) {
-            float prev = std::erf((begin - .5f - center) * scale);
-            for (int i = begin; i < end; ++i) {
-                const float next = std::erf((i + .5f - center) * scale);
-                axis[i] = (next - prev) * integral;
-                prev = next;
-            }
-        };
-        weights(x, at.x, from.x, to.x);
-        weights(y, at.y, from.y, to.y);
-        weights(z, at.z, from.z, to.z);
-    }
-
-    float at(int i, int j, int k) const { return x[i] * y[j] * z[k]; }
-};
-
+// Successive lerps to one velocity multiply the unmoved fraction. This keeps
+// coalescing sources for dust from also collapsing their air kicks.
 float overlapping_kicks(float weight, unsigned kicks) {
     if (kicks == 1) return weight;
-    // Successive lerps to one velocity multiply the unmoved fraction. This
-    // keeps coalescing sources for dust from also collapsing their air kicks.
     float unmoved = 1.f;
     for (float rest = 1.f - weight; kicks; kicks >>= 1, rest *= rest)
         if (kicks & 1u) unmoved *= rest;
     return 1.f - unmoved;
 }
 
-enum Wall : unsigned { below = 1, left = 2, right = 4, back = 8, front = 16 };
-constexpr unsigned face_mask = below | left | right | back | front;
-constexpr unsigned face_count_shift = 5;
-
-// The last entry is the saturated interior, shared by every deeper cell.
-constexpr float edge_metres = .4f;
-template<bool Desktop>
-constexpr int edge_cells = int(edge_metres / PowderFlowGrid<Desktop>::cell + .5f);
-template<bool Desktop>
-constexpr auto edge_fade = [] {
-    std::array<float, edge_cells<Desktop> + 1> fade{};
-    for (int i = 0; i <= edge_cells<Desktop>; ++i) {
-        const float t = std::clamp(((i + .5f) * PowderFlowGrid<Desktop>::cell) / edge_metres, 0.f, 1.f);
-        fade[i] = t * t * (3.f - 2.f * t);
-    }
-    return fade;
-}();
-
-template<bool Desktop>
-float inward(int x, int y, int z) {
-    using Flow = PowderFlowGrid<Desktop>;
-    const int side = std::min({x, Flow::width - 1 - x, z, Flow::depth - 1 - z, edge_cells<Desktop>});
-    return edge_fade<Desktop>[side] * edge_fade<Desktop>[std::min(y, edge_cells<Desktop>)];
+// Cells with centres in [low, high], clipped to the volume.
+PowderCells clipped(glm::vec3 low, glm::vec3 high, glm::ivec3 size) {
+    return {glm::ivec3(glm::clamp(glm::ceil(low), glm::vec3(0), glm::vec3(size))),
+            glm::ivec3(glm::clamp(glm::floor(high) + 1.f, glm::vec3(0), glm::vec3(size)))};
 }
 
-std::uint8_t byte(float x) {
-    return static_cast<std::uint8_t>(std::clamp(x, 0.f, 1.f) * 255.f + .5f);
+PowderCells merged(PowderCells a, PowderCells b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    return {glm::min(a.from, b.from), glm::max(a.to, b.to)};
+}
+
+// The kernels' workgroup sizes: rows of cells, pressure tiles, and blocks of rays.
+constexpr glm::ivec3 row_group{8, 8, 1}, tile_group{8, 8, 4}, block_group{4};
+
+// In cell coordinates the integration volume is one: this averages the guide's
+// Gaussian, preserving world-space mass as pitch changes or a narrow carrier
+// crosses a voxel corner.
+float* integrate_axis(float* weights, float center, int begin, int end, float scale) {
+    const float integral = .5f * std::sqrt(std::numbers::pi_v<float>) / scale;
+    float prev = std::erf((begin - .5f - center) * scale);
+    for (int i = begin; i < end; ++i) {
+        const float next = std::erf((i + .5f - center) * scale);
+        *weights++ = (next - prev) * integral;
+        prev = next;
+    }
+    return weights;
+}
+
+// powder_step.comp's source record; weight offsets travel in push_from.w and dust_from.w.
+struct SourceRecord {
+    glm::vec4 at{0.f}, velocity{0.f}, factors{0.f};
+    glm::ivec4 push_from{0}, push_to{0}, dust_from{0}, dust_to{0};
+};
+constexpr std::size_t header_floats = 64 * sizeof(SourceRecord) / sizeof(float);
+
+struct StepConstants {
+    glm::ivec4 lo, hi, old_lo, old_hi, shift;
+    glm::vec4 time, drift, turns;
+};
+struct ShowConstants {
+    glm::ivec4 lo{0}, hi{0}, sun_lo{0}, sun_hi{0}, sky_lo{0}, sky_hi{0}, from{0};
+    glm::vec4 sun{0.f};
+};
+static_assert(sizeof(SourceRecord) == 112 && sizeof(StepConstants) == 128 && sizeof(ShowConstants) == 128);
+
+template<class Constants>
+void run(render::Compute& compute, render::KernelHandle kernel, std::initializer_list<render::BufferHandle> buffers,
+         const Constants& constants, glm::ivec3 cells, glm::ivec3 group = row_group) {
+    compute.dispatch(kernel, std::span(buffers.begin(), buffers.size()), {},
+                     std::as_bytes(std::span(&constants, 1)), glm::uvec3((cells + group - 1) / group));
+    compute.barrier();
 }
 } // namespace
-
-template<bool Desktop>
-auto PowderFlowGrid<Desktop>::Bounds::around(glm::vec3 p, float radius) -> Bounds {
-    return {glm::ivec3(glm::clamp(glm::ceil(p - radius), glm::vec3(0), dimensions<Desktop>)),
-            glm::ivec3(glm::clamp(glm::floor(p + radius) + 1.f, glm::vec3(0), dimensions<Desktop>))};
-}
-
-template<bool Desktop>
-bool PowderFlowGrid<Desktop>::Bounds::empty() const { return glm::any(glm::greaterThanEqual(from, to)); }
-
-template<bool Desktop>
-void PowderFlowGrid<Desktop>::Bounds::include(Bounds other) {
-    if (other.empty()) return;
-    from = glm::min(from, other.from);
-    to = glm::max(to, other.to);
-}
-
-template<bool Desktop>
-auto PowderFlowGrid<Desktop>::Bounds::intersect(Bounds other) const -> Bounds {
-    return {glm::max(from, other.from), glm::min(to, other.to)};
-}
-
-template<bool Desktop>
-template<class F>
-void PowderFlowGrid<Desktop>::Bounds::each(F f) const {
-    for (int z = from.z; z < to.z; ++z)
-        for (int y = from.y; y < to.y; ++y)
-            for (int x = from.x; x < to.x; ++x)
-                f(x, y, z);
-}
-
-template<bool Desktop>
-template<class F>
-void PowderFlowGrid<Desktop>::Bounds::each_air(const std::array<std::uint8_t, padded_columns>& air_end, F f) const {
-    for (int z = from.z; z < to.z; ++z) {
-        for (int y = from.y; y < to.y; ++y) {
-            for (int x = from.x, i = index(x, y, z), c = column(x, z); x < to.x; ++x, ++i, ++c) {
-                if (y < air_end[c]) f(x, y, z, i, c);
-            }
-        }
-    }
-}
 
 template<bool Desktop>
 float PowderFlowGrid<Desktop>::Source::age(unsigned ticks) const {
@@ -162,8 +113,7 @@ float PowderFlowGrid<Desktop>::Source::age(unsigned ticks) const {
 template<bool Desktop>
 void PowderFlowGrid<Desktop>::Source::update_motion() {
     // Merged carriers still pull the air repeatedly before the next grid step.
-    const float coupling = overlapping_kicks(push_strength, kicks);
-    motion = coupling * deposit.velocity + fall * down;
+    motion = overlapping_kicks(push_strength, kicks) * deposit.velocity + fall * down;
 }
 
 template<bool Desktop>
@@ -172,60 +122,125 @@ glm::vec3 PowderFlowGrid<Desktop>::Source::position(unsigned ticks) const {
 }
 
 template<bool Desktop>
-PowderFlowGrid<Desktop>::Storage::Storage() {
-    // Establish zero stencil halos once; refolds clear only the previous runs.
-    for (auto& field : wind) field.fill(glm::vec3(0));
-    carried.fill(glm::vec3(0));
-    spin.fill(0.f);
-    for (auto& field : pressure) field.fill(0.f);
-    relaxed.fill(0.f);
-    density[0].fill(0.f);
-    density[1].fill(0.f);
-    forward.fill(0.f);
-    for (auto& buffer : stretch.offsets)
-        for (auto& field : buffer) field.fill(glm::vec3(0));
-    for (std::size_t i = 0; i < stretch.sheet.size(); i += atlas_row_bytes<Desktop>)
-        std::copy(neutral_stretch_row<Desktop>.begin(), neutral_stretch_row<Desktop>.end(), stretch.sheet.data() + i);
-    for (std::size_t i = 0; i < pixels.size(); i += 4) {
-        pixels[i] = pixels[i + 3] = 0;
-        pixels[i + 1] = pixels[i + 2] = 255;
-    }
-}
+PowderFlowGrid<Desktop>::PowderFlowGrid()
+    : history_(lifetime_batches), ground_(width * depth, std::numeric_limits<double>::quiet_NaN()),
+      moved_ground_(width * depth), plane_(columns_count), floor_(columns_count, glm::vec4(0.f, 0.f, 0.f, height)),
+      staging_(header_floats + pushes_per_batch * 2 * (width + height + depth)), reached_(bricks) {}
+
+template<bool Desktop>
+PowderFlowGrid<Desktop>::~PowderFlowGrid() { release(); }
 
 template<bool Desktop>
 void PowderFlowGrid<Desktop>::reset() {
-    for (auto& batch : history_) batch.count = batch.anchor_mask = 0;
-    tick_ = first_emission_ = last_emission_ = 0;
-    has_emission_ = visible_ = false;
+    for (auto& batch : history_) {
+        batch.ordinal = ~0u;
+        batch.count = batch.anchor_mask = 0;
+        batch.body = false;
+    }
+    tick_ = newest_ = first_emission_ = last_emission_ = wake_ = 0;
+    opened_ = has_emission_ = placed_ = false;
     dirty_ = true;
-    prefix_.valid = false;
+    state_.valid = behind_ = false;
     corner_ = glm::ivec3(0);
 }
 
 template<bool Desktop>
 void PowderFlowGrid<Desktop>::release() {
-    storage_.reset();
-    visible_ = prefix_.valid = false;
-    dirty_ = true;
+    if (!compute_) return;
+    for (const auto* sides : {&buffers_.velocity, &buffers_.pressure, &buffers_.stretch})
+        for (const auto buffer : *sides) compute_->destroyBuffer(buffer);
+    for (const auto buffer : {buffers_.carried, buffers_.swirl, buffers_.divergence, buffers_.relaxed,
+                              buffers_.forward, buffers_.limits, buffers_.floor, buffers_.sources,
+                              buffers_.corners, buffers_.bricks, buffers_.reached, buffers_.body, buffers_.atlas,
+                              buffers_.sheet})
+        compute_->destroyBuffer(buffer);
+    buffers_ = {};
+    compute_ = nullptr;
+    state_.valid = behind_ = upload_valid_ = false;
+    dirty_ = sheet_stale_ = true;
+    density_box_ = sheet_box_ = {};
 }
 
 template<bool Desktop>
-void PowderFlowGrid<Desktop>::push(unsigned tick, std::span<const PowderPlume::Deposit> deposits) {
-    const unsigned ordinal = tick / ticks_per_batch;
-    const bool new_batch = ordinal != tick_ / ticks_per_batch;
-    dirty_ |= tick != tick_ || !deposits.empty();
-    tick_ = tick;
-    if (deposits.empty()) {
-        if (new_batch) recenter();
-        return;
-    }
+auto PowderFlowGrid<Desktop>::find(unsigned ordinal) const -> const Batch* {
+    const auto& batch = history_[ordinal % lifetime_batches];
+    return batch.ordinal == ordinal ? &batch : nullptr;
+}
 
-    if (prefix_.valid && ordinal < prefix_.next) prefix_.valid = false;
-    auto& batch = history_[ordinal % batch_count];
-    if (batch.ordinal != ordinal) {
-        batch.ordinal = ordinal;
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::open(unsigned ordinal) {
+    if (opened_ && ordinal <= newest_) return;
+    unsigned next = opened_ ? newest_ + 1 : ordinal;
+    if (ordinal - next >= lifetime_batches) next = ordinal - lifetime_batches + 1;
+    for (; next <= ordinal; ++next) {
+        auto& batch = history_[next % lifetime_batches];
+        batch.ordinal = next;
         batch.count = batch.anchor_mask = 0;
+        batch.body = false;
+        batch.restart = -1;
+        batch.base = batch.corner = corner_;
     }
+    newest_ = ordinal;
+    opened_ = true;
+}
+
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::follow(Batch& batch) {
+    // flow.mjs `center`: move by whole cells, and only as far as keeps the
+    // latest contact inside the margins, so the trail behind it stays.
+    constexpr glm::ivec3 initial_offset{width / 2, height - int(.5f * cells_per_metre), depth / 2};
+    constexpr glm::vec3 margin = glm::vec3(1.1f, .4f, 1.1f) * cells_per_metre;
+    constexpr glm::vec3 size{width, height, depth};
+    glm::ivec3 corner = batch.base;
+    for (unsigned mask = batch.anchor_mask; mask; mask &= mask - 1) {
+        const int tick = std::countr_zero(mask);
+        const auto& anchor = batch.anchors[tick];
+        if (tick == batch.restart) {
+            corner = glm::ivec3(glm::floor(anchor)) - initial_offset;
+        } else {
+            corner = glm::clamp(corner, glm::ivec3(glm::ceil(anchor - (size - margin))),
+                                glm::ivec3(glm::floor(anchor - margin)));
+        }
+    }
+    batch.corner = corner_ = corner;
+}
+
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::measure(Batch& batch) {
+    batch.reach_low = glm::dvec3(std::numeric_limits<double>::max());
+    batch.reach_high = -batch.reach_low;
+    for (const auto& source : std::span(batch.sources).first(batch.count)) {
+        const auto at = glm::dvec3(source.position(ticks_per_batch)) * double(cells_per_metre);
+        const double radius = voxel_reach(source.deposit.radius * cells_per_metre, dust_reach);
+        batch.reach_low = glm::min(batch.reach_low, at - radius);
+        batch.reach_high = glm::max(batch.reach_high, at + radius);
+    }
+}
+
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::push(unsigned tick, std::span<const PowderPlume::Deposit> deposits,
+                                   const RiderBodyTick* body) {
+    const unsigned ordinal = tick / ticks_per_batch;
+    if (tick != tick_ || !deposits.empty()) {
+        dirty_ = true;
+        placed_ = false;
+    }
+    open(ordinal);
+    tick_ = tick;
+    auto& batch = history_[ordinal % lifetime_batches];
+    // A tick's pose is the one at its end; `before` belongs to its start.
+    if (body) {
+        if (!batch.body || !body->continuous) {
+            batch.body_from = body->continuous ? body->before : body->now;
+            batch.body_since = body->continuous ? tick : tick + 1;
+        }
+        batch.body_to = body->now;
+        batch.body_until = tick + 1;
+    }
+    batch.body = body != nullptr;
+    if (deposits.empty()) return;
+
+    if (state_.valid && ordinal < state_.next) state_.valid = behind_ = false;
     const PowderPlume::Deposit* anchor = nullptr;
     float anchor_mass = 0.f;
     const unsigned tick_in_batch = tick % ticks_per_batch;
@@ -283,742 +298,524 @@ void PowderFlowGrid<Desktop>::push(unsigned tick, std::span<const PowderPlume::D
         const float first = batch.sources[a].deposit.amount, second = batch.sources[b].deposit.amount;
         return first == second ? a < b : first > second;
     });
-    if (anchor) {
-        batch.anchors[tick_in_batch] = anchor->position * cells_per_metre;
-        batch.anchor_mask |= 1u << tick_in_batch;
-        if (!has_emission_ || tick - last_emission_ >= wake_gap) first_emission_ = tick;
-        has_emission_ = true;
-        last_emission_ = tick;
+    measure(batch);
+    if (!anchor) return;
+    batch.anchors[tick_in_batch] = anchor->position * cells_per_metre;
+    batch.anchor_mask |= 1u << tick_in_batch;
+    if (!has_emission_ || tick - last_emission_ >= lifetime_ticks) {
+        // The air has been quiet long enough to have cleared: a new wake starts
+        // with a fresh box, empty fields and a new noise clock.
+        first_emission_ = tick;
+        wake_ = ordinal;
+        batch.restart = int(tick_in_batch);
     }
-    if (anchor || new_batch) recenter();
-}
-
-template<bool Desktop>
-void PowderFlowGrid<Desktop>::recenter() {
-    corner_ = glm::ivec3(0);
-    if (!active()) return;
-
-    // Replay the donor's minimum whole-cell shifts over the same finite window
-    // as the dust, so a seek need not know which way the old box approached.
-    constexpr glm::ivec3 initial_offset{width / 2, height - int(.5f * cells_per_metre), depth / 2};
-    constexpr glm::vec3 margin = glm::vec3(1.1f, .4f, 1.1f) * cells_per_metre;
-    const unsigned last = tick_ / ticks_per_batch;
-    const unsigned first = last >= batch_count - 1 ? last - (batch_count - 1) : 0;
-    bool centered = false;
-    for (unsigned ordinal = first; ordinal <= last; ++ordinal) {
-        const auto& batch = history_[ordinal % batch_count];
-        if (batch.ordinal != ordinal) continue;
-        for (unsigned mask = batch.anchor_mask; mask; mask &= mask - 1) {
-            const auto& anchor = batch.anchors[std::countr_zero(mask)];
-            if (!centered) {
-                corner_ = glm::ivec3(glm::floor(anchor)) - initial_offset;
-                centered = true;
-            } else {
-                const glm::ivec3 least(glm::ceil(anchor - (dimensions<Desktop> - margin)));
-                const glm::ivec3 most(glm::floor(anchor - margin));
-                corner_ = glm::clamp(corner_, least, most);
-            }
-        }
-    }
-}
-
-template<bool Desktop>
-glm::vec3 PowderFlowGrid<Desktop>::cell_position(glm::vec3 world) const {
-    // Convert before subtracting the integer origin, without rounding a large
-    // world-space cell index to float and losing the deposit's subcell offset.
-    return glm::vec3(glm::dvec3(world) * double(cells_per_metre) - glm::dvec3(corner_) - .5);
+    has_emission_ = true;
+    last_emission_ = tick;
+    follow(batch);
 }
 
 template<bool Desktop>
 bool PowderFlowGrid<Desktop>::active() const {
-    return has_emission_ && tick_ / ticks_per_batch - last_emission_ / ticks_per_batch < batch_count;
+    return has_emission_ && tick_ - last_emission_ < lifetime_ticks;
+}
+
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::advance(render::Compute& compute, float wind, const HeightField* terrain,
+                                      unsigned batches) {
+    allocate(compute);
+    if (terrain != terrain_ || std::bit_cast<std::uint32_t>(wind) != std::bit_cast<std::uint32_t>(wind_)) {
+        if (terrain != terrain_) {
+            std::ranges::fill(ground_, std::numeric_limits<double>::quiet_NaN());
+            floor_valid_ = upload_valid_ = false;
+        }
+        wind_ = wind;
+        terrain_ = terrain;
+        state_.valid = behind_ = placed_ = false;
+        dirty_ = true;
+    }
+    if (!active()) return;
+    const unsigned last = tick_ / ticks_per_batch;
+    const unsigned whole_end = (tick_ + 1) / ticks_per_batch;
+    // The persisted state continues however long it was not drawn, so the picture
+    // does not depend on the frame rate. A reset or seek, or a gap longer than
+    // the lifetime, rebuilds from empty air: at most one lifetime of steps.
+    const unsigned begin = oldest(last);
+    if (!state_.valid || state_.wake != wake_ || state_.next > whole_end || state_.next < begin)
+        state_ = {.valid = true, .next = begin, .wake = wake_, .window = {}};
+    for (; batches && state_.next < whole_end; --batches, ++state_.next) {
+        const Window whole = volume(state_.next);
+        step(state_.next, ticks_per_batch, whole, state_.side);
+        state_.side ^= 1;
+        state_.window = whole;
+        dirty_ = true;
+        placed_ = false;
+    }
+    behind_ = state_.next < whole_end;
+}
+
+template<bool Desktop>
+bool PowderFlowGrid<Desktop>::place() {
+    if (!active()) {
+        placed_ = false;
+        return false;
+    }
+    if (!placed_) {
+        const unsigned tick = drawn_tick();
+        shown_ = dust_bounds(tick / ticks_per_batch, tick % ticks_per_batch + 1);
+        clip_to_ground(shown_);
+        placed_ = true;
+    }
+    return !shown_.empty();
 }
 
 template<bool Desktop>
 glm::ivec3 PowderFlowGrid<Desktop>::visible_begin() const {
-    return !dirty_ && visible_ ? storage_->lit.from : glm::ivec3(0);
+    return placed_ && !shown_.empty() ? shown_.from : glm::ivec3(0);
 }
 
 template<bool Desktop>
 glm::ivec3 PowderFlowGrid<Desktop>::visible_end() const {
-    return !dirty_ && visible_ ? storage_->lit.to : glm::ivec3(0);
-}
-
-template<bool Desktop>
-std::span<const std::uint8_t> PowderFlowGrid<Desktop>::pixels() const {
-    if (!dirty_ && visible_) return storage_->pixels;
-    return {};
-}
-
-template<bool Desktop>
-std::span<const std::uint8_t> PowderFlowGrid<Desktop>::stretch() const {
-    if (!dirty_ && visible_) return storage_->stretch.sheet;
-    return {};
-}
-
-template<bool Desktop>
-PowderRows PowderFlowGrid<Desktop>::density_rows() const {
-    if (dirty_ || !visible_) return {};
-    auto bounds = storage_->lit;
-    for (const auto& projection : storage_->light_projections) bounds.include(projection);
-    return bounds.rows();
-}
-
-template<bool Desktop>
-PowderRows PowderFlowGrid<Desktop>::stretch_rows() const {
-    return !dirty_ && visible_ ? storage_->window.rows() : PowderRows{};
+    return placed_ && !shown_.empty() ? shown_.to : glm::ivec3(0);
 }
 
 template<bool Desktop>
 unsigned PowderFlowGrid<Desktop>::stretch_ticks() const {
-    return has_emission_ ? tick_ - first_emission_ + 1 : 0;
+    return has_emission_ ? drawn_tick() - first_emission_ + 1 : 0;
 }
 
+// The oldest batch of the current wake within the nine second lifetime: where
+// the retained dust starts, and where a rebuild begins. Later pushes carry old
+// dust along, so no batch in the lifetime can be skipped by where it started.
 template<bool Desktop>
-PowderFlowGrid<Desktop>::SamplePoint::SamplePoint(glm::vec3 p) {
-    p = glm::clamp(p, glm::vec3(0), dimensions<Desktop> - 1.f);
-    const glm::ivec3 at(p);
-    f = p - glm::vec3(at);
-    i = index(at.x, at.y, at.z);
-    x = at.x == width - 1 ? 0 : 1;
-    y = at.y == height - 1 ? 0 : row;
-    z = at.z == depth - 1 ? 0 : slice;
+unsigned PowderFlowGrid<Desktop>::oldest(unsigned ordinal) const {
+    return std::max(wake_, ordinal >= lifetime_batches - 1 ? ordinal - (lifetime_batches - 1) : 0u);
 }
 
+// The cells the dust of the lifetime can be in: what the slices, the lighting
+// and the copies cover. Each batch's dust is bounded by its deposits, spread,
+// drifted with the wind and sunk with age; measured dust stays well inside.
+// The solver itself runs the whole box, as upstream does.
 template<bool Desktop>
-template<class T, class F>
-T PowderFlowGrid<Desktop>::SamplePoint::read(const Grid<T>& field, F inspect) const {
-    const auto& a = field[i];
-    const auto& b = field[i+x];
-    const auto& c = field[i+y];
-    const auto& d = field[i+y+x];
-    const auto& e = field[i+z];
-    const auto& g = field[i+z+x];
-    const auto& h = field[i+z+y];
-    const auto& j = field[i+z+y+x];
-    const T value = glm::mix(glm::mix(glm::mix(a, b, f.x), glm::mix(c, d, f.x), f.y),
-                             glm::mix(glm::mix(e, g, f.x), glm::mix(h, j, f.x), f.y), f.z);
-    inspect(value, a, b, c, d, e, g, h, j);
-    return value;
-}
-
-template<bool Desktop>
-template<class T>
-T PowderFlowGrid<Desktop>::SamplePoint::read(const Grid<T>& field) const {
-#if defined(__GNUC__)
-    if constexpr (std::is_same_v<T, glm::vec3> && sizeof(T) == 3 * sizeof(float)) {
-        // Interpolate XYZ together without padding every vector in the grids.
-        // The fourth lane is discarded; the stencil halo keeps the load
-        // inside the field's byte span even at a clamped domain edge.
-        using Vector [[gnu::vector_size(16)]] = float;
-        const auto* bytes = std::as_bytes(std::span(field)).data();
-        const auto load = [&](int at) {
-            Vector value;
-            std::memcpy(&value, bytes + at * sizeof(T), sizeof(value));
-            return value;
-        };
-        const auto mix = [](Vector a, Vector b, float weight) { return a * (1.f - weight) + b * weight; };
-        const auto value = mix(mix(mix(load(i), load(i+x), f.x), mix(load(i+y), load(i+y+x), f.x), f.y),
-                               mix(mix(load(i+z), load(i+z+x), f.x), mix(load(i+z+y), load(i+z+y+x), f.x), f.y), f.z);
-        return {value[0], value[1], value[2]};
-    }
-#endif
-    return read(field, [](const auto&...) {});
-}
-
-template<bool Desktop>
-bool PowderFlowGrid<Desktop>::prepare_floor(Bounds& bounds, const HeightField* terrain, bool compare) {
-    // Sample the original course slope once per active XZ column and its
-    // one-cell halo, not inside the level-set, transport or pressure loops.
-    // A caller may change terrain in place between ticks.
-    if (!terrain && compare) return true;
-    bool same = compare;
-    auto& grid = *storage_;
-    auto& floor = grid.floor;
-    int shallowest = height;
-    const auto centre = [](int i) { return (float(i) + .5f) / cells_per_metre; };
-    for (int z = bounds.from.z - 1; z <= bounds.to.z; ++z) {
-        const int begin = bounds.from.x - 1;
-        if (!terrain || z < 0 || z >= depth) {
-            std::fill_n(grid.air_end.data() + column(begin, z), bounds.to.x - begin + 1, height);
-            continue;
+auto PowderFlowGrid<Desktop>::dust_bounds(unsigned ordinal, unsigned ticks) const -> Window {
+    Window result{find(ordinal)->corner, {width, height, depth}, glm::ivec3(0)};
+    const auto origin = glm::dvec3(result.corner) + .5;
+    for (unsigned n = oldest(ordinal); n <= ordinal; ++n) {
+        const auto* batch = find(n);
+        if (!batch || !batch->count) continue;
+        auto low = batch->reach_low, high = batch->reach_high;
+        if (n == ordinal && ticks < ticks_per_batch) {
+            low = glm::dvec3(std::numeric_limits<double>::max());
+            high = -low;
+            for (const auto& source : std::span(batch->sources).first(batch->count)) {
+                const auto at = glm::dvec3(source.position(ticks)) * double(cells_per_metre);
+                const double radius = voxel_reach(source.deposit.radius * cells_per_metre, dust_reach);
+                low = glm::min(low, at - radius);
+                high = glm::max(high, at + radius);
+            }
         }
-        const float world_z = centre(corner_.z + z);
-        for (int x = begin, c = column(begin, z); x <= bounds.to.x; ++x, ++c) {
-            int end = height; // The padded side of the domain is open.
-            if (x >= 0 && x < width) {
-                const float world_x = centre(corner_.x + x);
-                const double ground = ride_surface_height(*terrain, world_x, world_z);
-                const double plane = ground * cells_per_metre - corner_.y - .5;
-                floor[c] = float(std::clamp(plane, -double(height), 2. * height));
-                end = static_cast<int>(std::clamp(std::floor(plane), 0., double(height)));
+        const float age = float((ordinal - n) * ticks_per_batch) * tick_seconds;
+        const float spread = (.5f + .5f * std::min(age, 2.f)) * cells_per_metre;
+        const glm::vec3 drift = breeze * (wind_ * .8f * age * cells_per_metre);
+        const glm::vec3 sink = down * (fall * age * cells_per_metre);
+        const auto cells = clipped(glm::vec3(low - origin) - spread + glm::min(drift, 0.f),
+                                   glm::vec3(high - origin) + spread + glm::max(drift, 0.f) + sink,
+                                   {width, height, depth});
+        if (cells.empty()) continue;
+        result.from = glm::min(result.from, cells.from);
+        result.to = glm::max(result.to, cells.to);
+    }
+    return result;
+}
+
+// Sample the course under the box's columns and their halo. Heights are kept
+// per world column, so a moved box only samples the columns that came in.
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::survey(glm::ivec3 corner) {
+    if (floor_valid_ && corner == floor_corner_) return;
+    const glm::ivec2 flat{corner.x, corner.z};
+    if (flat != ground_corner_) {
+        const glm::ivec2 shift = flat - ground_corner_;
+        for (int z = 0, i = 0; z < depth; ++z)
+            for (int x = 0; x < width; ++x, ++i) {
+                const int old_x = x + shift.x, old_z = z + shift.y;
+                moved_ground_[i] = old_x >= 0 && old_x < width && old_z >= 0 && old_z < depth
+                    ? ground_[old_x + width * old_z] : std::numeric_limits<double>::quiet_NaN();
+            }
+        ground_.swap(moved_ground_);
+        ground_corner_ = flat;
+    }
+
+    const auto centre = [](int i) { return (float(i) + .5f) / cells_per_metre; };
+    // The halo around the columns stays open (the constructor's height).
+    if (terrain_) {
+        const RideHeightSampler sampler(*terrain_);
+        for (int z = 0; z < depth; ++z) {
+            double* const grounds = ground_.data() + width * z;
+            std::optional<RideHeightSampler::Rows> rows;
+            for (int x = 0; x < width; ++x) {
+                double& ground = grounds[x];
+                if (std::isnan(ground)) {
+                    if (!rows) rows = sampler.prepare_rows(centre(corner.z + z));
+                    ground = sampler.height(centre(corner.x + x), *rows);
+                }
+                const double plane = ground * cells_per_metre - corner.y - .5;
+                plane_[column(x, z)] = float(std::clamp(plane, -double(height), 2. * height));
+                // Truncating the clamped value floors it, without a libm call per column.
+                int end = static_cast<int>(std::clamp(plane, 0., double(height)));
                 // A centre represented by the same world float as the
                 // ground is solid, even if converting to cells rounded up.
-                if (end < height && centre(corner_.y + end) < float(ground)) ++end;
+                if (end < height && centre(corner.y + end) < float(ground)) ++end;
+                floor_[column(x, z)].w = float(end);
             }
-            shallowest = std::min(shallowest, end);
-            same = same && end == grid.air_end[c];
-            grid.air_end[c] = static_cast<std::uint8_t>(end);
         }
     }
-
-    int deepest = 0;
-    for (int z = bounds.from.z; z < bounds.to.z; ++z) {
-        for (int x = bounds.from.x; x < bounds.to.x; ++x) {
-            const int c = column(x, z);
-            deepest = std::max(deepest, int(grid.air_end[c]));
+    constexpr int stride = width + 2;
+    for (int z = 0; z < depth; ++z) {
+        const int first = column(0, z);
+        const float* const plane = plane_.data() + first;
+        const int north = z > 0 ? -stride : 0, south = z < depth - 1 ? stride : 0;
+        const float along = north && south ? .5f : 1.f;
+        for (int x = 0; x < width; ++x) {
             glm::vec3 normal = -down;
-            if (terrain && floor[c] < height) {
-                const int west = std::max(x - 1, 0), east = std::min(x + 1, width - 1);
-                const int north = std::max(z - 1, 0), south = std::min(z + 1, depth - 1);
-                const float dx = (floor[column(east, z)] - floor[column(west, z)]) / float(east - west);
-                const float dz = (floor[column(x, south)] - floor[column(x, north)]) / float(south - north);
-                normal = glm::normalize(glm::vec3(dx, -1.f, dz));
-            }
-            if (same) {
-                for (int axis = 0; axis < 3; ++axis)
-                    same = same && std::bit_cast<std::uint32_t>(normal[axis]) ==
-                                       std::bit_cast<std::uint32_t>(grid.floor_normal[c][axis]);
-            }
-            grid.floor_normal[c] = normal;
-        }
-    }
-    bounds.to.y = std::min(bounds.to.y, deepest);
-    if (same) return true;
-    // Only the previous runs may have written fields sampled by a stencil.
-    // Clear them before replacing the runs, including cells that became solid.
-    clear_window();
-    grid.window = bounds;
-    // Every substep uses the same air cells. Walk their contiguous runs instead
-    // of checking the terrain again on every full-grid pass.
-    grid.air_run_count = grid.air_cells = 0;
-    for (int z = bounds.from.z; z < bounds.to.z; ++z) {
-        for (int y = bounds.from.y; y < bounds.to.y; ++y) {
-            int x = bounds.from.x, i = index(x, y, z), c = column(x, z);
-            if (y + 1 < shallowest) {
-                // Above even the shallowest floor in the halo, this whole row is open.
-                std::fill_n(grid.wall_faces.data() + i, bounds.to.x - x, std::uint8_t(0));
-                grid.air_cells += bounds.to.x - x;
-                grid.air_runs[grid.air_run_count++] = {static_cast<std::uint8_t>(x), static_cast<std::uint8_t>(bounds.to.x),
-                                              static_cast<std::uint8_t>(y), static_cast<std::uint8_t>(z)};
-                continue;
-            }
-            while (x < bounds.to.x) {
-                if (y >= grid.air_end[c]) {
-                    ++x;
-                    ++i;
-                    ++c;
-                    continue;
+            float end = float(height);
+            if (terrain_) {
+                end = floor_[first + x].w;
+                if (plane[x] < height) {
+                    const int west = x > 0 ? -1 : 0, east = x < width - 1 ? 1 : 0;
+                    const float dx = (plane[x + east] - plane[x + west]) * (east - west == 2 ? .5f : 1.f);
+                    const float dz = (plane[x + south] - plane[x + north]) * along;
+                    normal = glm::normalize(glm::vec3(dx, -1.f, dz));
                 }
-                const int begin_x = x;
-                do {
-                    unsigned faces = 0;
-                    if (y + 1 == grid.air_end[c]) faces |= below;
-                    if (y >= grid.air_end[c-1]) faces |= left;
-                    if (y >= grid.air_end[c+1]) faces |= right;
-                    if (y >= grid.air_end[c-row]) faces |= back;
-                    if (y >= grid.air_end[c+row]) faces |= front;
-                    grid.wall_faces[i] = static_cast<std::uint8_t>(faces | (std::popcount(faces) << face_count_shift));
-                    ++x;
-                    ++i;
-                    ++c;
-                } while (x < bounds.to.x && y < grid.air_end[c]);
-                grid.air_cells += x - begin_x;
-                grid.air_runs[grid.air_run_count++] = {static_cast<std::uint8_t>(begin_x), static_cast<std::uint8_t>(x),
-                                              static_cast<std::uint8_t>(y), static_cast<std::uint8_t>(z)};
             }
+            floor_[first + x] = glm::vec4(normal, end);
         }
     }
-    return false;
+    floor_corner_ = corner;
+    floor_valid_ = true;
+    upload_valid_ = false;
+}
+
+// Cut cells below the deepest floor under them.
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::clip_to_ground(Window& window) {
+    if (window.empty()) return;
+    survey(window.corner);
+    int deepest = 0;
+    for (int z = window.from.z; z < window.to.z; ++z)
+        for (int x = window.from.x; x < window.to.x; ++x)
+            deepest = std::max(deepest, int(floor_[column(x, z)].w));
+    window.to.y = std::min(window.to.y, deepest);
 }
 
 template<bool Desktop>
-void PowderFlowGrid<Desktop>::clear_window() {
-    auto& grid = *storage_;
-    for (const auto& run : std::span(grid.air_runs).first(grid.air_run_count)) {
-        const int i = index(run.begin_x, run.y, run.z);
-        const int count = run.end_x - run.begin_x;
-        const auto clear = [i, count]<class T>(Grid<T>& field, T zero) {
-            std::fill_n(field.data() + i, count, zero);
-        };
-        for (auto& field : grid.wind) clear(field, glm::vec3(0));
-        clear(grid.carried, glm::vec3(0));
-        clear(grid.spin, 0.f);
-        for (auto& field : grid.pressure) clear(field, 0.f);
-        clear(grid.relaxed, 0.f);
-        clear(grid.density[0], 0.f);
-        clear(grid.density[1], 0.f);
-        clear(grid.forward, 0.f);
-        for (auto& buffer : grid.stretch.offsets)
-            for (auto& field : buffer) clear(field, glm::vec3(0));
-
-        // Cells outside the next set of runs must show zero displacement.
-        auto* pixel = grid.stretch.sheet.data() + 3 * atlas_row_bytes<Desktop> * (run.y + height * run.z) + 4 * run.begin_x;
-        for (int panel = 0; panel < 3; ++panel)
-            std::copy_n(neutral_stretch_row<Desktop>.data(), 4 * count, pixel + panel * atlas_row_bytes<Desktop>);
-    }
-}
-
-template<bool Desktop>
-template<class F>
-void PowderFlowGrid<Desktop>::each_air(unsigned first, unsigned end, F f) const {
-    const auto& runs = storage_->air_runs;
-    for (const auto& run : std::span(runs).subspan(first, end - first)) {
-        const int y = run.y, z = run.z;
-        for (int x = run.begin_x, i = index(x, y, z), c = column(x, z); x < run.end_x; ++x, ++i, ++c)
-            f(x, y, z, i, c);
-    }
-}
-
-template<bool Desktop>
-template<class F>
-void PowderFlowGrid<Desktop>::each_air(PowderWorkers* workers, F f) const {
-    const auto count = storage_->air_run_count;
-    if (workers) workers->for_ranges(count, [&](unsigned first, unsigned end, unsigned) { each_air(first, end, f); });
-    else each_air(0, count, f);
-}
-
-template<bool Desktop>
-void PowderFlowGrid<Desktop>::integrate(const Batch& batch, unsigned ordinal, unsigned ticks, float wind, bool seeded,
-                                       const std::array<unsigned, 2>& latest_turn, PowderWorkers* workers) {
-    auto& grid = *storage_;
-    const auto& density = grid.density[dust_];
-    auto& next = grid.density[dust_ ^ 1];
-    const auto& prev_air = grid.wind[dust_];
-    auto& air = grid.wind[dust_ ^ 1];
-    auto& pressure = grid.pressure[dust_ ^ 1];
-    const float dt = ticks * tick_seconds;
-    const float move = dt * cells_per_metre; // Wind and fall are in metres per second.
-    const float air_drag = std::exp(-dt * .35f);
-    const float gust = std::abs(wind);
-    const float thin_rate = .38f * (1.f + .35f * gust);
-    const float thinning = std::exp(-dt * thin_rate);
-    const float wind_mix = 1.f - std::exp(-dt * (.4f + .25f * gust));
-    const glm::vec3 drift = breeze * (wind * .8f);
-    const auto slide = [&](glm::vec3 velocity, int i, int c) {
-        if (!(grid.wall_faces[i] & face_mask)) return velocity;
-        const auto& normal = grid.floor_normal[c];
-        return velocity - std::min(0.f, glm::dot(velocity, normal)) * normal;
+void PowderFlowGrid<Desktop>::allocate(render::Compute& compute) {
+    if (compute_) return;
+    constexpr std::size_t cells = std::size_t(width) * height * depth;
+    const auto buffer = [&](std::size_t bytes, const char* name, std::span<const std::byte> data = {}) {
+        const auto handle = compute.createBuffer({.bytes = bytes, .data = data, .debugName = name});
+        if (!handle) throw std::runtime_error(std::string("Cannot create the ") + name);
+        return handle;
     };
+    for (auto& side : buffers_.velocity) side = buffer(cells * sizeof(glm::vec4), "powder wind and dust");
+    for (auto& side : buffers_.pressure) side = buffer(cells * sizeof(float), "powder pressure");
+    for (auto& side : buffers_.stretch) side = buffer(cells * 2 * sizeof(glm::vec4), "powder noise offsets");
+    buffers_.carried = buffer(cells * sizeof(glm::vec4), "powder carried wind");
+    buffers_.swirl = buffer(cells * sizeof(glm::vec4), "powder swirl");
+    buffers_.divergence = buffer(cells * sizeof(glm::vec2), "powder divergence and walls");
+    buffers_.relaxed = buffer(cells * sizeof(float), "powder relaxed pressure");
+    buffers_.forward = buffer(cells * sizeof(float), "powder carried dust");
+    buffers_.limits = buffer(cells * sizeof(glm::vec4), "powder dust limits");
+    buffers_.floor = buffer(columns_count * sizeof(glm::vec4), "powder floor");
+    buffers_.sources = buffer(staging_.size() * sizeof(float), "powder sources");
+    buffers_.corners = buffer(cells * sizeof(glm::vec4), "powder light samples");
+    buffers_.bricks = buffer(bricks * sizeof(std::uint32_t), "powder occupied bricks");
+    buffers_.reached = buffer(bricks * sizeof(glm::uvec2), "powder source masks");
+    buffers_.body = buffer(sizeof(BodyRecords), "powder body");
+    const std::vector<std::uint32_t> clear_atlas(cells, clear_density), clear_sheet(3 * cells, clear_stretch);
+    buffers_.atlas = buffer(cells * 4, "powder atlas", std::as_bytes(std::span(clear_atlas)));
+    buffers_.sheet = buffer(cells * 12, "powder stretch sheet", std::as_bytes(std::span(clear_sheet)));
 
-    if (seeded) {
-        each_air(workers, [&](int x, int y, int z, int i, int) {
-            grid.carried[i] = SamplePoint(glm::vec3(x, y, z) - prev_air[i] * move).read(prev_air);
-        });
-        each_air(workers, [&](int, int, int, int i, int) {
-            const glm::vec3 dx = grid.carried[i+1] - grid.carried[i-1];
-            const glm::vec3 dy = grid.carried[i+row] - grid.carried[i-row];
-            const glm::vec3 dz = grid.carried[i+slice] - grid.carried[i-slice];
-            grid.swirl[i] = glm::vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) * (.5f / cell);
-            grid.spin[i] = glm::length(grid.swirl[i]);
-        });
-        each_air(workers, [&](int, int, int, int i, int) {
-            glm::vec3 v = grid.carried[i];
-            v.y += dt * .9f * std::min(2.f, density[i]);
-            const glm::vec3 toward{grid.spin[i+1] - grid.spin[i-1], grid.spin[i+row] - grid.spin[i-row], grid.spin[i+slice] - grid.spin[i-slice]};
-            v += dt * 16.f * cell * glm::cross(toward / (glm::length(toward) + 1e-3f), grid.swirl[i]);
-            v.x += (drift.x - v.x) * wind_mix;
-            v.z += (drift.z - v.z) * wind_mix;
-            air[i] = v;
-        });
-    } else {
-        const glm::vec3 fresh_wind = drift * wind_mix;
-        each_air(workers, [&](int, int, int, int i, int) { air[i] = fresh_wind; });
+    const auto kernel = [&](const char* name) {
+        const auto handle = compute.kernel(name);
+        if (!handle) throw std::runtime_error(std::string("Cannot build the kernel ") + name);
+        return handle;
+    };
+    kernels_ = {kernel("powder_step:CARRY"),   kernel("powder_step:SWIRL"), kernel("powder_step:PUSH"),
+                kernel("powder_step:DIVERGE"), kernel("powder_step:RELAX"), kernel("powder_step:PROJECT"),
+                kernel("powder_step:DUST"),    kernel("powder_step:BODY"),    kernel("powder_step:DIVERGE_BODY"),
+                kernel("powder_step:PROJECT_BODY"), kernel("powder_step:DUST_BODY"),
+                kernel("powder_show:CORNERS"), kernel("powder_show:LIGHT"), kernel("powder_show:SHEET")};
+    compute_ = &compute;
+    state_.valid = upload_valid_ = false;
+}
+
+// The whole box down to the deepest floor, in the box of batch `ordinal`.
+template<bool Desktop>
+auto PowderFlowGrid<Desktop>::volume(unsigned ordinal) -> Window {
+    Window result{find(ordinal)->corner, glm::ivec3(0), {width, height, depth}};
+    clip_to_ground(result);
+    return result;
+}
+
+template<bool Desktop>
+PowderCells PowderFlowGrid<Desktop>::sweep_body(const Batch& batch, const Window& window) {
+    if (!batch.body) return {};
+    constexpr glm::ivec3 size{width, height, depth};
+    const float span = float(batch.body_until - batch.body_since) * tick_seconds;
+    const auto origin = glm::dvec3(window.corner) + .5;
+    const auto cell_of = [&](glm::vec3 point) {
+        return glm::vec3(glm::dvec3(point) * double(cells_per_metre) - origin);
+    };
+    const auto wall = [&](glm::vec3 moved) {
+        if (span <= 0.f) return glm::vec4(0.f);
+        const glm::vec3 velocity = moved / span;
+        const float speed = glm::length(velocity);
+        return glm::vec4(speed > wall_speed ? velocity * (wall_speed / speed) : velocity, 0.f);
+    };
+    body_.near.fill(0);
+    PowderCells swept;
+    for (unsigned n = 0; n < body_parts; ++n) {
+        const auto& from = batch.body_from[n];
+        const auto& to = batch.body_to[n];
+        const float radius = body_skin * to.radius * cells_per_metre;
+        if (radius <= 0.f) continue;
+        const glm::vec3 a = cell_of(from.from), b = cell_of(from.to), c = cell_of(to.from), d = cell_of(to.to);
+        // Half a cell of soft edge and one more: every cell beside a body cell.
+        PowderCells cells = clipped(glm::min(glm::min(a, b), glm::min(c, d)) - (radius + 1.5f),
+                                    glm::max(glm::max(a, b), glm::max(c, d)) + (radius + 1.5f), size);
+        cells.from = glm::max(cells.from, window.from);
+        cells.to = glm::min(cells.to, window.to);
+        if (cells.empty()) continue;
+        const float moved = std::max(glm::distance(a, c), glm::distance(b, d));
+        const int samples = std::clamp(int(std::ceil(moved / radius)), 1, body_samples);
+        body_.capsules[n] = {glm::vec4(a, radius), glm::vec4(b, float(samples)), glm::vec4(c, 0.f),
+                             glm::vec4(d, 0.f), wall(to.from - from.from), wall(to.to - from.to)};
+        for (int z = cells.from.z >> 3; z <= (cells.to.z - 1) >> 3; ++z)
+            for (int y = cells.from.y >> 3; y <= (cells.to.y - 1) >> 3; ++y)
+                for (int x = cells.from.x >> 3; x <= (cells.to.x - 1) >> 3; ++x)
+                    body_.near[x + (width + 7) / 8 * (y + (height + 7) / 8 * z)] |= 1u << n;
+        swept = merged(swept, cells);
+    }
+    return swept;
+}
+
+// One step from side `side` (the state) into the other side.
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::step(unsigned ordinal, unsigned ticks, const Window& window, unsigned side) {
+    if (window.empty()) return;
+    survey(window.corner);
+    if (!upload_valid_) {
+        compute_->updateBuffer(buffers_.floor, 0, std::as_bytes(std::span(floor_)));
+        compute_->barrier();
+        upload_valid_ = true;
     }
 
-    // Push the air from thickest to thinnest, as upstream does. Scatter only
-    // within each Gaussian's support rather than testing every source per cell.
-    std::array<glm::vec3, pushes_per_batch> centers;
+    const Batch& batch = *find(ordinal);
+    const float dt = ticks * tick_seconds;
+    const float gust = std::abs(wind_);
+    const float thin_rate = .38f * (1.f + .35f * gust);
+    constexpr glm::ivec3 size{width, height, depth};
+    float* const weights = staging_.data() + header_floats;
+    float* next_weight = weights;
+    std::ranges::fill(reached_, glm::uvec2(0));
     for (unsigned n = 0; n < batch.count; ++n) {
         const auto& source = batch.sources[batch.order[n]];
         const auto& push = source.deposit;
-        const glm::vec3 at = centers[n] = cell_position(source.position(ticks));
+        // Convert before subtracting the integer origin, without rounding a large
+        // world-space cell index to float and losing the deposit's subcell offset.
+        const glm::vec3 at(glm::dvec3(source.position(ticks)) * double(cells_per_metre) -
+                           glm::dvec3(window.corner) - .5);
         const float radius = push.radius * cells_per_metre;
-        const Bounds support = Bounds::around(at, voxel_reach(radius, push_reach)).intersect(grid.window);
-        if (support.empty()) continue;
-        const VoxelGaussian<Desktop> coverage(at, support.from, support.to, radius, push_shape);
-        const float strength = push_strength * std::exp(-source.age(ticks) * .35f);
-        support.each_air(grid.air_end, [&](int x, int y, int z, int i, int) {
-            const glm::vec3 away = glm::vec3(x, y, z) - at;
-            const glm::vec3 velocity = push.velocity + away * (push.out / (glm::length(away) + .01f * cells_per_metre));
-            air[i] = glm::mix(air[i], velocity, overlapping_kicks(coverage.at(x, y, z) * strength, source.kicks));
-        });
-    }
-    each_air(workers, [&](int x, int y, int z, int i, int c) {
-        air[i] = slide(air[i], i, c) * (air_drag * (.9f + .1f * inward<Desktop>(x, y, z)));
-    });
-
-    // Reuse spin's storage for divergence once confinement has consumed it.
-    // Both projection differences use cell units: the pressure unknown
-    // absorbs the pitch, as in the donor.
-    each_air(workers, [&](int, int, int, int i, int) {
-        grid.spin[i] = .5f * (air[i+1].x - air[i-1].x + air[i+row].y - air[i-row].y + air[i+slice].z - air[i-slice].z);
-    });
-    // Open edges read zero; terrain faces read the air cell's own pressure
-    // (zero gradient). The pressure at solid cells themselves stays zero.
-    const auto relax = [&](unsigned first, unsigned end, const auto& sync) {
-        const auto pass = [&](const Grid<float>& p, Grid<float>& out) {
-            each_air(first, end, [&](int, int, int, int i, int) {
-                const auto faces = grid.wall_faces[i] >> face_count_shift;
-                out[i] = (p[i+1] + p[i-1] + p[i+row] + p[i-row] + p[i+slice] + p[i-slice] + faces * p[i] - grid.spin[i]) / 6.f;
-            });
-        };
-        constexpr int pressure_rounds = Desktop ? 18 : 8;
-        static_assert(pressure_rounds % 2 == 0);
-        for (int pair = 0; pair < pressure_rounds / 2; ++pair) {
-            pass(pair == 0 ? grid.pressure[dust_] : pressure, grid.relaxed);
-            sync();
-            pass(grid.relaxed, pressure);
-            if (pair + 1 < pressure_rounds / 2) sync();
-        }
-    };
-    if (workers) workers->for_passes(grid.air_run_count, relax);
-    else relax(0, grid.air_run_count, [] {});
-    const auto project = [&](int i, int c) {
-        const auto walls = grid.wall_faces[i];
-        const auto pressure_at = [&](int delta, Wall wall) { return pressure[i + ((walls & wall) ? 0 : delta)]; };
-        const glm::vec3 slope(pressure_at(1, right) - pressure_at(-1, left),
-                              pressure_at(row, below) - pressure[i-row],
-                              pressure_at(slice, front) - pressure_at(-slice, back));
-        return slide(air[i] - .5f * slope, i, c);
-    };
-
-    if (seeded) {
-        each_air(workers, [&](int x, int y, int z, int i, int c) {
-            air[i] = project(i, c);
-            const glm::vec3 at{x, y, z};
-            const auto step = slide(air[i] + down * fall, i, c) * move;
-            grid.forward[i] = SamplePoint(at - step).read(density, [&](float value, const auto&... stencil) {
-                if (value == 0.f && density[i] == 0.f) return;
-                // Reuse the departure stencil for the limiter and dead
-                // scratch storage for the return trip.
-                grid.carried[i] = at + step;
-                grid.spin[i] = std::min({stencil...});
-                grid.relaxed[i] = std::max({stencil...});
-            });
-        });
-        each_air(workers, [&](int, int, int, int i, int) {
-            if (grid.forward[i] == 0.f && density[i] == 0.f) {
-                // An empty departure stencil cannot gain dust from the
-                // round-trip correction, which can only subtract here.
-                next[i] = 0.f;
-                return;
-            }
-            const float back = SamplePoint(grid.carried[i]).read(grid.forward);
-            next[i] = std::clamp(grid.forward[i] + .5f * (density[i] - back), grid.spin[i], grid.relaxed[i]);
-        });
-    } else {
-        each_air(workers, [&](int, int, int, int i, int c) { air[i] = project(i, c); });
-    }
-    for (unsigned n = 0; n < batch.count; ++n) {
-        const auto& source = batch.sources[batch.order[n]];
-        const glm::vec3 at = centers[n];
-        const float radius = source.deposit.radius * cells_per_metre;
-        const Bounds support = Bounds::around(at, voxel_reach(radius, dust_reach)).intersect(grid.window);
-        if (support.empty()) continue;
-        const VoxelGaussian<Desktop> coverage(at, support.from, support.to, radius, dust_shape);
         // The common thinning pass covers the whole interval; remove the
         // portion before this source was born, even in a partial interval.
-        const float amount = source.deposit.amount * std::exp(source.tick * tick_seconds * thin_rate);
-        support.each_air(grid.air_end, [&](int x, int y, int z, int i, int) {
-            next[i] += amount * coverage.at(x, y, z);
-        });
+        SourceRecord record{
+            .at = glm::vec4(at, 0.f),
+            .velocity = glm::vec4(push.velocity, push.out),
+            .factors = {push_strength * std::exp(-source.age(ticks) * .35f), float(source.kicks),
+                        push.amount * std::exp(source.tick * tick_seconds * thin_rate), 0.f},
+        };
+        const auto support = [&](float reach, float shape, glm::ivec4& from, glm::ivec4& to) {
+            PowderCells cells = clipped(at - voxel_reach(radius, reach), at + voxel_reach(radius, reach), size);
+            cells.from = glm::max(cells.from, window.from);
+            cells.to = glm::min(cells.to, window.to);
+            from = glm::ivec4(cells.from, int(next_weight - weights));
+            to = glm::ivec4(cells.to, 0);
+            if (cells.empty()) return;
+            const float scale = std::sqrt(shape) / radius;
+            for (int axis = 0; axis < 3; ++axis)
+                next_weight = integrate_axis(next_weight, at[axis], cells.from[axis], cells.to[axis], scale);
+        };
+        support(push_reach, push_shape, record.push_from, record.push_to);
+        support(dust_reach, dust_shape, record.dust_from, record.dust_to);
+        // The dust support encloses the push support.
+        const PowderCells dust{glm::ivec3(record.dust_from), glm::ivec3(record.dust_to)};
+        if (!dust.empty())
+            for (int z = dust.from.z >> 3; z <= (dust.to.z - 1) >> 3; ++z)
+                for (int y = dust.from.y >> 3; y <= (dust.to.y - 1) >> 3; ++y)
+                    for (int x = dust.from.x >> 3; x <= (dust.to.x - 1) >> 3; ++x)
+                        reached_[x + (width + 7) / 8 * (y + (height + 7) / 8 * z)][n / 32] |= 1u << (n % 32);
+        std::memcpy(staging_.data() + n * sizeof(SourceRecord) / sizeof(float), &record, sizeof(record));
     }
-    each_air(workers, [&](int x, int y, int z, int i, int) {
-        next[i] = std::min(max_density, std::max(0.f, next[i] * thinning - dt * .012f)) * (.92f + .08f * inward<Desktop>(x, y, z));
-    });
-    advect_stretch(ordinal, ticks, latest_turn, workers);
-    dust_ ^= 1;
-}
+    if (batch.count)
+        compute_->updateBuffer(buffers_.sources, 0, std::as_bytes(std::span(staging_.data(), next_weight)));
+    compute_->updateBuffer(buffers_.reached, 0, std::as_bytes(std::span(reached_)));
+    const PowderCells body = sweep_body(batch, window);
+    if (!body.empty())
+        compute_->updateBuffer(buffers_.body, 0, std::as_bytes(std::span(&body_, 1)));
+    compute_->barrier();
 
-template<bool Desktop>
-void PowderFlowGrid<Desktop>::advect_stretch(unsigned ordinal, unsigned ticks, const std::array<unsigned, 2>& latest_turn,
-                                            PowderWorkers* workers) {
+    const Window& old = state_.window;
+    const glm::ivec3 shift = window.corner - old.corner;
+    // The noise turns restart each offset in turn; history older than the latest
+    // restart is dropped, and only the ticks after it move the field.
     const unsigned end = ordinal * ticks_per_batch + (ticks - 1);
     const unsigned age = end >= first_emission_ ? end - first_emission_ + 1 : 0;
     const unsigned before = age - std::min(age, ticks);
-    auto& grid = *storage_;
-    auto& fields = grid.stretch;
-    // Stop reading history at each channel's latest reset. When it falls
-    // inside this batch, only move for the ticks after the crossing; when
-    // earlier than the first wake, don't count the inactive ticks either.
-    const auto duration = [&](unsigned turn) { return age > turn ? std::min(ticks, age - turn) : 0u; };
-    const unsigned a_ticks = duration(latest_turn[0]), b_ticks = duration(latest_turn[1]);
-    const unsigned advance = (a_ticks ? 1u : 0u) | (b_ticks ? 2u : 0u);
-    const unsigned keep = (before >= latest_turn[0] ? 1u : 0u) | (before >= latest_turn[1] ? 2u : 0u);
-    const unsigned carry = advance & keep & fields.valid_channels[dust_];
-    fields.valid_channels[dust_ ^ 1] = advance;
-    if (!advance) return;
-
-    const float a_dt = a_ticks * tick_seconds, b_dt = b_ticks * tick_seconds;
-    const auto& prev = fields.offsets[dust_];
-    auto& next = fields.offsets[dust_ ^ 1];
-    const auto& air = grid.wind[dust_ ^ 1];
-    // The channels usually backtrace the same step; only a turn can shorten
-    // one of their intervals. Both fields use identical trilinear weights.
-    if (carry == 3u && a_ticks == b_ticks) {
-        each_air(workers, [&](int x, int y, int z, int i, int) {
-            const glm::vec3 move = a_dt * air[i];
-            const SamplePoint at(glm::vec3(x, y, z) - move * cells_per_metre);
-            next[0][i] = at.read(prev[0]) - move;
-            next[1][i] = at.read(prev[1]) - move;
-        });
-    } else {
-        each_air(workers, [&](int x, int y, int z, int i, int) {
-            // Unlike dust, the noise follows projected wind without settling.
-            const glm::vec3 at{x, y, z};
-            if (advance & 1u) {
-                const glm::vec3 move = a_dt * air[i];
-                next[0][i] = ((carry & 1u) ? SamplePoint(at - move * cells_per_metre).read(prev[0]) : glm::vec3(0)) - move;
-            }
-            if (advance & 2u) {
-                const glm::vec3 move = b_dt * air[i];
-                next[1][i] = ((carry & 2u) ? SamplePoint(at - move * cells_per_metre).read(prev[1]) : glm::vec3(0)) - move;
-            }
-        });
-    }
-}
-
-template<bool Desktop>
-void PowderFlowGrid<Desktop>::pack_stretch(PowderWorkers* workers) {
-    auto& fields = storage_->stretch;
-    const auto& offsets = fields.offsets[dust_];
-    const unsigned valid = fields.valid_channels[dust_];
-    each_air(workers, [&](int x, int y, int z, int i, int) {
-        pack_powder_stretch(fields.sheet, width, x + width * (y + height * z),
-                            (valid & 1u) ? offsets[0][i] : glm::vec3(0),
-                            (valid & 2u) ? offsets[1][i] : glm::vec3(0));
-    });
-}
-
-template<bool Desktop>
-void PowderFlowGrid<Desktop>::light(glm::vec3 toward_sun, bool new_density, PowderWorkers* workers) {
-    auto& grid = *storage_;
-    const auto& density = grid.density[dust_];
-    const auto texel = [&](int x, int y, int z) {
-        return grid.pixels.data() + 4 * x + atlas_row_bytes<Desktop> * (y + height * z);
-    };
-    const auto clear = [&](Bounds bounds, int channel, std::uint8_t neutral) {
-        bounds.each([&](int x, int y, int z) { texel(x, y, z)[channel] = neutral; });
-    };
-    if (new_density) {
-        // A full atlas also serves terrain receivers outside the clipped
-        // cloud draw. Restore only the regions written by the previous draw.
-        clear(grid.lit, 0, 0);
-        grid.lit = Bounds{};
-        for (const auto& run : std::span(grid.air_runs).first(grid.air_run_count)) {
-            auto* pixel = texel(run.begin_x, run.y, run.z);
-            int first = run.end_x, end = run.begin_x;
-            for (int x = run.begin_x, i = index(x, run.y, run.z); x < run.end_x; ++x, ++i, pixel += 4) {
-                if (density[i] <= 0.f) continue;
-                const auto packed = byte(std::sqrt(density[i] / max_density));
-                if (packed == 0) continue;
-                pixel[0] = packed;
-                first = std::min(first, x);
-                end = x + 1;
-            }
-            if (first < end)
-                grid.lit.include({{first, run.y, run.z}, {end, run.y + 1, run.z + 1}});
-        }
-        visible_ = !grid.lit.empty();
-    }
-    clear(grid.light_projections[0], 1, 255);
-    if (new_density) clear(grid.light_projections[1], 2, 255);
-    if (!visible_) {
-        grid.light_projections = {};
-        return;
-    }
-    const float length = glm::length(toward_sun);
-    const glm::vec3 sun = length > 0.f ? toward_sun / length : -down;
-    constexpr float sun_range = 4.f;
-    constexpr unsigned max_steps = [] {
-        unsigned count = 0;
-        float stride = cell * 1.1f;
-        for (float t = stride * .7f; t < sun_range * cells_per_metre * cell; t += stride, stride *= 1.11f) ++count;
-        return count;
-    }();
-    struct RayStep { float distance, stride; glm::vec3 offset; };
-    // Trilinear support extends a cell beyond the occupied centres. Shade its
-    // projection through clear air and solid receiver cells, not only the dust.
-    const glm::vec3 low = glm::vec3(grid.lit.from) - 1.f, high = glm::vec3(grid.lit.to);
-    const auto transmit = [&](glm::vec3 way, float range, float extinction, int channel) {
-        const float range_in_cells = range * cells_per_metre;
-        const glm::vec3 shift = -way * range_in_cells;
-        auto& projected = grid.light_projections[channel - 1];
-        projected = {
-            glm::ivec3(glm::clamp(glm::ceil(low + glm::min(glm::vec3(0), shift)), glm::vec3(0), dimensions<Desktop>)),
-            glm::ivec3(glm::clamp(glm::floor(high + glm::max(glm::vec3(0), shift)) + 1.f, glm::vec3(0), dimensions<Desktop>)),
-        };
-        glm::vec3 inverse(0.f);
-        for (int axis = 0; axis < 3; ++axis)
-            if (way[axis] != 0.f) inverse[axis] = 1.f / way[axis];
-        std::array<RayStep, max_steps> steps;
-        unsigned count = 0;
-        float stride = cell * 1.1f;
-        for (float t = stride * .7f; t < range_in_cells * cell; t += stride, stride *= 1.11f)
-            steps[count++] = {t, stride, way * (t * cells_per_metre)};
-        const auto march = [&](glm::vec3 at, auto visit) {
-            float entry = 0.f, exit = range_in_cells;
-            for (int axis = 0; axis < 3; ++axis) {
-                if (way[axis] == 0.f) continue; // Projected bounds already culled this axis.
-                const float a = (low[axis] - at[axis]) * inverse[axis];
-                const float b = (high[axis] - at[axis]) * inverse[axis];
-                entry = std::max(entry, std::min(a, b));
-                exit = std::min(exit, std::max(a, b));
-                if (entry >= exit) return;
-            }
-            const float from = entry * cell, far = exit * cell;
-            for (const auto& step : std::span(steps).first(count)) {
-                if (step.distance >= far) break;
-                if (step.distance < from) continue;
-                const glm::vec3 q = at + step.offset;
-                if (glm::any(glm::lessThanEqual(q, glm::vec3(-.5f))) ||
-                    glm::any(glm::greaterThanEqual(q, dimensions<Desktop> - .5f))) break;
-                visit(SamplePoint(q), step.stride);
-            }
-        };
-        const auto shade = [&](auto integrate_ray) {
-            const auto ray = [&](int x, int y, int z) {
-                const float sum = integrate_ray(x, y, z);
-                if (sum != 0.f) texel(x, y, z)[channel] = byte(std::exp(-extinction * sum));
-            };
-            const auto size = projected.to - projected.from;
-            if (workers && size.x * size.y * size.z >= int(parallel_cells)) {
-                workers->for_ranges(size.z, [&](unsigned first, unsigned end, unsigned) {
-                    auto slab = projected;
-                    slab.from.z += first;
-                    slab.to.z = projected.from.z + end;
-                    slab.each(ray);
-                });
-            } else {
-                projected.each(ray);
-            }
-        };
-        if (channel == 2) {
-            // Vertical sky rays share clipping and sample heights across a whole
-            // XZ plane. Keep the full stencil even for zero X/Z weights.
-            struct SkyStep { int offset, dy; float fraction, stride; };
-            struct SkyRay { std::array<SkyStep, max_steps> steps; unsigned count; };
-            std::array<SkyRay, height> sky;
-            for (int y = projected.from.y; y < projected.to.y; ++y) {
-                auto& ray = sky[y];
-                ray.count = 0;
-                march(glm::vec3(0, y, 0), [&](const SamplePoint& p, float weight) {
-                    ray.steps[ray.count++] = {p.i - index(0, 0, 0), p.y, p.f.y, weight};
-                });
-            }
-            shade([&](int x, int y, int z) {
-                const auto& ray = sky[y];
-                if (!ray.count) return 0.f;
-                SamplePoint p(glm::vec3(x, 0, z));
-                const int base = p.i;
-                float sum = 0.f;
-                for (const auto& step : std::span(ray.steps).first(ray.count)) {
-                    p.i = base + step.offset;
-                    p.y = step.dy;
-                    p.f.y = step.fraction;
-                    sum += p.read(density) * step.stride;
-                }
-                return sum;
-            });
-        } else {
-            shade([&](int x, int y, int z) {
-                float sum = 0.f;
-                march(glm::vec3(x, y, z), [&](const SamplePoint& p, float weight) {
-                    sum += p.read(density) * weight;
-                });
-                return sum;
-            });
-        }
-    };
-    transmit(sun, sun_range, 9.f * 1.05f, 1);
-    if (new_density) transmit(-down, 2.f, 9.f * .16f, 2);
-}
-
-template<bool Desktop>
-bool PowderFlowGrid<Desktop>::solve(float wind, glm::vec3 toward_sun, const HeightField* terrain) {
-    if (!active()) {
-        visible_ = false;
-        prefix_.valid = false;
-        return false;
-    }
-    const auto acquire_workers = [&] {
-        return storage_->air_cells >= parallel_cells ? PowderWorkers::acquire() : nullptr;
-    };
-    if (!dirty_ && wind == solved_wind_ && terrain == solved_terrain_) {
-        if (visible_ && toward_sun != solved_sun_) {
-            light(toward_sun, false, acquire_workers());
-            solved_sun_ = toward_sun;
-        }
-        return visible_;
-    }
-    const bool same_forcing = terrain == solved_terrain_ &&
-                              std::bit_cast<std::uint32_t>(wind) == std::bit_cast<std::uint32_t>(solved_wind_);
-    const bool have_prefix = prefix_.valid && same_forcing;
-    prefix_.valid = false;
-    dirty_ = false;
-    solved_wind_ = wind;
-    solved_sun_ = toward_sun;
-    solved_terrain_ = terrain;
-    visible_ = false;
-
-    // Refold only the recent, intersecting history into a cell-aligned box at
-    // the latest contact. This reconstruction (not elapsed render time) makes
-    // a skip or backwards seek give exactly the same cells as sequential play.
-    const unsigned last = tick_ / ticks_per_batch;
-    const unsigned first = last >= batch_count - 1 ? last - (batch_count - 1) : 0;
-    const unsigned partial_ticks = tick_ % ticks_per_batch + 1;
-    unsigned begin = last;
-    Bounds bounds;
-    for (unsigned ordinal = first; ordinal <= last; ++ordinal) {
-        const auto& batch = history_[ordinal % batch_count];
-        if (batch.ordinal != ordinal) continue;
-        const unsigned ticks = ordinal == last ? partial_ticks : ticks_per_batch;
-        for (const auto& source : std::span(batch.sources).first(batch.count)) {
-            const glm::vec3 at = cell_position(source.position(ticks));
-            const float radius = voxel_reach(source.deposit.radius * cells_per_metre, dust_reach);
-            if (Bounds::around(at, radius).empty()) continue;
-            begin = std::min(begin, ordinal);
-            bounds.include(Bounds::around(at, radius + .5f * cells_per_metre));
-        }
-    }
-    if (bounds.empty()) return false;
-    if (!storage_) storage_ = std::make_unique_for_overwrite<Storage>();
-    const auto from = bounds.from, to = bounds.to;
-    const bool same_window = have_prefix && begin == prefix_.begin && last >= prefix_.next &&
-                             corner_ == prefix_.corner && from == prefix_.from && to == prefix_.to;
-    const bool reuse_prefix = prepare_floor(bounds, terrain, same_window);
-    if (bounds.empty()) return false;
-    auto* const workers = acquire_workers();
-
-    // The second phase is offset by half a period: .375 s falls within the
-    // 38th tick, not on an integer tick boundary.
-    const unsigned age = stretch_ticks();
     const std::array latest_turn{age - age % stretch_period,
                                  age < second_turn ? 0u : age - (age - second_turn) % stretch_period};
-    static const Batch quiet{};
-    const auto batch_at = [&](unsigned ordinal) -> const Batch& {
-        const auto& batch = history_[ordinal % batch_count];
-        return batch.ordinal == ordinal ? batch : quiet;
+    const auto duration = [&](unsigned turn) { return age > turn ? std::min(ticks, age - turn) * tick_seconds : 0.f; };
+    const float move = dt * cells_per_metre; // Wind and fall are in metres per second.
+    StepConstants constants{
+        .lo = glm::ivec4(window.from, width),
+        .hi = glm::ivec4(window.to, height),
+        .old_lo = glm::ivec4(old.from - shift, 0),
+        .old_hi = glm::ivec4(old.to - shift, 0),
+        .shift = glm::ivec4(shift, 0),
+        .time = {dt, move, std::exp(-dt * .35f), 1.f - std::exp(-dt * (.4f + .25f * gust))},
+        .drift = glm::vec4(breeze * (wind_ * .8f), std::exp(-dt * thin_rate)),
+        .turns = {duration(latest_turn[0]), duration(latest_turn[1]),
+                  before >= latest_turn[0] ? 1.f : 0.f, before >= latest_turn[1] ? 1.f : 0.f},
     };
-    unsigned next = begin;
-    if (reuse_prefix) {
-        dust_ = prefix_.buffer;
-        next = prefix_.next;
+
+    const unsigned next = side ^ 1;
+    const auto& b = buffers_;
+    const glm::ivec3 cells = window.to - window.from;
+    const auto pass = [&](render::KernelHandle kernel, std::initializer_list<render::BufferHandle> buffers) {
+        run(*compute_, kernel, buffers, constants, cells);
+    };
+    pass(kernels_.carry, {b.floor, b.velocity[side], b.carried});
+    pass(kernels_.swirl, {b.floor, b.carried, b.swirl});
+    pass(kernels_.push, {b.floor, b.velocity[side], b.carried, b.swirl, b.sources, b.velocity[next], b.reached});
+    // PUSH read the carried wind last; BODY leaves the walls in its place.
+    if (body.empty()) {
+        pass(kernels_.diverge, {b.floor, b.velocity[next], b.divergence});
     } else {
-        auto& fields = storage_->stretch;
-        fields.valid_channels[0] = fields.valid_channels[1] = 0;
-        dust_ = 0;
+        StepConstants swept = constants;
+        swept.lo = glm::ivec4(body.from, width);
+        swept.hi = glm::ivec4(body.to, height);
+        run(*compute_, kernels_.body, {b.floor, b.velocity[next], b.carried, b.body}, swept, body.to - body.from);
+        pass(kernels_.diverge_body, {b.floor, b.velocity[next], b.divergence, b.carried, b.body});
     }
-    for (; next < last; ++next)
-        integrate(batch_at(next), next, ticks_per_batch, wind, next != begin, latest_turn, workers);
-    const unsigned base_buffer = dust_;
-    integrate(batch_at(last), last, partial_ticks, wind, begin != last, latest_turn, workers);
-    if (partial_ticks == ticks_per_batch) prefix_ = {corner_, from, to, begin, last + 1, dust_, true};
-    else if (begin < last) prefix_ = {corner_, from, to, begin, last, base_buffer, true};
-    light(toward_sun, true, workers);
-    if (visible_) pack_stretch(workers);
-    return visible_;
+    constexpr int pressure_rounds = Desktop ? 18 : 8;
+    constexpr int dispatches = pressure_rounds / 2; // Two rounds each.
+    auto from = b.pressure[side];
+    for (int i = 0; i < dispatches; ++i) {
+        constants.old_hi.w = i == 0;
+        const auto to = (dispatches - i) % 2 ? b.pressure[next] : b.relaxed;
+        run(*compute_, kernels_.relax, {b.floor, from, to, b.divergence}, constants, cells, tile_group);
+        from = to;
+    }
+    if (body.empty()) {
+        pass(kernels_.project, {b.floor, b.pressure[next], b.velocity[next], b.velocity[side], b.forward, b.limits});
+        pass(kernels_.dust, {b.floor, b.velocity[side], b.velocity[next], b.forward, b.limits, b.sources,
+                             b.stretch[side], b.stretch[next], b.reached});
+    } else {
+        pass(kernels_.project_body, {b.floor, b.pressure[next], b.velocity[next], b.velocity[side], b.forward,
+                                     b.limits, b.carried, b.body});
+        pass(kernels_.dust_body, {b.floor, b.velocity[side], b.velocity[next], b.forward, b.limits, b.sources,
+                                  b.stretch[side], b.stretch[next], b.reached, b.carried, b.body});
+    }
+    ++steps_;
+}
+
+template<bool Desktop>
+void PowderFlowGrid<Desktop>::light(glm::vec3 toward_sun) {
+    constexpr glm::ivec3 size{width, height, depth};
+    const float length = glm::length(toward_sun);
+    const glm::vec3 sun = length > 0.f ? toward_sun / length : -down;
+    // Trilinear support extends a cell beyond the dust bounds. Shade their projection
+    // through clear air and solid receiver cells, not only the dust.
+    const glm::vec3 low = glm::vec3(shown_.from) - 1.f, high = glm::vec3(shown_.to);
+    const auto projected = [&](glm::vec3 way, float range) {
+        const glm::vec3 shift = -way * (range * cells_per_metre);
+        return clipped(low + glm::min(glm::vec3(0), shift), high + glm::max(glm::vec3(0), shift), size);
+    };
+    const PowderCells direct = projected(sun, sun_range), sky = projected(-down, sky_range);
+
+    ShowConstants constants{
+        .lo = glm::ivec4(shown_.from, width),
+        .hi = glm::ivec4(shown_.to, height),
+        .sun_lo = glm::ivec4(direct.from, 0),
+        .sun_hi = glm::ivec4(direct.to, 0),
+        .sky_lo = glm::ivec4(sky.from, 0),
+        .sky_hi = glm::ivec4(sky.to, 0),
+        .sun = glm::vec4(sun, 0.f),
+    };
+    // Rays end a cell past the bounds; rounding can reach one cell further.
+    const glm::ivec3 from = glm::max(shown_.from - 2, glm::ivec3(0)), to = glm::min(shown_.to + 2, size);
+    constants.from = glm::ivec4(from, 0);
+    const std::array<std::uint32_t, bricks> empty{};
+    compute_->updateBuffer(buffers_.bricks, 0, std::as_bytes(std::span(empty)));
+    compute_->barrier();
+    run(*compute_, kernels_.corners, {buffers_.velocity[shown_side_], buffers_.corners, buffers_.bricks}, constants,
+        to - from, block_group);
+
+    // Also rewrite what the last solve lit, so it becomes clear again.
+    const PowderCells lit = merged(merged({shown_.from, shown_.to}, direct), sky);
+    const PowderCells written = merged(density_box_, lit);
+    density_box_ = lit;
+    constants.from = glm::ivec4(written.from, 0);
+    run(*compute_, kernels_.light,
+        {buffers_.corners, buffers_.velocity[shown_side_], buffers_.atlas, buffers_.bricks}, constants,
+        written.to - written.from, block_group);
+    lit_sun_ = toward_sun;
+}
+
+template<bool Desktop>
+PowderUpdate PowderFlowGrid<Desktop>::solve(glm::vec3 toward_sun) {
+    if (!dirty_) {
+        if (toward_sun == lit_sun_) return PowderUpdate::none;
+        light(toward_sun);
+        return PowderUpdate::relit;
+    }
+    const unsigned last = tick_ / ticks_per_batch;
+    const unsigned partial = tick_ % ticks_per_batch + 1;
+    shown_side_ = state_.side;
+    if (!behind_ && partial < ticks_per_batch) {
+        step(last, partial, volume(last), state_.side);
+        shown_side_ ^= 1;
+    }
+    dirty_ = false;
+    sheet_stale_ = true;
+    light(toward_sun);
+    return PowderUpdate::advanced;
+}
+
+template<bool Desktop>
+PowderRows PowderFlowGrid<Desktop>::density_rows() const {
+    return {unsigned(height * density_box_.from.z), unsigned(height * density_box_.to.z)};
+}
+
+template<bool Desktop>
+render::BufferHandle PowderFlowGrid<Desktop>::stretch_atlas() {
+    if (!sheet_stale_) return buffers_.sheet;
+    const PowderCells dust{shown_.from, shown_.to};
+    const PowderCells written = merged(sheet_box_, dust);
+    sheet_box_ = dust;
+    const ShowConstants constants{
+        .lo = glm::ivec4(shown_.from, width),
+        .hi = glm::ivec4(shown_.to, height),
+        .from = glm::ivec4(written.from, 0),
+    };
+    run(*compute_, kernels_.sheet, {buffers_.stretch[shown_side_], buffers_.sheet}, constants,
+        written.to - written.from, block_group);
+    sheet_stale_ = false;
+    return buffers_.sheet;
+}
+
+template<bool Desktop>
+PowderRows PowderFlowGrid<Desktop>::stretch_rows() const {
+    return {unsigned(height * sheet_box_.from.z), unsigned(height * sheet_box_.to.z)};
 }
 
 template class PowderFlowGrid<false>;

@@ -24,6 +24,24 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+// The airborne snow's GPU data: accepted, never run.
+class IdleCompute final : public render::Compute {
+public:
+    render::BufferHandle createBuffer(const render::BufferDesc&) override { return ++buffers_; }
+    void updateBuffer(render::BufferHandle, std::size_t, std::span<const std::byte>) override {}
+    void destroyBuffer(render::BufferHandle) override {}
+    render::KernelHandle kernel(std::string_view) override { return 1; }
+    void dispatch(render::KernelHandle, std::span<const render::BufferHandle>, std::span<const render::TextureHandle>,
+                  std::span<const std::byte>, glm::uvec3) override {}
+    void barrier() override {}
+    void copyToTexture(render::BufferHandle, std::size_t, render::TextureHandle, std::uint32_t,
+                       std::uint32_t) override {}
+    bool readBuffer(render::BufferHandle, std::size_t, std::span<std::byte>) override { return false; }
+
+private:
+    render::BufferHandle buffers_ = 0;
+};
+
 class TrailPictures final : public render::IRenderer {
     [[noreturn]] static void unexpected() { throw std::runtime_error("Unexpected rider trail renderer call"); }
 public:
@@ -49,6 +67,7 @@ public:
     void destroyMesh(render::MeshHandle mesh) override { vertices.erase(mesh); }
     void destroyTexture(render::TextureHandle) override {}
     bool deviceLost() const override { return false; }
+    render::Compute* compute() override { return &compute_; }
     render::Backend backend() const override { unexpected(); }
     const render::Capabilities& capabilities() const override { unexpected(); }
     void updateTexture(render::TextureHandle, std::span<const std::uint8_t>) override { unexpected(); }
@@ -64,6 +83,7 @@ public:
     render::FrameStats stats() const override { unexpected(); }
     render::RendererProfile profile() const override { unexpected(); }
 
+    IdleCompute compute_;
     std::vector<std::string> textures;
     std::vector<std::uint8_t> first_texel_alpha;
     std::vector<std::uint32_t> last_indices;
@@ -718,7 +738,7 @@ void recorded_powder(const fs::path& root) {
                                 .rig = RecordedRig::after(recording.points.size(), tick),
                                 .board_before = RecordedRig::before(recording.points.size(), tick),
                                 .helpers_before = {}, .visible_before = tick <= 4};
-        effects.step_review(grid, source.cover, rig, frame, frame.visible_before, false, dispatch_time);
+        effects.step_review(grid, source.cover, rig, frame, frame.visible_before, false, dispatch_time, nullptr);
     };
     effects.reset();
     for (std::size_t tick = 0; tick <= 5; ++tick) {

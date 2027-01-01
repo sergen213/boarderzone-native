@@ -32,7 +32,7 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 spotColor[16];
     vec4 haze;
     vec4 snowWindow;
-    DeckOccluder decks[8];
+    DeckOccluder decks[16];
     vec4 powderOrigin;
     ivec4 secondaryRays;
 } frame;

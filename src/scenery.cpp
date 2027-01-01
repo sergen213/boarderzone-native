@@ -33,6 +33,33 @@ struct Batch {
     MeshCoefficients coefficients;
     std::vector<render::Vertex> vertices;
     std::vector<std::uint32_t> indices;
+    std::vector<std::uint32_t> masks; // HX smoothing mask per face, kept for smooth shading only.
+
+    bool solid() const { return surface.base.blend == render::BlendMode::Opaque; }
+
+    // Give every corner its smooth normal. A vertex that gets two, on a hard edge, splits.
+    void set_corner_normals(std::span<const vec3> corners) {
+        constexpr auto none = ~std::uint32_t{};
+        std::vector<std::uint32_t> twins(vertices.size(), none);
+        std::vector<bool> written(vertices.size());
+        for (std::size_t i = 0; i < indices.size(); ++i) {
+            const auto normal = corners[i];
+            if (normal == vec3(0)) continue; // A degenerate face lights nothing.
+            auto v = indices[i];
+            while (written[v] && vertices[v].normal != normal) {
+                if (twins[v] == none) {
+                    twins[v] = std::uint32_t(vertices.size());
+                    vertices.push_back(vertices[v]);
+                    twins.push_back(none);
+                    written.push_back(false);
+                }
+                v = twins[v];
+            }
+            written[v] = true;
+            vertices[v].normal = normal;
+            indices[i] = v;
+        }
+    }
 
     // G 10132030/101320b0 uses the converted render indices, including
     // seam splits, and computes these after terrain fitting.
@@ -50,6 +77,25 @@ struct Batch {
         for (auto& v : vertices) v.normal = mesh_unit_normal(v.normal);
     }
 };
+
+// Enhanced lighting: shade the solid surfaces of one model level or fence together,
+// across texture and material seams. Cut-outs (foliage, netting, flags) keep theirs.
+void smooth_normals(std::span<Batch> batches) {
+    std::vector<vec3> corners;
+    std::vector<std::uint32_t> masks;
+    for (const auto& batch : batches) {
+        if (!batch.solid()) continue;
+        for (const auto index : batch.indices) corners.push_back(batch.vertices[index].position);
+        masks.insert(masks.end(), batch.masks.begin(), batch.masks.end());
+    }
+    const auto normals = smooth_corner_normals(corners, masks);
+    std::span<const vec3> rest(normals);
+    for (auto& batch : batches) {
+        if (!batch.solid()) continue;
+        batch.set_corner_normals(rest.first(batch.indices.size()));
+        rest = rest.subspan(batch.indices.size());
+    }
+}
 
 // One diffuse sample per accepted face, not the additive environment pass.
 // Accumulate in double so even extreme finite HX coordinates wrap safely.
@@ -212,7 +258,7 @@ class Scenery {
     BannerTextures banner_textures_;
     std::size_t fence_vertices_ = 0;
     std::size_t ordered_draws_ = 0;
-    Batch fitted_;
+    std::vector<Batch> fitted_ = std::vector<Batch>(1); // Reused storage for terrain-fitted copies.
     MeshLighting light_;
     std::vector<render::Vertex> vertices_;
     std::vector<std::uint32_t> indices_;
@@ -314,6 +360,8 @@ class Scenery {
                 }
                 batch.indices.push_back(local[index]);
             }
+            if (scene_.smooth_normals)
+                batch.masks.push_back(mesh.smoothing_masks.empty() ? ~std::uint32_t{} : mesh.smoothing_masks[i]);
         }
         for (std::size_t i = 0; i < batches.size(); ++i) {
             auto& batch = batches[i];
@@ -399,6 +447,7 @@ class Scenery {
                                         mesh_coefficients(config, level), alpha_weighted_mips, live_caster,
                                         policy.bake ? &patches : nullptr);
                 if (batches.empty()) throw std::runtime_error("No drawable materials for " + name);
+                if (scene_.smooth_normals) smooth_normals(batches);
                 SceneryBounds bounds;
                 for (const auto vertex : vertices) bounds.include(vertex);
                 if (level == first) model.first_box = bounds;
@@ -755,40 +804,54 @@ class Scenery {
             const auto base_parts = detail.levels.front().end;
             // Keep the ray scene on the original high-detail shape only.
             const bool shadows = scene_.shadow_triangles && !detail.billboard;
+            // Fit in the placement frame for camera submission and
+            // for live lighting that offsets the fitted local normals.
+            const bool local_fit = detail.align_to_camera || mesh.normal_offset != vec3(0);
+            const auto fit_part = [&](const Batch& from, Batch& to) {
+                to.surface = from.surface;
+                to.ray_paint = from.ray_paint;
+                to.coefficients = from.coefficients;
+                to.indices = from.indices;
+                to.masks = from.masks;
+                to.vertices.resize(from.vertices.size());
+                for (std::size_t j = 0; j < to.vertices.size(); ++j) {
+                    const auto& original = from.vertices[j];
+                    to.vertices[j].position = local_fit ? transform.fitted(original.position)
+                                                        : transform.world(original.position);
+                    to.vertices[j].uv0 = original.uv0;
+                }
+                to.recalculate_normals();
+            };
             auto level = detail.levels.begin();
-            for (std::size_t i = 0, level_end = 0; i < mesh.parts.size(); ++i) {
-                if (detail.baked && i == level_end) {
+            for (std::size_t i = 0, level_first = 0, level_end = 0; i < mesh.parts.size(); ++i) {
+                if (i == level_end) {
+                    level_first = i;
                     level_end = (level++)->end;
-                    light_baked_level(std::span(mesh.parts).subspan(i, level_end - i), [&](vec3 vertex) {
-                        return fit ? transform.world(vertex) : vec3(placement * vec4(vertex, 1));
-                    });
+                    const auto parts = std::span(mesh.parts).subspan(i, level_end - i);
+                    if (detail.baked)
+                        light_baked_level(parts, [&](vec3 vertex) {
+                            return fit ? transform.world(vertex) : vec3(placement * vec4(vertex, 1));
+                        });
+                    // Smooth shading joins the level's materials on the fitted shape.
+                    if (fit && scene_.smooth_normals) {
+                        fitted_.resize(std::max(fitted_.size(), parts.size()));
+                        for (std::size_t j = 0; j < parts.size(); ++j) fit_part(parts[j].mesh, fitted_[j]);
+                        smooth_normals(std::span(fitted_).first(parts.size()));
+                    }
                 }
                 auto& local = mesh.parts[i];
                 if (fit) {
-                    fitted_.surface = local.mesh.surface;
-                    fitted_.ray_paint = local.mesh.ray_paint;
-                    fitted_.coefficients = local.mesh.coefficients;
-                    fitted_.indices = local.mesh.indices;
-                    fitted_.vertices.resize(local.mesh.vertices.size());
-                    // Fit in the placement frame for camera submission and
-                    // for live lighting that offsets the fitted local normals.
-                    const bool local_fit = detail.align_to_camera || mesh.normal_offset != vec3(0);
-                    for (std::size_t j = 0; j < fitted_.vertices.size(); ++j) {
-                        const auto& original = local.mesh.vertices[j];
-                        fitted_.vertices[j].position = local_fit ? transform.fitted(original.position)
-                                                                 : transform.world(original.position);
-                        fitted_.vertices[j].uv0 = original.uv0;
-                    }
-                    fitted_.recalculate_normals();
+                    auto& fitted = fitted_[scene_.smooth_normals ? i - level_first : 0];
+                    if (!scene_.smooth_normals) fit_part(local.mesh, fitted);
                     if (local_fit) {
-                        upload(fitted_, placement, orientation, scale, true, height, mesh.normal_offset);
+                        upload(fitted, placement, orientation, scale, true, height, mesh.normal_offset);
                         auto& part = scene_.objects.back();
                         part.center = detail.align_to_camera ? part.center * scale
                                                              : vec3(placement * vec4(part.center, 1));
-                        if (shadows && i < base_parts) cast_shadows(fitted_, &placement);
+                        if (shadows && i < base_parts) cast_shadows(fitted, &placement);
                     } else {
-                        upload(fitted_, glm::mat4(1), glm::mat3(1), 1, !detail.baked, height, {}, nullptr, detail.baked);
-                        if (shadows && i < base_parts) cast_shadows(fitted_);
+                        upload(fitted, glm::mat4(1), glm::mat3(1), 1, !detail.baked, height, {}, nullptr, detail.baked);
+                        if (shadows && i < base_parts) cast_shadows(fitted);
                     }
                 } else {
                     upload(local.mesh, placement, orientation, scale, !detail.baked, 0,
@@ -918,7 +981,7 @@ class Scenery {
             for (const bool depth_write : {true, false}) {
                 for (auto* chunk : order) {
                     if (chunk->surface.base.depthWrite != depth_write) continue;
-                    chunk->recalculate_normals();
+                    if (!scene_.smooth_normals) chunk->recalculate_normals();
                     upload(*chunk, glm::mat4(1), glm::mat3(1), 1, false, melt);
                     if (scene_.shadow_triangles) cast_shadows(*chunk);
                     chunk->vertices.clear();
@@ -931,6 +994,18 @@ class Scenery {
                 scene_.instances.push_back({first, scene_.objects.size() - first, SceneryCells(group.bounds)});
             group = {};
         };
+        // Smooth shading joins every panel of the fence, so shape them all first.
+        std::vector<Batch> joined;
+        if (!bake && scene_.smooth_normals) {
+            for (const auto& placed : placement.pieces)
+                for (const auto& batch : placed.panel->batches) {
+                    auto& out = joined.emplace_back(batch);
+                    for (auto& vertex : out.vertices) vertex.position = layout.transform(vertex.position, placed.pose);
+                    out.recalculate_normals(); // Cut-outs keep these.
+                }
+            smooth_normals(joined);
+        }
+        std::size_t next_joined = 0;
         for (const auto& placed : placement.pieces) {
             const auto& piece = *placed.panel;
             const auto transform = [&](vec3 p) { return layout.transform(p, placed.pose); };
@@ -962,6 +1037,12 @@ class Scenery {
                     chunk.coefficients = batch.coefficients;
                 }
                 const auto start = std::uint32_t(chunk.vertices.size());
+                if (scene_.smooth_normals) {
+                    const auto& shaped = joined[next_joined++];
+                    for (const auto index : shaped.indices) chunk.indices.push_back(start + index);
+                    chunk.vertices.insert(chunk.vertices.end(), shaped.vertices.begin(), shaped.vertices.end());
+                    continue;
+                }
                 for (const auto index : batch.indices) chunk.indices.push_back(start + index);
                 for (const auto& vertex : batch.vertices) {
                     auto& out = chunk.vertices.emplace_back();

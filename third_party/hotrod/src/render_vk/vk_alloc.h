@@ -20,6 +20,12 @@ struct Allocation {
     bool hostCoherent = true;
 };
 
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    Allocation mem;
+    VkDeviceSize size = 0;
+};
+
 class Allocator {
 public:
     void init(VkPhysicalDevice phys, VkDevice device);
@@ -29,6 +35,12 @@ public:
     bool allocate(const VkMemoryRequirements& req, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred,
                   bool linear, Allocation& out);
     void free(Allocation& a);
+
+    // A buffer of at least four bytes with bound memory. hostPreferred: extra properties preferred for
+    // host-visible buffers (default: device-local, e.g. ReBAR VRAM).
+    bool createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, Buffer& out,
+                      VkMemoryPropertyFlags hostPreferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    void destroyBuffer(Buffer& b);
 
 private:
     struct Block {

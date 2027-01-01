@@ -1,0 +1,160 @@
+#version 450
+// variants: CORNERS LIGHT SHEET
+//
+// Turns the solved powder fields into the textures scene.frag samples.
+// Lighting adapted from dxu/wobble-fx (MIT), 23a6b012, snow/docs/powder/cloud.mjs.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+CONSTANTS {
+    ivec4 lo;     // first cell the dust can be in; w = volume width and depth
+    ivec4 hi;     // one past its last cell; w = volume height
+    ivec4 sun_lo; // texels whose sun ray can meet dust
+    ivec4 sun_hi;
+    ivec4 sky_lo; // texels whose sky ray can meet dust
+    ivec4 sky_hi;
+    ivec4 from;   // first cell this dispatch writes
+    vec4 sun;     // unit vector towards the sun
+} c;
+
+float cell_size() { return c.lo.w == 64 ? .10 : .055; }
+ivec3 volume() { return ivec3(c.lo.w, c.hi.w, c.lo.w); }
+int at(ivec3 p) { return p.x + c.lo.w * (p.y + c.hi.w * p.z); }
+bool within(ivec3 p, ivec3 lo, ivec3 hi) {
+    return all(greaterThanEqual(p, lo)) && all(lessThan(p, hi));
+}
+// Dust outside these bounds is too thin to draw or cast a shadow.
+bool dusty(ivec3 p) { return within(p, c.lo.xyz, c.hi.xyz); }
+
+// Cubes of 8^3 cells that a ray sample can find dust in.
+int brick(ivec3 p) {
+    ivec3 b = p >> 3, size = (volume() + 7) >> 3;
+    return b.x + size.x * (b.y + size.y * b.z);
+}
+
+#if defined(CORNERS)
+// Each cell holds its 2x2 XY neighbourhood, so a ray sample is two reads.
+layout(BUFFER(0)) readonly buffer State { vec4 state[]; }; // velocity, density
+layout(BUFFER(1)) writeonly buffer Corners { vec4 corners[]; };
+layout(BUFFER(2)) writeonly buffer Bricks { uint bricks[]; }; // cleared before
+
+float density(ivec3 p) { return dusty(p) ? state[at(p)].w : 0.0; }
+
+void write_cell(ivec3 p) {
+    ivec3 up = min(p + 1, volume() - 1);
+    vec4 value = vec4(density(p), density(ivec3(up.x, p.yz)), density(ivec3(p.x, up.y, p.z)),
+                      density(ivec3(up.xy, p.z)));
+    corners[at(p)] = value;
+    // A sample reads this cell and the one a slice further, so dust marks both.
+    if (any(greaterThan(value, vec4(0.0)))) {
+        bricks[brick(p)] = 1u;
+        if (p.z > 0)
+            bricks[brick(p - ivec3(0, 0, 1))] = 1u;
+    }
+}
+#endif
+
+#if defined(LIGHT)
+// RGBA8: sqrt(density / 4), sun and sky transmission, zero. x is the column;
+// y + height * z is the row.
+layout(BUFFER(0)) readonly buffer Corners { vec4 corners[]; };
+layout(BUFFER(1)) readonly buffer State { vec4 state[]; };
+layout(BUFFER(2)) writeonly buffer Atlas { uint atlas[]; };
+layout(BUFFER(3)) readonly buffer Bricks { uint bricks[]; };
+
+float sample_density(vec3 q) {
+    ivec3 size = volume();
+    q = clamp(q, vec3(0.0), vec3(size - 1));
+    ivec3 cell = ivec3(q);
+    if (bricks[brick(cell)] == 0u)
+        return 0.0;
+    vec3 f = q - vec3(cell);
+    int i = at(cell);
+    vec4 a = corners[i], b = corners[cell.z < size.z - 1 ? i + size.x * size.y : i];
+    return mix(mix(mix(a.x, a.y, f.x), mix(a.z, a.w, f.x), f.y),
+               mix(mix(b.x, b.y, f.x), mix(b.z, b.w, f.x), f.y), f.z);
+}
+
+// Optical depth along one ray, with strides that grow away from the receiver.
+// Past `opaque` the transmission byte is zero whatever follows.
+float march(vec3 origin, vec3 way, float range, float opaque) {
+    float cell = cell_size(), cells_per_metre = 1.0 / cell;
+    float reach = range * cells_per_metre;
+    // Trilinear support extends a cell beyond the bounds' centres.
+    vec3 low = vec3(c.lo.xyz) - 1.0, high = vec3(c.hi.xyz);
+    float entry = 0.0, leave = reach;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (way[axis] == 0.0)
+            continue;
+        float inverse = 1.0 / way[axis];
+        float a = (low[axis] - origin[axis]) * inverse, b = (high[axis] - origin[axis]) * inverse;
+        entry = max(entry, min(a, b));
+        leave = min(leave, max(a, b));
+        if (entry >= leave)
+            return 0.0;
+    }
+    float from = entry * cell, far = leave * cell, sum = 0.0;
+    float stride = cell * 1.1;
+    for (float t = stride * .7; t < min(far, reach * cell); t += stride, stride *= 1.11) {
+        if (t < from)
+            continue;
+        vec3 q = origin + way * (t * cells_per_metre);
+        if (any(lessThanEqual(q, vec3(-.5))) || any(greaterThanEqual(q, vec3(volume()) - .5)))
+            break;
+        sum += sample_density(q) * stride;
+        if (sum > opaque)
+            break;
+    }
+    return sum;
+}
+
+uint byte_of(float x) { return uint(clamp(x, 0.0, 1.0) * 255.0 + .5); }
+
+void write_cell(ivec3 p) {
+    float dust = dusty(p) ? state[at(p)].w : 0.0;
+    uint root = dust > 0.0 ? byte_of(sqrt(dust / 4.0)) : 0u;
+    uint direct = 255u, sky = 255u;
+    if (within(p, c.sun_lo.xyz, c.sun_hi.xyz))
+        direct = byte_of(exp(-9.0 * 1.05 * march(vec3(p), c.sun.xyz, 4.0, 6.25 / (9.0 * 1.05))));
+    if (within(p, c.sky_lo.xyz, c.sky_hi.xyz))
+        sky = byte_of(exp(-9.0 * .16 * march(vec3(p), vec3(0.0, -1.0, 0.0), 2.0, 6.25 / (9.0 * .16))));
+    atlas[at(p)] = root | direct << 8 | sky << 16;
+}
+#endif
+
+#if defined(SHEET)
+// The cloud carries two noise coordinates in course metres (+Y down). Three
+// side-by-side RGBA8 panels store (Ax, Ay), (Az, Bx), (By, Bz), each a
+// little-endian signed offset in 1/4096 m, biased by 32768. scene.frag decodes
+// before interpolating: filtering the separate bytes loses motion at byte boundaries.
+layout(BUFFER(0)) readonly buffer Stretch { vec4 stretch[]; };
+layout(BUFFER(1)) writeonly buffer Sheet { uint sheet[]; };
+
+// Round half away from zero. t - floor(t) is exact, so a value just below a tie stays below.
+uint encode(float metres) {
+    float scaled = clamp(metres * 4096.0, -32768.0, 32767.0);
+    float whole = floor(abs(scaled));
+    if (abs(scaled) - whole >= .5)
+        whole += 1.0;
+    return uint(32768 + (scaled < 0.0 ? -int(whole) : int(whole)));
+}
+
+void write_cell(ivec3 p) {
+    vec3 a = vec3(0.0), b = vec3(0.0);
+    if (dusty(p)) {
+        a = stretch[2 * at(p)].xyz;
+        b = stretch[2 * at(p) + 1].xyz;
+    }
+    int width = c.lo.w;
+    int texel = p.x + 3 * width * (p.y + c.hi.w * p.z);
+    sheet[texel] = encode(a.x) | encode(a.y) << 16;
+    sheet[texel + width] = encode(a.z) | encode(b.x) << 16;
+    sheet[texel + 2 * width] = encode(b.y) | encode(b.z) << 16;
+}
+#endif
+
+void main() {
+    ivec3 p = c.from.xyz + ivec3(gl_GlobalInvocationID);
+    if (all(lessThan(p, volume())))
+        write_cell(p);
+}

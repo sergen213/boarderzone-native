@@ -22,6 +22,7 @@ class PoseSampler;
 class RemoteRider;
 struct BoardConfig;
 struct BoardSnowMap;
+class RiderCoating;
 class TextureLibrary;
 struct CourseScene;
 struct CourseSource;
@@ -69,6 +70,9 @@ public:
     bool uses_live_lighting() const;
     // Upload the optional deck/sole coating before renderer.beginFrame().
     void set_board_snow_coat(const CourseScene& scene, const BoardSnowMap& map);
+    // Snow clinging to the clothes. Call before this frame's prepare, which
+    // uploads it with the skin; null shows a clean rider.
+    void set_snow_coat(const CourseScene& scene, const RiderCoating* coating);
     void set_powder_settle(float depth);
     // Horizontal centre of the prepared local/recorded deck before vertical clearance.
     glm::vec2 snow_footprint() const;

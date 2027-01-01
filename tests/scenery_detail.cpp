@@ -486,6 +486,7 @@ class SceneryUploads final : public render::IRenderer {
     std::vector<MaskUpload> masks_;
 public:
     std::vector<std::vector<std::uint32_t>> mesh_colors;
+    std::vector<std::vector<render::Vertex>> mesh_vertices;
     const MaskUpload& mask(render::TextureHandle handle) const { return masks_.at(handle - first_mask); }
     render::Backend backend() const override { unexpected(); }
     const render::Capabilities& capabilities() const override { unexpected(); }
@@ -512,7 +513,12 @@ public:
         require(!desc.vertices.empty() && !desc.indices.empty(), "Empty scenery upload");
         auto& colors = mesh_colors.emplace_back();
         colors.reserve(desc.indices.size());
-        for (const auto index : desc.indices) colors.push_back(desc.vertices[index].color);
+        auto& corners = mesh_vertices.emplace_back();
+        corners.reserve(desc.indices.size());
+        for (const auto index : desc.indices) {
+            colors.push_back(desc.vertices[index].color);
+            corners.push_back(desc.vertices[index]);
+        }
         return render::MeshHandle(mesh_colors.size());
     }
     void updateMesh(render::MeshHandle, std::span<const render::Vertex>, std::span<const std::uint32_t>) override { unexpected(); }
@@ -941,6 +947,61 @@ void hidden_marker_casters() {
     require(supplied_map.warnings.empty(), "Editor geometry was opened even though no map was being baked");
 }
 
+// Two faces folded by 30 degrees along an edge where their materials change,
+// placed once as a live mesh and once as a baked class part.
+void smooth_seams() {
+    Directory fixture;
+    const auto data = fixture.root / "data";
+    fs::create_directories(data / "general/day");
+    std::ofstream(data / "general/system_classes.txt") << "resource_handler { object_default_x_angle=0; }";
+    std::ofstream(data / "general/day/object_classes.txt");
+    std::ofstream(data / "general/object_classes.txt")
+        << "live_mesh { trimesh_file=\"data/model.txt\"; material_file=\"data/material.txt\"; }\n"
+           "solid_class { trimesh_file=\"data/model.txt\"; material_file=\"data/material.txt\"; }";
+    std::ofstream(data / "object_data.txt") << "live { loc={3,0,3}; } solid { loc={9,0,3}; }";
+    std::ofstream(data / "model.txt") << "hx_file=\"data/fold.hx\"; hx_mesh_name_lod0=\"v\"; scale={1,1,1};";
+    std::ofstream(data / "material.txt")
+        << "material { material_name=\"frame.tga\"; texture=\"data/frame.tga\"; }"
+           "material { material_name=\"not_defined\"; texture=\"data/frame.tga\"; }";
+    constexpr char pixel[] = "\0\0\2\0\0\0\0\0\0\0\0\0\1\0\1\0\x18\x20\xff\xff\xff";
+    std::ofstream(data / "frame.tga", std::ios::binary).write(pixel, sizeof(pixel) - 1);
+    constexpr std::array<surrender::Position, 4> positions{
+        plane_positions[0], plane_positions[1], plane_positions[2], surrender::Position{5,0,1.1547f}};
+    constexpr std::array<surrender::Triangle, 2> faces{plane_faces[0], surrender::Triangle{2,1,3}};
+    constexpr std::array<std::uint32_t, 2> materials{0, 1};
+    write_plane(data / "fold.hx", positions, faces, materials);
+
+    const Installation game(fixture.root);
+    const HeightField grid{16, 16, 1, std::vector<float>(16 * 16)};
+    for (const bool smooth : {false, true}) {
+        SceneryUploads renderer;
+        TextureLibrary textures(game, renderer);
+        const CourseSource source{game, grid, "data/", "", "day", {}, textures, renderer};
+        CourseScene scene;
+        scene.smooth_normals = smooth;
+        build_scenery(source, scene);
+        if (!scene.warnings.empty()) throw std::runtime_error("Seam fixture: " + *scene.warnings.begin());
+        require(scene.instances.size() == 2, "Missing folded placements");
+        for (const auto& instance : scene.instances) {
+            require(instance.count == 2, "The two materials must stay separate batches");
+            const auto corners = [&](unsigned part) {
+                const auto& draw = scene.objects.at(instance.first + part).draw;
+                return std::span(renderer.mesh_vertices.at(draw.mesh - 1)).subspan(draw.firstIndex, draw.indexCount);
+            };
+            unsigned shared = 0, joined = 0;
+            for (const auto& a : corners(0))
+                for (const auto& b : corners(1))
+                    if (a.position == b.position) {
+                        ++shared;
+                        joined += a.normal == b.normal && a.color == b.color;
+                    }
+            require(shared == 2 && joined == (smooth ? 2u : 0u),
+                    smooth ? "Smoothing left a lighting seam between materials"
+                           : "Without smoothing the material seam must keep its own face normals");
+        }
+    }
+}
+
 void fence_batch_order() {
     Directory fixture;
     const auto data = fixture.root / "data";
@@ -1227,6 +1288,6 @@ void placed_alignment() {
 }
 
 int main() {
-    try { scenery_paint_clock(); shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); baked_patches(); levels(); attachment_frames(); facing(); placed_alignment(); mesh_material_cutouts(); scenery_mips(); baked_level_lighting(); live_caster_faces(); hidden_marker_casters(); fence_batch_order(); fence_lamps(); }
+    try { scenery_paint_clock(); shadow_settings(); placement_settings(); installed_detail(); graphics_settings(); cells(); snow_clipping(); trimesh_slots(); baked_patches(); levels(); attachment_frames(); facing(); placed_alignment(); mesh_material_cutouts(); scenery_mips(); baked_level_lighting(); live_caster_faces(); hidden_marker_casters(); smooth_seams(); fence_batch_order(); fence_lamps(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

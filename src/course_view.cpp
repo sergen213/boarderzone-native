@@ -1,5 +1,6 @@
 #include "course_view.hpp"
 #include "detail_arguments.hpp"
+#include "rider_coating.hpp"
 #include "enhanced_art.hpp"
 #include "follow_camera.hpp"
 #include "frame_pacer.hpp"
@@ -404,7 +405,7 @@ struct CourseBenchmark {
     std::vector<Clock::time_point> present_returns;
     struct GpuSample {
         double total_ms;
-        std::array<double, 3> pass_ms;
+        std::array<double, 4> pass_ms;
         std::uint64_t age;
     };
     struct Frame {
@@ -450,7 +451,8 @@ struct CourseBenchmark {
 
     static void counters(nlohmann::json& result, const render::RendererProfile& profile) {
         result["uploads"] = {{"textures", profile.textureCreates}, {"texture_bytes", profile.textureUploadBytes},
-                             {"meshes", profile.meshCreates}, {"mesh_bytes", profile.meshUploadBytes}};
+                             {"meshes", profile.meshCreates}, {"mesh_bytes", profile.meshUploadBytes},
+                             {"buffers", profile.bufferCreates}, {"buffer_bytes", profile.bufferUploadBytes}};
         result["builds"] = {{"shader_stages", profile.shaderBuilds}, {"shader_ms", profile.shaderBuildMs},
                             {"pipelines", profile.pipelineBuilds}, {"pipeline_ms", profile.pipelineBuildMs}};
         if (profile.pipelineCacheHits >= 0) result["builds"]["pipeline_cache_hits"] = profile.pipelineCacheHits;
@@ -486,9 +488,9 @@ struct CourseBenchmark {
                 gpu.push_back(nullptr);
                 origins.push_back(nullptr);
             }
-            const auto& [shadow, scene, sprites] = pass_ms;
-            if (ms >= 0 && shadow >= 0 && scene >= 0 && sprites >= 0)
-                passes.push_back({{"shadow", shadow}, {"scene", scene}, {"sprites", sprites}});
+            const auto& [shadow, scene, sprites, compute] = pass_ms;
+            if (ms >= 0 && shadow >= 0 && scene >= 0 && sprites >= 0 && compute >= 0)
+                passes.push_back({{"shadow", shadow}, {"scene", scene}, {"sprites", sprites}, {"compute", compute}});
             else passes.push_back(nullptr);
         }
         std::ranges::sort(frame_ms);
@@ -642,10 +644,13 @@ struct CoursePresentation {
             }
             scene.snow_bounce = !lighting.bounceRays && (options.quality.snow_bounce || options.quality.ray_bounce);
             scene.wobble_snow = options.quality.wobble_snow;
+            scene.smooth_normals = options.quality.smooth_normals;
             if (options.quality.deck_clearance) scene.display_ground = &terrain;
-            ground_width = quality.visibility_width;
             visibility_width = options.quality.visibility_width ? float(options.quality.visibility_width)
                                                                : quality.visibility_width;
+            // Objects drawn beyond the installed range need the ground they stand on.
+            ground_width = std::max(quality.visibility_width, visibility_width);
+            terrain.retain_far = options.quality.visibility_width || options.quality.smooth_camera;
             scene.ground_detail = GroundDetail::read(block(source.level, "Ground_Mesh_Resource"), quality.ground_detail);
             scene.lamps_enabled = options.lamps;
             scene.player_lit = quality.player_lit;
@@ -708,18 +713,19 @@ struct CoursePresentation {
             if (scene.wobble_snow && appearance.powder)
                 scene.snow_refill = .055f * powder_refill_rate(options.wind, snow_rate);
             if (options.quality.clouds) clouds.load(source, scene);
-            load_riders(source, quality);
-            textures->load_coverage(scene.occlusion);
-            const bool drifting = options.quality.drifting_snow && options.wind != 0;
-            if (drifting) drift.load(source);
             // Night has a directional fill too, but no direct sunlight.
             const bool direct_sun = directional && (options.weather == "day" || options.weather == "sunset");
             scene.sunlit_crystals = options.quality.snow_glints && direct_sun;
             scene.powder_shadows = options.quality.powder_shadows && direct_sun;
-            if (scene.sunlit_crystals) glints.emplace().load(source);
             const bool original_tracks = appearance.tracks == BoardTracks::original;
-            if (original_tracks || scene.volumetric_shadows || glints)
+            // Riders upload the map as they load, so hand it over first.
+            if (original_tracks || scene.volumetric_shadows || scene.sunlit_crystals)
                 scene.trail_shadows = std::move(source.ground_shadows);
+            load_riders(source, quality);
+            textures->load_coverage(scene.occlusion);
+            const bool drifting = options.quality.drifting_snow && options.wind != 0;
+            if (drifting) drift.load(source);
+            if (scene.sunlit_crystals) glints.emplace().load(source);
             if (glints || drifting || (scene.crystals && appearance.powder) ||
                 ((appearance.powder || original_tracks) && !ride_materials)) {
                 snow_cover = source.cover;
@@ -785,7 +791,14 @@ struct CoursePresentation {
         bool airborne = false;
         std::array<const RiderModel*, max_race_players> visible;
         unsigned count = 0;
+        // Bodies of the drawn riders, for the light under them on the snow.
+        std::array<const RiderBodyTick*, max_race_players> bodies;
+        unsigned body_count = 0;
+        const HeightField* ground = nullptr;
 
+        void add_body(const std::optional<RiderBodyTick>& body) {
+            if (body) bodies[body_count++] = &*body;
+        }
         void recorded_contact(const Trajectory& path, std::size_t sample) {
             const auto& point = path.points[sample];
             position = {point.x, point.z};
@@ -793,11 +806,12 @@ struct CoursePresentation {
         }
     };
 
-    bool begin(ChasePose pose, SceneryTime time, const SurfaceRiders& riders, CourseBenchmark* benchmark = nullptr) {
+    bool begin(ChasePose pose, SceneryTime time, const SurfaceRiders& riders, PowderPlay play,
+               CourseBenchmark* benchmark = nullptr) {
         auto& renderer = *display.renderer;
         auto& lighting = scene.lighting;
         lighting.view = camera_view_matrix(pose);
-        if (cloud && width && height) cloud->prepare(scene, renderer);
+        if (cloud && width && height) cloud->prepare(scene, renderer, play);
         frame_start = Clock::now();
         if (benchmark) benchmark->mark(CourseBenchmark::prepare, frame_start);
         if (!width || !height || !renderer.beginFrame(glm::vec4(scene.background, 1))) {
@@ -832,11 +846,16 @@ struct CoursePresentation {
         }
         lighting.deckCount = 0;
         if (options.quality.contact_shadows) {
-            static_assert(max_race_players <= std::tuple_size_v<decltype(lighting.decks)>);
+            static_assert(2 * max_race_players <= std::tuple_size_v<decltype(lighting.decks)>);
             for (unsigned i = 0; i < riders.count; ++i) {
                 const auto deck = riders.visible[i]->deck_occluder();
                 if (deck && frustum.visible(glm::vec3(deck->center), std::sqrt(deck->center.w)))
                     lighting.decks[lighting.deckCount++] = *deck;
+            }
+            for (unsigned i = 0; i < riders.body_count; ++i) {
+                const auto shade = body_occluder(*riders.bodies[i], *riders.ground);
+                if (shade && frustum.visible(glm::vec3(shade->center), std::sqrt(shade->center.w)))
+                    lighting.decks[lighting.deckCount++] = *shade;
             }
         }
         if (glints) submitted_glints = glints->prepare(renderer, scene, snow_cover, width, height);
@@ -1074,6 +1093,8 @@ struct CoursePresentation {
         report["ray_triangles"] = ray_triangles;
         report["snow_bounce"] = scene.snow_bounce;
         report["wobble_snow"] = scene.crystals != 0;
+        report["smooth_normals"] = scene.smooth_normals;
+        report["ground_map_bytes"] = scene.ground_surface.map_bytes;
         report["mountain_fog"] = light.mountainFog;
         report["course_fog"] = light.fogEnd > light.fogStart;
         if (light.fogEnd > light.fogStart) {
@@ -1195,16 +1216,26 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
                    RecordedRiderTrails* rider_trails,
                    std::span<const RecordedRider> riders,
                    const std::optional<ReplayHud>& hud, const HeightField& grid, CourseCameras& course_cameras,
-                   std::span<const ReplayMarks> marks, std::string_view route_path, RecordedDirector* shots) {
+                   std::span<const ReplayMarks> marks, std::string_view route_path, RecordedDirector* shots,
+                   RecordedBody* body) {
     auto& cameras = course_cameras.cameras;
     const auto& options = view.options;
     auto& renderer = *view.display.renderer;
     const auto& route = riders.front().recording.points;
     BoardEffectStats board_stats;
     BoardCoatingReplay coating;
+    RiderCoatingReplay rider_coat;
+    // Recorded ticks up to the presented one, as the board coating counts them.
+    const auto applied_ticks = [&](double sample) {
+        return std::min(std::size_t(replay_display_tick(sample)), route.size() - 1) + 1;
+    };
+    const auto posed = [&](std::size_t tick) {
+        const auto pose = body->tick(tick);
+        return std::pair(pose, body_imprints(pose, grid, view.snow_cover));
+    };
     std::optional<PowderCloud> cloud;
     if (auto* plume = effects.powder_plume()) {
-        cloud.emplace().load(*plume, options.wind, options.quality.fine_powder);
+        cloud.emplace().load(*plume, options.wind, options.quality.fine_powder, renderer);
         view.cloud = &*cloud;
     }
     Explorer viewer{{options.sample, options.paused, options.speed}, course_cameras.initial_view, options.course_cameras};
@@ -1310,6 +1341,9 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
                 if (primary)
                     shadow.prepare(view.scene, viewer.pose.eye, rider.model->recorded_sampler(), rider.recording,
                                    draw_sample, first_person());
+                if (primary && body)
+                    rider.model->set_snow_coat(view.scene, &rider_coat.sample(applied_ticks(viewer.sample), grid,
+                                                                             view.snow_cover, view.snow_rate, posed));
                 if (!primary || !first_person()) rider.model->prepare(rider.recording, pair, view.scene, world, smooth_rider);
             }
         }
@@ -1329,13 +1363,20 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
         effects.seek(grid, view.snow_cover, riders.front().recording, std::size_t(viewer.sample));
         CoursePresentation::SurfaceRiders surface;
         surface.primary = riders.front().model.get();
+        surface.ground = &grid;
         if (view.interaction && surface.primary)
             surface.recorded_contact(riders.front().recording, std::size_t(viewer.sample));
         // Comparison recordings are translucent. Only the viewed rider
         // interrupts the skylight, and only while its mesh is drawn.
-        if (viewer.show_riders && !first_person() && surface.primary && viewer.sample < route.size())
+        std::optional<RiderBodyTick> viewed_body;
+        if (viewer.show_riders && !first_person() && surface.primary && viewer.sample < route.size()) {
             surface.visible[surface.count++] = surface.primary;
-        if (!view.begin(camera, {viewer.sample, true}, surface, measuring ? &benchmark : nullptr)) continue;
+            if (body) viewed_body = body->tick(applied_ticks(viewer.sample) - 1);
+            surface.add_body(viewed_body);
+        }
+        if (!view.begin(camera, {viewer.sample, true}, surface, PowderPlay::recorded,
+                        measuring ? &benchmark : nullptr))
+            continue;
         const unsigned board_marks = effects.draw_board_trail(renderer);
         if (rider_trails) {
             rider_trails->seek(grid, view.snow_cover, riders.front().recording, std::size_t(viewer.sample));
@@ -1417,9 +1458,11 @@ nlohmann::json render_course(CoursePresentation& view, BoardEffects& effects, Ri
     report["camera"] = viewer.camera + 1;
     report["speed"] = viewer.speed;
     report["effective_speed"] = viewer.paused ? 0.0 : timed_shot() ? shots->playback_speed(viewer.speed) : viewer.speed;
+    effects.count_drawn(board_stats);
     report["powder_particles"] = board_stats.particles;
     report["powder_clumps"] = board_stats.powder_clumps;
     report["powder_mist"] = board_stats.powder_mist;
+    report["powder_triangles"] = board_stats.powder_triangles; // not in "triangles"
     report["stream_triangles"] = board_stats.stream_triangles;
     report["stream_shadow_triangles"] = board_stats.stream_shadow_triangles;
     report["course_cameras"] = viewer.spectator && !viewer.free;
@@ -1537,6 +1580,8 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
     std::optional<ReplayHud> hud;
     std::vector<ReplayMarks> marks;
     std::optional<PoseSampler> hidden_sampler;
+    // The viewed rider's snow capsules; comparison recordings have none.
+    std::optional<RecordedBody> viewed_body;
     BoardEffects effects;
     RiderShadow shadow;
     std::optional<RecordedRiderTrails> rider_trails;
@@ -1557,12 +1602,15 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
             deck = {&rig, rig.board_half_extent(game, {game, "data/boards/board_1/boardcnf.txt"})};
         }
         deck.smooth = options.quality.smooth_rider;
+        if (view.scene.wobble_snow && show_riders)
+            deck.body = &viewed_body.emplace(riders.front().model->recorded_sampler(), riders.front().recording,
+                                             deck.smooth, grid, deck.half_extent);
         if (appearance.tracks == BoardTracks::persistent)
             marks.emplace_back().load(source, riders.front().recording, &view.scene.ground_surface, 0,
                                       bool(view.interaction), deck);
         if (board_effects)
             effects.load(source, view.scene, original_tracks, appearance.powder, options.wind,
-                         deck.half_extent, deck.rig, PowderPlume::Detail::rider);
+                         deck.half_extent, deck.rig, PowderPlume::Detail::rider, deck.body);
         cameras = read_cameras(game, halfpipe_level(source.level), options, grid, riders.front().recording,
                                riders.front().model.get());
         unsigned palette = 0;
@@ -1587,7 +1635,8 @@ nlohmann::json view_course(const Installation& game, const ViewOptions& options)
             hud.emplace(source, riders.front().recording, riders.size() > 1 ? &riders[1].recording : nullptr);
     }, nullptr, load_shots);
     return render_course(view, effects, shadow, rider_trails ? &*rider_trails : nullptr,
-                         riders, hud, grid, cameras, marks, recording, shots ? &*shots : nullptr);
+                         riders, hud, grid, cameras, marks, recording, shots ? &*shots : nullptr,
+                         viewed_body ? &*viewed_body : nullptr);
 }
 
 namespace {
@@ -1674,6 +1723,13 @@ struct RiderEffects {
     RiderTrailStats rider_trail_stats;
     unsigned segments = 0;
     bool visible = true;
+    RiderCoating coat; // snow stuck to the live rider's clothes
+
+    // After each tick's snow step.
+    void step_coat(const HeightField& grid, const SnowCover& cover, float snowfall) {
+        if (!snow) return;
+        if (const auto& body = snow->body()) coat.step(*body, snow->imprints(), grid, cover, snowfall);
+    }
 
     void load(const CourseSource& source, const CourseScene& scene, const RiderModel& model,
               const LiveRide& ride, bool project_shadow, BoardTracks style, bool powder, float wind,
@@ -1718,9 +1774,12 @@ struct RiderEffects {
         output["original_track_segments"] = stats.trail_segments;
         output["visible_trace_segments"] = segments;
         report_rider_trails(output, rider_trail_stats);
-        output["powder_particles"] = stats.particles;
-        output["powder_clumps"] = stats.powder_clumps;
-        output["powder_mist"] = stats.powder_mist;
+        auto shown = stats;
+        if (snow) snow->count_drawn(shown);
+        output["powder_particles"] = shown.particles;
+        output["powder_clumps"] = shown.powder_clumps;
+        output["powder_mist"] = shown.powder_mist;
+        output["powder_triangles"] = shown.powder_triangles;
         output["stream_triangles"] = stats.stream_triangles;
         output["stream_shadow_triangles"] = stats.stream_shadow_triangles;
     }
@@ -1735,6 +1794,7 @@ struct ResultReview {
         RiderEffects& effects;
         unsigned lane;
         ReviewActor actor;
+        RiderCoatingReplay coat;
 
         Rider(LiveRide& ride, RiderModel& model, RiderEffects& effects, unsigned lane)
             : source(ride), model(model), effects(effects), lane(lane), actor(ride.review().path) {
@@ -1849,12 +1909,24 @@ struct ResultReview {
         ++dispatches;
     }
 
-    void prepare(const CourseScene& scene, glm::vec3 eye, bool first_person) {
+    void prepare(const CourseScene& scene, glm::vec3 eye, bool first_person, const SnowCover& cover,
+                 float snowfall) {
         for (unsigned i = 0; i < count; ++i) {
             auto& rider = *riders[i];
             const auto& frame = rider.actor.frame();
             auto& rig = rider.source.sampler();
             const bool head = i == 0 && first_person;
+            auto* recorded = rider.effects.snow ? rider.effects.snow->review_body() : nullptr;
+            if (recorded) {
+                const auto& grid = rider.source.terrain();
+                const auto ticks =
+                    std::min(std::size_t(replay_display_tick(frame.cursor)), frame.path.points.size() - 1) + 1;
+                rider.model.set_snow_coat(scene, &rider.coat.sample(ticks, grid, cover, snowfall,
+                    [&](std::size_t tick) {
+                        const auto pose = recorded->tick(tick);
+                        return std::pair(pose, body_imprints(pose, grid, cover));
+                    }));
+            } else rider.model.set_snow_coat(scene, nullptr);
             if (!head && frame.visible) rider.model.prepare_review(rig, frame, scene);
             rider.effects.shadow.prepare_review(scene, eye, rig, frame, head);
         }
@@ -2214,12 +2286,17 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
     BoardCoating board_coat;
     BoardCoatingReplay review_coat;
     const auto step_snow = [&] {
-        if (board_snow) board_snow->step(ride);
+        if (board_snow) {
+            board_snow->step(ride);
+            local_effects.step_coat(ride.terrain(), presentation->snow_cover, presentation->snow_rate);
+        }
         if (trees) trees->step(ride);
         if (cloud)
             board_coat.step(ride, presentation->snow_cover, presentation->snow_rate, rider->board_half_extent());
     };
     std::array<RiderEffects, max_race_players> rival_effects;
+    // Each network rival's display rig, by lane: it also poses their body.
+    std::array<PoseSampler*, max_race_players> remote_rigs{};
     std::optional<RecordedRiderTrails> guide_trails;
     std::array<std::optional<RecordedRiderTrails>, ghost_colors.size()> ghost_trails;
     SnowCover ghost_cover;
@@ -2408,7 +2485,8 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     const auto& remote = players->observe_presentation(lane, observer);
                     const bool visible = remote.visible_for_presentation();
                     if (effects.snow) {
-                        effects.snow->step_remote(remote, effects.visible);
+                        effects.snow->step_remote(remote, effects.visible, *remote_rigs[lane]);
+                        effects.step_coat(ride.terrain(), presentation->snow_cover, presentation->snow_rate);
                         if (accelerated && remote.has_sample()) effects.snow->present();
                     }
                     // An edge may be followed by a reset before the next paint.
@@ -2559,7 +2637,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         if (view.scene.crystals && appearance.powder) {
             trees.emplace().load(source, view.scene, options.wind);
             if (auto* plume = board_snow->powder_plume()) {
-                cloud.emplace().load(*plume, options.wind, options.quality.fine_powder);
+                cloud.emplace().load(*plume, options.wind, options.quality.fine_powder, *view.display.renderer);
                 view.cloud = &*cloud;
             }
         }
@@ -2579,7 +2657,8 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 if (lane == lobby.local_lane) continue;
                 auto& rival = rivals.at(rival_count++).emplace(players->rider(lane), source, view.scene,
                                                                lane, RiderLightOverride::none);
-                rival.remote_rig.emplace(game, rival.ride.sampler().player_config(), ReplayAnimation{});
+                remote_rigs[lane] =
+                    &rival.remote_rig.emplace(game, rival.ride.sampler().player_config(), ReplayAnimation{});
             }
         }
         // G 10092d91..10092dc1: remote humans also keep the player's effects.
@@ -2610,7 +2689,9 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                 auto& effects = rival_effects[lane];
                 effects.visible = visible;
                 effects.shadow.observe_rival_visibility(visible, other.recovery_count());
-                if (effects.snow) effects.snow->step(other, visible);
+                if (!effects.snow) return;
+                effects.snow->step(field->rider(lane), visible);
+                effects.step_coat(other.terrain(), view.snow_cover, view.snow_rate);
             };
         }
         if (original_pace_tracks && (guide || options.menu_guide || !trials.empty() || menu_ghosts.value_or(0)))
@@ -2857,6 +2938,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
         else ride.restart();
         if (recorder) recorder->reset(record_race_draw ? std::optional{field->draw()} : std::nullopt);
         if (board_snow) board_snow->reset();
+        local_effects.coat.reset();
         if (trees) trees->reset();
         if (view.cloud) view.cloud->reset();
         tree_particles = 0;
@@ -2882,6 +2964,7 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             effects.visible = true;
             effects.shadow.observe_rival_visibility(true, 0);
             if (effects.snow) effects.snow->reset();
+            effects.coat.reset();
         }
         if (field) camera.reset(ride, field->draw().observer);
         else if (practice) camera.reset(ride, competition->observer_history());
@@ -3351,9 +3434,10 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             return playback ? playback->riders[i + 1]->effects : rival_effects[rivals[i]->lane];
         };
         if (playback && (pose_dirty || resized)) {
-            playback->prepare(view.scene, pose.eye, camera.first_person());
+            playback->prepare(view.scene, pose.eye, camera.first_person(), view.snow_cover, view.snow_rate);
             pose_dirty = false;
         } else if (pose_dirty || resized || (players && previous_eye != pose.eye)) {
+            rider->set_snow_coat(view.scene, &local_effects.coat);
             if (!camera.first_person()) rider->prepare(ride, view.scene);
             local_effects.shadow.prepare(view.scene, pose.eye, ride, camera.first_person());
             for (int i = 0; i < rival_count; ++i) {
@@ -3364,10 +3448,12 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
                     // G 10082f50: an invalid newest timestamp holds the last
                     // painted nodes. The first fresh packet suffices to move them.
                     const auto& remote = players->snapshot(other.lane);
+                    other.model.set_snow_coat(view.scene, &effects.coat);
                     other.prepared = other.model.prepare_remote(*other.remote_rig, remote, view.scene);
                     effects.shadow.prepare_remote(view.scene, pose.eye, *other.remote_rig, remote);
                     continue;
                 }
+                other.model.set_snow_coat(view.scene, &effects.coat);
                 if (visible(other)) other.model.prepare(other.ride, view.scene);
                 if (effects.shadow.enabled())
                     effects.shadow.prepare_rival(view.scene, pose.eye, other.ride.sampler(), other.ride.foot_animation(),
@@ -3416,13 +3502,21 @@ nlohmann::json play_course(const Installation& game, const ViewOptions& options,
             }
         }
         const bool draw_player = !camera.first_person() && (!playback || playback->target().visible);
-        if (draw_player) surface.visible[surface.count++] = surface.primary;
+        surface.ground = &ride.terrain();
+        if (draw_player) {
+            surface.visible[surface.count++] = surface.primary;
+            if (board_snow) surface.add_body(board_snow->body());
+        }
         for (int i = 0; i < rival_count; ++i) {
             const auto& other = *rivals[i];
-            if (playback ? playback->frames[i + 1]->visible : visible(other))
+            if (playback ? playback->frames[i + 1]->visible : visible(other)) {
                 surface.visible[surface.count++] = &other.model;
+                if (const auto& snow = effects_for(i).snow) surface.add_body(snow->body());
+            }
         }
-        if (!view.begin(pose, time, surface)) continue;
+        // A review replays a recording, and a frame-limited run is a capture.
+        const auto play = playback || view.frame_limit ? PowderPlay::recorded : PowderPlay::live;
+        if (!view.begin(pose, time, surface, play)) continue;
         time.cycles = pending_cycles;
         preseek = pending_cycles = 0;
         // Original snow marks blend without writing depth. Draw them

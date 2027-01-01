@@ -1,6 +1,8 @@
 #include "mesh_normals.hpp"
+#include "rider_faces.hpp"
 
 #include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
 #include <iostream>
 #include <stdexcept>
 
@@ -138,6 +140,149 @@ void face_precision() {
     expect(mesh_unit_normal({1e30f, -1e30f, 0}), x - y, "normal length overflowed at float precision");
 }
 
+// A unit box, twelve faces wound outward, every corner its own vertex as at UV seams.
+std::vector<glm::vec3> box() {
+    std::vector<glm::vec3> corners;
+    const auto quad = [&](glm::vec3 origin, glm::vec3 u, glm::vec3 v) {
+        for (const auto p : {origin, origin + u, origin + u + v, origin, origin + u + v, origin + v})
+            corners.push_back(p);
+    };
+    quad({0, 0, 0}, y, x); quad({0, 0, 1}, x, y);
+    quad({0, 0, 0}, x, z); quad({0, 1, 0}, z, x);
+    quad({0, 0, 0}, z, y); quad({1, 0, 0}, y, z);
+    return corners;
+}
+
+void welding() {
+    const glm::vec3 points[] = {{0, 0, 0}, {.0009f, 0, 0}, {.01f, 0, 0}, {-.0004f, .0004f, 0}};
+    const auto weld = weld_positions(points);
+    check(weld[0] == 0 && weld[1] == 0 && weld[2] == 2 && weld[3] == 0, "positions across cell borders not welded");
+}
+
+void creases() {
+    const auto cube = box();
+    const std::vector<std::uint32_t> masks(12, 1);
+    const auto n = smooth_corner_normals(cube, masks);
+    for (std::size_t c = 0; c < cube.size(); ++c) {
+        const auto face = c - c % 3;
+        expect(n[c], glm::cross(cube[face + 1] - cube[face], cube[face + 2] - cube[face]), "box edge rounded");
+    }
+
+    // Two faces folding by 45 degrees along a shared edge of the X axis,
+    // the second written with separate copies of that edge.
+    const std::vector<glm::vec3> fold{{0, 0, 0}, x, y, x, {0, 0, 0}, {0, -1, -1}};
+    const std::vector<std::uint32_t> same{1, 1}, disjoint{1, 2}, none{0, 0}, half{1, 0};
+    const auto soft = smooth_corner_normals(fold, same);
+    check(soft[0] == soft[4] && soft[1] == soft[3], "gentle fold kept a seam");
+    expect(soft[0], z + glm::normalize(z - y), "corner angles must weight the shared normal");
+    const auto split = smooth_corner_normals(fold, disjoint);
+    expect(split[0], z, "authored hard edge smoothed");
+    expect(split[4], z - y, "authored hard edge smoothed");
+    check(smooth_corner_normals(fold, none) == soft && smooth_corner_normals(fold, half) == soft,
+          "a face without a smoothing group is not an authored edge");
+    // Below the authored threshold disjoint masks are a seam, not a fold.
+    const std::vector<glm::vec3> nearly{{0, 0, 0}, x, y, x, {0, 0, 0}, {0, -1, -.2f}};
+    const auto healed = smooth_corner_normals(nearly, disjoint);
+    check(healed[0] == healed[4], "nearly flat mask boundary stayed a seam");
+
+    // Both sides of a two-sided sheet must not cancel each other.
+    const std::vector<glm::vec3> sheet{{0, 0, 0}, x, y, {0, 0, 0}, y, x};
+    const auto sides = smooth_corner_normals(sheet, same);
+    expect(sides[0], z, "back face cancelled the front");
+    expect(sides[3], -z, "front face cancelled the back");
+}
+
+// Two triangles hinged on the X axis, folding down by `degrees`, the hinge
+// written twice as at a UV or material seam.
+std::vector<glm::vec3> hinge(float degrees) {
+    const float angle = glm::radians(degrees);
+    return {{0, 0, 0}, x, y, x, {0, 0, 0}, {0, -std::cos(angle), -std::sin(angle)}};
+}
+
+void threshold() {
+    const std::vector<std::uint32_t> same{1, 1}, disjoint{1, 2};
+    const auto below = smooth_corner_normals(hinge(crease_degrees - 1), same);
+    check(below[0] == below[4] && below[1] == below[3], "fold below the crease angle stayed hard");
+    const auto above = smooth_corner_normals(hinge(crease_degrees + 1), same);
+    expect(above[0], z, "fold above the crease angle was rounded");
+    check(above[4] != above[0], "fold above the crease angle was rounded");
+    const auto authored = smooth_corner_normals(hinge(authored_crease_degrees + 1), disjoint);
+    expect(authored[0], z, "authored edge above its threshold was rounded");
+
+    // A UV seam whose two copies differ by rounding only.
+    auto seam = hinge(20);
+    seam[3].y += .0004f;
+    seam[4].z -= .0004f;
+    const auto n = smooth_corner_normals(seam, same);
+    check(n[0] == n[4] && n[1] == n[3], "seam copies within the weld tolerance stayed apart");
+}
+
+void mirrored() {
+    // Half a ridge and its mirror image across the plane x = 0.
+    std::vector<glm::vec3> corners{{0, 0, 0}, {1, 0, -.4f}, {0, 1, 0}};
+    const std::vector<std::uint32_t> masks{1, 1};
+    const auto flip = [](glm::vec3 p) { return glm::vec3(-p.x, p.y, p.z); };
+    // Mirroring turns the winding over; an exporter swaps two corners back.
+    for (const auto p : {flip(corners[0]), flip(corners[2]), flip(corners[1])}) corners.push_back(p);
+    const auto joined = smooth_corner_normals(corners, masks);
+    check(joined[0] == joined[3] && joined[2] == joined[4], "mirrored halves kept a seam");
+    expect(joined[0], z, "shared normal left the mirror plane");
+    check(glm::length(joined[1] - flip(joined[5])) < 1e-6f, "mirrored parts shade unalike");
+
+    // Left inside out it must not cancel its neighbour to darkness.
+    std::swap(corners[4], corners[5]);
+    const auto inverted = smooth_corner_normals(corners, masks);
+    for (const auto& n : inverted) check(std::abs(glm::length(n) - 1) < 1e-5f, "inside-out mirror cancelled normals");
+    check(inverted[0].z > .9f && inverted[3].z < -.9f, "inside-out mirror shaded across the seam");
+
+    // A rider changing stance is drawn mirrored by its matrix. The turned
+    // winding must not move a normal or its corner weights.
+    RiderFaces rider;
+    rider.indices = {0, 1, 2, 0, 3, 1};
+    rider.source_vertex = {0, 1, 2, 3};
+    rider.normals.resize(4);
+    const std::vector<glm::dvec3> bind{{0, 0, 0}, {1, 0, 0}, {0, 2, 0}, {0, -1, -1}};
+    rider.smooth(bind);
+    rider.update(bind, false);
+    const auto upright = rider.normals;
+    rider.update(bind, true);
+    check(rider.indices[0] == 1 && rider.indices[1] == 0, "mirrored stance kept the face winding");
+    check(rider.normals == upright, "mirrored rider pose changed its shading");
+}
+
+void collapsed_faces() {
+    auto corners = hinge(20);
+    const std::vector<std::uint32_t> pair{1, 1};
+    const auto alone = smooth_corner_normals(corners, pair);
+    // A repeated position and three points in a line, both on the hinge.
+    for (const auto p : {glm::vec3(0), glm::vec3(0), x, glm::vec3(0), x, x * 2.f}) corners.push_back(p);
+    const std::vector<std::uint32_t> masks{1, 1, 1, 1};
+    const auto n = smooth_corner_normals(corners, masks);
+    for (std::size_t c = 0; c < 6; ++c) check(n[c] == alone[c], "degenerate face bent its neighbours");
+    for (std::size_t c = 6; c < n.size(); ++c) check(n[c] == glm::vec3(0), "degenerate face has a normal");
+}
+
+// Off must leave the rider's area-weighted sums exactly as they were.
+void unsmoothed_rider() {
+    RiderFaces rider;
+    rider.indices = {0, 1, 2, 0, 3, 1, 4, 2, 3};
+    rider.source_vertex = {0, 1, 2, 3, 0}; // Vertex 4 is a UV copy of position 0.
+    rider.normals.resize(4);
+    const std::vector<glm::dvec3> points{{.1, .2, .3}, {1.7, .1, -.2}, {.3, 2.9, .4}, {-.2, -1.1, -1.3}};
+    rider.update(points, false);
+    std::vector<glm::dvec3> expected(4, glm::dvec3(0));
+    for (std::size_t i = 0; i < rider.indices.size(); i += 3) {
+        const auto a = rider.source_vertex[rider.indices[i]], b = rider.source_vertex[rider.indices[i + 1]],
+                   c = rider.source_vertex[rider.indices[i + 2]];
+        const auto n = glm::cross(points[b] - points[a], points[c] - points[a]);
+        expected[a] += n;
+        expected[b] += n;
+        expected[c] += n;
+    }
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        check(rider.normals[i] == expected[i] / glm::length(expected[i]), "smoothing off changed rider normals");
+}
+
 void split_fan() {
     auto mesh = fan();
     mesh.triangles.resize(4096);
@@ -153,6 +298,9 @@ void split_fan() {
 } // namespace
 
 int main() {
-    try { seams(); masks(); proximity(); degenerate(); resolved_materials(); face_precision(); split_fan(); }
+    try {
+        seams(); masks(); proximity(); degenerate(); resolved_materials(); face_precision(); split_fan();
+        welding(); creases(); threshold(); mirrored(); collapsed_faces(); unsmoothed_rider();
+    }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

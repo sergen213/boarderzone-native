@@ -15,6 +15,7 @@
 #include "scenery_detail.hpp"
 #include "texture_color.hpp"
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include "render/renderer.h"
 
@@ -39,6 +40,7 @@ struct ReflectionPass {
 struct BoardEffectStats {
     unsigned particles = 0, stream_triangles = 0, stream_shadow_triangles = 0, trail_segments = 0;
     unsigned powder_clumps = 0, powder_mist = 0;
+    unsigned powder_triangles = 0; // of the GPU-counted draws, FrameStats::triangles lacks them
 };
 
 struct ScenePart {
@@ -92,6 +94,7 @@ private:
 
 class GroundDraw;
 class SnowInteraction;
+namespace detail { class PlumeScene; }
 
 struct CourseScene {
     GroundSurface ground_surface;
@@ -115,6 +118,7 @@ struct CourseScene {
     float projection_pixels = 0;
     glm::vec3 background{};
     bool snow_bounce = false, wobble_snow = false, sunlit_crystals = false;
+    bool smooth_normals = false; // Enhanced lighting only; never read by riding, contact or shadow casters.
     const GroundDraw* display_ground = nullptr; // Borrowed for live board clearance at draw time.
     render::TextureHandle crystals = 0, clods = 0, drifts = 0;
     render::TextureHandle snow_field = 0;
@@ -128,6 +132,8 @@ struct CourseScene {
     bool lamps_enabled = true, player_lit = true, enable_texturing = true;
     bool volumetric_shadows = true;
     const HeightField* shadow_grid = nullptr;
+    // GPU data all riders' airborne snow reads; they keep it alive.
+    mutable std::weak_ptr<detail::PlumeScene> airborne_snow;
 
     std::span<const CourseLamp> active_lamps() const {
         return lamps_enabled ? std::span(lamps) : std::span<const CourseLamp>{};

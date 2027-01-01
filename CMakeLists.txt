@@ -19,6 +19,7 @@ find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 pkg_check_modules(Unshield REQUIRED IMPORTED_TARGET libunshield)
 pkg_check_modules(Xcb REQUIRED IMPORTED_TARGET xcb xcb-xinput)
+file(GLOB HR_KERNELS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/*.comp)
 add_subdirectory(third_party/hotrod)
 add_compile_options(-Wall -Wextra -Wpedantic)
 
@@ -44,7 +45,7 @@ add_library(boarder_data STATIC
     src/halfpipe.cpp src/trick_judge.cpp src/trick_tracker.cpp src/trick_speech.cpp
     src/announcer_rules.cpp src/ride_announcer.cpp
     src/media.cpp src/music.cpp src/trajectory.cpp src/diagnostics.cpp src/camera.cpp src/world_config.cpp src/model_axes.cpp
-    src/pose.cpp src/leg_correction.cpp src/path_report.cpp src/mod_profiles.cpp src/course_project.cpp src/sound.cpp
+    src/pose.cpp src/rider_body.cpp src/body_pose.cpp src/leg_correction.cpp src/path_report.cpp src/mod_profiles.cpp src/course_project.cpp src/sound.cpp
     src/new_downhill.cpp src/downhill_terrain.cpp src/downhill_scene.cpp src/downhill_routes.cpp src/downhill_weather.cpp
     src/big_air_rise.cpp src/halfpipe_rise.cpp src/downhill_judge.cpp
     src/terrain_brush.cpp src/material_brush.cpp src/route_edit.cpp src/menu_data.cpp src/player_info.cpp src/replay_animation.cpp src/snow_contact.cpp
@@ -71,7 +72,7 @@ set_source_files_properties(src/movement.cpp src/jump_charge.cpp src/ride_forces
     src/start_body.cpp src/ride_impulse.cpp src/ride_finish.cpp src/ride_sweep.cpp src/ride_objects.cpp src/downhill.cpp
     src/ground_spline.cpp src/fence_layout.cpp src/banner_sequence.cpp src/texture_sequence.cpp
     src/scenery_detail.cpp src/mesh_normals.cpp src/mesh_lighting.cpp src/lamp_grid.cpp src/scenery.cpp
-    src/ground.cpp src/ground_draw.cpp src/ground_runs.cpp src/ground_seams.cpp src/ground_shadows.cpp
+    src/ground.cpp src/ground_draw.cpp src/ground_far.cpp src/ground_runs.cpp src/ground_seams.cpp src/ground_shadows.cpp
     src/course_view.cpp src/snow_field.cpp src/snow.cpp src/snow_contact.cpp
     src/shadow_projection.cpp src/rider_shadow.cpp src/rider_detail.cpp src/rider_model.cpp
     src/ground_visibility.cpp src/textures.cpp src/sun_flare.cpp src/light_occlusion.cpp src/dazzle.cpp src/lamp_halos.cpp
@@ -124,10 +125,10 @@ set_source_files_properties(${launcher_entry} PROPERTIES QT_RESOURCE_ALIAS launc
 qt_add_resources(boarder_launcher "launcher_icon" PREFIX "/launcher" FILES ${launcher_icon} ${launcher_entry})
 add_library(boarder_lighting STATIC src/textures.cpp src/light_occlusion.cpp src/sun_flare.cpp src/dazzle.cpp
     src/lamp_halos.cpp
-    src/ground.cpp src/ground_draw.cpp src/ground_runs.cpp src/ground_seams.cpp
+    src/ground.cpp src/ground_draw.cpp src/ground_far.cpp src/ground_runs.cpp src/ground_seams.cpp
     src/snow_crust.cpp src/snow_banks.cpp src/deck_clearance.cpp
     src/powder_field.cpp src/powder_geometry.cpp src/powder_plume.cpp
-    src/board_coating.cpp src/board_snow_map.cpp src/tree_snow.cpp
+    src/board_coating.cpp src/board_snow_map.cpp src/tree_snow.cpp src/rider_coating.cpp
     src/powder_flow.cpp src/powder_cloud.cpp
     src/snow.cpp src/rider_model.cpp src/rider_shadow.cpp)
 target_link_libraries(boarder_lighting PUBLIC boarder_data Qt6::Gui hr_render PRIVATE Threads::Threads)
@@ -158,7 +159,7 @@ if(BUILD_TESTING)
                            career_roster career_round career_save qualification championship arcade rival_routes route_recorder rival_pilot rival_evasion
                            score_table record_book unlocks race_link race_discovery race_messages network_field network_session
                            network_trace network_trace_comparison
-                           remote_motion remote_pose remote_rotation ghost_fade)
+                           remote_motion remote_pose remote_rotation ghost_fade rider_body)
         add_executable(test_${suite} tests/${suite}.cpp)
         target_link_libraries(test_${suite} PRIVATE boarder_data)
         add_test(NAME ${suite} COMMAND test_${suite})
@@ -166,11 +167,26 @@ if(BUILD_TESTING)
     foreach(suite IN ITEMS light_occlusion sun_flare dazzle mesh_lighting ride_map ride_meters rider_trails rider_model
                            ground_draw ground_runs ground_seams ground_surface shadow_projection snowfall flake_texture
                            lamp_halos lens_assets sky_panels snow_glints snow_crust deck_clearance
-                           powder_field powder_geometry powder_plume board_coating tree_snow powder_flow powder_cloud)
+                           powder_field powder_geometry board_coating tree_snow rider_coating)
         add_executable(test_${suite} tests/${suite}.cpp)
         target_link_libraries(test_${suite} PRIVATE boarder_lighting)
         add_test(NAME ${suite} COMMAND test_${suite})
     endforeach()
+    # Tests that render offscreen, run on Mesa's software drivers (not the graphics card). They are skipped
+    # when Mesa has no driver for a backend: exit 77, or no lavapipe manifest for tests/mesa-display.sh.
+    set(gpu_tests compute powder_flow powder_cloud powder_plume)
+    find_program(XVFB_EXECUTABLE Xvfb)
+    foreach(suite IN LISTS gpu_tests)
+        add_executable(test_${suite} tests/${suite}.cpp)
+        target_link_libraries(test_${suite} PRIVATE boarder_lighting SDL3::SDL3)
+        if(XVFB_EXECUTABLE)
+            add_test(NAME ${suite} COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/mesa-display.sh" $<TARGET_FILE:test_${suite}>)
+            set_tests_properties(${suite} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+                SKIP_REGULAR_EXPRESSION "Set LVP_ICD" ENVIRONMENT "XVFB_EXECUTABLE=${XVFB_EXECUTABLE}")
+        endif()
+    endforeach()
+    file(GLOB test_kernels CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/*.comp)
+    hr_embed_kernels(test_compute testKernels ${test_kernels})
     target_sources(test_scenery_detail PRIVATE src/scenery.cpp src/scenery_motion.cpp)
     target_link_libraries(test_scenery_detail PRIVATE boarder_lighting)
     target_sources(test_ride_map PRIVATE src/ride_map.cpp)
@@ -191,7 +207,6 @@ if(BUILD_TESTING)
     endforeach()
     set_tests_properties(gamepad_navigation PROPERTIES ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen;SDL_VIDEO_DRIVER=dummy;SDL_AUDIO_DRIVER=dummy" TIMEOUT 20)
-    find_program(XVFB_EXECUTABLE Xvfb)
     pkg_check_modules(XTest QUIET IMPORTED_TARGET xcb-xtest)
     if(XVFB_EXECUTABLE AND XTest_FOUND)
         add_executable(test_menu_surface tests/menu_surface.cpp)
@@ -225,6 +240,7 @@ if(BUILD_TESTING)
         add_test(NAME ride_schedules COMMAND test_ride_schedules "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME judged_ride COMMAND test_judged_ride "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME rig_catalog COMMAND test_rig_catalog "${BOARDERZONE_TEST_SOURCE}")
+        add_test(NAME rider_body_fit COMMAND test_rider_body "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME verify_network_trace COMMAND test_verify_network_trace "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME installed_trick_venues COMMAND test_track_validation "${BOARDERZONE_TEST_SOURCE}")
         add_test(NAME installed_ride_objects COMMAND test_ride_objects "${BOARDERZONE_TEST_SOURCE}")

@@ -100,10 +100,17 @@ DrawUBO makeDrawUBO(const DrawItem& item)
     const auto snowFieldParams = coated ? -m.snowCoatHalfExtent
                                        : glm::vec2(receiver, float(m.snowField != 0));
     d.snowEffects = glm::vec4(m.powderCloud ? -1.f : float(m.snowRibbon), m.snowClock, snowFieldParams);
+    if (m.riderSnow) d.snowEffects.w = -1.f;
     const int second = m.secondTexture && !m.snowPowder && !m.powderCloud ? (m.decalBlend ? 2 : 1) : 0;
     const int env = m.envTexture && !m.snowPowder ? (m.envMapping == EnvMapping::ReflectionLerp ? 2 : 1) : 0;
     d.flags1 = glm::ivec4(second, item.quadInstances ? 3 : int(m.coordinates), env, m.lit || castsShadow(m));
     d.params2 = glm::vec4(m.mipBias, m.minMipLevel, float(int(m.mipFilter)), float(m.vertexColorLit));
+    // Unlit ground has no use for the lighting and environment parameters; they
+    // carry its maps' transform, marked by a negative specular power.
+    if (m.groundLight) {
+        d.params = m.groundMap;
+        d.specular.w = -1.f;
+    }
     if (m.coordinates == TextureCoordinates::Mesh) d.baseOffset = m.baseOffset;
     d.atInfinity = float(m.atInfinity);
     return d;

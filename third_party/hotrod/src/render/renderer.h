@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -24,6 +25,8 @@ std::string_view backendName(Backend b);
 // Opaque handles; 0 is always invalid.
 using TextureHandle = std::uint32_t;
 using MeshHandle = std::uint32_t;
+using BufferHandle = std::uint32_t;
+using KernelHandle = std::uint32_t;
 
 enum class TextureFormat : std::uint8_t { RGBA8 };
 // Linear uses level zero; BilinearMip samples four texels from the nearest mip.
@@ -57,8 +60,8 @@ struct Vertex {
 enum class PrimitiveTopology : std::uint8_t { Triangles, TriangleStrip, Lines };
 
 struct MeshDesc {
-    std::span<const Vertex> vertices;
-    std::span<const std::uint32_t> indices; // may be empty for non-indexed
+    std::span<const Vertex> vertices{};     // may be empty when DrawItem::vertices supplies them
+    std::span<const std::uint32_t> indices{}; // may be empty for non-indexed
     PrimitiveTopology topology = PrimitiveTopology::Triangles;
     bool dynamic = false; // updated every frame via updateMesh
     std::string debugName;
@@ -133,12 +136,19 @@ struct Material {
     float snowPowder = 0;
     TextureHandle snowField = 0;
     glm::vec2 snowCoatHalfExtent{0.f}; // Positive deck-local X/Z: snowField stores top/sole coating, not terrain.
+    // Skin with clinging snow: snowField holds each vertex's rest position (one texel
+    // per vertex), and uv1 is (that vertex's index, its snow amount).
+    bool riderSnow = false;
     bool snowRibbon = false;
     bool powderCloud = false;
     float snowClock = 0;
     bool contactReceiver = false; // Terrain receives sky occlusion from boards and nearby geometry.
     bool snowReceiver = false; // Soft terrain can also receive rough reflections.
     TextureHandle powderLight = 0; // Snow receives sun transmission from the airborne powder atlas.
+    // Course ground: baked light and surface normal per pixel in place of the vertices'
+    // (unlit, untested draws). groundMap maps world XZ into both: xz * xy + zw.
+    TextureHandle groundLight = 0, groundNormal = 0;
+    glm::vec4 groundMap{0.f};
 };
 
 struct DrawItem {
@@ -152,6 +162,14 @@ struct DrawItem {
     // the center, normal the half-right vector and (uv0, uv1.x) half-up.
     // Indices 0..3 select the four corners in perimeter order.
     std::uint32_t quadInstances = 0;
+    // Vertex records written by Compute, in place of the mesh's own vertices.
+    // The mesh still supplies the indices and may be created without vertices.
+    BufferHandle vertices = 0;
+    // One indexed indirect command written by Compute (five words: index count,
+    // instance count, first index, vertex offset, first instance, the last two
+    // zero) decides what is drawn, so firstIndex and indexCount are ignored.
+    // For particle quads quadInstances stays nonzero and the command counts them.
+    BufferHandle indirect = 0;
     // Layered terrain and decals blend in place before later opaque
     // geometry. This changes ordering only, not depth writes or casting.
     bool submitInOrder = false;
@@ -179,7 +197,7 @@ struct SpotLight {
     float cosOuter = 0.88f; // zero outside
 };
 
-inline constexpr unsigned kMaxDeckOccluders = 8;
+inline constexpr unsigned kMaxDeckOccluders = 16; // Boards, then low bodies.
 struct DeckOccluder {
     glm::vec4 center{0.f}; // xyz displayed board center, w squared maximum influence radius
     glm::vec4 across{0.f}; // xyz normalized world direction of local X, w half width in metres
@@ -236,13 +254,14 @@ struct Sprite {
 
 struct FrameStats {
     std::uint32_t drawCalls = 0;
+    // Without DrawItem::indirect draws: only the GPU knows what those drew.
     std::uint32_t triangles = 0;
     double gpuMs = -1.0; // -1 when unavailable
     // Subsets of drawCalls, in the same completed frame.
     std::uint32_t shadowDrawCalls = 0;
     std::uint32_t spriteDrawCalls = 0;
-    // Shadow, scene and sprite batches from the same delayed sample as gpuMs.
-    std::array<double, 3> gpuPassMs{-1, -1, -1};
+    // Shadow, scene, sprite and compute batches from the same delayed sample as gpuMs.
+    std::array<double, 4> gpuPassMs{-1, -1, -1, -1};
     // Age in submitted frames, relative to these draw counts. Only valid
     // with gpuMs >= 0; a readback may complete the current frame itself.
     std::uint64_t gpuFrameAge = 0;
@@ -253,6 +272,7 @@ struct FrameStats {
 struct RendererProfile {
     std::uint64_t textureUploadBytes = 0, meshUploadBytes = 0;
     std::uint64_t textureCreates = 0, meshCreates = 0;
+    std::uint64_t bufferCreates = 0, bufferUploadBytes = 0; // Compute buffers
     std::uint64_t shaderBuilds = 0, pipelineBuilds = 0;
     double shaderBuildMs = 0, pipelineBuildMs = 0;
     std::int64_t pipelineCacheHits = -1; // application lookup hits, not driver cache
@@ -301,6 +321,52 @@ protected:
     ~WorldComposite() = default;
 };
 
+struct BufferDesc {
+    std::size_t bytes = 0;
+    std::span<const std::byte> data{}; // initial contents, `bytes` long; zero-filled when empty
+    bool vertices = false;             // may be used as DrawItem::vertices
+    bool indirect = false;             // may be used as DrawItem::indirect
+    std::string debugName{};
+};
+
+// Simulation that stays on the GPU. Calls run in call order and are part of the
+// next frame's GPU time: record before beginFrame where possible. Work issued
+// inside a frame runs ahead of the draws not yet flushed, so issue it before the
+// draw() calls that read it, and do not rewrite what an earlier draw() reads.
+// Streaming textures that kernels sample are updated before beginFrame.
+class Compute {
+public:
+    // For load time: Vulkan submits and waits for the queue (OpenGL does not),
+    // so callers must not create buffers during play.
+    virtual BufferHandle createBuffer(const BufferDesc& desc) = 0;
+    // Ordered with the dispatches around it; bytes are copied before returning.
+    // Never waits for the GPU while frames are drawn.
+    virtual void updateBuffer(BufferHandle h, std::size_t offset, std::span<const std::byte> bytes) = 0;
+    virtual void destroyBuffer(BufferHandle h) = 0;
+
+    // "stem" or "stem:VARIANT" of an embedded kernel; owned by the renderer.
+    // The same name returns the same handle, 0 is a build error.
+    virtual KernelHandle kernel(std::string_view name) = 0;
+
+    // Buffers and textures bind in order from slot 0. Constants are at most
+    // 128 bytes of vec4-aligned members. Dispatches may overlap until barrier().
+    virtual void dispatch(KernelHandle kernel, std::span<const BufferHandle> buffers,
+                          std::span<const TextureHandle> textures, std::span<const std::byte> constants,
+                          glm::uvec3 groups) = 0;
+    // Later dispatches, copies and draws, their indirect commands included,
+    // see every earlier buffer write.
+    virtual void barrier() = 0;
+    // Tightly packed RGBA8 rows into a single-level streaming texture; firstRow's
+    // data is at offset, a multiple of four.
+    virtual void copyToTexture(BufferHandle from, std::size_t offset, TextureHandle to,
+                               std::uint32_t firstRow, std::uint32_t rowCount) = 0;
+    // Tests and tools only: runs all recorded work and waits for it.
+    virtual bool readBuffer(BufferHandle h, std::size_t offset, std::span<std::byte> out) = 0;
+
+protected:
+    ~Compute() = default;
+};
+
 // Complete waits for this frame's rendering, not for display scanout.
 enum class FrameSync { deferred, complete };
 
@@ -312,6 +378,7 @@ public:
     virtual const Capabilities& capabilities() const = 0;
     virtual RayShadows* rayShadows() { return nullptr; }
     virtual WorldComposite* worldComposite() { return nullptr; }
+    virtual Compute* compute() { return nullptr; } // always present in the GL and Vulkan backends
 
     virtual TextureHandle createTexture(const TextureDesc& desc) = 0;
     virtual void updateTexture(TextureHandle h, std::span<const std::uint8_t> rgba) = 0; // same size

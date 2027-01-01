@@ -40,7 +40,7 @@ layout(std140, BIND(0, 0, 0)) uniform FrameUBO {
     vec4 spotColor[16];
     vec4 haze;
     vec4 snowWindow;
-    DeckOccluder decks[8];
+    DeckOccluder decks[16];
     vec4 powderOrigin;
     ivec4 secondaryRays; // diffuse count, glossy count, spatial filter, reserved
 } frame;
@@ -63,6 +63,8 @@ layout(std140, BIND(1, 0, 1)) uniform DrawUBO {
 layout(BIND(1, 4, 4)) uniform sampler2D snowField;
 layout(BIND(1, 5, 5)) uniform sampler2D powderLight;
 
+layout(BIND(1, 6, 6)) uniform sampler2D groundLight;
+layout(BIND(1, 7, 7)) uniform sampler2D groundNormal;
 layout(BIND(1, 1, 0)) uniform sampler2D baseTex;
 layout(BIND(1, 2, 1)) uniform sampler2D secondTex;
 layout(BIND(1, 3, 2)) uniform sampler2D envTex;
@@ -75,6 +77,7 @@ layout(location = 3) in vec2 vUv1;
 layout(location = 4) in vec4 vColor;
 layout(location = 5) in float vViewDepth;
 layout(location = 6) in vec2 vEnvUv;
+layout(location = 7) in vec4 vRest;
 
 layout(location = 0) out vec4 outColor;
 
@@ -83,6 +86,26 @@ const int BLEND_MODULATE = 4;
 const int BLEND_SUM = 6;
 const int BLEND_INVERSE_MODULATE = 7;
 const int BLEND_PREMULTIPLIED = 9;
+
+// The vertex colour and normal, or for course ground under smooth normals the
+// baked light and spline normal of the two-metre surface at this pixel, so that
+// every detail band shades alike. A negative specular power marks such a draw;
+// its otherwise unused params map world XZ into the maps.
+vec4 surfaceColor;
+vec3 surfaceNormal;
+
+void readSurface()
+{
+    surfaceColor = vColor;
+    surfaceNormal = vNormal;
+    if (draw.specular.w >= 0.0)
+        return;
+    vec2 uv = vWorld.xz * draw.params.xy + draw.params.zw;
+    // uv1.y is the paint layer's weight in the baked light.
+    surfaceColor.rgb = texture(groundLight, uv).rgb * vUv1.y;
+    vec2 n = (texture(groundNormal, uv).rg * 255.0 - 128.0) / 127.0;
+    surfaceNormal = vec3(n.x, -sqrt(max(1.0 - dot(n, n), 0.0)), n.y);
+}
 
 float sunShadow(vec3 N, vec3 L)
 {
@@ -470,6 +493,51 @@ vec3 coatedDeck(vec3 paint)
     return mix(paint, frost, coverage);
 }
 
+// coatWave as a solid: clothes turn every way, and a plane would streak on some.
+float clothWave(vec3 p, float footprint)
+{
+    if (footprint >= .5) return 0.0;
+    ivec3 cell = ivec3(floor(p));
+    vec3 f = fract(p);
+    vec3 blend = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float corner[8];
+    for (int i = 0; i < 8; ++i) {
+        ivec3 offset = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        uvec3 at = uvec3(cell + offset);
+        uint seed = scramble(at.x + scramble(at.y + scramble(at.z + 0x9e3779b9u)));
+        vec3 slope = vec3((uvec3(seed) >> uvec3(0u, 10u, 20u)) & 1023u) / 511.5 - 1.0;
+        corner[i] = dot(slope, f - vec3(offset));
+    }
+    vec4 along = mix(vec4(corner[0], corner[2], corner[4], corner[6]),
+                     vec4(corner[1], corner[3], corner[5], corner[7]), blend.x);
+    vec2 across = mix(along.xz, along.yw, blend.y);
+    return 1.5 * mix(across.x, across.y, blend.z) * (1.0 - smoothstep(.125, .5, footprint));
+}
+
+// Powder clinging to clothes, grown in rest-pose space after the donor's ragged
+// cling (world/ball.mjs): opaque flecks, and clumps only where it is caked,
+// first in the creases. Between them the cloth is untouched.
+vec3 coatedRider(vec3 cloth)
+{
+    float snow = vUv1.y;
+    if (snow <= .05)
+        return cloth;
+    vec3 rest = vRest.xyz;
+    float pixel = max(length(fwidth(rest)), 1e-5);
+    float fleck = clothWave(rest * 28.0, pixel * 28.0);
+    float clump = clothWave(rest * 11.0 + 13.0, pixel * 11.0) + .35 * clothWave(rest * 37.0 + 5.0, pixel * 37.0);
+    // Thresholds by the noise's quantiles: flecks reach about a sixth of the
+    // cloth, clumps as much again where caked, and never the whole surface.
+    float over = fleck - (.60 - .40 * sqrt(clamp((snow - .05) / .95, 0.0, 1.0)));
+    float lump = clump - mix(.62, .20, smoothstep(.30, .85, snow)) + .20 * vRest.w * smoothstep(.2, .6, snow);
+    float depth = max(over, lump);
+    float coverage = clamp(.5 + depth / max(fwidth(depth), 1e-4), 0.0, 1.0);
+    // vColor carries the body's light. Snow is far whiter than cloth under it,
+    // and a clump's thin rim is shaded against its crown.
+    vec3 frost = vec3(.93, .96, 1.0) * (1.22 * mix(.86, 1.06, smoothstep(0.0, .18, depth)));
+    return mix(cloth, frost, coverage);
+}
+
 // Smaller than the separate halo sprites. A cell's position and reflecting
 // facet stay fixed in world space; only the reflected energy moves with the eye.
 float crystalFlash(vec3 up, vec3 view, vec3 sun, vec2 dx, vec2 dy)
@@ -667,7 +735,7 @@ vec3 powderSurface(vec3 up, vec3 view, out vec3 powderLightLoss)
     vec3 openSky = visibleSky / (1.0 - vec3(.68, .80, .91) * (1.0 - visibleSky));
     vec3 sky = frame.ambient.rgb * openSky * mix(vec3(.64, .78, 1.06), vec3(1.0), broad);
     vec3 sunshine = frame.sunColor.rgb;
-    // vColor already contains slope lighting, authored shadows, lamps, AO
+    // surfaceColor already contains slope lighting, authored shadows, lamps, AO
     // and the terrain paint weight. Apply the relative change only, so
     // additive layers contribute exactly zero where their paint weight is zero.
     vec3 reference = frame.ambient.rgb + incidence * sunshine;
@@ -697,10 +765,10 @@ vec3 powderSurface(vec3 up, vec3 view, out vec3 powderLightLoss)
         vec3 shadedColor = sqrt(clamp(shaded, vec3(.28), vec3(1.45)) * grainLight) * contactLight;
         // Only the sky loses static visibility; the cloud attenuates sun.
         // Bound the prelit multiplier so baked lamps aren't dimmed.
-        powderLightLoss = max(color - shadedColor, vec3(0.0)) * min(vColor.rgb, reference * vUv1.y);
+        powderLightLoss = max(color - shadedColor, vec3(0.0)) * min(surfaceColor.rgb, reference * vUv1.y);
     }
     if (any(greaterThan(draw.specular.rgb, vec3(0.0))) && distanceToEye < 24.0) {
-        float exposure = smoothstep(.0, .2, dot(vColor.rgb - frame.ambient.rgb, vec3(.3, .5, .2)));
+        float exposure = smoothstep(.0, .2, dot(surfaceColor.rgb - frame.ambient.rgb, vec3(.3, .5, .2)));
         float flash = crystalFlash(drift, view, sun, dx.xz, dy.xz);
         color += draw.specular.rgb * (1.6 * flash * exposure * (1.0 - smoothstep(12.0, 24.0, distanceToEye)) * transmission);
     }
@@ -924,9 +992,10 @@ void main()
         return;
     }
 
+    readSurface();
     bool powder = draw.snowPowder > 0.0;
     vec3 powderLightLoss = vec3(0.0);
-    vec4 tex = powder ? vec4(powderSurface(normalize(vNormal), normalize(frame.cameraPos.xyz - vWorld), powderLightLoss), 1.0)
+    vec4 tex = powder ? vec4(powderSurface(normalize(surfaceNormal), normalize(frame.cameraPos.xyz - vWorld), powderLightLoss), 1.0)
                       : sampleMip(baseTex, vUv0);
     if (draw.snowEffects.x > .5) {
         // Retain the distant strip, but don't draw a second cut over the
@@ -938,6 +1007,8 @@ void main()
     }
     if (draw.snowEffects.z < 0.0)
         tex.rgb = coatedDeck(tex.rgb);
+    if (draw.snowEffects.w < -.5)
+        tex.rgb = coatedRider(tex.rgb);
 
 #ifdef RAY_SHADOWS
     vec4 indirect = vec4(0.0), glossy = vec4(0.0);
@@ -950,7 +1021,7 @@ void main()
     bool reflectWorld = frame.secondaryRays.y > 0 &&
                         (snow || mapped || (draw.flags1.z != 0 && draw.params.x > 0.0));
     if (bounce || reflectWorld) {
-        vec3 up = normalize(vNormal);
+        vec3 up = normalize(surfaceNormal);
         float paint = ground ? vUv1.y : 1.0;
         if (bounce)
             indirect = gatherLight(up, up, true, false, frame.secondaryRays.x, paint > 0.0 ? .25 : 0.0);
@@ -961,7 +1032,7 @@ void main()
             float amount = .65;
             if (snow) {
                 float facing = dot(up, eye);
-                float lit = dot(vColor.rgb, vec3(.3, .5, .2)) / max(paint, .001);
+                float lit = dot(surfaceColor.rgb, vec3(.3, .5, .2)) / max(paint, .001);
                 amount = .12 * smoothstep(.0, .2, lit) * (1.0 - smoothstep(.0, .65, facing));
                 if (facing <= 0.0 || paint <= 0.0)
                     amount = 0.0;
@@ -979,7 +1050,7 @@ void main()
     }
 #endif
     tex *= draw.color;
-    vec4 base = tex * vColor;
+    vec4 base = tex * surfaceColor;
     if (draw.flags1.x != 0) {
         vec4 s = sampleMip(secondTex, vUv1);
         if (draw.flags1.x == 2)
@@ -999,7 +1070,7 @@ void main()
     // Evaluate the geometric seam test before any fragment discards.
     float plainSkyLoss = 0.0;
     if (!powder && draw.snowEffects.z > 0.0) {
-        vec3 up = normalize(vNormal);
+        vec3 up = normalize(surfaceNormal);
         plainSkyLoss = deckSkyLoss(up);
 #ifdef RAY_SHADOWS
         plainSkyLoss += (1.0 - plainSkyLoss) * staticSkyLoss(up);
@@ -1008,7 +1079,7 @@ void main()
     if ((draw.flags0.x == 1 && base.a < draw.params.y) || (draw.flags0.x == 2 && base.a == 0.0))
         discard;
 
-    vec3 N = normalize(vNormal);
+    vec3 N = normalize(surfaceNormal);
     if (!gl_FrontFacing)
         N = -N;
     vec3 V = normalize(frame.cameraPos.xyz - vWorld);

@@ -1,10 +1,11 @@
 #include "snow.hpp"
+#include "body_pose.hpp"
 #include "dust_probe.hpp"
+#include "ground_draw.hpp"
 #include "live_ride.hpp"
 #include "remote_rider.hpp"
 #include "mesh_materials.hpp"
 #include "powder_field.hpp"
-#include "powder_workers.hpp"
 #include "recorded_rig.hpp"
 #include "replay_clock.hpp"
 #include "review_actor.hpp"
@@ -15,7 +16,9 @@
 #include "trajectory.hpp"
 #include "world_config.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numbers>
 #include <stdexcept>
@@ -308,6 +311,16 @@ RiderTrailStats RiderTrails::draw(render::IRenderer& renderer) {
 }
 
 namespace {
+// Match the Wobble-rendered palette, not legacy physics depth: painted
+// lanes, water, ice and Void can carry nonzero snow fields.
+float replacement_depth(const CourseScene& scene, MaterialBlend tile) {
+    const auto& palette = scene.ground_surface.palette;
+    const auto amount = [&](unsigned id, unsigned weight) {
+        return weight ? palette[id].powder * (float(weight) / 255.f) : 0.f;
+    };
+    return amount(tile.first, tile.first_weight) + amount(tile.second, tile.second_weight);
+}
+
 struct PlumeTerrain {
     const HeightField& grid;
     const SnowCover& cover;
@@ -323,17 +336,11 @@ struct PlumeTerrain {
                     const auto& terrain = *static_cast<const PlumeTerrain*>(context);
                     if (p.x < 0 || p.y < 0 || p.x >= terrain.grid.columns * terrain.grid.spacing ||
                         p.y >= terrain.grid.rows * terrain.grid.spacing) return 0.f;
-                    const auto& palette = terrain.scene.ground_surface.palette;
                     const auto* map = terrain.cover.map;
-                    if (!map) return palette.front().powder;
-                    const auto tile = map->sample(material_index(p.x, terrain.cover.inverse_width, map->columns()),
-                                                  material_index(p.y, terrain.cover.inverse_depth, map->rows()));
-                    // Match the Wobble-rendered palette, not legacy physics depth:
-                    // painted lanes, water, ice and Void can carry nonzero snow fields.
-                    const auto amount = [&](unsigned id, unsigned weight) {
-                        return weight ? palette[id].powder * (float(weight) / 255.f) : 0.f;
-                    };
-                    return amount(tile.first, tile.first_weight) + amount(tile.second, tile.second_weight);
+                    if (!map) return terrain.scene.ground_surface.palette.front().powder;
+                    return replacement_depth(terrain.scene, map->sample(
+                        material_index(p.x, terrain.cover.inverse_width, map->columns()),
+                        material_index(p.y, terrain.cover.inverse_depth, map->rows())));
                 }};
     }
 };
@@ -429,14 +436,6 @@ const auto& grain_mask() {
     return pixels;
 }
 
-// Wobble weights RGB by particle coverage but uses only .35 of that
-// coverage to hide the background. The RGBA disc attenuates both once.
-std::uint32_t grain_color(glm::vec3 light, float opacity, float flash) {
-    const float energy = (1.15f / .35f) * opacity * flash;
-    const auto rgb = glm::uvec3(glm::clamp(light * energy, 0.f, 1.f) * 255.f + .5f);
-    return (std::uint32_t(opacity * 255.f + .5f) << 24) | rgb.r | (rgb.g << 8) | (rgb.b << 16);
-}
-
 struct PlumeView {
     const CourseScene& scene;
     const render::SceneParams& lighting;
@@ -468,127 +467,509 @@ struct PlumeView {
         return true;
     }
 
-    float sunlight(glm::vec3 at) const {
-        return scene.volumetric_shadows && scene.shadow_grid
-            ? scene.trail_shadows.volume_visibility(*scene.shadow_grid, at.x, at.y, at.z) : 1.f;
-    }
-
-    glm::vec3 dust_light(glm::vec3 position, float toward, float open = 1.f) const {
+    glm::vec3 dust_light(glm::vec3 position, float toward) const {
         // Henyey–Greenstein air scattering. Sky is installed ambient light;
-        // only the amount of direct sunlight depends on direction/visibility.
+        // only the amount of direct sunlight depends on direction.
         constexpr float forward = .66f;
         const float g = 1 + forward * forward - 2 * forward * toward;
         const float phase = std::min(1.1f, (1 - forward * forward) / (g * std::sqrt(g)) * .105f + .07f);
         constexpr auto warmth = .62f * glm::vec3(.92f, .95f, 1.05f) + .38f * glm::vec3(1.04f, .87f, .64f);
-        return add_particle_lights(lighting, position, lighting.ambient * 1.05f +
-                                  lighting.sun.color * warmth * (phase * open));
-    }
-
-    bool grain_may_be_visible(const PowderPlume::Launch& launch, float age, float drift_speed_bound) const {
-        // Smearing changes screen position but not the quad's depth. Bound
-        // that depth before the particle's noise and terrain lookup: drag
-        // can only shorten launch travel, and the two swirls move it <1 m.
-        const auto forward = -world_from_eye[2];
-        const float depth = glm::dot(forward, launch.position - lighting.cameraPosition);
-        if (depth >= near_plane && depth <= far_plane) return true;
-        const float travel = age * glm::dot(forward, launch.velocity);
-        const float drift = 1.f + age * drift_speed_bound;
-        return depth + std::max(0.f, travel) + drift >= near_plane &&
-               depth + std::min(0.f, travel) - drift <= far_plane;
-    }
-
-    bool grain(render::Vertex& instance, const PowderPlume::Puff& puff, const PowderPlume::Shape& pose, float age) const {
-        if (pose.opacity <= 0.f) return false;
-        const auto offset = pose.center - lighting.cameraPosition;
-        const glm::vec3 eye = eye_from_world * offset;
-        const float depth = -eye.z;
-        if (depth < near_plane || depth > far_plane) return false;
-        const glm::vec2 now = glm::vec2(eye) * (focal_pixels / depth);
-
-        const auto exposure = eye_from_world * pose.streak;
-        const float fraction = exposure.z < 0 ? std::min(1.f, (depth - near_plane) / -exposure.z) : 1.f;
-        const glm::vec3 previous = eye - fraction * exposure;
-        const glm::vec2 along = now - glm::vec2(previous) * (focal_pixels / -previous.z);
-        const float streak = glm::length(along);
-        const glm::vec2 ahead = streak > .01f ? along / streak : glm::vec2(1, 0);
-        const glm::vec2 side(-ahead.y, ahead.x);
-
-        const float far = glm::length(offset);
-        // Use the donor's ordinary aperture with the neutral 4 m focus
-        // when there is no gameplay lens/focus control.
-        const float blur = std::min(90.f, std::abs(.25f - 1.f / far) * .008f * focal_pixels);
-        const float real = pose.radius * focal_pixels / far;
-        const float disc = std::max(real, 2.3f * screen_half.y / 1350.f) + blur;
-        const float width = .6f * disc, length = width + .5f * streak;
-        const auto right_pixels = ahead * length, up_pixels = side * width;
-        const auto half_exposure = along * .5f;
-        // Cull the whole quad, not the closing shutter position. Long
-        // streaks and defocused discs can reach in across the screen edge.
-        const auto extent = glm::abs(right_pixels) + glm::abs(up_pixels);
-        if (glm::any(glm::greaterThan(glm::abs(now - half_exposure), screen_half + extent + 1.f))) return false;
-        const float coverage = std::min(1.f, real * real / (disc * disc)) * disc / (disc + streak);
-
-        // The shaded side of a fresh crown sees mostly sky. Once it thins
-        // entirely the direction of launch cannot change its lighting.
-        float open = 1.f;
-        if (age < 1.1f) {
-            const auto heading = glm::normalize(glm::vec2(puff.launch.velocity.x, puff.launch.velocity.z) + 1e-4f);
-            const float sun_side = glm::mix(.34f, 1.f, glm::smoothstep(-.7f, .6f, glm::dot(heading, sun_heading)));
-            open = glm::mix(sun_side, 1.f, glm::smoothstep(.1f, 1.1f, age));
-        }
-        const auto scatter = glm::mix(lighting.ambient * 1.15f,
-                                     dust_light(pose.center, glm::dot(offset / far, sun), sunlight(pose.center)), open);
-        const float opacity = pose.opacity * std::min(1.f, coverage * 2.6f);
-        const auto color = grain_color(scatter * glm::vec3(.95f, .97f, 1.f), opacity, pose.light_gain);
-        if (!color) return false;
-
-        // Rebuild the projected screen quad at the current particle depth;
-        // camera-axis projection of a world-space streak omits its change
-        // in perspective when moving toward or away from the camera.
-        const auto to_world = [&](glm::vec2 p) { return world_from_eye * glm::vec3(p * (depth / focal_pixels), 0); };
-        instance.position = pose.center - to_world(half_exposure);
-        instance.normal = to_world(right_pixels);
-        const auto up = to_world(up_pixels);
-        instance.uv0 = glm::vec2(up);
-        instance.uv1.x = up.z;
-        instance.color = color;
-        return true;
+        return add_particle_lights(lighting, position, lighting.ambient * 1.05f + lighting.sun.color * warmth * phase);
     }
 };
 
-struct ClumpLight {
-    glm::vec3 sun, sunlight, sky, transmission, fill;
-    float flying, backlight;
+// Where one launch's flight can carry its snow (kernels/snow_plume.comp).
+std::pair<glm::vec3, glm::vec3> grain_flight(const PowderPlume::Launch& launch) {
+    // Drag leaves at most the heaviest grain's .62 s of the launch velocity.
+    const auto far = launch.position + .62f * launch.velocity;
+    return {glm::min(launch.position, far), glm::max(launch.position, far)};
+}
 
-    ClumpLight(const PlumeView& view, const PowderPlume::Shape& pose, float radius, float flight)
-        : sun(view.sun), sky(view.lighting.ambient), flying(flight) {
-        const float sunny = view.sunlight(pose.center - glm::vec3(0, .008f, 0));
-        const float toward = std::max(0.f, glm::dot(glm::normalize(pose.center - view.lighting.cameraPosition), sun));
-        const float toward2 = toward * toward;
-        const float thickness = .003f + .9f * radius;
-        sunlight = view.lighting.sun.color * sunny;
-        backlight = .90f + .90f * toward2 * toward2;
-        transmission = (1.f / (thickness + .0028f)) * .0014f * (.10f + .90f * toward2 * toward) *
-                       glm::exp(-thickness * glm::vec3(9, 4, 0));
-        fill = view.lighting.sun.color * glm::mix(.17f * sunny, .05f + .13f * sunny, flying) +
-               sky * (.55f * flying);
-    }
+std::pair<glm::vec3, glm::vec3> clump_flight(const PowderPlume::Launch& launch) {
+    constexpr float flight = 18 * .085f, gravity = 8.6f; // clump_steps of clump_step
+    auto far = launch.position + .94f * flight * launch.velocity;
+    far.y += .5f * gravity * flight * flight;
+    auto low = glm::min(launch.position, far), high = glm::max(launch.position, far);
+    // +Y down: a rising path tops out at its apex.
+    const float apex = std::clamp(-.94f * launch.velocity.y / gravity, 0.f, flight);
+    low.y = std::min(low.y, launch.position.y + apex * (.94f * launch.velocity.y + .5f * gravity * apex));
+    // It rests on the current snow, which its last probe can miss by a little.
+    return {low - 1.f, high + 1.f};
+}
 
-    glm::vec3 color(glm::vec3 normal) const {
-        const float facing = glm::dot(normal, sun);
-        const float lands = std::max(0.f, (facing + .02f) / 1.02f);
-        const auto through = transmission * (1.f - glm::smoothstep(-.35f, .35f, facing));
-        const auto direct = (lands + through) * backlight * sunlight;
-        const float open = glm::mix(std::clamp(.5f - .42f * normal.y, .25f, 1.f), 1.f, flying);
-        const auto bounce = sunlight * (std::max(0.f, -sun.y) * .07f * (.5f + .5f * normal.y));
-        const auto ambient = (sky + bounce) * open / (1.f - glm::vec3(.69f, .81f, .91f) * (1.f - open));
-        // At these sizes the crystal texture is unresolved; .55 is the
-        // donor's mean gap lighting before applying fresh snow reflectance.
-        return (direct + ambient) * glm::vec3(.91f, .94f, .97f) * ((.52f + .84f * .55f) * 1.3f) + fill;
+// Whether any clump in this box can pass the kernel's frustum test.
+bool clumps_reach(const PlumeView& view, glm::vec3 low, glm::vec3 high) {
+    const auto centre = (low + high) * .5f, half = (high - low) * .5f;
+    return std::ranges::all_of(view.planes, [&](const glm::vec4& plane) {
+        const glm::vec3 normal(plane);
+        return glm::dot(normal, centre) + plane.w + glm::dot(glm::abs(normal), half) >= -.05f; // the largest clump
+    });
+}
+
+// The same for grain quads launched in this box, `elapsed` seconds old at most.
+bool grains_reach(const PlumeView& view, glm::vec3 low, glm::vec3 high, float speed, float elapsed,
+                  glm::vec3 wind) {
+    // Wind carries at most .73 of itself, a grain sinks at most 1.354 m/s and
+    // the two swirls move it less than .5 m.
+    const auto drift = glm::vec3(wind.x, 0, wind.z) * (.73f * elapsed);
+    low += glm::min(drift, glm::vec3(0)) - .5f;
+    high += glm::max(drift, glm::vec3(0)) + .5f;
+    high.y += 1.354f * elapsed;
+    const auto centre = (low + high) * .5f - view.lighting.cameraPosition, half = (high - low) * .5f;
+    const auto ahead = -view.world_from_eye[2];
+    const float depth = glm::dot(ahead, centre), spread = glm::dot(glm::abs(ahead), half);
+    if (depth + spread < view.near_plane || depth - spread > view.far_plane) return false;
+    // A quad reaches in from off screen by its smear over the exposure and its
+    // disc, both largest at the nearest depth.
+    const float exposure = (speed + .73f * glm::length(wind) + 1.354f) / 90;
+    const float nearest = std::max(depth - spread, view.near_plane), focal = view.focal_pixels;
+    if (!(nearest > 3 * exposure)) return true;
+    const float smear = exposure / (nearest - exposure);
+    const float width = .6f * (std::max(.0031f * focal / nearest, 2.3f * view.screen_half.y / 1350) +
+                               std::min(90.f, std::max(.25f, 1 / nearest) * .008f * focal));
+    const auto edge = (view.screen_half + smear * focal + 2 * width + 2.f) / ((1 - smear) * focal);
+    for (const auto side : {glm::vec3(1, 0, edge.x), glm::vec3(-1, 0, edge.x), glm::vec3(0, 1, edge.y),
+                            glm::vec3(0, -1, edge.y)}) {
+        const auto normal = view.world_from_eye * side;
+        if (glm::dot(normal, centre) - glm::dot(glm::abs(normal), half) > 0) return false;
     }
+    return true;
+}
+
+// kernels/snow_plume.comp, std430.
+struct PlumeFrame {
+    glm::mat4 view;
+    glm::vec4 camera, lens, sun, sun_colour, ambient, drift, snow_window, spacing, displaceable, cover, refill;
+    std::array<glm::vec4, 6> planes;
+    glm::uvec4 size, shadow, ground, cover_size;
+    struct Lamp { glm::vec4 position_range, colour; };
+    std::array<Lamp, 8> lamps;
 };
-
+static_assert(sizeof(PlumeFrame) == 64 + 21 * 16 + 8 * 32);
 } // namespace
+
+std::shared_ptr<detail::PlumeScene> detail::PlumeScene::of(render::IRenderer& renderer, const CourseScene& scene,
+                                                         const HeightField& terrain, const SnowCover& cover) {
+    if (auto shared = scene.airborne_snow.lock()) return shared;
+    auto shared = std::make_shared<PlumeScene>(renderer, scene, terrain, cover);
+    scene.airborne_snow = shared;
+    return shared;
+}
+
+detail::PlumeScene::PlumeScene(render::IRenderer& renderer, const CourseScene& scene, const HeightField& terrain,
+                               const SnowCover& cover)
+    : renderer_(&renderer), compute_(renderer.compute()), place_kernel_(compute_->kernel("snow_plume:SUM")),
+      grain_kernels_{compute_->kernel("snow_plume:GRAINS"), compute_->kernel("snow_plume:GRAINS_OUT")},
+      clump_kernels_{compute_->kernel("snow_plume:CLUMPS"), compute_->kernel("snow_plume:CLUMPS_OUT")} {
+    if (!place_kernel_ || !grain_kernels_[0] || !grain_kernels_[1] || !clump_kernels_[0] || !clump_kernels_[1])
+        throw std::runtime_error("Cannot build the airborne snow kernels");
+    const auto mesh = [&](std::span<const std::uint32_t> indices, const char* label) {
+        const auto handle = renderer.createMesh({.indices = indices, .debugName = label});
+        if (!handle) throw std::runtime_error(std::string("Cannot upload ") + label);
+        return handle;
+    };
+    frame_ = create(sizeof(PlumeFrame), {}, "Airborne snow frame");
+
+    grain_item_.mesh = mesh(dust_corners, "Wobble snow grains");
+    grain_item_.indexCount = dust_corners.size();
+    const auto disc = renderer.createTexture({
+        .width = grain_mask_size, .height = grain_mask_size, .filter = render::Filter::Linear,
+        .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp, .generateMips = false,
+        .pixels = grain_mask(), .debugName = "Wobble grain coverage",
+    });
+    if (!disc) throw std::runtime_error("Cannot upload Wobble grain coverage");
+    auto& grain = grain_item_.material;
+    grain.baseTexture = disc;
+    grain.lit = grain.depthWrite = false;
+    grain.cull = render::CullMode::None;
+    grain.blend = render::BlendMode::Premultiplied;
+    grain.fog = render::FogMode::None;
+
+    const auto& shape = clump_geometry();
+    std::vector<std::uint32_t> indices;
+    repeat_faces(indices, PowderPlume::rider_clumps, shape.vertices.size(), shape.indices);
+    clump_item_.mesh = mesh(indices, "Wobble snow clumps");
+    clump_item_.material.lit = false;
+    clump_item_.material.cull = render::CullMode::None;
+    shape_ = create(sizeof(shape.vertices), std::as_bytes(std::span(shape.vertices)), "Wobble clump shape");
+
+    // Upstream gradient noise, with its directions quantised into a table.
+    std::array<glm::vec2, 1024> gradients;
+    for (unsigned i = 0; i < gradients.size(); ++i) {
+        const float angle = i * (2 * std::numbers::pi_v<float> / gradients.size());
+        gradients[i] = {std::cos(angle), std::sin(angle)};
+    }
+    gradients_ = create(sizeof(gradients), std::as_bytes(std::span(gradients)), "Snow swirl gradients");
+
+    upload_terrain(scene, terrain);
+    upload_shadows(scene);
+    upload_cover(scene, cover);
+    // Room for the largest patch of displaced ground: two faces a cell of the
+    // snow window, and half as many again for seams.
+    const float stride = scene.ground_surface.step;
+    const auto patch = powder_patch(0, stride, {0, 0, PowderField::extent, PowderField::extent},
+                                    {0, 0, 1.f / PowderField::extent, 0});
+    const auto cells = unsigned((patch.bounds.z - patch.bounds.x) / stride) + 1;
+    reserve_faces(3 * cells * cells, patch.divisions);
+}
+
+detail::PlumeScene::~PlumeScene() {
+    if (renderer_->deviceLost()) return;
+    for (auto handle : {frame_, gradients_, shape_, terrain_.buffer, shadow_grid_.buffer, shadow_map_.buffer,
+                        cover_.buffer, faces_.buffer, pool_.buffer})
+        if (handle) compute_->destroyBuffer(handle);
+    for (auto handle : {grain_item_.mesh, clump_item_.mesh}) renderer_->destroyMesh(handle);
+}
+
+render::BufferHandle detail::PlumeScene::create(std::size_t bytes, std::span<const std::byte> data,
+                                                const char* label) const {
+    const auto handle = compute_->createBuffer({.bytes = bytes, .data = data, .debugName = label});
+    if (!handle) throw std::runtime_error(std::string("Cannot create ") + label);
+    return handle;
+}
+
+void detail::PlumeScene::upload(Store& store, std::span<const std::byte> bytes, const char* label) {
+    if (bytes.size() > store.capacity || !store.buffer) {
+        if (store.buffer) compute_->destroyBuffer(store.buffer);
+        store.capacity = std::max<std::size_t>(16, (bytes.size() + 3) & ~std::size_t(3));
+        store.buffer = create(store.capacity, {}, label);
+    }
+    if (!bytes.empty()) compute_->updateBuffer(store.buffer, 0, bytes);
+}
+
+void detail::PlumeScene::upload_terrain(const CourseScene& scene, const HeightField& terrain) {
+    terrain_source_ = &terrain;
+    upload(terrain_, std::as_bytes(std::span(terrain.heights)), "Snow terrain heights");
+    shadow_grid_source_ = scene.shadow_grid;
+    if (scene.shadow_grid && scene.shadow_grid != &terrain)
+        upload(shadow_grid_, std::as_bytes(std::span(scene.shadow_grid->heights)), "Snow shadow heights");
+}
+
+void detail::PlumeScene::upload_shadows(const CourseScene& scene) {
+    const auto samples = scene.trail_shadows.samples();
+    shadow_map_source_ = samples.data();
+    std::vector<std::uint32_t> words((samples.size() + 3) / 4);
+    if (!samples.empty()) std::memcpy(words.data(), samples.data(), samples.size());
+    upload(shadow_map_, std::as_bytes(std::span(words)), "Snow shadow map");
+}
+
+void detail::PlumeScene::upload_cover(const CourseScene& scene, const SnowCover& cover) {
+    cover_source_ = cover.map;
+    std::vector<float> depths;
+    if (const auto* map = cover.map) {
+        depths.reserve(std::size_t(map->columns()) * map->rows());
+        for (unsigned row = 0; row < map->rows(); ++row)
+            for (unsigned column = 0; column < map->columns(); ++column)
+                depths.push_back(replacement_depth(scene, map->sample(column, row)));
+    }
+    upload(cover_, std::as_bytes(std::span(depths)), "Snow cover depths");
+}
+
+void detail::PlumeScene::reserve_faces(std::size_t faces, unsigned rows) {
+    face_capacity_ = unsigned(faces);
+    face_rows_ = rows;
+    // A face has at most `rows` rows of triangles and rows squared of them.
+    const std::size_t words = 5 * std::size_t(rows) + 9 * std::size_t(rows) * rows;
+    upload(faces_, {}, "Displaced snow faces");
+    upload(pool_, {}, "Displaced snow triangles");
+    const auto grow = [&](Store& store, std::size_t bytes, const char* label) {
+        if (bytes <= store.capacity) return;
+        compute_->destroyBuffer(store.buffer);
+        store.capacity = bytes;
+        store.buffer = create(bytes, {}, label);
+    };
+    grow(faces_, faces * sizeof(Face), "Displaced snow faces");
+    grow(pool_, faces * words * sizeof(std::uint32_t), "Displaced snow triangles");
+    slots_.clear();
+    faces_sent_.clear();
+    free_slots_.resize(faces);
+    for (std::size_t i = 0; i < faces; ++i) free_slots_[i] = std::uint32_t(faces - 1 - i);
+}
+
+void detail::PlumeScene::upload_ground(const PowderGeometry& ground) {
+    const auto faces = ground.faces();
+    const unsigned rows = faces.empty() ? face_rows_ : faces.front().strip_end - faces.front().strip_first;
+    if (&ground != ground_ || rows != face_rows_ || faces.size() > face_capacity_)
+        reserve_faces(faces.size() > face_capacity_ ? 2 * faces.size() : face_capacity_, rows);
+    ground_ = &ground;
+    ground_revision_ = ground.revision();
+    face_count_ = unsigned(faces.size());
+
+    // Give up the slots of faces that left the patch before taking new ones.
+    ++ground_generation_;
+    for (const auto& face : faces)
+        if (const auto slot = slots_.find(face.subdivision); slot != slots_.end())
+            slot->second.seen = ground_generation_;
+    std::erase_if(slots_, [&](const auto& entry) {
+        if (entry.second.seen == ground_generation_) return false;
+        free_slots_.push_back(entry.second.index);
+        return true;
+    });
+    const std::size_t words = 5 * std::size_t(rows) + 9 * std::size_t(rows) * rows;
+    const auto strips = ground.strips();
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    face_records_.clear();
+    for (const auto& face : faces) {
+        const auto [entry, fresh] = slots_.try_emplace(face.subdivision);
+        if (fresh) {
+            entry->second = {free_slots_.back(), ground_generation_};
+            free_slots_.pop_back();
+            packed_.clear();
+            for (auto s = face.strip_first; s < face.strip_end; ++s) {
+                const auto& strip = strips[s];
+                for (int i = 0; i < 4; ++i) packed_.push_back(bits(strip.bounds[i]));
+                packed_.push_back((strip.index_end - face.index_first) / 3);
+            }
+            for (auto i = face.index_first; i < strips[face.strip_end - 1].index_end; ++i) {
+                const auto& corner = ground.vertices[ground.indices[i]];
+                packed_.insert(packed_.end(),
+                               {bits(corner.position.x), bits(corner.position.z), bits(corner.uv1.x)});
+            }
+            compute_->updateBuffer(pool_.buffer, entry->second.index * words * sizeof(std::uint32_t),
+                                   std::as_bytes(std::span(packed_)));
+        }
+        face_records_.push_back({face.bounds, face.prefix_right, entry->second.index, {}});
+    }
+    const auto records = std::as_bytes(std::span(face_records_));
+    if (!records.empty() && !std::ranges::equal(records, std::as_bytes(std::span(faces_sent_)))) {
+        compute_->updateBuffer(faces_.buffer, 0, records);
+        faces_sent_ = face_records_;
+    }
+}
+
+void detail::PlumeScene::update(const CourseScene& scene, const HeightField& terrain, const SnowCover& cover,
+                                glm::vec3 wind) {
+    // Loaded with the course; only a recording seen without its ride's
+    // materials brings another map later.
+    if (&terrain != terrain_source_ || scene.shadow_grid != shadow_grid_source_) upload_terrain(scene, terrain);
+    if (scene.trail_shadows.samples().data() != shadow_map_source_) upload_shadows(scene);
+    if (cover.map != cover_source_) upload_cover(scene, cover);
+
+    const bool displaced = scene.snow_ground && scene.snow_field && scene.snow_contacts;
+    const auto* ground = displaced ? scene.snow_ground->powder_mesh() : nullptr;
+    if (ground && (ground != ground_ || ground->revision() != ground_revision_)) upload_ground(*ground);
+
+    const PlumeView view(scene);
+    const auto& lighting = view.lighting;
+    const auto& shadow_grid = scene.shadow_grid ? *scene.shadow_grid : terrain;
+    const bool shadows = scene.volumetric_shadows && scene.shadow_grid;
+    const auto* map = cover.map;
+    // Include the linear filter's half texel beyond each active snow cell.
+    constexpr float apron = .5f * PowderField::extent / PowderField::size;
+    // scene.snow_refill is metres a second; a tick is 10 ms.
+    const double refill = scene.snow_refill * 10.;
+    PlumeFrame frame{
+        .view = lighting.view,
+        .camera = glm::vec4(lighting.cameraPosition, view.focal_pixels),
+        .lens = {view.near_plane, view.far_plane, view.screen_half.x, view.screen_half.y},
+        // A grain sinks at most .30 + 1.7 * .62 m/s and drifts no faster than the wind.
+        .sun = glm::vec4(view.sun, 1.36f + 1.01f * glm::length(wind)),
+        .sun_colour = glm::vec4(lighting.sun.color, shadows ? 1.f : 0.f),
+        .ambient = glm::vec4(lighting.ambient, 0),
+        .drift = {wind.x, wind.z, view.sun_heading.x, view.sun_heading.y},
+        .snow_window = glm::vec4(glm::vec3(lighting.snowWindow), displaced ? 1.f : 0.f),
+        .spacing = {1.f / terrain.spacing, terrain.spacing, 1.f / shadow_grid.spacing, 0},
+        .displaceable = scene.snow_bounds + glm::vec4(-apron, -apron, apron, apron),
+        .cover = {cover.inverse_width, cover.inverse_depth, scene.ground_surface.palette.front().powder, 0},
+        .refill = {float(refill), float(refill - double(float(refill))), 0, 0},
+        .planes = view.planes,
+        .size = {terrain.columns, terrain.rows, shadow_grid.columns, shadow_grid.rows},
+        .shadow = {scene.trail_shadows.width(), scene.trail_shadows.height(),
+                   scene.trail_shadows.samples().empty() ? 0u : 1u,
+                   std::min<std::size_t>(lighting.points.size(), std::tuple_size_v<decltype(PlumeFrame::lamps)>)},
+        .ground = {ground ? face_count_ : 0,
+                   5 * face_rows_ + 9 * face_rows_ * face_rows_, face_rows_, 0},
+        .cover_size = {map ? map->columns() : 0, map ? map->rows() : 0, 0, 0},
+        .lamps = {},
+    };
+    for (unsigned i = 0; i < frame.shadow.w; ++i) {
+        const auto& lamp = lighting.points[i];
+        frame.lamps[i] = {glm::vec4(lamp.position, lamp.range), glm::vec4(lamp.color, 0)};
+    }
+    const auto bytes = std::as_bytes(std::span(&frame, 1));
+    if (std::ranges::equal(bytes, frame_sent_)) return;
+    frame_sent_.assign(bytes.begin(), bytes.end());
+    compute_->updateBuffer(frame_, 0, bytes);
+}
+
+void detail::PlumeScene::dispatch(bool grains, Pass pass, const Rider& rider, glm::uvec4 range, unsigned groups,
+                                  render::TextureHandle snow_field) const {
+    const std::array buffers{
+        frame_, rider.launches, terrain_.buffer,
+        shadow_grid_source_ && shadow_grid_source_ != terrain_source_ ? shadow_grid_.buffer : terrain_.buffer,
+        shadow_map_.buffer, faces_.buffer, pool_.buffer, rider.vertices, gradients_, shape_, cover_.buffer,
+        rider.body, rider.posed, rider.groups, rider.command};
+    const std::array textures{snow_field};
+    const std::array constants{range, glm::uvec4(rider.ticks, rider.capsules, 0)};
+    const auto kernel = pass == Pass::place ? place_kernel_
+                                            : (grains ? grain_kernels_ : clump_kernels_)[pass == Pass::write];
+    compute_->dispatch(kernel, buffers, textures, std::as_bytes(std::span(constants)), {groups, 1, 1});
+}
+
+detail::PlumePieces::~PlumePieces() {
+    if (!renderer_ || renderer_->deviceLost()) return;
+    for (const auto* pieces : {&grains_, &clumps_})
+        for (auto handle : {pieces->launches, pieces->posed, pieces->groups, pieces->item.vertices,
+                            pieces->item.indirect})
+            if (handle) scene_->compute().destroyBuffer(handle);
+    if (body_) scene_->compute().destroyBuffer(body_);
+}
+
+std::span<const render::Vertex> detail::PlumePieces::clump_shape() { return clump_geometry().vertices; }
+
+detail::PlumePieces::Counts detail::PlumePieces::drawn() const {
+    const auto word = [&](const Pieces& pieces, unsigned at) {
+        std::uint32_t value = 0;
+        if (!scene_->compute().readBuffer(pieces.item.indirect, at * sizeof(value),
+                                          std::as_writable_bytes(std::span(&value, 1))))
+            throw std::runtime_error("Cannot read the drawn snow back");
+        return value;
+    };
+    return {submitted_.clumps ? word(clumps_, 0) / unsigned(clump_geometry().indices.size()) : 0u,
+            submitted_.grains ? word(grains_, 1) : 0u};
+}
+
+void detail::PlumePieces::create(render::IRenderer& renderer, const PowderPlume& plume, const CourseScene& scene,
+                                 const HeightField& terrain, const SnowCover& cover) {
+    renderer_ = &renderer;
+    scene_ = PlumeScene::of(renderer, scene, terrain, cover);
+    const auto buffer = [&](render::BufferDesc desc) {
+        const auto handle = scene_->compute().createBuffer(desc);
+        if (!handle) throw std::runtime_error("Cannot create " + desc.debugName);
+        return handle;
+    };
+    const std::size_t grains = plume.grain_capacity(), clumps = plume.clump_capacity();
+    const auto groups = [&](std::size_t launches) {
+        return (launches + PlumeScene::group_size - 1) / PlumeScene::group_size * sizeof(std::uint32_t);
+    };
+    // VkDrawIndexedIndirectCommand; the SUM pass writes the one count in it.
+    const std::array<std::uint32_t, 5> grain_command{unsigned(dust_corners.size()), 0, 0, 0, 0},
+        clump_command{0, 1, 0, 0, 0};
+    grains_.item = scene_->grain_item();
+    grains_.launches = buffer({.bytes = grains * sizeof(PowderPlume::Launch), .debugName = "Wobble grain launches"});
+    grains_.posed = buffer({.bytes = grains * sizeof(render::Vertex), .debugName = "Wobble posed grains"});
+    grains_.groups = buffer({.bytes = groups(grains), .debugName = "Wobble grain places"});
+    grains_.item.vertices = buffer(
+        {.bytes = grains * sizeof(render::Vertex), .vertices = true, .debugName = "Wobble grain instances"});
+    grains_.item.indirect = buffer({.bytes = sizeof(grain_command), .data = std::as_bytes(std::span(grain_command)),
+                                    .indirect = true, .debugName = "Wobble grain draw"});
+    clumps_.item = scene_->clump_item();
+    clumps_.launches = buffer({.bytes = clumps * sizeof(PowderPlume::Launch), .debugName = "Wobble clump launches"});
+    clumps_.posed = buffer({.bytes = clumps * 32, .debugName = "Wobble posed clumps"}); // the kernel's Pose
+    clumps_.groups = buffer({.bytes = groups(clumps), .debugName = "Wobble clump places"});
+    clumps_.item.vertices = buffer({.bytes = clumps * clump_shape().size() * sizeof(render::Vertex),
+                                    .vertices = true, .debugName = "Wobble clump vertices"});
+    clumps_.item.indirect = buffer({.bytes = sizeof(clump_command), .data = std::as_bytes(std::span(clump_command)),
+                                    .indirect = true, .debugName = "Wobble clump draw"});
+    body_ = buffer({.bytes = sizeof(body_sent_), .debugName = "Rider capsules in the spray"});
+}
+
+void detail::PlumePieces::mirror(Pieces& pieces, std::span<const PowderPlume::Launch> ring, std::uint64_t launched,
+                                 unsigned resets, unsigned capacity, bool grains) {
+    if (resets != pieces.resets) {
+        pieces.uploaded = 0;
+        pieces.bounds.clear();
+    }
+    pieces.resets = resets;
+    // Launch n sits in slot n % capacity: send those not mirrored yet, at most one ring.
+    const auto fresh = std::size_t(std::min<std::uint64_t>(launched - pieces.uploaded, ring.size()));
+    pieces.uploaded = launched;
+    if (!fresh) return;
+    const auto first = std::size_t((launched - fresh) % capacity);
+    const auto head = std::min(fresh, capacity - first);
+    pieces.bounds.resize((ring.size() + bound_launches - 1) / bound_launches);
+    const auto send = [&](std::size_t slot, std::size_t count) {
+        scene_->compute().updateBuffer(pieces.launches, slot * sizeof(PowderPlume::Launch),
+                                       std::as_bytes(ring.subspan(slot, count)));
+        // Bound anew the stretches written, over all the ring holds of them now.
+        for (auto block = slot / bound_launches; block * bound_launches < slot + count; ++block) {
+            const auto begin = block * bound_launches;
+            const auto launches = ring.subspan(begin, std::min(bound_launches, ring.size() - begin));
+            constexpr float far = std::numeric_limits<float>::max();
+            Bound bound{glm::vec3(far), glm::vec3(-far), 0, std::numeric_limits<std::uint32_t>::max(), 0};
+            for (const auto& launch : launches) {
+                const auto [low, high] = grains ? grain_flight(launch) : clump_flight(launch);
+                bound.low = glm::min(bound.low, low);
+                bound.high = glm::max(bound.high, high);
+                bound.speed = std::max(bound.speed, glm::dot(launch.velocity, launch.velocity));
+                bound.first = std::min(bound.first, launch.tick);
+                bound.last = std::max(bound.last, launch.tick);
+            }
+            bound.speed = std::sqrt(bound.speed);
+            pieces.bounds[block] = bound;
+        }
+    };
+    send(first, head);
+    if (fresh > head) send(0, fresh - head);
+}
+
+detail::PlumePieces::Counts detail::PlumePieces::prepare(const PowderPlume& plume, const CourseScene& scene,
+                                                         const HeightField& terrain, const SnowCover& cover,
+                                                         std::size_t picture_tick, const RiderBodyTick* body) {
+    submitted_ = {};
+    mirror(grains_, plume.grains(), plume.grains_launched(), plume.resets(), plume.grain_capacity(), true);
+    mirror(clumps_, plume.clumps(), plume.clumps_launched(), plume.resets(), plume.clump_capacity(), false);
+    // A ring none of whose live launches can reach the view costs nothing.
+    const PlumeView view(scene);
+    const auto now = plume.now();
+    // A clump lies at most 240 s, a grain lives less than 4.5 s.
+    if (std::ranges::any_of(clumps_.bounds, [&](const Bound& bound) {
+            return bound.first < now && bound.last + std::size_t(24000) >= now &&
+                   clumps_reach(view, bound.low, bound.high);
+        }))
+        submitted_.clumps = plume.clumps().size();
+    const auto ranges = plume.visible_grain_ranges();
+    if (scene.projection_pixels > 0 && std::ranges::any_of(grains_.bounds, [&](const Bound& bound) {
+            return bound.first < now && bound.last + std::size_t(449) >= now &&
+                   grains_reach(view, bound.low, bound.high, bound.speed,
+                                std::min(4.5f, float(now - bound.first) * .01f), plume.wind());
+        }))
+        for (const auto range : ranges) submitted_.grains += range.size();
+    if (!submitted_.clumps && !submitted_.grains) return submitted_;
+
+    scene_->update(scene, terrain, cover, plume.wind());
+    PlumeScene::Rider rider{.body = body_, .ticks = {now, picture_tick}};
+    if (body) {
+        std::array<Capsule, body_parts> capsules;
+        for (unsigned i = 0; i < body_parts; ++i) {
+            const auto& part = body->now[i];
+            capsules[i] = {glm::vec4(part.from, part.radius), glm::vec4(part.to, 0)};
+        }
+        const auto bytes = std::as_bytes(std::span(capsules));
+        if (!std::ranges::equal(bytes, std::as_bytes(std::span(body_sent_)))) {
+            body_sent_ = capsules;
+            scene_->compute().updateBuffer(body_, 0, bytes);
+        }
+        rider.capsules = body_parts;
+    }
+    // The grains' two stretches of the ring, in storage order: the blending order.
+    glm::uvec4 grain_range(0);
+    for (unsigned i = 0; i < ranges.size(); ++i)
+        if (!ranges[i].empty())
+            grain_range[2 * i] = ranges[i].data() - plume.grains().data(), grain_range[2 * i + 1] = ranges[i].size();
+    using Pass = PlumeScene::Pass;
+    for (const auto pass : {Pass::pose, Pass::place, Pass::write}) {
+        for (const bool grains : {false, true}) {
+            const unsigned launches = grains ? submitted_.grains : submitted_.clumps;
+            if (!launches) continue;
+            const auto& pieces = grains ? grains_ : clumps_;
+            rider.launches = pieces.launches;
+            rider.posed = pieces.posed;
+            rider.groups = pieces.groups;
+            rider.vertices = pieces.item.vertices;
+            rider.command = pieces.item.indirect;
+            const unsigned groups = (launches + PlumeScene::group_size - 1) / PlumeScene::group_size;
+            auto range = grains ? grain_range : glm::uvec4(0, launches, 0, 0);
+            // SUM writes the grains' instance count or the clumps' index count.
+            if (pass == Pass::place)
+                range = {groups, grains ? 1 : 0, grains ? 1 : unsigned(clump_geometry().indices.size()), 0};
+            scene_->dispatch(grains, pass, rider, range, pass == Pass::place ? 1 : groups, scene.snow_field);
+        }
+        scene_->compute().barrier();
+    }
+    grains_.item.quadInstances = submitted_.grains; // the particle layout; the command counts them
+    return submitted_;
+}
 
 void BoardEffects::PlumeMesh::create(render::IRenderer& renderer, const char* label,
                                      std::span<const std::uint32_t> indices) {
@@ -609,52 +990,17 @@ void BoardEffects::PlumeMesh::submit(render::IRenderer& renderer, std::size_t ve
 
 void BoardEffects::load_plume(const CourseSource& source, float wind, PowderPlume::Detail detail) {
     plume_.emplace(wind, -scene_->lighting.sun.direction, detail);
-    // The grain's downward speed is at most .30 + 1.7*.62, and its
-    // horizontal drift is no faster than the wind (allow for rounding).
-    grain_drift_speed_bound_ = 1.36f + 1.01f * std::abs(wind);
-    const auto& shape = clump_geometry();
-    const unsigned vertices = shape.vertices.size();
-    // Keep the full topology resident, but don't initialize and upload
-    // vertices for an entire history before the first flake takes off.
-    clumps_.vertices.reserve(vertices * plume_->clump_capacity());
-    clumps_.vertices.resize(vertices);
+    pieces_.create(source.renderer, *plume_, *scene_, source.grid, source.cover);
+    mist_.vertices.reserve(4 * PowderPlume::max_mist);
+    size_dust_vertices(mist_.vertices, 1);
     std::vector<std::uint32_t> indices;
-    indices.reserve(std::max(shape.indices.size() * plume_->clump_capacity(),
-                             dust_corners.size() * PowderPlume::max_mist));
-    repeat_faces(indices, plume_->clump_capacity(), vertices, shape.indices);
-    clumps_.item.material.lit = false;
-    clumps_.item.material.cull = render::CullMode::None;
-    clumps_.create(source.renderer, "Wobble snow clumps", indices);
-
-    const auto batch = [&](PlumeMesh& mesh, unsigned capacity, render::BlendMode blend,
-                           render::TextureHandle texture, const char* label) {
-        mesh.vertices.reserve(4 * capacity);
-        size_dust_vertices(mesh.vertices, 1);
-        repeat_faces(indices, capacity, 4, dust_corners);
-        auto& material = mesh.item.material;
-        material.baseTexture = texture;
-        material.lit = material.depthWrite = false;
-        material.blend = blend;
-        material.cull = render::CullMode::None;
-        mesh.create(source.renderer, label, indices);
-    };
-    const auto disc = source.renderer.createTexture({
-        .width = grain_mask_size, .height = grain_mask_size, .filter = render::Filter::Linear,
-        .wrapU = render::Wrap::Clamp, .wrapV = render::Wrap::Clamp, .generateMips = false,
-        .pixels = grain_mask(), .debugName = "Wobble grain coverage",
-    });
-    if (!disc) throw std::runtime_error("Cannot upload Wobble grain coverage");
-    grains_.vertices.reserve(plume_->grain_capacity());
-    grains_.vertices.emplace_back();
-    auto& grain = grains_.item.material;
-    grain.baseTexture = disc;
-    grain.lit = grain.depthWrite = false;
-    grain.cull = render::CullMode::None;
-    grain.blend = render::BlendMode::Premultiplied;
-    grain.fog = render::FogMode::None;
-    grains_.create(source.renderer, "Wobble snow grains", dust_corners);
-    const auto mist = source.textures.texture("data/snow_effect/particles/gfx/particle.tga", "8888");
-    batch(mist_, PowderPlume::max_mist, render::BlendMode::AlphaBlend, mist, "Wobble snow dust");
+    repeat_faces(indices, PowderPlume::max_mist, 4, dust_corners);
+    auto& material = mist_.item.material;
+    material.baseTexture = source.textures.texture("data/snow_effect/particles/gfx/particle.tga", "8888");
+    material.lit = material.depthWrite = false;
+    material.blend = render::BlendMode::AlphaBlend;
+    material.cull = render::CullMode::None;
+    mist_.create(source.renderer, "Wobble snow dust", indices);
 }
 
 PowderContact BoardEffects::plume_contact(const HeightField& grid, const BoardFrame& board, const TrackPoint& body,
@@ -681,21 +1027,25 @@ PowderContact BoardEffects::plume_contact(const HeightField& grid, const BoardFr
 }
 
 void BoardEffects::step_plume(const HeightField& grid, const SnowCover& cover, const BoardFrame& board,
-                              const TrackPoint& body, glm::vec3 velocity, bool airborne, const DeckSnowContact* support) {
+                              const TrackPoint& body, glm::vec3 velocity, bool airborne, const RiderBodyTick* rider,
+                              std::span<const BodyImprint> imprints, const DeckSnowContact* support) {
     plume_grid_ = &grid;
     plume_cover_ = &cover;
     const PlumeTerrain terrain{grid, cover, *scene_};
-    plume_->step(terrain.ground(), plume_contact(grid, board, body, velocity, airborne, support));
+    plume_->step(terrain.ground(), plume_contact(grid, board, body, velocity, airborne, support), rider, imprints);
+    if (rider) plume_body_ = *rider;
+    else plume_body_.reset();
     ++next_sample_;
 }
 
 void BoardEffects::seek_plume(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
-                              const Trajectory& recording, std::size_t tick) {
+                              const Trajectory& recording, std::size_t tick, RecordedBody* rider) {
     plume_grid_ = &grid;
     plume_cover_ = &cover;
     const PlumeTerrain terrain{grid, cover, *scene_};
     const auto count = recording.points.size();
-    plume_->seek(terrain.ground(), std::min(tick, count - 1), [&](std::size_t sample) {
+    const auto last = std::min(tick, count - 1);
+    const auto board_contact = [&](std::size_t sample) {
         if (sample == 0) return PowderContact{}; // no preceding movement sample
         if (recording_cut(recording.points, sample - 1)) {
             plume_->break_contact();
@@ -713,62 +1063,29 @@ void BoardEffects::seek_plume(const HeightField& grid, const SnowCover& cover, c
         const auto& body = recording.points[sample];
         board.position += glm::vec3(body.x - origin.x, body.y - origin.y, body.z - origin.z);
         return plume_contact(grid, board, body, velocity, false);
+    };
+    plume_->seek(terrain.ground(), last, [&](std::size_t sample) {
+        const auto contact = board_contact(sample);
+        if (!rider) return PowderInput(contact);
+        const auto body = rider->tick(sample);
+        return PowderInput(contact, body, body_imprints(body, grid, cover));
     });
+    if (rider) plume_body_ = rider->tick(last);
+    else plume_body_.reset();
 }
 
 void BoardEffects::draw_plume(render::IRenderer& renderer, BoardEffectStats& stats) {
     if (!plume_grid_ || !next_sample_) return;
-    const PlumeView view(*scene_);
-    const auto age = [&](const PowderPlume::Launch& launch) { return float(next_sample_ - 1 - launch.tick) * .01f; };
     // Only the picture sees the current snow field. Launches and the
     // deterministic 100 Hz plume history must not depend on when we draw.
-    const PlumeTerrain terrain{*plume_grid_, *plume_cover_, *scene_};
-    const auto ground = terrain.ground();
-    auto visible_ground = ground;
-    const bool displaced = scene_->snow_ground && scene_->snow_field;
-    if (displaced) {
-        visible_ground.height = [](const void* context, glm::vec2 p) {
-            const auto& surface = *static_cast<const PlumeTerrain*>(context);
-            return float(ride_surface_height(surface.grid, p.x, p.y)) - surface.scene.snow_rise(p);
-        };
-        visible_ground.may_displace = [](const void* context, glm::vec2 from, glm::vec2 to) {
-            // Clumps fly straight in XZ. Include the linear filter's half
-            // texel beyond each active cell before using the cached hit.
-            constexpr float apron = .5f * PowderField::extent / PowderField::size;
-            const auto bounds = static_cast<const PlumeTerrain*>(context)->scene.snow_bounds;
-            return std::max(from.x, to.x) >= bounds.x - apron && std::min(from.x, to.x) <= bounds.z + apron &&
-                   std::max(from.y, to.y) >= bounds.y - apron && std::min(from.y, to.y) <= bounds.w + apron;
-        };
-    }
-    const auto& shape = clump_geometry();
-    for (const auto& clump : plume_->clumps()) {
-        const auto pose = plume_->sample(clump, scene_->snow_refill, view.lighting.cameraPosition,
-                                         displaced ? &visible_ground : nullptr);
-        if (!pose || !view.visible(pose->center, pose->radius)) continue;
-        const float radius = pose->radius;
-        if (!(radius > 0)) continue;
-        const float luck = clump.launch.luck, c = std::cos(pose->spin), s = -std::sin(pose->spin);
-        const auto axis = glm::normalize(glm::fract(glm::vec3(5.3f, 9.7f, 2.9f) * luck) - .49f) *
-                          glm::vec3(1, -1, 1);
-        const auto rotate = [&](glm::vec3 p) {
-            return c * p + s * glm::cross(axis, p) + (1 - c) * glm::dot(axis, p) * axis;
-        };
-        const ClumpLight light(view, *pose, radius, pose->flying);
-        const auto first = stats.powder_clumps * shape.vertices.size();
-        if (first == clumps_.vertices.size())
-            clumps_.vertices.resize(std::min(stats.powder_clumps + 128u, plume_->clump_capacity()) * shape.vertices.size());
-        auto out = clumps_.vertices.data() + first;
-        for (const auto& corner : shape.vertices) {
-            out->position = pose->center + radius * rotate(corner.position);
-            out->normal = rotate(corner.normal);
-            out->color = particle_color(light.color(out->normal), 1.f);
-            ++out;
-        }
-        ++stats.powder_clumps;
-    }
-    clumps_.submit(renderer, stats.powder_clumps * shape.vertices.size(), stats.powder_clumps * shape.indices.size());
+    pieces_.prepare(*plume_, *scene_, *plume_grid_, *plume_cover_, next_sample_ - 1,
+                    plume_body_ ? &*plume_body_ : nullptr);
+    pieces_.draw_clumps();
 
     if (!plume_->flow_observed()) {
+        const PlumeView view(*scene_);
+        const PlumeTerrain terrain{*plume_grid_, *plume_cover_, *scene_};
+        const auto ground = terrain.ground();
         if (mist_.vertices.size() < 4 * plume_->mist().size())
             size_dust_vertices(mist_.vertices, plume_->mist().size());
         auto* quad = mist_.vertices.data();
@@ -793,58 +1110,25 @@ void BoardEffects::draw_plume(render::IRenderer& renderer, BoardEffectStats& sta
         stats.powder_mist += count;
     }
 
-    if (view.focal_pixels <= 0) return;
-    unsigned count = 0;
-    // Keep blend order. The GPU expands each surviving grain into four
-    // corners, so even a full landing plume needs only six shared indices.
-    for (const auto range : plume_->visible_grain_ranges()) {
-        const auto n = unsigned(range.size());
-        if (!n) continue;
-        auto& instances = grains_.vertices;
-        if (instances.size() < count + n) instances.resize(count + n);
-        auto* output = instances.data() + count;
-        const auto project = [&](unsigned begin, unsigned end) {
-            unsigned written = begin;
-            for (const auto& puff : range.subspan(begin, end - begin)) {
-                const float elapsed = age(puff.launch);
-                if (!view.grain_may_be_visible(puff.launch, elapsed, grain_drift_speed_bound_)) continue;
-                const auto pose = plume_->sample(puff, visible_ground);
-                if (pose && view.grain(output[written], puff, *pose, elapsed)) ++written;
-            }
-            return written;
-        };
-        auto* workers = n >= 4096 ? PowderWorkers::acquire() : nullptr;
-        if (!workers) {
-            count += project(0, n);
-            continue;
-        }
-        // Each partition compacts in place. Close the gaps in launch order
-        // after the workers finish; transparency must not depend on scheduling.
-        struct Span { unsigned begin, end; };
-        std::array<Span, 4> spans{};
-        workers->for_ranges(n, [&](unsigned begin, unsigned end, unsigned worker) {
-            spans[worker] = {begin, project(begin, end)};
-        });
-        unsigned next = 0;
-        for (const auto [begin, end] : spans) {
-            if (begin == end) continue;
-            if (next != begin) std::move(output + begin, output + end, output + next);
-            next += end - begin;
-        }
-        count += next;
-    }
-    if (count) {
-        grains_.item.quadInstances = count;
-        grains_.submit(renderer, count, dust_corners.size());
-    }
-    stats.powder_mist += count;
+    pieces_.draw_grains();
+}
+
+void BoardEffects::count_drawn(BoardEffectStats& stats) const {
+    if (!plume_ || !next_sample_) return;
+    const auto drawn = pieces_.drawn();
+    stats.powder_clumps = drawn.clumps;
+    stats.powder_mist += drawn.grains;
+    stats.powder_triangles =
+        drawn.clumps * unsigned(clump_geometry().indices.size() / 3) + drawn.grains * unsigned(dust_corners.size() / 3);
+    stats.particles = stats.powder_clumps + stats.powder_mist;
 }
 
 void BoardEffects::load(const CourseSource& source, const CourseScene& scene, bool original_tracks, bool powder,
                         float wind, glm::vec2 board_half_extent, PoseSampler* recorded_sampler,
-                        PowderPlume::Detail detail) {
+                        PowderPlume::Detail detail, RecordedBody* recorded_body) {
     board_half_extent_ = board_half_extent;
     recorded_sampler_ = recorded_sampler;
+    recorded_body_ = recorded_body;
     scene_ = &scene;
     if (original_tracks) marks_.emplace(source, board_half_extent);
     if (!powder) return;
@@ -904,6 +1188,7 @@ void BoardEffects::reset() {
     if (pool_) pool_->reset();
     if (trail_) trail_->reset();
     if (plume_) plume_->reset();
+    plume_body_.reset();
     next_sample_ = recoveries_ = 0;
 }
 
@@ -944,9 +1229,11 @@ void BoardEffects::reposition() {
     if (pool_) pool_->reset();
     if (trail_) trail_->reposition();
     if (plume_) plume_->break_contact();
+    plume_body_.reset();
 }
 
-void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitting, const DeckSnowContact* support) {
+void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitting, const DeckSnowContact* support,
+                        const RiderBodyTick* rider, std::span<const BodyImprint> imprints) {
     const auto generation = ride.recovery_count();
     if (generation != recoveries_) {
         // G 10088150 reopens the emitters after the pre-move visibility
@@ -962,12 +1249,13 @@ void BoardEffects::step(const LiveRide& ride, const SnowCover& cover, bool emitt
     const TrackPoint body{p.x, p.y, p.z};
     const auto velocity = ride.published_velocity();
     // Live motion already places this board at the completed tick's body.
-    if (plume_) step_plume(ride.terrain(), cover, ride.physics_board(), body, velocity, ride.frame().airborne, support);
+    if (plume_) step_plume(ride.terrain(), cover, ride.physics_board(), body, velocity, ride.frame().airborne, rider,
+                           imprints, support);
     if (action) refresh(action, ride.terrain(), cover, ride.physics_board(), body, velocity);
 }
 
 void BoardEffects::step_remote(const HeightField& grid, const SnowCover& cover, const RemoteRider& remote,
-                               bool leaving) {
+                               bool leaving, const RiderBodyTick* rider, std::span<const BodyImprint> imprints) {
     const auto action = advance(remote.airborne(), remote.effects_before());
     if (action || plume_) {
         // G 10082e6f: the mover reads the last board publication, but the
@@ -975,14 +1263,16 @@ void BoardEffects::step_remote(const HeightField& grid, const SnowCover& cover, 
         const auto& p = remote.body().position;
         const TrackPoint body{p.x, p.y, p.z};
         const auto velocity = remote.estimated_velocity();
-        if (plume_) step_plume(grid, cover, remote.presented_board(), body, velocity, remote.airborne());
+        if (plume_)
+            step_plume(grid, cover, remote.presented_board(), body, velocity, remote.airborne(), rider, imprints);
         if (action) refresh(action, grid, cover, remote.board_before(), body, velocity);
     }
     if (marks_ && leaving) marks_->close();
 }
 
 void BoardEffects::step_review(const HeightField& grid, const SnowCover& cover, const PoseSampler& rig,
-                               const ReviewFrame& frame, bool emitting, bool reversing, float dispatch_time) {
+                               const ReviewFrame& frame, bool emitting, bool reversing, float dispatch_time,
+                               RecordedBody* rider) {
     const auto action = advance(frame.airborne, emitting, dispatch_time);
     if (action) {
         // G 10080157/79: current contact, geometry and slip, but the board
@@ -995,7 +1285,7 @@ void BoardEffects::step_review(const HeightField& grid, const SnowCover& cover, 
     if (marks_ && frame.visible_before && !frame.visible) marks_->close();
     if (plume_) {
         const auto tick = std::min(std::size_t(replay_display_tick(frame.cursor)), frame.path.points.size() - 1);
-        seek_plume(grid, cover, rig, frame.path, tick);
+        seek_plume(grid, cover, rig, frame.path, tick, rider);
         next_sample_ = tick + 1;
     }
 }
@@ -1004,7 +1294,7 @@ void BoardEffects::seek(const HeightField& grid, const SnowCover& cover, const T
     if (!recorded_sampler_) return;
     if (next_sample_ > sample + 1) reset();
     const auto count = recording.points.size();
-    if (plume_) seek_plume(grid, cover, *recorded_sampler_, recording, sample);
+    if (plume_) seek_plume(grid, cover, *recorded_sampler_, recording, sample, recorded_body_);
     if (!trail_ && !marks_) {
         // The plume and its presentation use the same 100 Hz cursor.
         if (plume_) next_sample_ = std::min(sample, count - 1) + 1;

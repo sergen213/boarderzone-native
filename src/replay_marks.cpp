@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <stdexcept>
 
 namespace boarder {
@@ -480,16 +481,32 @@ private:
     }
 };
 
-std::span<const SnowStroke> strokes_since(std::span<const SnowStroke> strokes, double oldest) {
-    const auto first = std::ranges::lower_bound(strokes, oldest, {}, &SnowStroke::tick);
-    return {first, strokes.end()};
+// Board and body strokes are kept in tick order and expire alike.
+auto strokes_since(const auto& strokes, double oldest) {
+    const auto first = std::ranges::lower_bound(strokes, oldest, {}, [](const auto& stroke) { return stroke.tick; });
+    return std::ranges::subrange(first, strokes.end());
 }
 
-void press_recorded(PowderField& field, std::span<const SnowStroke> strokes, double tick, double through) {
+void press_recorded(PowderField& field, const auto& strokes, double tick, double through) {
     for (const auto& stroke : strokes_since(strokes, tick - PowderField::max_age_ticks)) {
         if (stroke.tick > through) break;
         field.press(stroke);
     }
+}
+
+// Every rider's body parts press as their own streams.
+std::uint32_t next_body_stream() {
+    static std::uint32_t riders = 0;
+    return riders++ * body_parts;
+}
+
+void add_body_strokes(auto& strokes, std::span<const BodyImprint> imprints, double tick, std::uint32_t rider) {
+    const auto flat = [](glm::vec3 p) { return glm::vec2(p.x, p.z); };
+    for (const auto& imprint : imprints)
+        strokes.push_back({.from_a = flat(imprint.from_a), .from_b = flat(imprint.from_b),
+                           .to_a = flat(imprint.to_a), .to_b = flat(imprint.to_b),
+                           .half_width = imprint.half_width, .depth = imprint.depth, .impact = imprint.impact,
+                           .tick = tick, .stream = rider + unsigned(imprint.part)});
 }
 } // namespace
 
@@ -501,6 +518,7 @@ void ReplayMarks::load(const CourseSource& source, const Trajectory& recording, 
     ground_ = surface != nullptr;
     strip_ = {};
     strokes_.clear();
+    body_strokes_.clear();
     ends_.clear();
     ends_.reserve(count);
     const auto remember = [&](const TrackMesh& mesh) { ends_.push_back({unsigned(mesh.indices.size()), mesh.segments}); };
@@ -514,9 +532,14 @@ void ReplayMarks::load(const CourseSource& source, const Trajectory& recording, 
     if (surface) {
         PersistentTrail trail(source, *surface, count, wobble_snow);
         if (wobble_snow) strokes_.reserve(count);
+        const auto rider = next_body_stream();
         for (std::size_t sample = 0; sample < count; ++sample) {
             if (const auto stroke = trail.append_recorded(source.grid, source.cover, recording, sample, deck))
                 strokes_.push_back(*stroke);
+            if (wobble_snow && deck.body)
+                add_body_strokes(body_strokes_,
+                                 body_imprints(deck.body->tick(sample), source.grid, source.cover).all(),
+                                 double(sample), rider);
             remember(trail.mesh);
         }
         upload(trail.mesh, trail.material, "Recorded board marks");
@@ -555,6 +578,7 @@ void ReplayMarks::load(const CourseSource& source, const Trajectory& recording, 
 
 void ReplayMarks::press(PowderField& field, double sample) const {
     press_recorded(field, strokes_, sample, sample);
+    press_recorded(field, body_strokes_, sample, sample);
 }
 
 unsigned ReplayMarks::draw(render::IRenderer& renderer, double sample) const {
@@ -580,6 +604,7 @@ struct LiveSnow::Data {
     render::IRenderer& renderer;
     SnowCover cover;
     glm::vec2 half_extent;
+    const bool wobble_snow; // the body meets the snow under this switch only
     std::optional<DeckSnowContact> support;
     std::optional<PersistentTrail> trail;
     std::optional<BoardEffects> effects;
@@ -605,6 +630,15 @@ struct LiveSnow::Data {
     std::vector<SnowStroke> strokes;
     std::size_t next_stroke = 0, processed_ticks = 0;
 
+    // The rider's body in the snow, posed on every tick.
+    BodySweep sweep;
+    std::optional<RiderBodyTick> body;
+    BodyImprints imprints;
+    std::deque<BodyStroke> body_strokes; // the field's lifetime, oldest first
+    std::uint32_t stream = next_body_stream();
+    unsigned body_recoveries = 0;
+    std::optional<RecordedBody> recorded_body; // while reviewing
+
     // Extend the immutable recording's mesh prefix only when first visiting
     // new samples. A seek changes only the last drawable chunk's range.
     struct ReviewMarks {
@@ -615,12 +649,14 @@ struct LiveSnow::Data {
         std::vector<SnowStroke> strokes;
         double cursor = 0;
         End full_tail;
+        std::vector<BodyStroke> body_strokes;
     };
     std::optional<ReviewMarks> review;
 
     Data(const CourseSource& source, const CourseScene& scene, BoardTracks tracks, bool spray, float wind,
          glm::vec2 board_half_extent, const PoseSampler* rider_trail_rig, PowderPlume::Detail detail)
-        : grid(source.grid), renderer(source.renderer), cover(source.cover), half_extent(board_half_extent) {
+        : grid(source.grid), renderer(source.renderer), cover(source.cover), half_extent(board_half_extent),
+          wobble_snow(scene.wobble_snow) {
         if (tracks == BoardTracks::persistent) {
             trail.emplace(source, scene.ground_surface, segments_per_chunk + 1, scene.wobble_snow);
             if (scene.wobble_snow) strokes.reserve(max_strokes);
@@ -633,10 +669,25 @@ struct LiveSnow::Data {
 
     bool wobble() const { return trail && trail->material.snowRibbon; }
 
+    void set_body(const std::optional<BodyPose>& pose) {
+        body = sweep.next(pose);
+        imprints = body ? body_imprints(*body, grid, cover) : BodyImprints{};
+    }
+
+    // Queue this tick's imprints for the track field, at its newest tick.
+    void press_body() {
+        if (!wobble() || !processed_ticks) return;
+        const auto tick = last_tick();
+        while (!body_strokes.empty() && body_strokes.front().tick < tick - PowderField::max_age_ticks)
+            body_strokes.pop_front();
+        add_body_strokes(body_strokes, imprints.all(), tick, stream);
+    }
+
     void reset_persistent() {
         active = next = 0;
         samples = air_ticks = 0;
         strokes.clear();
+        body_strokes.clear();
         next_stroke = processed_ticks = 0;
         dirty = false;
         if (trail) trail->clear();
@@ -655,6 +706,10 @@ struct LiveSnow::Data {
             const auto before = trail->mesh.segments;
             if (const auto stroke = trail->append_recorded(grid, cover, path, sample, review->deck))
                 review->strokes.push_back(*stroke);
+            if (recorded_body && wobble())
+                add_body_strokes(review->body_strokes,
+                                 body_imprints(recorded_body->tick(sample), grid, cover).all(),
+                                 double(sample), stream);
             const auto& mesh = trail->mesh;
             dirty |= mesh.segments != before;
             ReviewMarks::End end = sample ? review->ends.back() : ReviewMarks::End{};
@@ -751,10 +806,13 @@ void LiveSnow::reset(const ReviewFrame* review, PoseSampler* review_rig) {
     auto& data = *data_;
     data.support.reset();
     data.review.reset();
+    data.set_body(std::nullopt);
+    data.recorded_body.reset();
+    if (review && review_rig && data.wobble_snow) data.recorded_body.emplace(*review_rig, review->path, false, data.grid, data.half_extent);
     if (review && data.wobble()) data.seek_review(*review, review_rig);
     else data.reset_persistent();
     data.emitting = true;
-    data.remote_resets = data.live_recoveries = 0;
+    data.remote_resets = data.live_recoveries = data.body_recoveries = 0;
     if (data.effects) data.effects->reset();
     if (auto& marks = data.rider_marks) {
         marks->trails.reset();
@@ -766,6 +824,7 @@ void LiveSnow::reset(const ReviewFrame* review, PoseSampler* review_rig) {
 void LiveSnow::reposition() {
     auto& data = *data_;
     data.support.reset();
+    data.set_body(std::nullopt);
     data.emitting = true;
     if (data.effects) data.effects->reposition();
     if (auto& marks = data.rider_marks) {
@@ -784,12 +843,26 @@ void LiveSnow::step(LiveRide& ride) {
     ride.draw_pose(std::nullopt);
     glm::mat4 world(frame.rotation);
     world[3] = glm::vec4(ride.draw_origin(), 1.f);
-    const auto deck = world * ride.sampler().live_board();
+    const auto deck = world * ride.sampler().composed_deck();
     step(ride, true, &deck);
 }
 
-void LiveSnow::step(const LiveRide& ride, bool emitting, const glm::mat4* drawn_deck) {
+void LiveSnow::step(LiveRide& ride, bool visible, const glm::mat4* drawn_deck) {
     auto& data = *data_;
+    if (data.body_recoveries != ride.recovery_count()) {
+        data.body_recoveries = ride.recovery_count();
+        data.set_body(std::nullopt); // a respawn sweeps nothing
+    }
+    std::optional<BodyPose> pose;
+    if (data.wobble_snow && visible) {
+        // A drawn deck was placed from the pose the caller has just drawn.
+        if (!drawn_deck) ride.draw_pose(std::nullopt);
+        glm::mat4 world(ride.frame().rotation);
+        world[3] = glm::vec4(ride.draw_origin(), 1.f);
+        pose = pose_body(ride.sampler(), world, data.half_extent, data.grid,
+                         !ride.frame().airborne && !ride.frame().falling);
+    }
+    data.set_body(pose);
     if (auto& marks = data.rider_marks) {
         const auto generation = ride.recovery_count();
         if (marks->recovery_generation != generation) {
@@ -817,7 +890,16 @@ void LiveSnow::step(const LiveRide& ride, bool emitting, const glm::mat4* drawn_
     } else {
         data.step_persistent(frame.display_position(), frame.rotation, frame.airborne);
     }
-    if (data.effects) data.effects->step(ride, data.cover, emitting, data.support ? &*data.support : nullptr);
+    data.press_body();
+    if (data.effects)
+        data.effects->step(ride, data.cover, visible, data.support ? &*data.support : nullptr,
+                           data.body ? &*data.body : nullptr, data.imprints.all());
+}
+
+const std::optional<RiderBodyTick>& LiveSnow::body() const { return data_->body; }
+std::span<const BodyImprint> LiveSnow::imprints() const { return data_->imprints.all(); }
+RecordedBody* LiveSnow::review_body() {
+    return data_->recorded_body ? &*data_->recorded_body : nullptr;
 }
 
 std::optional<glm::vec2> LiveSnow::deck_support() const {
@@ -828,8 +910,17 @@ std::optional<glm::vec2> LiveSnow::deck_support() const {
 
 void LiveSnow::step_review(const PoseSampler& rig, const ReviewFrame& frame, bool reversing, float dispatch_time) {
     auto& data = *data_;
+    // The recorded body is physically there even when the view cone hides it.
+    data.imprints = {};
+    data.body.reset();
+    if (data.recorded_body) {
+        const auto tick = std::min(std::size_t(replay_display_tick(frame.cursor)), frame.path.points.size() - 1);
+        data.body = data.recorded_body->tick(tick);
+        data.imprints = body_imprints(*data.body, data.grid, data.cover);
+    }
     if (data.effects)
-        data.effects->step_review(data.grid, data.cover, rig, frame, data.emitting, reversing, dispatch_time);
+        data.effects->step_review(data.grid, data.cover, rig, frame, data.emitting, reversing, dispatch_time,
+                                  data.recorded_body ? &*data.recorded_body : nullptr);
     if (auto& marks = data.rider_marks) {
         if (marks->trails.sample_due()) {
             if (reversing) marks->trails.reset();
@@ -844,19 +935,30 @@ void LiveSnow::step_review(const PoseSampler& rig, const ReviewFrame& frame, boo
     else data.step_persistent(frame.origin, frame.basis, frame.airborne);
 }
 
-void LiveSnow::step_remote(const RemoteRider& remote, bool visible_before) {
+void LiveSnow::step_remote(const RemoteRider& remote, bool visible_before, PoseSampler& rig) {
     auto& data = *data_;
     if (data.remote_resets != remote.resets()) {
         data.remote_resets = remote.resets();
         reposition();
     }
     if (!remote.ready()) {
+        data.set_body(std::nullopt);
         if (data.trail) ++data.processed_ticks;
         return;
     }
     const bool visible = remote.visible_for_presentation();
+    std::optional<BodyPose> pose;
+    if (data.wobble_snow && visible && remote.has_sample()) {
+        // The same frame RiderModel draws (G 10082f76).
+        rig.set_live_pose(remote.accepted_animation());
+        glm::mat4 world(remote.geometry_basis());
+        world[3] = glm::vec4(remote.body().position, 1.f);
+        pose = pose_body(rig, world, data.half_extent, data.grid, !remote.airborne());
+    }
+    data.set_body(pose);
     if (data.effects)
-        data.effects->step_remote(data.grid, data.cover, remote, visible_before && !visible);
+        data.effects->step_remote(data.grid, data.cover, remote, visible_before && !visible,
+                                  data.body ? &*data.body : nullptr, data.imprints.all());
     if (auto& marks = data.rider_marks) {
         if (marks->trails.sample_due()) {
             const auto pose = marks->poses.placed(remote.helpers_before(), remote.body().position,
@@ -866,27 +968,31 @@ void LiveSnow::step_remote(const RemoteRider& remote, bool visible_before) {
         if (visible_before != visible) marks->trails.set_visible(visible);
     }
     if (data.trail) data.step_persistent(remote.body().position, remote.geometry_basis(), remote.airborne());
+    data.press_body();
 }
 
 void LiveSnow::press(PowderField& field, double tick) const {
     const auto& data = *data_;
     if (data.review) {
-        press_recorded(field, data.review->strokes, tick, std::min(tick, data.review->cursor));
+        const auto through = std::min(tick, data.review->cursor);
+        press_recorded(field, data.review->strokes, tick, through);
+        press_recorded(field, data.review->body_strokes, tick, through);
         return;
     }
-    if (data.strokes.empty()) return;
     const auto last = data.last_tick();
     const double oldest = last - PowderField::max_age_ticks, offset = tick - last;
-    const std::span<const SnowStroke> strokes(data.strokes);
-    const auto first = strokes.size() == Data::max_strokes ? data.next_stroke : 0;
-    const auto press = [&](std::span<const SnowStroke> chronological) {
+    const auto press = [&](const auto& chronological) {
         for (auto stroke : strokes_since(chronological, oldest)) {
             stroke.tick += offset;
             field.press(stroke);
         }
     };
+    // Board first, then body, as a recording and a review press them.
+    const std::span<const SnowStroke> strokes(data.strokes);
+    const auto first = strokes.size() == Data::max_strokes ? data.next_stroke : 0;
     press(strokes.subspan(first));
-    if (first) press(strokes.first(first));
+    press(strokes.first(first));
+    press(data.body_strokes);
 }
 
 void LiveSnow::present() {
@@ -928,5 +1034,9 @@ RiderTrailStats LiveSnow::draw_rider_trails() {
 
 BoardEffectStats LiveSnow::draw_effects(unsigned trail_segments) {
     return data_->effects ? data_->effects->draw(data_->renderer, trail_segments) : BoardEffectStats{};
+}
+
+void LiveSnow::count_drawn(BoardEffectStats& stats) const {
+    if (data_->effects) data_->effects->count_drawn(stats);
 }
 } // namespace boarder

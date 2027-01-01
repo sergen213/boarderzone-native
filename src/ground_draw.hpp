@@ -2,6 +2,7 @@
 
 #include "deck_clearance.hpp"
 #include "ground_bands.hpp"
+#include "ground_far.hpp"
 #include "powder_geometry.hpp"
 
 #include <cstdint>
@@ -23,9 +24,14 @@ public:
     float deck_lift(std::span<const hr::render::Vertex> deck, const glm::mat4& deck_to_world, glm::vec3 eye) const;
     // After prepare: interpolated shader seam weight on visible refined near ground, otherwise zero.
     float powder_weight(glm::vec2 xz) const;
+    // The mesh powder_weight searches, null while nothing is displaced.
+    const PowderGeometry* powder_mesh() const { return powder_mesh_slot_ ? &powder_ : nullptr; }
     std::size_t part_count() const { return part_count_; }
     std::array<unsigned, 3> visible_rows{};
     unsigned draws = 0;
+    // Set for views wider than the installed range, whose footprint is rebuilt
+    // every frame: the far band then draws the course's retained cells.
+    bool retain_far = false;
 
 private:
     struct BandMesh {
@@ -46,6 +52,8 @@ private:
 
     std::array<GroundBand, 3> bands_;
     std::array<BandMesh, 3> meshes_;
+    GroundFar far_;
+    std::optional<unsigned> far_slot_; // Submission slot the far band takes this frame.
     GroundGeometry scratch_;
     PowderGeometry powder_;
     std::vector<std::uint32_t> packed_indices_;

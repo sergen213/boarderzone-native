@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,11 @@ public:
     bool generated() const { return bake_allowed_ && !depth_.empty(); }
     float visibility(float x, float z) const;
     float volume_visibility(const HeightField& grid, float x, float y, float z) const;
+    // The map both queries read, for kernels that repeat them: one byte a
+    // two-metre sample, empty until baked or loaded.
+    std::uint32_t width() const { return width_; }
+    std::uint32_t height() const { return height_; }
+    std::span<const std::uint8_t> samples() const { return depth_; }
 
 private:
     friend GroundShadows read_ground_shadows(const Installation&, const HeightField&, const std::string&,

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <set>
@@ -85,69 +86,14 @@ struct Seam {
     }
 };
 
-void subdivide(PowderGeometry& output, const Corners& corners, const Indices& source, const Seam& seam, unsigned n,
-               bool record, const auto& record_strip) {
-    std::array<std::uint32_t, (max_divisions + 1) * (max_divisions + 2) / 2> grid;
-    const auto at = [n](unsigned b, unsigned c) { return b * (2 * n + 3 - b) / 2 + c; };
-    const bool weighted = seam.coverage != std::array{1.f, 1.f, 1.f};
-    for (unsigned b = 0; b <= n; ++b) {
-        for (unsigned c = 0; c <= n - b; ++c) {
-            const Weights w{n - b - c, b, c};
-            auto& index = grid[at(b, c)];
-            const auto nearest = unsigned(std::max_element(w.begin(), w.end()) - w.begin());
-            if (w[nearest] == n) {
-                index = source[nearest];
-                output.vertices[index].uv1.x = seam.pinned_corner[nearest] ? 0.f : seam.coverage[nearest];
-                continue;
-            }
-            if ((!w[0] && seam.altitude[0] > 0) || (!w[1] && seam.altitude[1] > 0) || (!w[2] && seam.altitude[2] > 0)) {
-                // Collapse a locked edge onto its original endpoints, then drop
-                // the degenerate slivers. The coarse neighbor has no T-junction.
-                index = source[nearest];
-                continue;
-            }
-            index = std::uint32_t(output.vertices.size());
-            auto vertex = interpolate(corners, w, n);
-            vertex.uv1.x = seam.gate({vertex.position.x, vertex.position.z}, w, n);
-            if (weighted) {
-                const auto& p = seam.coverage;
-                // Use the same interpolation on both copies of a shared edge.
-                vertex.uv1.x *= float((double(p[0]) * w[0] + double(p[1]) * w[1] + double(p[2]) * w[2]) / n);
-            }
-            output.vertices.push_back(vertex);
-        }
+std::uint64_t hash_words(const void* data, std::size_t size) {
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::size_t at = 0; at < size; at += 4) {
+        std::uint32_t word;
+        std::memcpy(&word, static_cast<const std::byte*>(data) + at, sizeof word);
+        hash = (hash ^ word) * 1099511628211ull;
     }
-    const auto emit = [&](unsigned a, unsigned b, unsigned c) {
-        if (grid[a] != grid[b] && grid[b] != grid[c] && grid[c] != grid[a])
-            output.indices.insert(output.indices.end(), {grid[a], grid[b], grid[c]});
-    };
-    const auto row_bounds = [&](unsigned b) {
-        constexpr float infinity = std::numeric_limits<float>::infinity();
-        glm::vec2 low(infinity), high(-infinity);
-        for (unsigned c = 0, i = at(b, 0); c <= n - b; ++c) {
-            const auto& p = output.vertices[grid[i + c]].position;
-            const glm::vec2 xz(p.x, p.z);
-            low = glm::min(low, xz);
-            high = glm::max(high, xz);
-        }
-        return glm::vec4(low, high);
-    };
-    auto row = record ? row_bounds(0) : glm::vec4{};
-    for (unsigned b = 0; b < n; ++b) {
-        for (unsigned c = 0; c < n - b; ++c) {
-            const unsigned a = at(b, c), right = at(b + 1, c);
-            emit(a, right, a + 1);
-            if (c + 1 < n - b) emit(right, right + 1, a + 1);
-        }
-        if (record) {
-            // Bound the emitted strip by its two actual lattice rows, including
-            // endpoints used to collapse locked edges. Keep draw order at seams.
-            const auto next = row_bounds(b + 1);
-            record_strip(glm::vec4(glm::min(glm::vec2(row), glm::vec2(next)),
-                                   glm::max(glm::vec2(row.z, row.w), glm::vec2(next.z, next.w))));
-            row = next;
-        }
-    }
+    return hash;
 }
 } // namespace
 
@@ -164,6 +110,87 @@ PowderPatch powder_patch(unsigned ground_level, float stride, glm::vec4 dirty, g
     // The near strip's diagonal is sqrt(2) times a lattice interval.
     const auto divisions = unsigned(std::clamp(std::ceil(stride * (1.41421356f / .125f)), 1.f, float(max_divisions)));
     return {{minimum.x, minimum.y, maximum.x, maximum.y}, divisions};
+}
+
+const PowderGeometry::Subdivision& PowderGeometry::subdivision(const FaceKey& key) {
+    static_assert(sizeof(FaceKey) == 3 * sizeof(Vertex) + 10 * 4); // No padding to compare or hash.
+    auto& part = cache_[hash_words(&key, sizeof key)];
+    const bool cached = part.used && std::memcmp(&part.key, &key, sizeof key) == 0;
+    part.used = refined_;
+    if (cached) return part;
+    part.key = key;
+    part.serial = ++serials_;
+    part.vertices.clear();
+    part.indices.clear();
+    part.strips.clear();
+
+    const unsigned n = key.divisions;
+    const Corners corners{&key.corners[0], &key.corners[1], &key.corners[2]};
+    Seam seam{footprint(corners)};
+    for (unsigned i = 0; i < 3; ++i) {
+        seam.coverage[i] = key.coverage[i];
+        seam.altitude[i] = key.altitude[i];
+        seam.pinned_corner[i] = key.pinned[i];
+    }
+    const bool weighted = seam.coverage != std::array{1.f, 1.f, 1.f};
+    std::array<std::uint32_t, (max_divisions + 1) * (max_divisions + 2) / 2> grid;
+    const auto at = [n](unsigned b, unsigned c) { return b * (2 * n + 3 - b) / 2 + c; };
+    for (unsigned b = 0; b <= n; ++b) {
+        for (unsigned c = 0; c <= n - b; ++c) {
+            const Weights w{n - b - c, b, c};
+            auto& index = grid[at(b, c)];
+            const auto nearest = unsigned(std::max_element(w.begin(), w.end()) - w.begin());
+            // A corner itself, or a sample of a locked edge: collapse the latter
+            // onto its original endpoints, then drop the degenerate slivers.
+            // The coarse neighbor has no T-junction.
+            if (w[nearest] == n || (!w[0] && seam.altitude[0] > 0) || (!w[1] && seam.altitude[1] > 0) ||
+                (!w[2] && seam.altitude[2] > 0)) {
+                index = nearest;
+                continue;
+            }
+            index = std::uint32_t(3 + part.vertices.size());
+            auto vertex = interpolate(corners, w, n);
+            vertex.uv1.x = seam.gate({vertex.position.x, vertex.position.z}, w, n);
+            if (weighted) {
+                const auto& p = seam.coverage;
+                // Use the same interpolation on both copies of a shared edge.
+                vertex.uv1.x *= float((double(p[0]) * w[0] + double(p[1]) * w[1] + double(p[2]) * w[2]) / n);
+            }
+            part.vertices.push_back(vertex);
+        }
+    }
+    const auto emit = [&](unsigned a, unsigned b, unsigned c) {
+        if (grid[a] != grid[b] && grid[b] != grid[c] && grid[c] != grid[a])
+            part.indices.insert(part.indices.end(), {grid[a], grid[b], grid[c]});
+    };
+    const auto row_bounds = [&](unsigned b) {
+        constexpr float infinity = std::numeric_limits<float>::infinity();
+        glm::vec2 low(infinity), high(-infinity);
+        for (unsigned c = 0, i = at(b, 0); c <= n - b; ++c) {
+            const auto index = grid[i + c];
+            const auto& p = index < 3 ? key.corners[index].position : part.vertices[index - 3].position;
+            const glm::vec2 xz(p.x, p.z);
+            low = glm::min(low, xz);
+            high = glm::max(high, xz);
+        }
+        return glm::vec4(low, high);
+    };
+    auto row = row_bounds(0);
+    for (unsigned b = 0; b < n; ++b) {
+        for (unsigned c = 0; c < n - b; ++c) {
+            const unsigned a = at(b, c), right = at(b + 1, c);
+            emit(a, right, a + 1);
+            if (c + 1 < n - b) emit(right, right + 1, a + 1);
+        }
+        // Bound the emitted strip by its two actual lattice rows, including
+        // endpoints used to collapse locked edges. Keep draw order at seams.
+        const auto next = row_bounds(b + 1);
+        part.strips.push_back({glm::vec4(glm::min(glm::vec2(row), glm::vec2(next)),
+                                         glm::max(glm::vec2(row.z, row.w), glm::vec2(next.z, next.w))),
+                               std::uint32_t(part.indices.size())});
+        row = next;
+    }
+    return part;
 }
 
 float PowderGeometry::displacement_weight(glm::vec2 xz) const {
@@ -199,9 +226,11 @@ float PowderGeometry::displacement_weight(glm::vec2 xz) const {
 
 bool PowderGeometry::refine(std::span<const Vertex> source_vertices, std::span<const std::uint32_t> source_indices,
                             const GroundDrawRanges& source_ranges, const PowderPatch& patch, unsigned powder_materials) {
+    ++revision_;
     faces_.clear();
     strips_.clear();
     displaced_passes_ = 0;
+    ++refined_;
     if (!patch.divisions || !powder_materials) return false;
     const unsigned powder_passes = powder_materials | (powder_materials << 16);
     const auto read_triangle = [&](std::uint32_t first) {
@@ -296,30 +325,37 @@ bool PowderGeometry::refine(std::span<const Vertex> source_vertices, std::span<c
             at = candidate->first + 3;
             const auto triangle = read_triangle(candidate->first);
             const auto corners = corners_of(source_vertices, triangle);
-            Seam seam{footprint(corners)};
+            const auto points = footprint(corners);
+            FaceKey key{{*corners[0], *corners[1], *corners[2]}, {1.f, 1.f, 1.f}, {}, {}, n};
             for (unsigned i = 0; i < 3; ++i) {
-                seam.pinned_corner[i] = pinned.contains(seam.points[i]);
-                if (const auto corner = reduced_coverage.find(seam.points[i]); corner != reduced_coverage.end())
-                    seam.coverage[i] = corner->second;
-                const auto side = edge(seam.points, i);
+                key.pinned[i] = pinned.contains(points[i]);
+                if (const auto corner = reduced_coverage.find(points[i]); corner != reduced_coverage.end())
+                    key.coverage[i] = corner->second;
+                const auto side = edge(points, i);
                 if (edges.at(side).shared()) continue;
                 const auto delta = vector(side[1]) - vector(side[0]);
-                seam.altitude[i] = std::abs(cross(delta, vector(seam.points[i]) - vector(side[0]))) / glm::length(delta);
+                key.altitude[i] = std::abs(cross(delta, vector(points[i]) - vector(side[0]))) / glm::length(delta);
             }
+            const auto& part = subdivision(key);
+            for (unsigned i = 0; i < 3; ++i) vertices[triangle[i]].uv1.x = key.pinned[i] ? 0.f : key.coverage[i];
             const auto first_new_index = std::uint32_t(indices.size()), first_strip = std::uint32_t(strips_.size());
-            subdivide(*this, corners, triangle, seam, n, !candidate->face->recorded, [&](glm::vec4 bounds) {
-                strips_.push_back({bounds, std::uint32_t(indices.size())});
-            });
+            const auto base = std::uint32_t(vertices.size());
+            vertices.insert(vertices.end(), part.vertices.begin(), part.vertices.end());
+            for (const auto index : part.indices) indices.push_back(index < 3 ? triangle[index] : base + index - 3);
             if (!candidate->face->recorded) {
-                const auto a = vector(seam.points[0]), b = vector(seam.points[1]), c = vector(seam.points[2]);
+                for (const auto& strip : part.strips)
+                    strips_.push_back({strip.bounds, first_new_index + strip.index_end});
+                const auto a = vector(points[0]), b = vector(points[1]), c = vector(points[2]);
                 const auto low = glm::min(a, glm::min(b, c)), high = glm::max(a, glm::max(b, c));
-                faces_.push_back({{low, high}, high.x, first_new_index, first_strip, std::uint32_t(strips_.size())});
+                faces_.push_back({{low, high}, high.x, first_new_index, first_strip, std::uint32_t(strips_.size()),
+                                  part.serial});
                 candidate->face->recorded = true;
             }
         }
         indices.insert(indices.end(), source_indices.begin() + at, source_indices.begin() + first + count);
         ranges[pass] = {draw_first, std::uint32_t(indices.size() - draw_first)};
     }
+    std::erase_if(cache_, [&](const auto& entry) { return entry.second.used != refined_; });
     std::ranges::sort(faces_, {}, [](const Footprint& face) { return face.bounds.x; });
     float right = faces_.front().bounds.z;
     for (auto& face : faces_) face.prefix_right = right = std::max(right, face.bounds.z);

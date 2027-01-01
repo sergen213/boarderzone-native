@@ -56,7 +56,7 @@ for backend in opengl vulkan; do
             if $total == null then $passes == null and $source == null
             else ($source | type == "number" and . == floor and . >= 1 and . <= $i) and
                 ($passes | type == "object") and
-                all($total, $passes.shadow, $passes.scene, $passes.sprites; type == "number" and . >= 0)
+                all($total, $passes.shadow, $passes.scene, $passes.sprites, $passes.compute; type == "number" and . >= 0)
             end)) and
         (.frame_ms | sort | .[1]) == .submit_and_present_ms.p50 and
         (.frame_ms | max) == .submit_and_present_ms.max and
@@ -237,7 +237,7 @@ for backend in opengl vulkan; do
                 $report.gpu_ms[$i] as $total | $report.gpu_pass_ms[$i] as $passes |
                 if $source == null then $total == null and $passes == null
                 else ($i + 1 - $source) as $age | $age >= 1 and $age <= 4 and
-                    all($total, $passes.shadow, $passes.scene, $passes.sprites; measured)
+                    all($total, $passes.shadow, $passes.scene, $passes.sprites, $passes.compute; measured)
                 end)' "$prefix-touchdown.json" >/dev/null
     fi
     jq -se 'map({board_snow_mean, board_snow_coat, powder_mist, powder_clumps}) | .[0] == .[1]' \

@@ -2,6 +2,7 @@
 
 #include "installation.hpp"
 #include "replay_animation.hpp"
+#include "rider_body.hpp"
 #include "world_config.hpp"
 #include <cstddef>
 #include <memory>
@@ -112,10 +113,17 @@ public:
     BoardFrame published_board(const Trajectory& recording, RecordedRig state) const;
     // Absolute deck placement from the currently sampled, leg-corrected display pose.
     BoardFrame display_board(const RideBody& body) const;
-    // Board axes and origin in rider-local metres, without mesh scaling.
-    glm::mat4 live_board() const;
+    // Board axes and origin of the composed skeleton (live pose or last
+    // sample) in the drawn rider's local metres, without mesh scaling.
+    glm::mat4 composed_deck() const;
     // Skin only on demand. The returned span borrows the sampler's storage.
     RiderPose live_pose(std::optional<unsigned> level = 0);
+
+    // Snow capsules around the composed skeleton (live pose or last sample),
+    // without skinning. placement maps the drawn rider's local metres, stance
+    // reflection included, to the world. Radius 0 marks a part a custom rig
+    // has no bones for.
+    BodyCapsules body_capsules(const glm::mat4& placement);
 
 private:
     struct Data;

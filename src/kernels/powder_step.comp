@@ -1,0 +1,505 @@
+#version 450
+// variants: CARRY SWIRL PUSH BODY DIVERGE DIVERGE_BODY RELAX PROJECT PROJECT_BODY DUST DUST_BODY
+//
+// One step of the snowboard's powder volume (powder_flow.cpp orders the passes).
+// Adapted from dxu/wobble-fx (MIT), 23a6b012, snow/docs/powder/flow.mjs: Stam's
+// semi-Lagrangian flow, Fedkiw/Stam/Jensen curl confinement and limited
+// MacCormack dust transport. The course's positive Y points down.
+// The rider's body is the donor's ball (`solids`) as ten swept capsules; the
+// _BODY variants run while one is in the box.
+
+#if defined(DIVERGE_BODY)
+#define DIVERGE
+#define WALLS_BODY
+#elif defined(PROJECT_BODY)
+#define PROJECT
+#define WALLS_BODY
+#elif defined(DUST_BODY)
+#define DUST
+#define WALLS_BODY
+#endif
+
+#if defined(RELAX)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+#else
+// Rows of x-adjacent cells, which the buffers hold contiguously.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
+
+CONSTANTS {
+    ivec4 lo;     // first cell the step solves; w = volume width and depth
+    ivec4 hi;     // one past its last cell; w = volume height
+    ivec4 old_lo; // the previous step's cells in this step's
+    ivec4 old_hi; // w = 1 while pressure still comes from the previous step
+    ivec4 shift;  // this step's cell + shift = the previous step's cell
+    vec4 time;    // seconds, cells per metre/second of speed, air drag, wind mix
+    vec4 drift;   // ambient wind in m/s; w = dust thinning
+    vec4 turns;   // seconds each noise field moves; z, w = whether it keeps its history
+} c;
+
+// Per column, including a halo one column wide: floor normal and first solid row.
+layout(BUFFER(0)) readonly buffer Floor { vec4 floor_columns[]; };
+
+const vec3 down = vec3(0.0, 1.0, 0.0);
+const ivec3 X = ivec3(1, 0, 0), Y = ivec3(0, 1, 0), Z = ivec3(0, 0, 1);
+
+float cell_size() { return c.lo.w == 64 ? .10 : .055; }
+ivec3 volume() { return ivec3(c.lo.w, c.hi.w, c.lo.w); }
+int at(ivec3 p) { return p.x + c.lo.w * (p.y + c.hi.w * p.z); }
+
+bool within(ivec3 p, ivec3 lo, ivec3 hi) {
+    return all(greaterThanEqual(p, lo)) && all(lessThan(p, hi));
+}
+// Fields are only defined in the cells their step solved: above the deepest floor.
+bool stepped(ivec3 p) { return within(p, c.lo.xyz, c.hi.xyz); }
+bool kept(ivec3 p) { return within(p, c.old_lo.xyz, c.old_hi.xyz); }
+
+vec4 floor_at(int x, int z) { return floor_columns[x + 1 + (c.lo.w + 2) * (z + 1)]; }
+bool air(ivec3 p) { return float(p.y) < floor_at(p.x, p.z).w; }
+
+struct Walls { bool below, left, right, back, front; };
+
+Walls walls(ivec3 p) {
+    float y = float(p.y);
+    return Walls(y + 1.0 == floor_at(p.x, p.z).w,
+                 y >= floor_at(p.x - 1, p.z).w, y >= floor_at(p.x + 1, p.z).w,
+                 y >= floor_at(p.x, p.z - 1).w, y >= floor_at(p.x, p.z + 1).w);
+}
+
+vec3 slide(vec3 velocity, ivec3 p) {
+    Walls w = walls(p);
+    if (!(w.below || w.left || w.right || w.back || w.front))
+        return velocity;
+    vec3 normal = floor_at(p.x, p.z).xyz;
+    return velocity - min(0.0, dot(velocity, normal)) * normal;
+}
+
+#if defined(BODY) || defined(WALLS_BODY)
+// Positions in the box's cells; from_a.w = radius, from_b.w = samples of the sweep.
+struct Capsule {
+    vec4 from_a, from_b, to_a, to_b;
+    vec4 speed_a, speed_b; // the ends' wall velocity in m/s
+};
+#if defined(BODY)
+#define BODY_SLOT 3
+#elif defined(DIVERGE)
+#define BODY_SLOT 4
+#elif defined(PROJECT)
+#define BODY_SLOT 7
+#else
+#define BODY_SLOT 10
+#endif
+layout(BUFFER(BODY_SLOT)) readonly buffer Body {
+    Capsule capsules[10];
+    uint body_bricks[]; // per cube of 8^3 cells, the capsules that reach within a cell of it
+};
+uint body_near(ivec3 p) {
+    ivec3 b = p >> 3, size = (volume() + 7) >> 3;
+    return body_bricks[b.x + size.x * (b.y + size.y * b.z)];
+}
+#endif
+
+float edge_fade(int cells) {
+    float t = clamp((float(cells) + .5) * cell_size() / .4, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+// 0 at the open sides of the box, 1 a little way in.
+float inward(ivec3 p) {
+    int edge = int(.4 / cell_size() + .5);
+    ivec3 size = volume();
+    int side = min(min(min(p.x, size.x - 1 - p.x), min(p.z, size.z - 1 - p.z)), edge);
+    return edge_fade(side) * edge_fade(min(p.y, edge));
+}
+
+struct Stencil { ivec3 cell, up; vec3 f; };
+
+// Cell centres sit at integer coordinates; reads past the volume's sides stay on them.
+Stencil stencil(vec3 p) {
+    p = clamp(p, vec3(0.0), vec3(volume() - 1));
+    ivec3 cell = ivec3(p);
+    return Stencil(cell, min(cell + 1, volume() - 1) - cell, p - vec3(cell));
+}
+ivec3 tap(Stencil s, int i) { return s.cell + s.up * ivec3(i & 1, (i >> 1) & 1, i >> 2); }
+
+#define TRILINEAR(read, s) \
+    mix(mix(mix(read(tap(s, 0)), read(tap(s, 1)), s.f.x), mix(read(tap(s, 2)), read(tap(s, 3)), s.f.x), s.f.y), \
+        mix(mix(read(tap(s, 4)), read(tap(s, 5)), s.f.x), mix(read(tap(s, 6)), read(tap(s, 7)), s.f.x), s.f.y), s.f.z)
+
+#if defined(PUSH) || defined(DUST)
+struct Source {
+    vec4 at;       // centre in the box's cells
+    vec4 velocity; // w = outward speed
+    vec4 factors;  // push strength, overlapping kicks, dust amount
+    ivec4 push_from, push_to, dust_from, dust_to; // from.w = first weight
+};
+#if defined(PUSH)
+layout(BUFFER(4)) readonly buffer Sources {
+#else
+layout(BUFFER(5)) readonly buffer Sources {
+#endif
+    Source sources[64]; // thickest first, as upstream pushes them
+    float weights[];    // each support's x, then y, then z Gaussian integrals
+};
+// Per cube of 8^3 cells, a bit for every source whose supports reach into it.
+#if defined(PUSH)
+layout(BUFFER(6)) readonly buffer Reached { uvec2 reached[]; };
+#else
+layout(BUFFER(8)) readonly buffer Reached { uvec2 reached[]; };
+#endif
+
+uvec2 sources_near(ivec3 p) {
+    ivec3 b = p >> 3, size = (volume() + 7) >> 3;
+    return reached[b.x + size.x * (b.y + size.y * b.z)];
+}
+
+// The CPU integrates each Gaussian over the cells (erf), one axis at a time.
+float coverage(ivec3 p, ivec4 from, ivec4 to) {
+    ivec3 q = p - from.xyz, size = to.xyz - from.xyz;
+    return weights[from.w + q.x] * weights[from.w + size.x + q.y] * weights[from.w + size.x + size.y + q.z];
+}
+#endif
+
+#if defined(CARRY)
+layout(BUFFER(1)) readonly buffer Previous { vec4 previous[]; }; // velocity, density
+layout(BUFFER(2)) writeonly buffer Carried { vec4 carried[]; };
+
+vec3 old_velocity(ivec3 p) { return kept(p) ? previous[at(p + c.shift.xyz)].xyz : vec3(0.0); }
+
+void step_cell(ivec3 p) {
+    vec3 moved = vec3(0.0);
+    if (air(p)) {
+        Stencil s = stencil(vec3(p) - old_velocity(p) * c.time.y);
+        moved = TRILINEAR(old_velocity, s);
+    }
+    carried[at(p)] = vec4(moved, 0.0);
+}
+#endif
+
+#if defined(SWIRL)
+layout(BUFFER(1)) readonly buffer Carried { vec4 carried[]; };
+layout(BUFFER(2)) writeonly buffer Swirl { vec4 swirl[]; }; // axis, speed
+
+vec3 wind(ivec3 p) { return stepped(p) ? carried[at(p)].xyz : vec3(0.0); }
+
+void step_cell(ivec3 p) {
+    vec3 spin = vec3(0.0);
+    if (air(p)) {
+        vec3 dx = wind(p + X) - wind(p - X), dy = wind(p + Y) - wind(p - Y), dz = wind(p + Z) - wind(p - Z);
+        spin = vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) * (.5 / cell_size());
+    }
+    swirl[at(p)] = vec4(spin, length(spin));
+}
+#endif
+
+#if defined(PUSH)
+layout(BUFFER(1)) readonly buffer Previous { vec4 previous[]; };
+layout(BUFFER(2)) readonly buffer Carried { vec4 carried[]; };
+layout(BUFFER(3)) readonly buffer Swirl { vec4 swirl[]; };
+layout(BUFFER(5)) writeonly buffer Next { vec4 next[]; };
+
+float spin(ivec3 p) { return stepped(p) ? swirl[at(p)].w : 0.0; }
+
+// Successive lerps to one velocity multiply the unmoved fraction, so merged
+// sources keep pushing as often as they did apart.
+float overlapping_kicks(float weight, int kicks) {
+    if (kicks == 1)
+        return weight;
+    float unmoved = 1.0;
+    for (float rest = 1.0 - weight; kicks > 0; kicks >>= 1, rest *= rest)
+        if ((kicks & 1) != 0)
+            unmoved *= rest;
+    return 1.0 - unmoved;
+}
+
+void step_cell(ivec3 p) {
+    if (!air(p)) {
+        next[at(p)] = vec4(0.0);
+        return;
+    }
+    float cell = cell_size(), cells_per_metre = 1.0 / cell, dt = c.time.x;
+    vec3 v = carried[at(p)].xyz;
+    v.y += dt * .9 * min(2.0, kept(p) ? previous[at(p + c.shift.xyz)].w : 0.0);
+    vec3 toward = vec3(spin(p + X) - spin(p - X), spin(p + Y) - spin(p - Y), spin(p + Z) - spin(p - Z));
+    v += dt * 16.0 * cell * cross(toward / (length(toward) + 1e-3), swirl[at(p)].xyz);
+    v.x += (c.drift.x - v.x) * c.time.w;
+    v.z += (c.drift.z - v.z) * c.time.w;
+    // In source order: thickest first.
+    uvec2 near = sources_near(p);
+    for (int word = 0; word < 2; ++word)
+        for (uint bits = near[word]; bits != 0u; bits &= bits - 1u) {
+            int i = 32 * word + findLSB(bits);
+            if (!within(p, sources[i].push_from.xyz, sources[i].push_to.xyz))
+                continue;
+            vec3 away = vec3(p) - sources[i].at.xyz;
+            vec3 velocity = sources[i].velocity.xyz +
+                            away * (sources[i].velocity.w / (length(away) + .01 * cells_per_metre));
+            float weight = coverage(p, sources[i].push_from, sources[i].push_to) * sources[i].factors.x;
+            v = mix(v, velocity, overlapping_kicks(weight, int(sources[i].factors.y)));
+        }
+    next[at(p)] = vec4(slide(v, p) * (c.time.z * (.9 + .1 * inward(p))), 0.0);
+}
+#endif
+
+#if defined(BODY)
+// Cells the body passed through during the step take its velocity, by the share
+// of the step they spent inside 94 % of a capsule. That share also keeps dust
+// out and, above a half, makes a wall. Sampling the sweep no further apart than
+// the radius keeps thin, fast limbs from skipping cells or flickering.
+layout(BUFFER(1)) buffer Next { vec4 next[]; };
+layout(BUFFER(2)) buffer Solid { vec4 solid[]; }; // wall velocity, covered share; CARRY left zero
+
+void step_cell(ivec3 p) {
+    uint near = body_near(p);
+    if (near == 0u || !air(p))
+        return;
+    vec3 x = vec3(p), speed = vec3(0.0);
+    float covered = 0.0;
+    for (uint bits = near; bits != 0u; bits &= bits - 1u) {
+        Capsule b = capsules[findLSB(bits)];
+        int samples = int(b.from_b.w);
+        float sum = 0.0, along = 0.0;
+        for (int i = 0; i < samples; ++i) {
+            float s = (float(i) + .5) / float(samples);
+            vec3 a = mix(b.from_a.xyz, b.to_a.xyz, s), axis = mix(b.from_b.xyz, b.to_b.xyz, s) - a;
+            float h = clamp(dot(x - a, axis) / max(dot(axis, axis), 1e-6), 0.0, 1.0);
+            float inside = clamp(b.from_a.w - distance(x, a + h * axis) + .5, 0.0, 1.0);
+            sum += inside;
+            along += inside * h;
+        }
+        float share = sum / float(samples);
+        if (share > covered) {
+            covered = share;
+            speed = mix(b.speed_a.xyz, b.speed_b.xyz, along / sum);
+        }
+    }
+    if (covered > 0.0) {
+        solid[at(p)] = vec4(speed, covered);
+        next[at(p)].xyz = mix(next[at(p)].xyz, speed, covered);
+    }
+}
+#endif
+
+#if defined(DIVERGE)
+layout(BUFFER(1)) readonly buffer Next { vec4 next[]; };
+// Divergence, and how many terrain or body faces the cell has; -1 in solid cells.
+layout(BUFFER(2)) writeonly buffer Cells { vec2 cells[]; };
+#if defined(WALLS_BODY)
+layout(BUFFER(3)) readonly buffer Solid { vec4 solid[]; };
+bool blocked(ivec3 p) { return stepped(p) && solid[at(p)].w > .5; }
+#endif
+
+// A body cell's velocity is the wall's, so a moving limb pushes air out of its way.
+vec3 wind(ivec3 p) { return stepped(p) ? next[at(p)].xyz : vec3(0.0); }
+
+void step_cell(ivec3 p) {
+    if (!air(p)) {
+        cells[at(p)] = vec2(0.0, -1.0);
+        return;
+    }
+    Walls w = walls(p);
+    bool above = false;
+#if defined(WALLS_BODY)
+    if (body_near(p) != 0u) {
+        if (blocked(p)) {
+            cells[at(p)] = vec2(0.0, -1.0);
+            return;
+        }
+        w = Walls(w.below || blocked(p + Y), w.left || blocked(p - X), w.right || blocked(p + X),
+                  w.back || blocked(p - Z), w.front || blocked(p + Z));
+        above = blocked(p - Y);
+    }
+#endif
+    cells[at(p)] = vec2(
+        .5 * (wind(p + X).x - wind(p - X).x + wind(p + Y).y - wind(p - Y).y + wind(p + Z).z - wind(p - Z).z),
+        float(int(w.below) + int(above) + int(w.left) + int(w.right) + int(w.back) + int(w.front)));
+}
+#endif
+
+#if defined(RELAX)
+// Two Jacobi rounds per dispatch over tiles held in shared memory, with the
+// halo of two cells that makes both rounds exact.
+layout(BUFFER(1)) readonly buffer Pressure { float pressure[]; };
+layout(BUFFER(2)) writeonly buffer Relaxed { float relaxed[]; };
+layout(BUFFER(3)) readonly buffer Cells { vec2 cells[]; };
+
+const ivec3 tile = ivec3(8, 8, 4), inner = tile + 2, outer = tile + 4;
+shared float loaded[12 * 12 * 8];
+shared float first[10 * 10 * 6];
+shared vec2 cell[10 * 10 * 6];
+
+ivec3 unflatten(uint i, ivec3 size) {
+    return ivec3(int(i) % size.x, int(i) / size.x % size.y, int(i) / (size.x * size.y));
+}
+
+// Past the solved cells the pressure is zero. The first round warm-starts from the previous step.
+float pressure_at(ivec3 p) {
+    if (!stepped(p))
+        return 0.0;
+    if (c.old_hi.w == 0)
+        return pressure[at(p)];
+    return kept(p) ? pressure[at(p + c.shift.xyz)] : 0.0;
+}
+
+// Terrain faces read the air cell's own pressure (zero gradient); solid cells hold zero.
+#define ROUND(field, i, row, slice, data) \
+    ((data).y < 0.0 ? 0.0 : \
+     (field[(i) + 1] + field[(i) - 1] + field[(i) + (row)] + field[(i) - (row)] + field[(i) + (slice)] + \
+      field[(i) - (slice)] + (data).y * field[i] - (data).x) / 6.0)
+
+void main() {
+    ivec3 origin = c.lo.xyz + ivec3(gl_WorkGroupID) * tile;
+    uint lane = gl_LocalInvocationIndex, lanes = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
+    for (uint i = lane; i < 12u * 12u * 8u; i += lanes)
+        loaded[i] = pressure_at(origin + unflatten(i, outer) - 2);
+    for (uint i = lane; i < 10u * 10u * 6u; i += lanes) {
+        ivec3 p = origin + unflatten(i, inner) - 1;
+        cell[i] = stepped(p) ? cells[at(p)] : vec2(0.0, -1.0);
+    }
+    barrier();
+    for (uint i = lane; i < 10u * 10u * 6u; i += lanes) {
+        ivec3 h = unflatten(i, inner) + 1;
+        int j = h.x + outer.x * (h.y + outer.y * h.z);
+        first[i] = ROUND(loaded, j, outer.x, outer.x * outer.y, cell[i]);
+    }
+    barrier();
+    ivec3 local = ivec3(gl_LocalInvocationID), p = origin + local;
+    if (any(greaterThanEqual(p, c.hi.xyz)))
+        return;
+    ivec3 h = local + 1;
+    int j = h.x + inner.x * (h.y + inner.y * h.z);
+    relaxed[at(p)] = ROUND(first, j, inner.x, inner.x * inner.y, cell[j]);
+}
+#endif
+
+#if defined(PROJECT) || defined(DUST)
+// Where the dust in a cell moves during the step, in cells: with the air, sinking.
+vec3 dust_step(vec3 velocity, ivec3 p) { return slide(velocity + down * .16, p) * c.time.y; }
+#endif
+
+#if defined(PROJECT)
+// Removes the pressure gradient from the wind, then carries the dust forward
+// along it, keeping the departure stencil's range for the correction.
+layout(BUFFER(1)) readonly buffer Pressure { float pressure[]; };
+layout(BUFFER(2)) buffer Next { vec4 next[]; };
+layout(BUFFER(3)) readonly buffer Previous { vec4 previous[]; };
+layout(BUFFER(4)) writeonly buffer Forward { float forward[]; };
+layout(BUFFER(5)) writeonly buffer Limits { vec4 limits[]; }; // departure stencil's min, max
+
+float pressure_at(ivec3 p) { return stepped(p) ? pressure[at(p)] : 0.0; }
+float old_density(ivec3 p) { return kept(p) ? previous[at(p + c.shift.xyz)].w : 0.0; }
+
+#if defined(WALLS_BODY)
+layout(BUFFER(6)) readonly buffer Solid { vec4 solid[]; };
+bool blocked(ivec3 p) { return stepped(p) && solid[at(p)].w > .5; }
+#endif
+
+// The wind with the pressure gradient removed. Body cells keep the wall's.
+vec3 project_wind(ivec3 p) {
+    Walls w = walls(p);
+    bool above = false;
+#if defined(WALLS_BODY)
+    if (body_near(p) != 0u) {
+        if (blocked(p))
+            return next[at(p)].xyz;
+        w = Walls(w.below || blocked(p + Y), w.left || blocked(p - X), w.right || blocked(p + X),
+                  w.back || blocked(p - Z), w.front || blocked(p + Z));
+        above = blocked(p - Y);
+    }
+#endif
+    vec3 slope = vec3(
+        pressure_at(w.right ? p : p + X) - pressure_at(w.left ? p : p - X),
+        pressure_at(w.below ? p : p + Y) - pressure_at(above ? p : p - Y),
+        pressure_at(w.front ? p : p + Z) - pressure_at(w.back ? p : p - Z));
+    return slide(next[at(p)].xyz - .5 * slope, p);
+}
+
+void step_cell(ivec3 p) {
+    float moved = 0.0, low = 0.0, high = 0.0;
+    if (air(p)) {
+        vec3 velocity = project_wind(p);
+        next[at(p)].xyz = velocity;
+        Stencil s = stencil(vec3(p) - dust_step(velocity, p));
+        float v[8];
+        for (int i = 0; i < 8; ++i)
+            v[i] = old_density(tap(s, i));
+        moved = mix(mix(mix(v[0], v[1], s.f.x), mix(v[2], v[3], s.f.x), s.f.y),
+                    mix(mix(v[4], v[5], s.f.x), mix(v[6], v[7], s.f.x), s.f.y), s.f.z);
+        low = high = v[0];
+        for (int i = 1; i < 8; ++i) {
+            low = min(low, v[i]);
+            high = max(high, v[i]);
+        }
+    }
+    forward[at(p)] = moved;
+    limits[at(p)] = vec4(low, high, 0.0, 0.0);
+}
+#endif
+
+#if defined(DUST)
+// MacCormack's correction, this step's deposits and thinning, and the two noise
+// offsets carried by the projected wind without settling.
+layout(BUFFER(1)) readonly buffer Previous { vec4 previous[]; };
+layout(BUFFER(2)) buffer Next { vec4 next[]; };
+layout(BUFFER(3)) readonly buffer Forward { float forward[]; };
+layout(BUFFER(4)) readonly buffer Limits { vec4 limits[]; };
+layout(BUFFER(6)) readonly buffer PreviousStretch { vec4 previous_stretch[]; };
+layout(BUFFER(7)) writeonly buffer Stretch { vec4 stretch[]; };
+#if defined(WALLS_BODY)
+layout(BUFFER(9)) readonly buffer Solid { vec4 solid[]; };
+#endif
+
+float forward_at(ivec3 p) { return stepped(p) ? forward[at(p)] : 0.0; }
+vec3 offset_a(ivec3 p) { return kept(p) ? previous_stretch[2 * at(p + c.shift.xyz)].xyz : vec3(0.0); }
+vec3 offset_b(ivec3 p) { return kept(p) ? previous_stretch[2 * at(p + c.shift.xyz) + 1].xyz : vec3(0.0); }
+
+void step_cell(ivec3 p) {
+    float dust = 0.0;
+    vec3 a = vec3(0.0), b = vec3(0.0);
+    if (air(p)) {
+        vec3 velocity = next[at(p)].xyz;
+        float moved = forward[at(p)], before = kept(p) ? previous[at(p + c.shift.xyz)].w : 0.0;
+        // An empty departure stencil cannot gain dust from the round trip.
+        if (moved != 0.0 || before != 0.0) {
+            Stencil s = stencil(vec3(p) + dust_step(velocity, p));
+            float back = TRILINEAR(forward_at, s);
+            dust = clamp(moved + .5 * (before - back), limits[at(p)].x, limits[at(p)].y);
+        }
+        uvec2 near = sources_near(p);
+        for (int word = 0; word < 2; ++word)
+            for (uint bits = near[word]; bits != 0u; bits &= bits - 1u) {
+                int i = 32 * word + findLSB(bits);
+                if (within(p, sources[i].dust_from.xyz, sources[i].dust_to.xyz))
+                    dust += sources[i].factors.z * coverage(p, sources[i].dust_from, sources[i].dust_to);
+            }
+        dust = min(4.0, max(0.0, dust * c.drift.w - c.time.x * .012)) * (.92 + .08 * inward(p));
+#if defined(WALLS_BODY)
+        // Neither carried nor deposited inside the body.
+        if (body_near(p) != 0u)
+            dust *= 1.0 - solid[at(p)].w;
+#endif
+
+        float cells_per_metre = 1.0 / cell_size();
+        if (c.turns.x > 0.0) {
+            vec3 move = c.turns.x * velocity;
+            Stencil s = stencil(vec3(p) - move * cells_per_metre);
+            a = (c.turns.z != 0.0 ? TRILINEAR(offset_a, s) : vec3(0.0)) - move;
+        }
+        if (c.turns.y > 0.0) {
+            vec3 move = c.turns.y * velocity;
+            Stencil s = stencil(vec3(p) - move * cells_per_metre);
+            b = (c.turns.w != 0.0 ? TRILINEAR(offset_b, s) : vec3(0.0)) - move;
+        }
+    }
+    next[at(p)].w = dust;
+    stretch[2 * at(p)] = vec4(a, 0.0);
+    stretch[2 * at(p) + 1] = vec4(b, 0.0);
+}
+#endif
+
+#if !defined(RELAX)
+void main() {
+    ivec3 p = c.lo.xyz + ivec3(gl_GlobalInvocationID);
+    if (all(lessThan(p, c.hi.xyz)))
+        step_cell(p);
+}
+#endif

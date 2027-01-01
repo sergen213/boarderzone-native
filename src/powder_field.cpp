@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
+#include <glm/common.hpp>
+#include <limits>
+#include <utility>
 
 namespace boarder {
 namespace {
@@ -10,7 +14,102 @@ constexpr int side = static_cast<int>(PowderField::size);
 constexpr float cell_width = PowderField::extent / side;
 constexpr float height_limit = .20f;
 constexpr double retirement_ticks = 1000.;
-constexpr glm::vec2 breeze(.93f, .37f); // Wobble FX wind in the horizontal XZ plane.
+constexpr float fade_seconds = static_cast<float>((PowderField::max_age_ticks - retirement_ticks) * .01);
+
+// rise_ has one extra column and row, and room for the last row's vector loads.
+constexpr int rise_side = side + 1;
+constexpr int rise_cells = rise_side * rise_side + 16;
+constexpr int rise_at(int cell) { return cell + cell / side; }
+
+// The eight neighbours, in the order their slump transfers add up. Directions
+// 0, 2, 4 and 5 lead to a later cell; opposite[] is the way back.
+constexpr int cell_step[8]{1, -1, side, -side, side + 1, side - 1, 1 - side, -side - 1};
+constexpr int rise_step[8]{1, -1, rise_side, -rise_side, rise_side + 1, rise_side - 1, 1 - rise_side, -rise_side - 1};
+constexpr int opposite[8]{1, 0, 3, 2, 7, 6, 5, 4};
+
+// The kernels' vector helpers are all inlined into their target clones.
+#pragma GCC diagnostic ignored "-Wpsabi"
+using Lanes = float __attribute__((vector_size(32)));
+using Flags = int __attribute__((vector_size(32)));
+
+// Eight consecutive floats of a grid, at any alignment.
+using Run8 = float __attribute__((vector_size(32), aligned(4), may_alias));
+
+// Marks the neighbour pairs steeper than the loose repose angle, eight cells at
+// a time, on the earlier cell of each pair unless that one is level.
+[[gnu::target_clones("avx2", "default")]]
+void mark_slopes(const float* rise, const std::uint16_t* first, const std::uint16_t* end, const std::uint16_t* slot,
+                 std::uint8_t* steep, std::uint64_t* marked) {
+    const auto mark = [&](int cell, unsigned bits) {
+        const unsigned position = slot[cell];
+        steep[position] |= bits;
+        marked[position / 64] |= std::uint64_t(1) << (position % 64);
+    };
+    constexpr float straight = .72f * (cell_width * 1.f), diagonal = .72f * (cell_width * 1.41421356f);
+    for (int z = 0; z < side; ++z) {
+        for (int x = first[z]; x < end[z]; x += 8) {
+            const int at = z * rise_side + x;
+            Lanes here, east, south, southeast, southwest;
+            std::memcpy(&here, rise + at, sizeof here);
+            std::memcpy(&east, rise + at + rise_step[0], sizeof east);
+            std::memcpy(&south, rise + at + rise_step[2], sizeof south);
+            std::memcpy(&southeast, rise + at + rise_step[4], sizeof southeast);
+            std::memcpy(&southwest, rise + at + rise_step[5], sizeof southwest);
+            // NaN neighbours never compare as steep.
+            const Flags found =
+                (((east - here > straight) | (here - east > straight)) & 1) |
+                (((south - here > straight) | (here - south > straight)) & (1 << 2)) |
+                (((southeast - here > diagonal) | (here - southeast > diagonal)) & (1 << 4)) |
+                (((southwest - here > diagonal) | (here - southwest > diagonal)) & (1 << 5));
+            std::uint64_t any[4];
+            std::memcpy(any, &found, sizeof any);
+            if (!(any[0] | any[1] | any[2] | any[3])) continue;
+            for (int lane = 0; lane < 8; ++lane) {
+                const int cell = at + lane;
+                const unsigned bits = found[lane];
+                if (!bits) continue;
+                if (rise[cell] != 0.f) mark(cell, bits);
+                else for (unsigned rest = bits; rest; rest &= rest - 1) {
+                    const int direction = std::countr_zero(rest);
+                    mark(cell + rise_step[direction], 1u << opposite[direction]);
+                }
+            }
+        }
+    }
+}
+
+// tracks.mjs samples five linearly filtered heights along the upwind ray.
+// On a lattice a sample's column only depends on the cell's column, and its
+// row on the cell's row, so both are tabulated for either wind direction.
+constexpr int shelter_steps = 5;
+constexpr float shelter_full = .09f; // Higher lips shelter no more.
+struct Tap { std::uint16_t first, second; float blend; };
+using Taps = std::array<std::array<Tap, shelter_steps>, side>;
+
+consteval Taps upwind_taps(float breeze, float wind) {
+    const float stride = breeze * (-wind * (.035f / cell_width));
+    Taps taps{};
+    for (int at = 0; at < side; ++at) {
+        for (int step = 1; step <= shelter_steps; ++step) {
+            const float from = std::clamp(static_cast<float>(at) + stride * static_cast<float>(step), 0.f,
+                                          float(side - 1));
+            const int first = static_cast<int>(from);
+            taps[at][step - 1] = {static_cast<std::uint16_t>(first),
+                                  static_cast<std::uint16_t>(std::min(first + 1, side - 1)), from - first};
+        }
+    }
+    return taps;
+}
+
+// Wobble FX wind in the horizontal XZ plane, (.93, .37), for wind +1 and -1.
+constexpr std::array<Taps, 2> column_taps{upwind_taps(.93f, 1.f), upwind_taps(.93f, -1.f)};
+constexpr std::array<Taps, 2> row_taps{upwind_taps(.37f, 1.f), upwind_taps(.37f, -1.f)};
+
+// How much of a hollow this wind refills. A sheltering lip raises it.
+float refilled(float rise, float amount, float shelter, float coarse) {
+    const float fill = (.35f + 5.f * shelter) * (1.f + .6f * coarse);
+    return std::min(0.f, rise + .085f * amount * fill);
+}
 
 float smooth(float low, float high, float x) {
     const float t = std::clamp((x - low) / (high - low), 0.f, 1.f);
@@ -62,20 +161,124 @@ std::uint32_t world_cell(float origin) {
 
 int clipped_cell(float x) { return static_cast<int>(std::clamp(x / cell_width, 0.f, float(side - 1))); }
 
-std::uint8_t unorm(float x) { return static_cast<std::uint8_t>(255.f * std::clamp(x, 0.f, 1.f) + .5f); }
 
 bool same_point(glm::vec2 a, glm::vec2 b) {
     return std::bit_cast<std::uint32_t>(a.x) == std::bit_cast<std::uint32_t>(b.x) &&
            std::bit_cast<std::uint32_t>(a.y) == std::bit_cast<std::uint32_t>(b.y);
 }
 
-bool same_stroke(const SnowStroke& a, const SnowStroke& b) {
-    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
-    return same_point(a.from, b.from) && same_point(a.to, b.to) &&
-           same_point(a.from_axis, b.from_axis) && same_point(a.to_axis, b.to_axis) &&
-           bits(a.half_width) == bits(b.half_width) && bits(a.pressure) == bits(b.pressure) &&
-           bits(a.edge) == bits(b.edge) && bits(a.impact) == bits(b.impact) &&
-           std::bit_cast<std::uint64_t>(a.tick) == std::bit_cast<std::uint64_t>(b.tick);
+// Wobble FX relaxes the height toward a three-texel ring as it buries. The
+// diagonal taps use the nearest texel instead of bilinear filtering.
+[[gnu::target_clones("avx2", "default")]]
+void refill_rows(float* rise, const float* bury, float* gain, const std::uint16_t* first,
+                 const std::uint16_t* end) {
+    constexpr int offsets[8][2]{{3,0}, {-3,0}, {0,3}, {0,-3}, {2,2}, {-2,2}, {2,-2}, {-2,-2}};
+    for (int z = 0; z < side; ++z) {
+        for (int x = first[z] & ~7; x < end[z]; x += 8) {
+            const int at = z * rise_side + x;
+            const Lanes here = Lanes(*reinterpret_cast<const Run8*>(rise + at)),
+                        buried = *reinterpret_cast<const Run8*>(bury + at);
+            const Flags refills = (buried > .002f) & (here != 0.f);
+            Lanes around{};
+            for (const auto& offset : offsets) {
+                const float* row = rise + std::clamp(z + offset[1], 0, side - 1) * rise_side;
+                Lanes there;
+                if (const int from = x + offset[0]; from >= 0 && from + 8 <= side) there = *reinterpret_cast<const Run8*>(row + from);
+                else for (int lane = 0; lane < 8; ++lane) there[lane] = row[std::clamp(from + lane, 0, side - 1)];
+                around += there == there ? there : 0.f;
+            }
+            Lanes rate = buried * 2.4f;
+            rate = rate > .6f ? Lanes{} + .6f : rate;
+            const Lanes pull = refills ? (around * .125f - here) * rate : Lanes{};
+            std::memcpy(gain + at, &pull, sizeof pull);
+        }
+    }
+    for (int z = 0; z < side; ++z) {
+        for (int x = first[z] & ~7; x < end[z]; x += 8) {
+            const int at = z * rise_side + x;
+            const Lanes pulled = Lanes(*reinterpret_cast<const Run8*>(rise + at)) + Lanes(*reinterpret_cast<const Run8*>(gain + at));
+            std::memcpy(rise + at, &pulled, sizeof pulled);
+            std::memset(gain + at, 0, sizeof(Lanes));
+        }
+    }
+}
+
+struct Painted { unsigned active; int x0, z0, x1, z1; };
+
+// RGBA8 of every row block holding a touched cell; the rest of a block is
+// untouched and comes out neutral, as it was.
+[[gnu::target_clones("avx2", "default")]]
+Painted pack_rows(const float* rise, const float* pack, const float* loose, const std::uint16_t* first,
+                  const std::uint16_t* end, std::uint8_t* rgba) {
+    using Words = std::uint32_t __attribute__((vector_size(32)));
+    const auto unorm = [](Lanes x) {
+        x = x < 0.f ? Lanes{} : x;
+        x = x > 1.f ? Lanes{} + 1.f : x;
+        return __builtin_convertvector(255.f * x + .5f, Words);
+    };
+    const auto larger = [](Lanes a, Lanes b) { return a < b ? b : a; };
+    Painted painted{0, side, side, 0, 0};
+    for (int z = 0; z < side; ++z) {
+        for (int x = first[z] & ~7; x < end[z]; x += 8) {
+            const int at = z * rise_side + x;
+            Lanes height = Lanes(*reinterpret_cast<const Run8*>(rise + at));
+            height = height == height ? height / height_limit : 0.f;
+            height = height < -1.f ? Lanes{} - 1.f : height;
+            height = height > 1.f ? Lanes{} + 1.f : height;
+            const Lanes packed = *reinterpret_cast<const Run8*>(pack + at), powder = *reinterpret_cast<const Run8*>(loose + at);
+            const auto word = __builtin_convertvector(128.5f + height * (height < 0.f ? Lanes{} + 128.f : Lanes{} + 127.f), Words);
+            const Lanes steep = height < 0.f ? -height : height;
+            const Words texels = word | unorm(packed) << 8 | unorm(powder) << 16 |
+                                 unorm(larger(larger(2.4f * steep, 3.f * packed), 2.f * powder)) << 24;
+            std::memcpy(rgba + (z * side + x) * 4, &texels, sizeof texels);
+            const Flags shown = texels != 128u;
+            unsigned mask = 0;
+            for (int lane = 0; lane < 8; ++lane) mask |= unsigned(shown[lane] & 1) << lane;
+            if (!mask) continue;
+            painted.active += std::popcount(mask);
+            painted.x0 = std::min(painted.x0, x + std::countr_zero(mask));
+            painted.x1 = std::max(painted.x1, x + int(std::bit_width(mask)));
+            painted.z0 = std::min(painted.z0, z);
+            painted.z1 = z + 1;
+        }
+    }
+    return painted;
+}
+
+// Squared distance from the cells x0.. of one row to the ground a capsule axis
+// sweeps from a0-b0 to a1-b1: the quad between them, zero inside it.
+[[gnu::target_clones("avx2", "default")]]
+void sweep_distances(float* out, int x0, int x1, float z, glm::vec2 a0, glm::vec2 b0, glm::vec2 a1, glm::vec2 b1) {
+    const glm::vec2 corners[4]{a0, b0, b1, a1};
+    for (int x = x0; x <= x1; x += 8) {
+        const Lanes px = (Lanes{0, 1, 2, 3, 4, 5, 6, 7} + (x + .5f)) * cell_width;
+        Lanes best = px - px + std::numeric_limits<float>::max();
+        for (int i = 0; i < 4; ++i) {
+            const auto from = corners[i], edge = corners[(i + 1) % 4] - from;
+            const float length2 = edge.x * edge.x + edge.y * edge.y;
+            const float inverse = length2 > 1e-8f ? 1.f / length2 : 0.f;
+            const Lanes dx = px - from.x;
+            const float dz = z - from.y;
+            Lanes t = (dx * edge.x + dz * edge.y) * inverse;
+            t = t < 0.f ? Lanes{} : t;
+            t = t > 1.f ? Lanes{} + 1.f : t;
+            const Lanes ox = dx - t * edge.x, oz = dz - t * edge.y;
+            const Lanes d2 = ox * ox + oz * oz;
+            best = d2 < best ? d2 : best;
+        }
+        // A twisting axis makes a bow tie; two triangles still cover it.
+        for (const auto& triangle : {std::array{a0, b0, b1}, std::array{a0, b1, a1}}) {
+            Flags left = px == px, right = px == px;
+            for (int i = 0; i < 3; ++i) {
+                const auto from = triangle[i], edge = triangle[(i + 1) % 3] - from;
+                const Lanes side_of = edge.x * (z - from.y) - edge.y * (px - from.x);
+                left &= side_of > 0.f;
+                right &= side_of < 0.f;
+            }
+            best = (left | right) ? Lanes{} : best;
+        }
+        std::memcpy(out + (x - x0), &best, sizeof best);
+    }
 }
 } // namespace
 
@@ -98,7 +301,14 @@ void PowderField::clear_pixels() {
 
 void PowderField::discard_raster() {
     clear_pixels();
-    for (auto i : touched_) contacts_[i] = {};
+    for (auto i : touched_) {
+        contacts_[i] = {};
+        const int at = rise_at(i);
+        rise_[at] = std::numeric_limits<float>::quiet_NaN();
+        pack_[at] = loose_[at] = bury_[at] = 0.f;
+    }
+    row_first_.fill(0);
+    row_end_.fill(0);
     touched_.clear();
     previous_strokes_.clear();
     rasterized_ = 0;
@@ -121,6 +331,7 @@ void PowderField::clear(glm::vec2 low, double tick, float wind, float snowfall) 
         }
     }
     strokes_.clear();
+    runs_.clear();
     sorted_ = true;
     low_ = low;
     world_x_ = world_x;
@@ -132,41 +343,160 @@ void PowderField::clear(glm::vec2 low, double tick, float wind, float snowfall) 
 }
 
 float PowderField::shelter(std::uint16_t cell, float rise) const {
-    // tracks.mjs samples five linearly filtered heights along the upwind ray.
-    const glm::vec2 here(cell % side, cell / side);
-    const auto upwind = breeze * (-wind_ * (.035f / cell_width));
+    const auto& columns = column_taps[wind_ < 0][cell % side];
+    const auto& rows = row_taps[wind_ < 0][cell / side];
     float lip = rise;
-    for (int step = 1; step <= 5; ++step) {
-        const auto from = here + upwind * static_cast<float>(step);
-        const float x = std::clamp(from.x, 0.f, float(side - 1));
-        const float z = std::clamp(from.y, 0.f, float(side - 1));
-        const int x0 = static_cast<int>(x), x1 = std::min(x0 + 1, side - 1);
-        const int z0 = static_cast<int>(z), z1 = std::min(z0 + 1, side - 1);
-        const float a = std::lerp(contacts_[z0 * side + x0].snow.rise, contacts_[z0 * side + x1].snow.rise, x - x0);
-        const float b = std::lerp(contacts_[z1 * side + x0].snow.rise, contacts_[z1 * side + x1].snow.rise, x - x0);
-        lip = std::max(lip, std::lerp(a, b, z - z0));
+    for (int step = 0; step < shelter_steps; ++step) {
+        const auto x = columns[step], z = rows[step];
+        const float p = contacts_[z.first * side + x.first].snow.rise, q = contacts_[z.first * side + x.second].snow.rise;
+        const float r = contacts_[z.second * side + x.first].snow.rise, s = contacts_[z.second * side + x.second].snow.rise;
+        if (std::max(std::max(p, q), std::max(r, s)) <= lip) continue; // Filtering stays within its samples.
+        lip = std::max(lip, std::lerp(std::lerp(p, q, x.blend), std::lerp(r, s, x.blend), z.blend));
+        if (lip - rise >= shelter_full) break;
     }
     return lip - rise;
 }
 
-PowderField::Snow PowderField::aged(Snow snow, float seconds, std::uint16_t cell) const {
+void PowderField::forget_shelter(int x0, int x1, int z0, int z1) {
+    // A changed height is seen by cells up to the upwind search's reach away.
+    constexpr int reach = 4;
+    for (int z = std::max(z0 - reach, 0), last = std::min(z1 + reach, side - 1); z <= last; ++z)
+        for (int x = std::max(x0 - reach, 0), end = std::min(x1 + reach, side - 1); x <= end; ++x)
+            contacts_[z * side + x].lee = unsheltered;
+}
+
+PowderField::Snow PowderField::aged(Snow snow, float seconds, std::uint16_t cell, float* lee) const {
     if (seconds <= 0.f || (snow.rise == 0.f && snow.pack == 0.f && snow.loose == 0.f)) return snow;
     const float amount = rate_ * seconds;
     if (snow.rise < 0.f) {
-        const float here = contacts_[cell].coarse;
-        const float fill = (.35f + 5.f * smooth(0.f, .09f, shelter(cell, snow.rise))) * (1.f + .6f * here);
-        snow.rise = std::min(0.f, snow.rise + .085f * amount * fill);
+        float sheltered = lee ? *lee : unsheltered;
+        if (sheltered == unsheltered) {
+            sheltered = smooth(0.f, shelter_full, shelter(cell, snow.rise));
+            if (lee) *lee = sheltered;
+        }
+        snow.rise = refilled(snow.rise, amount, sheltered, contacts_[cell].coarse);
     } else if (snow.rise > 0.f) {
-        snow.rise *= std::exp(-.55f * amount);
+        // Cells pushed by one stroke share their age, and so their decay.
+        if (amount != decayed_) {
+            decayed_ = amount;
+            decay_ = std::exp(-.55f * amount);
+        }
+        snow.rise *= decay_;
     }
     snow.pack = std::max(0.f, snow.pack - 1.4f * amount);
     snow.loose = std::max(0.f, snow.loose - 1.5f * amount);
-    const float life = 1.f - smooth(static_cast<float>((max_age_ticks - retirement_ticks) * .01),
-                                   static_cast<float>(max_age_ticks * .01), seconds);
+    if (seconds <= fade_seconds) return snow;
+    const float life = 1.f - smooth(fade_seconds, static_cast<float>(max_age_ticks * .01), seconds);
     return {snow.rise * life, snow.pack * life, snow.loose * life};
 }
 
+bool PowderField::same_stroke(const Stroke& first, const Stroke& second) {
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    const auto moment = [](double tick) { return std::bit_cast<std::uint64_t>(tick); };
+    if (const auto* a = std::get_if<SnowStroke>(&first)) {
+        const auto* b = std::get_if<SnowStroke>(&second);
+        return b && same_point(a->from, b->from) && same_point(a->to, b->to) &&
+               same_point(a->from_axis, b->from_axis) && same_point(a->to_axis, b->to_axis) &&
+               bits(a->half_width) == bits(b->half_width) && bits(a->pressure) == bits(b->pressure) &&
+               bits(a->edge) == bits(b->edge) && bits(a->impact) == bits(b->impact) && moment(a->tick) == moment(b->tick);
+    }
+    const auto& a = std::get<BodyStroke>(first);
+    const auto* b = std::get_if<BodyStroke>(&second);
+    return b && same_point(a.from_a, b->from_a) && same_point(a.from_b, b->from_b) && same_point(a.to_a, b->to_a) &&
+           same_point(a.to_b, b->to_b) && bits(a.half_width) == bits(b->half_width) && bits(a.depth) == bits(b->depth) &&
+           bits(a.impact) == bits(b->impact) && moment(a.tick) == moment(b->tick) && a.stream == b->stream;
+}
+
+void PowderField::queue(const Stroke& stroke) {
+    sorted_ &= strokes_.empty() || tick_of(strokes_.back()) <= tick_of(stroke);
+    strokes_.push_back(stroke);
+    dirty_ = true;
+}
+
+std::optional<BodyStroke> PowderField::merged(const BodyStroke& stroke) {
+    // A tumbling rider presses ten capsules every tick. A stream that goes on
+    // is pressed again when it sinks further, has travelled its own half width
+    // (no sooner than three ticks), or comes to rest away from its last mark.
+    // Each press sweeps from that mark, so nothing is skipped. Only the
+    // strokes so far decide, so a seek merges them as continuous play did.
+    const auto length2 = [](glm::vec2 v) { return dot(v, v); };
+    // Strokes come in the same rotation of streams tick after tick.
+    if (next_run_ >= runs_.size() || runs_[next_run_].stream != stroke.stream)
+        next_run_ = std::ranges::find(runs_, stroke.stream, &Run::stream) - runs_.begin();
+    const auto run = runs_.begin() + next_run_++;
+    BodyStroke sweep = stroke;
+    if (run != runs_.end() && stroke.impact == 0.f && stroke.tick >= run->seen_tick &&
+        stroke.tick - run->seen_tick <= 2. && length2(stroke.from_a - run->seen_a) < .09f &&
+        length2(stroke.from_b - run->seen_b) < .09f) {
+        run->seen_a = stroke.to_a;
+        run->seen_b = stroke.to_b;
+        run->seen_tick = stroke.tick;
+        const float travelled = std::max(length2(stroke.to_a - run->a), length2(stroke.to_b - run->b));
+        const float stride = std::max(stroke.half_width, 2.f * cell_width);
+        const bool resting =
+            std::max(length2(stroke.to_a - stroke.from_a), length2(stroke.to_b - stroke.from_b)) < .01f * .01f;
+        if (!(stroke.depth > run->depth + .02f || (stroke.tick - run->tick >= 3. && travelled >= stride * stride) ||
+              (resting && travelled >= .25f * cell_width * cell_width)))
+            return std::nullopt;
+        sweep.from_a = run->a;
+        sweep.from_b = run->b;
+    }
+    const Run pressed{stroke.stream, stroke.to_a, stroke.to_b, stroke.to_a, stroke.to_b, stroke.depth,
+                      stroke.tick, stroke.tick};
+    if (run == runs_.end()) runs_.push_back(pressed);
+    else *run = pressed;
+    return sweep;
+}
+
+void PowderField::replay(std::span<const Stroke> strokes) {
+    for (const auto& stroke : strokes) std::visit([this](const auto& s) { press(s); }, stroke);
+}
+
+void PowderField::press(const BodyStroke& stroke) {
+    if (noted_) {
+        noted_->emplace_back(stroke);
+        return;
+    }
+    // A long fall queues thousands of these each frame: a sum is non-finite if a term is.
+    if (!finite(stroke.from_a + stroke.from_b + stroke.to_a + stroke.to_b) || !finite(low_) || !std::isfinite(stroke.tick) || !std::isfinite(tick_) ||
+        stroke.tick <= tick_ - max_age_ticks || !(stroke.half_width > 0.f) || !(stroke.depth > 0.f)) return;
+    if (stroke.tick > tick_) {
+        tick_ = stroke.tick;
+        dirty_ |= !strokes_.empty();
+    }
+    auto sweep = merged(stroke);
+    if (!sweep) return;
+    const auto length2 = [](glm::vec2 v) { return dot(v, v); };
+    if (std::max({length2(sweep->from_b - sweep->from_a), length2(sweep->to_b - sweep->to_a),
+                  length2(sweep->to_a - sweep->from_a), length2(sweep->to_b - sweep->from_b)}) > extent * extent)
+        return; // A discontinuity must not cut across a tile.
+    sweep->from_a -= low_;
+    sweep->from_b -= low_;
+    sweep->to_a -= low_;
+    sweep->to_b -= low_;
+    sweep->half_width = bounded(stroke.half_width, cell_width, .75f);
+    sweep->depth = std::min(stroke.depth, height_limit);
+    sweep->impact = bounded(stroke.impact, 0.f, 4.f);
+    const auto low = glm::min(glm::min(sweep->from_a, sweep->from_b), glm::min(sweep->to_a, sweep->to_b));
+    const auto high = glm::max(glm::max(sweep->from_a, sweep->from_b), glm::max(sweep->to_a, sweep->to_b));
+    const float room = sweep->half_width * 4.3f + .3f;
+    if (low.x > extent + room || low.y > extent + room || high.x < -room || high.y < -room) return;
+    queue(*sweep);
+}
+
 void PowderField::press(const SnowStroke& stroke) {
+    if (noted_) {
+        noted_->emplace_back(stroke);
+        return;
+    }
+    // A long ride queues thousands of strokes that are nowhere near. One that
+    // cannot advance the field's time is dropped here; the widest swing and
+    // rim reach less than this from their ends.
+    constexpr float farthest = extent + 6.f;
+    const glm::vec2 a = stroke.from - low_, b = stroke.to - low_;
+    if (stroke.tick <= tick_ &&
+        (std::min(a.x, b.x) > extent + farthest || std::min(a.y, b.y) > extent + farthest ||
+         std::max(a.x, b.x) < -farthest || std::max(a.y, b.y) < -farthest)) return;
     if (!finite(stroke.from) || !finite(stroke.to) || !finite(low_) || !std::isfinite(stroke.tick) ||
         !std::isfinite(tick_) || stroke.tick <= tick_ - max_age_ticks || !(stroke.half_width > 0.f)) return;
     const glm::vec2 direction = stroke.to - stroke.from;
@@ -181,15 +511,12 @@ void PowderField::press(const SnowStroke& stroke) {
     const float pressure = bounded(stroke.pressure, 0.f, 1.f), impact = bounded(stroke.impact, 0.f, 1.f);
     if (pressure == 0.f && impact == 0.f) return;
     const float width = bounded(stroke.half_width, cell_width, .75f) * (1.f + .45f * impact);
-    const glm::vec2 a = stroke.from - low_, b = stroke.to - low_;
     // A swinging tip may reach the tile even when both centres are outside.
     const float room = std::sqrt(reach2) + width * 1.18f * 4.3f + .3f;
     if (std::min(a.x, b.x) > extent + room || std::min(a.y, b.y) > extent + room ||
         std::max(a.x, b.x) < -room || std::max(a.y, b.y) < -room) return;
-    sorted_ &= strokes_.empty() || strokes_.back().tick <= stroke.tick;
-    strokes_.push_back({a, b, width, pressure, bounded(stroke.edge, -1.f, 1.f), impact, stroke.tick,
-                        stroke.from_axis, stroke.to_axis});
-    dirty_ = true;
+    queue(SnowStroke{a, b, width, pressure, bounded(stroke.edge, -1.f, 1.f), impact, stroke.tick,
+                     stroke.from_axis, stroke.to_axis});
 }
 
 PowderField::Contact& PowderField::touch(std::uint16_t cell) {
@@ -197,16 +524,33 @@ PowderField::Contact& PowderField::touch(std::uint16_t cell) {
     if (!contact.used) {
         contact.used = true;
         const auto x = world_x_ + cell % side, z = world_z_ + cell / side;
+        const float grains = grain(x, z);
         contact.coarse = patch(x, z);
-        contact.grains = grain(x, z);
+        contact.rough = .028f * (.72f * contact.coarse + .28f * grains);
+        contact.ragged = .22f + .98f * smooth(-.5f, .6f, contact.coarse) + .42f * std::max(0.f, grains);
+        slot_[rise_at(cell)] = static_cast<std::uint16_t>(touched_.size());
         touched_.push_back(cell);
+        const std::uint16_t column = cell % side;
+        auto& first = row_first_[cell / side];
+        auto& end = row_end_[cell / side];
+        if (first == end) first = column, end = column + 1;
+        else first = std::min(first, column), end = std::max<std::uint16_t>(end, column + 1);
     }
     return contact;
 }
 
-void PowderField::displace(std::uint16_t cell, double tick, float floor, float pushed) {
+void PowderField::displace(std::uint16_t cell, double tick, float floor, float pushed, bool body) {
     auto& contact = contacts_[cell];
-    const auto old = aged(contact.snow, static_cast<float>((tick - contact.tick) * .01), cell);
+    const float seconds = static_cast<float>((tick - contact.tick) * .01);
+    // Most bed samples re-press a trench. Even fully sheltered it cannot have
+    // refilled past a shallower floor, which spares the upwind search.
+    if (floor < 0.f && contact.snow.rise < 0.f && seconds > 0.f && seconds <= fade_seconds &&
+        floor >= refilled(contact.snow.rise, rate_ * seconds, 1.f, contact.coarse)) return;
+    // Mid-stroke the surface still moves, so the shelter is searched afresh.
+    // A body's ten limbs forgo the search: it only shades how much had
+    // refilled where they disturb an old hollow.
+    float open = 0;
+    const auto old = aged(contact.snow, seconds, cell, body ? &open : nullptr);
     Snow pressed = old;
     if (floor < 0.f) {
         if (floor >= old.rise) return;
@@ -214,14 +558,14 @@ void PowderField::displace(std::uint16_t cell, double tick, float floor, float p
         pressed.pack = std::max(old.pack, .35f * smooth(0.f, .06f, old.rise - floor));
         pressed.loose *= .82f;
     } else {
-        const float ragged = .22f + .98f * smooth(-.5f, .6f, contact.coarse) + .42f * std::max(0.f, contact.grains);
-        const float deposit = pushed * ragged;
+        const float deposit = pushed * contact.ragged;
         pressed.rise = std::min(height_limit, old.rise + deposit);
         pressed.loose = std::min(1.f, old.loose + deposit * 40.f);
     }
     if (pressed.rise != old.rise || pressed.pack != old.pack || pressed.loose != old.loose) {
         contact.snow = pressed;
         contact.tick = tick;
+        if (floor < 0.f || old.rise == 0.f) contact.lain = body;
     }
 }
 
@@ -270,6 +614,7 @@ void PowderField::sweep_board(const SnowStroke& stroke, float travel) {
     const auto depth_at = [&](float edge) { return std::min(height_limit, deep * (1.f + .45f * edge)); };
     const int x0 = clipped_cell(low.x - room), x1 = clipped_cell(high.x + room);
     const int z0 = clipped_cell(low.y - room), z1 = clipped_cell(high.y + room);
+    forget_shelter(x0, x1, z0, z1);
     for (int z = z0; z <= z1; ++z) {
         for (int x = x0; x <= x1; ++x) {
             const glm::vec2 point((x + .5f) * cell_width, (z + .5f) * cell_width);
@@ -285,10 +630,7 @@ void PowderField::sweep_board(const SnowStroke& stroke, float travel) {
                 const float beyond = std::max(0.f, std::abs(axial) - blade.reach);
                 const float d2 = across * across + beyond * beyond;
                 if (d2 >= room * room) continue;
-                if (!nearest) {
-                    const auto& contact = touch(cell);
-                    rough = .028f * (.72f * contact.coarse + .28f * contact.grains);
-                }
+                if (!nearest) rough = touch(cell).rough;
                 if (d2 < bed_limit2) {
                     const float radius = std::sqrt(d2);
                     const float d = std::max(0.f, radius + rough * smooth(.45f, .95f, radius / width));
@@ -302,7 +644,7 @@ void PowderField::sweep_board(const SnowStroke& stroke, float travel) {
             }
             if (!nearest) continue;
             if (floor < 0.f) {
-                displace(cell, stroke.tick, floor, 0.f);
+                displace(cell, stroke.tick, floor, 0.f, false);
                 continue;
             }
             if (!sliding && stroke.impact == 0.f) continue;
@@ -327,7 +669,7 @@ void PowderField::sweep_board(const SnowStroke& stroke, float travel) {
                 const float amount = std::min(1.f, slide / (2.f * span) + roll / (2.f * width));
                 pushed = ploughed * depth * (1.f + .55f * edge) * amount;
             }
-            if (pushed > 0.f) displace(cell, stroke.tick, 0.f, pushed * pile(outward));
+            if (pushed > 0.f) displace(cell, stroke.tick, 0.f, pushed * pile(outward), false);
         }
     }
 }
@@ -361,6 +703,7 @@ void PowderField::rasterize(const SnowStroke& stroke) {
     const float dropped = .20f * stroke.impact;
     const float room = width * 1.18f * 4.3f + .3f;
     const int z0 = clipped_cell(std::min(a.y, b.y) - room), z1 = clipped_cell(std::max(a.y, b.y) + room);
+    forget_shelter(clipped_cell(std::min(a.x, b.x) - room), clipped_cell(std::max(a.x, b.x) + room), z0, z1);
     for (int z = z0; z <= z1; ++z) {
         const float dz = (z + .5f) * cell_width - a.y;
         float begin = 0.f, end = 1.f;
@@ -383,13 +726,12 @@ void PowderField::rasterize(const SnowStroke& stroke) {
             const float mouth = width * (1.f + .18f * heel_to_toe);
             const float local_depth = std::min(height_limit, deep * (1.f + .45f * heel_to_toe));
             const auto cell = static_cast<std::uint16_t>(z * side + x);
-            const auto& contact = touch(cell);
-            const float rough = .028f * (.72f * contact.coarse + .28f * contact.grains);
+            const float rough = touch(cell).rough;
             const float d = std::max(0.f, radius + rough * smooth(.45f, .95f, radius / mouth));
             const float outward = (d - mouth * .96f) / (.012f + mouth * .54f);
             if (outward >= 6.f) continue;
             if (d < mouth) {
-                displace(cell, stroke.tick, bed_floor(local_depth, d / mouth), 0.f);
+                displace(cell, stroke.tick, bed_floor(local_depth, d / mouth), 0.f, false);
             } else if (local_depth > .002f) {
                 // tracks.mjs: each pass pushes loose snow onto the existing
                 // surface, including an earlier rut. Integrate the swept length
@@ -403,94 +745,163 @@ void PowderField::rasterize(const SnowStroke& stroke) {
                         pushed += ploughed * local_depth * (1.f + .55f * heel_to_toe) * moved / (2.f * mouth) * pile(side);
                     }
                 }
-                if (pushed != 0.f) displace(cell, stroke.tick, 0.f, pushed);
+                if (pushed != 0.f) displace(cell, stroke.tick, 0.f, pushed, false);
             }
+        }
+    }
+}
+
+void PowderField::rasterize(const BodyStroke& sweep) {
+    const auto a0 = sweep.from_a, b0 = sweep.from_b, a1 = sweep.to_a, b1 = sweep.to_b;
+    const float mouth = sweep.half_width, depth = sweep.depth;
+    // The capsule's round underside, as tracks.mjs presses its ball: the
+    // circle through the deepest point and the mouth, or the whole half once
+    // the axis is under the surface. Where that would stand steeper than
+    // pressed snow holds, the wall lies back at repose instead of slumping.
+    constexpr float repose = 1.2f;
+    const float radius = depth < mouth ? (mouth * mouth + depth * depth) / (2.f * depth) : mouth;
+    const float steep = radius * (repose / std::sqrt(1.f + repose * repose));
+    const auto underside = [&](float d) { return radius - depth - std::sqrt(std::max(0.f, radius * radius - d * d)); };
+    const float foot = underside(steep);
+    const float lip = steep < mouth && foot < 0.f ? steep - foot / repose : mouth;
+    const glm::vec2 motion = (a1 - a0 + b1 - b0) * .5f;
+    const float travel = std::sqrt(dot(motion, motion));
+    const glm::vec2 heading = travel > 1e-4f ? motion / travel : glm::vec2(0);
+    const glm::vec2 centre = (a0 + b0) * .5f, axis = b1 - a1;
+    const float along_extent = mouth + .5f * std::abs(dot(b0 - a0, heading));
+    const float axis_inverse = dot(axis, axis) > 1e-8f ? 1.f / dot(axis, axis) : 0.f;
+    // A landing throws snow all round; sliding rolls it aside and ahead.
+    const float splash = sweep.impact > 0.f ? .26f * (1.f + .25f * sweep.impact) : 0.f;
+    const bool rimmed = depth > .002f && (travel > 1e-4f || splash > 0.f);
+    const float rim_scale = .012f + mouth * .54f;
+    // A body's rim is the board's pile drawn in by a third: ten limbs at once
+    // cover little more snow, and it has faded out by four rim widths.
+    constexpr float narrowed = 1.5f, rim_end = 6.f / narrowed;
+    const float reach = rimmed ? lip * .96f + rim_end * rim_scale + .028f : lip + .028f;
+    const auto low = glm::min(glm::min(a0, b0), glm::min(a1, b1));
+    const auto high = glm::max(glm::max(a0, b0), glm::max(a1, b1));
+    const int x0 = clipped_cell(low.x - reach), x1 = clipped_cell(high.x + reach);
+    const int z0 = clipped_cell(low.y - reach), z1 = clipped_cell(high.y + reach);
+    forget_shelter(x0, x1, z0, z1);
+    std::array<float, side + 8> distance2;
+    for (int z = z0; z <= z1; ++z) {
+        const float pz = (z + .5f) * cell_width;
+        sweep_distances(distance2.data(), x0, x1, pz, a0, b0, a1, b1);
+        for (int x = x0; x <= x1; ++x) {
+            const float d2 = distance2[x - x0];
+            if (d2 >= reach * reach) continue;
+            const float distance = std::sqrt(d2);
+            const auto cell = static_cast<std::uint16_t>(z * side + x);
+            float amount = 0.f;
+            if (rimmed && distance > lip - .028f) {
+                const glm::vec2 point((x + .5f) * cell_width, pz);
+                const float along = dot(point - centre, heading);
+                const float moved = std::min(travel, along + along_extent) - std::max(0.f, along - along_extent);
+                const auto ahead = point - (a1 + axis * std::clamp(dot(point - a1, axis) * axis_inverse, 0.f, 1.f));
+                const float away = std::sqrt(dot(ahead, ahead));
+                const float front = away > 0.f ? std::max(0.f, dot(ahead, heading) / away) : 0.f;
+                amount = splash + .17f * (std::max(0.f, moved) / (2.f * along_extent) +
+                                          front * std::min(1.f, travel / (2.f * mouth)));
+            }
+            if (amount == 0.f && distance >= lip + .028f) continue;
+            const float d = std::max(0.f, distance + touch(cell).rough * smooth(.45f, .95f, distance / lip));
+            if (d < lip) {
+                const float floor = d < steep || lip == mouth ? underside(d) : foot + repose * (d - steep);
+                if (floor < 0.f) displace(cell, sweep.tick, floor, 0.f, true);
+                continue;
+            }
+            const float outward = (d - lip * .96f) / rim_scale;
+            if (amount > 0.f && outward < rim_end)
+                displace(cell, sweep.tick, 0.f, depth * amount * pile(outward * narrowed), true);
+        }
+    }
+}
+
+void PowderField::age_surface() {
+    lain_.clear();
+    // Cells age independently: walk them in memory order.
+    for (int z = 0; z < side; ++z) {
+        for (int x = row_first_[z]; x < row_end_[z]; ++x) {
+            const auto i = static_cast<std::uint16_t>(z * side + x);
+            auto& contact = contacts_[i];
+            if (!contact.used) continue;
+            const float seconds = static_cast<float>((tick_ - contact.tick) * .01);
+            const auto snow = aged(contact.snow, seconds, i, &contact.lee);
+            const int at = rise_at(i);
+            rise_[at] = snow.rise;
+            pack_[at] = snow.pack;
+            loose_[at] = snow.loose;
+            settle_[at] = snow.rise == 0.f ? 0.f : std::clamp(seconds, 0.f, 1.1f) * 180.f;
+            bury_[at] = rate_ * seconds;
+            if (contact.lain) lain_.emplace_back(i, snow.rise);
         }
     }
 }
 
 void PowderField::slump() {
-    constexpr int offsets[8][2]{{1,0}, {-1,0}, {0,1}, {0,-1}, {1,1}, {-1,1}, {1,-1}, {-1,-1}};
     // Tracks.step does three repose sweeps at 60 Hz for 1.1 s. Run its first
     // sweeps at the same rate and stop once the remaining slip is sub-texel.
     constexpr int max_sweeps = 12;
+    // A NaN height takes part in no transfer.
+    for (const auto& [i, rise] : lain_) rise_[rise_at(i)] = std::numeric_limits<float>::quiet_NaN();
     for (int pass = 0; pass < max_sweeps; ++pass) {
+        mark_slopes(rise_.data(), row_first_.data(), row_end_.data(), slot_.data(), steep_.data(), marked_.data());
         bool sliding = false;
-        for (auto i : touched_) {
-            auto& here = samples_[i];
-            if (here.snow.rise == 0.f) continue;
-            const int x = i % side, z = i / side;
-            for (const auto& offset : offsets) {
-                const int nx = x + offset[0], nz = z + offset[1];
-                if (nx < 0 || nx >= side || nz < 0 || nz >= side) continue;
-                const int j = nz * side + nx;
-                if (!contacts_[j].used) continue;
-                auto& there = samples_[j];
-                if (j < i && there.snow.rise != 0.f) continue;
-                const float drop = there.snow.rise - here.snow.rise;
-                const float gap = cell_width * (offset[0] && offset[1] ? 1.41421356f : 1.f);
-                if (std::abs(drop) <= .72f * gap) continue;
-                const float age = std::clamp(std::max(here.settle, there.settle) - pass, 0.f, 1.f);
+        for (std::size_t word = 0; word * 64 < touched_.size(); ++word)
+        for (auto cells = std::exchange(marked_[word], 0); cells; cells &= cells - 1) {
+            const auto position = word * 64 + std::countr_zero(cells);
+            const auto i = touched_[position];
+            const int at = rise_at(i);
+            for (unsigned rest = std::exchange(steep_[position], 0); rest; rest &= rest - 1) {
+                const int direction = std::countr_zero(rest);
+                const int j = i + cell_step[direction];
+                const int to = at + rise_step[direction];
+                const float age = std::clamp(std::max(settle_[at], settle_[to]) - pass, 0.f, 1.f);
                 if (age == 0.f) continue;
-                const float firm = std::max(here.snow.pack, there.snow.pack);
-                const float loose = smooth(.15f, .7f, std::max(here.snow.loose, there.snow.loose)) * (1.f - firm);
+                const float drop = rise_[to] - rise_[at];
+                const float gap = cell_width * (direction >= 4 ? 1.41421356f : 1.f);
+                const float firm = std::max(pack_[at], pack_[to]);
+                const float loose = smooth(.15f, .7f, std::max(loose_[at], loose_[to])) * (1.f - firm);
                 const float holds = std::lerp(.8f, 1.35f, smooth(-.4f, .4f,
                     .5f * (contacts_[i].coarse + contacts_[j].coarse)));
                 const float limit = std::lerp(holds + 2.2f * firm * firm, .72f, loose) * gap;
                 const float transfer = std::copysign(std::max(0.f, std::abs(drop) - limit) * (.12f * age), drop);
-                here.gain += transfer;
-                there.gain -= transfer;
+                if (transfer == 0.f) continue;
+                gain_[at] += transfer;
+                gain_[to] -= transfer;
+                slid_.insert(slid_.end(), {i, static_cast<std::uint16_t>(j)});
                 sliding |= std::abs(transfer) > .0002f;
             }
         }
-        for (auto i : touched_) {
-            auto& here = samples_[i];
-            here.snow.rise += here.gain;
-            here.snow.loose = std::min(1.f, here.snow.loose + std::abs(here.gain) * 90.f);
-            here.gain = 0.f;
+        for (auto i : slid_) {
+            const int at = rise_at(i);
+            const float gained = gain_[at];
+            if (gained == 0.f) continue; // Listed by an earlier transfer.
+            rise_[at] += gained;
+            loose_[at] = std::min(1.f, loose_[at] + std::abs(gained) * 90.f);
+            gain_[at] = 0.f;
         }
+        slid_.clear();
         if (!sliding) break;
     }
+    for (const auto& [i, rise] : lain_) rise_[rise_at(i)] = rise;
 }
 
-void PowderField::spread_refill() {
-    // Wobble FX relaxes the height toward a three-texel ring as it buries.
-    // The diagonal taps use the nearest texel instead of bilinear filtering.
-    constexpr int offsets[8][2]{{3,0}, {-3,0}, {0,3}, {0,-3}, {2,2}, {-2,2}, {2,-2}, {-2,-2}};
-    for (auto i : touched_) {
-        auto& here = samples_[i];
-        here.gain = 0.f;
-        if (here.bury <= .002f || here.snow.rise == 0.f) continue;
-        const int x = i % side, z = i / side;
-        float around = 0.f;
-        for (const auto& offset : offsets) {
-            const int nx = std::clamp(x + offset[0], 0, side - 1);
-            const int nz = std::clamp(z + offset[1], 0, side - 1);
-            const int j = nz * side + nx;
-            if (contacts_[j].used) around += samples_[j].snow.rise;
-        }
-        const float target = around * .125f;
-        here.gain = (target - here.snow.rise) * std::min(.6f, here.bury * 2.4f);
-    }
-    for (auto i : touched_) samples_[i].snow.rise += samples_[i].gain;
-}
-
-std::span<const std::uint8_t> PowderField::pixels() {
-    if (!dirty_) return rgba_;
+void PowderField::rasterize_queued() {
     if (!sorted_) {
         if (rasterized_ && *rasterized_ != 0) discard_raster();
-        std::stable_sort(strokes_.begin(), strokes_.end(), [](const SnowStroke& a, const SnowStroke& b) { return a.tick < b.tick; });
+        std::stable_sort(strokes_.begin(), strokes_.end(), [&](const Stroke& a, const Stroke& b) { return tick_of(a) < tick_of(b); });
         sorted_ = true;
     }
     const auto first = std::upper_bound(strokes_.begin(), strokes_.end(), tick_ - max_age_ticks,
-        [](double cutoff, const SnowStroke& stroke) { return cutoff < stroke.tick; });
+        [&](double cutoff, const Stroke& stroke) { return cutoff < tick_of(stroke); });
     if (first != strokes_.begin()) {
         if (rasterized_ && *rasterized_ != 0) discard_raster();
         strokes_.erase(strokes_.begin(), first);
     }
     if (!rasterized_) {
         if (strokes_.size() >= previous_strokes_.size() &&
-            std::equal(previous_strokes_.begin(), previous_strokes_.end(), strokes_.begin(), same_stroke)) {
+            std::equal(previous_strokes_.begin(), previous_strokes_.end(), strokes_.begin(), &PowderField::same_stroke)) {
             rasterized_ = previous_strokes_.size();
             previous_strokes_.clear();
         } else {
@@ -499,35 +910,26 @@ std::span<const std::uint8_t> PowderField::pixels() {
     }
     if (contacts_.empty() && !strokes_.empty()) {
         contacts_.resize(size * size);
-        samples_.resize(size * size);
+        rise_.assign(rise_cells, std::numeric_limits<float>::quiet_NaN());
+        for (auto* grid : {&pack_, &loose_, &settle_, &bury_, &gain_}) grid->assign(rise_cells, 0.f);
+        slot_.resize(rise_cells);
+        steep_.assign(size * size, 0);
+        marked_.assign(size * size / 64, 0);
     }
-    for (const auto& stroke : std::span(strokes_).subspan(*rasterized_)) rasterize(stroke);
+    for (const auto& stroke : std::span(strokes_).subspan(*rasterized_))
+        std::visit([this](const auto& s) { rasterize(s); }, stroke);
     rasterized_ = strokes_.size();
-    for (auto i : touched_) {
-        const auto& contact = contacts_[i];
-        const float seconds = static_cast<float>((tick_ - contact.tick) * .01);
-        const auto snow = aged(contact.snow, seconds, i);
-        const float settle = snow.rise == 0.f ? 0.f : std::clamp(seconds, 0.f, 1.1f) * 180.f;
-        samples_[i] = {snow, settle, rate_ * seconds, 0.f};
-    }
+}
+
+std::span<const std::uint8_t> PowderField::pixels() {
+    if (!dirty_) return rgba_;
+    rasterize_queued();
+    age_surface();
     slump();
-    spread_refill();
-    active_ = 0;
-    int x0 = side, z0 = side, x1 = 0, z1 = 0;
-    for (auto i : touched_) {
-        const auto& snow = samples_[i].snow;
-        const auto rise = std::clamp(snow.rise / height_limit, -1.f, 1.f);
-        auto* rgba = rgba_.data() + i * 4;
-        rgba[0] = static_cast<std::uint8_t>(128.5f + rise * (rise < 0 ? 128.f : 127.f));
-        rgba[1] = unorm(snow.pack);
-        rgba[2] = unorm(snow.loose);
-        rgba[3] = unorm(std::max({2.4f * std::abs(rise), 3.f * snow.pack, 2.f * snow.loose}));
-        if (rgba[0] == 128 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 0) continue;
-        const int x = i % side, z = i / side;
-        x0 = std::min(x0, x); x1 = std::max(x1, x + 1);
-        z0 = std::min(z0, z); z1 = std::max(z1, z + 1);
-        ++active_;
-    }
+    refill_rows(rise_.data(), bury_.data(), gain_.data(), row_first_.data(), row_end_.data());
+    const auto [active, x0, z0, x1, z1] =
+        pack_rows(rise_.data(), pack_.data(), loose_.data(), row_first_.data(), row_end_.data(), rgba_.data());
+    active_ = active;
     bounds_ = active_ ? glm::vec4(low_.x + cell_width * x0, low_.y + cell_width * z0,
                                   low_.x + cell_width * x1, low_.y + cell_width * z1) : glm::vec4(0);
     dirty_ = false;
