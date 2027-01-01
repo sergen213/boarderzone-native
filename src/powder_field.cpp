@@ -32,8 +32,8 @@ constexpr int opposite[8]{1, 0, 3, 2, 7, 6, 5, 4};
 using Lanes = float __attribute__((vector_size(32)));
 using Flags = int __attribute__((vector_size(32)));
 
-// Eight consecutive floats of a grid, at any alignment.
-using Run8 = float __attribute__((vector_size(32), aligned(4), may_alias));
+// Reads eight consecutive floats of a grid, at any alignment.
+[[gnu::always_inline]] inline void load(Lanes& lanes, const float* from) { std::memcpy(&lanes, from, sizeof lanes); }
 
 // Marks the neighbour pairs steeper than the loose repose angle, eight cells at
 // a time, on the earlier cell of each pair unless that one is level.
@@ -176,14 +176,15 @@ void refill_rows(float* rise, const float* bury, float* gain, const std::uint16_
     for (int z = 0; z < side; ++z) {
         for (int x = first[z] & ~7; x < end[z]; x += 8) {
             const int at = z * rise_side + x;
-            const Lanes here = Lanes(*reinterpret_cast<const Run8*>(rise + at)),
-                        buried = *reinterpret_cast<const Run8*>(bury + at);
+            Lanes here, buried;
+            load(here, rise + at);
+            load(buried, bury + at);
             const Flags refills = (buried > .002f) & (here != 0.f);
             Lanes around{};
             for (const auto& offset : offsets) {
                 const float* row = rise + std::clamp(z + offset[1], 0, side - 1) * rise_side;
                 Lanes there;
-                if (const int from = x + offset[0]; from >= 0 && from + 8 <= side) there = *reinterpret_cast<const Run8*>(row + from);
+                if (const int from = x + offset[0]; from >= 0 && from + 8 <= side) load(there, row + from);
                 else for (int lane = 0; lane < 8; ++lane) there[lane] = row[std::clamp(from + lane, 0, side - 1)];
                 around += there == there ? there : 0.f;
             }
@@ -196,7 +197,10 @@ void refill_rows(float* rise, const float* bury, float* gain, const std::uint16_
     for (int z = 0; z < side; ++z) {
         for (int x = first[z] & ~7; x < end[z]; x += 8) {
             const int at = z * rise_side + x;
-            const Lanes pulled = Lanes(*reinterpret_cast<const Run8*>(rise + at)) + Lanes(*reinterpret_cast<const Run8*>(gain + at));
+            Lanes pulled, pull;
+            load(pulled, rise + at);
+            load(pull, gain + at);
+            pulled += pull;
             std::memcpy(rise + at, &pulled, sizeof pulled);
             std::memset(gain + at, 0, sizeof(Lanes));
         }
@@ -211,25 +215,31 @@ struct Painted { unsigned active; int x0, z0, x1, z1; };
 Painted pack_rows(const float* rise, const float* pack, const float* loose, const std::uint16_t* first,
                   const std::uint16_t* end, std::uint8_t* rgba) {
     using Words = std::uint32_t __attribute__((vector_size(32)));
-    const auto unorm = [](Lanes x) {
-        x = x < 0.f ? Lanes{} : x;
-        x = x > 1.f ? Lanes{} + 1.f : x;
-        return __builtin_convertvector(255.f * x + .5f, Words);
-    };
-    const auto larger = [](Lanes a, Lanes b) { return a < b ? b : a; };
     Painted painted{0, side, side, 0, 0};
     for (int z = 0; z < side; ++z) {
         for (int x = first[z] & ~7; x < end[z]; x += 8) {
             const int at = z * rise_side + x;
-            Lanes height = Lanes(*reinterpret_cast<const Run8*>(rise + at));
+            Lanes height, packed, powder;
+            load(height, rise + at);
+            load(packed, pack + at);
+            load(powder, loose + at);
             height = height == height ? height / height_limit : 0.f;
             height = height < -1.f ? Lanes{} - 1.f : height;
             height = height > 1.f ? Lanes{} + 1.f : height;
-            const Lanes packed = *reinterpret_cast<const Run8*>(pack + at), powder = *reinterpret_cast<const Run8*>(loose + at);
             const auto word = __builtin_convertvector(128.5f + height * (height < 0.f ? Lanes{} + 128.f : Lanes{} + 127.f), Words);
             const Lanes steep = height < 0.f ? -height : height;
-            const Words texels = word | unorm(packed) << 8 | unorm(powder) << 16 |
-                                 unorm(larger(larger(2.4f * steep, 3.f * packed), 2.f * powder)) << 24;
+            Lanes shown_by = 2.4f * steep;
+            shown_by = shown_by < 3.f * packed ? 3.f * packed : shown_by;
+            shown_by = shown_by < 2.f * powder ? 2.f * powder : shown_by;
+            // No helper takes a vector: Clang rejects such calls outside the AVX2 clone.
+            Words texels = word;
+            unsigned shift = 8;
+            for (Lanes unit : {packed, powder, shown_by}) {
+                unit = unit < 0.f ? Lanes{} : unit;
+                unit = unit > 1.f ? Lanes{} + 1.f : unit;
+                texels |= __builtin_convertvector(255.f * unit + .5f, Words) << shift;
+                shift += 8;
+            }
             std::memcpy(rgba + (z * side + x) * 4, &texels, sizeof texels);
             const Flags shown = texels != 128u;
             unsigned mask = 0;

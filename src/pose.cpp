@@ -524,6 +524,13 @@ dvec3 unit(const dvec3& value) {
     return value / length;
 }
 
+// A snow capsule between two bone-local points, fitted on first use.
+struct BodyBone {
+    unsigned from_bone = 0, to_bone = 0;
+    dvec3 from{0}, to{0}; // unscaled skeleton units
+    float radius = 0;     // metres
+};
+
 } // namespace
 
 struct PoseSampler::Data {
@@ -545,12 +552,6 @@ struct PoseSampler::Data {
     std::vector<BoundPart> levels;
     std::vector<InfoPoint> helpers;
     BoundPart *left, *right, *triangle;
-    // A snow capsule between two bone-local points, fitted on first use.
-    struct BodyBone {
-        unsigned from_bone = 0, to_bone = 0;
-        dvec3 from{0}, to{0}; // unscaled skeleton units
-        float radius = 0;     // metres
-    };
     std::optional<std::array<BodyBone, body_parts>> body;
     std::optional<InfoSkin> pending;
     std::optional<HeadBindings> head_bindings;
